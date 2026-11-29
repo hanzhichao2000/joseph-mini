@@ -2,7 +2,7 @@ import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time
 from itertools import groupby
 from math import fsum, isfinite, nextafter
 
@@ -43,6 +43,7 @@ def replay_day(
     should_submit: Callable[[Order, Bar, tuple[Fill, ...]], bool] | None = None,
     _ledger: LedgerStore | None = None,
     _positions: PositionManager | None = None,
+    _session_admission: bool = False,
     _target: tuple[Sequence[tuple[str, float, set[str], Mapping[str, Bar]]], set[str]]
     | None = None,
 ) -> DayResult:
@@ -160,6 +161,12 @@ def replay_day(
             indexed, key=lambda row: next(iter(row[1][3].values())).timestamp
         ):
             batch = list(grouped)
+            timestamp = next(iter(batch[0][1][3].values())).timestamp.time()
+            if _session_admission and (
+                time(11, 25) <= timestamp <= time(11, 30)
+                or time(14, 55) <= timestamp <= time(15, 0)
+            ):
+                continue
             held = positions.get_all_positions()
             long_margin = fsum(p.margin for p in held if p.direction == "LONG")
             short_margin = fsum(p.margin for p in held if p.direction == "SHORT")
@@ -364,7 +371,9 @@ class TradingDayEngine:
         multiplier: float | Mapping[str, float],
         margin_rate: float | Mapping[str, float],
         commission_config: ProductCommissionConfig | Mapping[str, ProductCommissionConfig],
+        session_admission: bool = False,
     ) -> None:
+        self._session_admission = session_admission
         self._initial_capital = initial_capital
         self._multiplier = multiplier
         self._margin_rate = margin_rate
@@ -462,6 +471,7 @@ class TradingDayEngine:
             margin_rates=margin_rates,
             _ledger=ledger,
             _positions=positions,
+            _session_admission=self._session_admission,
             _target=(opportunities, used_ids),
         )
         self._ledger, self._positions = ledger, positions

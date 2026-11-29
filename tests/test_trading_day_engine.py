@@ -1364,3 +1364,34 @@ def test_decide_open_after_observing_close_fill(blocked: bool) -> None:
     assert [snapshot.status for snapshot in result.orders] == (
         ["FILLED", "CANCELLED"] if blocked else ["FILLED", "FILLED", "FILLED"]
     )
+
+
+def test_session_admission_rejects_open_and_close_before_order_creation() -> None:
+    engine = day_engine.TradingDayEngine(
+        initial_capital=10000,
+        multiplier=10,
+        margin_rate=0.1,
+        commission_config=ProductCommissionConfig(rate=0),
+        session_admission=True,
+    )
+
+    def at(hour: int, minute: int) -> Bar:
+        return bar(100, hour).model_copy(update={"timestamp": datetime(2025, 1, 2, hour, minute)})
+
+    result = engine.replay_target_day(
+        trading_date=DAY,
+        opportunities=[
+            (SYMBOL, 1, {SYMBOL}, {SYMBOL: at(10, 0)}),
+            (SYMBOL, 0, {SYMBOL}, {SYMBOL: at(11, 25)}),
+            (SYMBOL, 0, {SYMBOL}, {SYMBOL: at(13, 0)}),
+            (SYMBOL, 1, {SYMBOL}, {SYMBOL: at(14, 55)}),
+        ],
+        settlement_price=100,
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={SYMBOL: 0.1},
+    )
+    assert [(f.timestamp.hour, f.timestamp.minute, f.offset) for f in result.fills] == [
+        (10, 0, "OPEN"),
+        (13, 0, "CLOSE"),
+    ]
+    assert len(result.orders) == 2

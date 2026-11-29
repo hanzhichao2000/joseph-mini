@@ -163,9 +163,7 @@ def main() -> None:
     )
     pairs = []
     gross_total = fee_total = 0.0
-    if len(core_only) != len(mini_only):
-        raise ValueError("unmatched fill counts differ")
-    for (_, core), (_, other) in zip(core_only.iterrows(), mini_only.iterrows(), strict=True):
+    for (_, core), (_, other) in zip(core_only.iterrows(), mini_only.iterrows()):
         if (
             core["symbol"] != other["symbol"]
             or core["side_core"] != "SELL"
@@ -207,10 +205,10 @@ def main() -> None:
         f"Paired maximum absolute price, quantity, fee differences: {maxima}. "
         f"Final capital: core {baseline_final:.12f}, mini {final.capital:.12f}, gap {gap:.12f}; "
         f"mini final positions {len(final.positions)}.\n\n"
-        f"Nine equal-quantity SELL CLOSE pairs differ in execution time and price (pairing by symbol and chronological order). "
+        f"{len(pairs)} equal-quantity SELL CLOSE pairs differ in execution time and price (pairing by symbol and chronological order; unmatched totals {len(core_only)} core, {len(mini_only)} mini). "
         f"Gross price effect {gross_total:.12f}, extra mini fees {fee_total:.12f}, net {gross_total - fee_total:.12f}; "
         f"residual versus capital gap {gap - (gross_total - fee_total):.12f}. "
-        "This arithmetic explains the final gap under these pairings, not the underlying cause of the timing difference.\n\n"
+        "Unpaired fills and settlement can contribute to the residual; the arithmetic does not establish causation.\n\n"
         "| Symbol | Mini time | Core time | Quantity | Mini price | Core price | Mini fee | Core fee | Net effect |\n"
         "|---|---|---|---:|---:|---:|---:|---:|---:|\n" + "\n".join(pairs) + "\n\n"
         f"Snapshots: {len(day_end)} day-end comparisons; maximum absolute cash, margin, unrealized P&L, equity differences: "

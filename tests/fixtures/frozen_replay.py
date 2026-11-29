@@ -74,6 +74,7 @@ def replay_capture_days(
         multiplier=multipliers,
         margin_rate=fill_rates,
         commission_config=ProductCommissionConfig(rate=0.0001),
+        session_admission=True,
     )
     managed = {}
     results = []
