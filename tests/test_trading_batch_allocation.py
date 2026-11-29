@@ -1,0 +1,372 @@
+from datetime import date, datetime
+
+import pytest
+
+from joseph_mini.trading.day_engine import TradingDayEngine
+from joseph_mini.trading.economics import ProductCommissionConfig
+from joseph_mini.trading.models import Bar
+
+
+def test_same_slice_allocates_in_product_order_with_opening_fee() -> None:
+    day = date(2025, 1, 2)
+    timestamp = datetime(2025, 1, 2, 10)
+    first, second = "CFFEX.IC2503", "CFFEX.IF2503"
+
+    def bar(symbol: str) -> Bar:
+        return Bar(
+            timestamp=timestamp,
+            open_time=datetime(2025, 1, 2, 9),
+            trading_date=day,
+            symbol=symbol,
+            open=100,
+            high=100,
+            low=100,
+            close=100,
+            volume=100,
+        )
+
+    engine = TradingDayEngine(
+        initial_capital=150,
+        multiplier=10,
+        margin_rate=0.1,
+        commission_config=ProductCommissionConfig(rate=0.0001),
+    )
+    result = engine.replay_target_day(
+        trading_date=day,
+        opportunities=[
+            (second, 1, {second}, {second: bar(second)}),
+            (first, 1, {first}, {first: bar(first)}),
+        ],
+        settlement_price={first: 100, second: 100},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={first: 0.1, second: 0.1},
+    )
+    quantities = {fill.symbol: fill.fill_quantity for fill in result.fills}
+    assert quantities[first] == pytest.approx(1)
+    assert quantities[second] == pytest.approx(49.9 / 100.1)
+
+
+def test_batch_does_not_spend_same_slice_close_proceeds() -> None:
+    day = date(2025, 1, 2)
+    old, new = "CFFEX.IC2503", "CFFEX.IF2503"
+
+    def bar(symbol: str, hour: int) -> Bar:
+        return Bar(
+            timestamp=datetime(2025, 1, 2, hour),
+            open_time=datetime(2025, 1, 2, hour - 1),
+            trading_date=day,
+            symbol=symbol,
+            open=100,
+            high=100,
+            low=100,
+            close=100,
+            volume=100,
+        )
+
+    engine = TradingDayEngine(
+        initial_capital=100.1,
+        multiplier=10,
+        margin_rate=0.1,
+        commission_config=ProductCommissionConfig(rate=0.0001),
+    )
+    result = engine.replay_target_day(
+        trading_date=day,
+        opportunities=[
+            (old, 1, {old}, {old: bar(old, 10)}),
+            (old, 0, {old}, {old: bar(old, 11)}),
+            (new, 1, {new}, {new: bar(new, 11)}),
+            (new, 1, {new}, {new: bar(new, 12)}),
+        ],
+        settlement_price={old: 100, new: 100},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={old: 0.1, new: 0.1},
+    )
+    new_fills = [fill for fill in result.fills if fill.symbol == new]
+    assert len(new_fills) == 1
+    assert new_fills[0].timestamp == datetime(2025, 1, 2, 12)
+    assert new_fills[0].fill_quantity == pytest.approx(99.9 / 100.1)
+
+
+def test_opposite_side_batch_uses_larger_side_margin() -> None:
+    day = date(2025, 1, 2)
+    symbols = ("CFFEX.IC2503", "CFFEX.IF2503")
+    bars = {
+        symbol: Bar(
+            timestamp=datetime(2025, 1, 2, 10),
+            open_time=datetime(2025, 1, 2, 9),
+            trading_date=day,
+            symbol=symbol,
+            open=100,
+            high=100,
+            low=100,
+            close=100,
+            volume=100,
+        )
+        for symbol in symbols
+    }
+    engine = TradingDayEngine(
+        initial_capital=100.2,
+        multiplier=10,
+        margin_rate=0.1,
+        commission_config=ProductCommissionConfig(rate=0.0001),
+    )
+    result = engine.replay_target_day(
+        trading_date=day,
+        opportunities=[
+            (symbols[0], 1, {symbols[0]}, {symbols[0]: bars[symbols[0]]}),
+            (symbols[1], -1, {symbols[1]}, {symbols[1]: bars[symbols[1]]}),
+        ],
+        settlement_price={symbol: 100 for symbol in symbols},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={symbol: 0.1 for symbol in symbols},
+    )
+    assert [fill.fill_quantity for fill in result.fills] == pytest.approx([1, 1])
+
+
+def test_close_before_hedge_open_is_rechecked_against_actual_positions() -> None:
+    day = date(2025, 1, 2)
+    old, new = "CFFEX.IC2503", "CFFEX.IF2503"
+
+    def bar(symbol: str, hour: int, price: float) -> Bar:
+        return Bar(
+            timestamp=datetime(2025, 1, 2, hour),
+            open_time=datetime(2025, 1, 2, hour - 1),
+            trading_date=day,
+            symbol=symbol,
+            open=price,
+            high=price,
+            low=price,
+            close=price,
+            volume=100,
+        )
+
+    result = TradingDayEngine(
+        initial_capital=100,
+        multiplier=10,
+        margin_rate=0.1,
+        commission_config=ProductCommissionConfig(rate=0),
+    ).replay_target_day(
+        trading_date=day,
+        opportunities=[
+            (old, 1, {old}, {old: bar(old, 10, 100)}),
+            (old, 0, {old}, {old: bar(old, 11, 95)}),
+            (new, -1, {new}, {new: bar(new, 11, 100)}),
+        ],
+        settlement_price={old: 95, new: 100},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={old: 0.1, new: 0.1},
+    )
+    assert not [fill for fill in result.fills if fill.symbol == new]
+    assert result.capital >= result.account_margin
+
+
+def test_close_fee_is_accounted_for_before_actual_hedge_open() -> None:
+    day = date(2025, 1, 2)
+    old, new = "CFFEX.IC2503", "CFFEX.IF2503"
+
+    def bar(symbol: str, hour: int) -> Bar:
+        return Bar(
+            timestamp=datetime(2025, 1, 2, hour),
+            open_time=datetime(2025, 1, 2, hour - 1),
+            trading_date=day,
+            symbol=symbol,
+            open=100,
+            high=100,
+            low=100,
+            close=100,
+            volume=100,
+        )
+
+    result = TradingDayEngine(
+        initial_capital=120,
+        multiplier=10,
+        margin_rate=0.1,
+        commission_config=ProductCommissionConfig(rate=0.01),
+    ).replay_target_day(
+        trading_date=day,
+        opportunities=[
+            (old, 1, {old}, {old: bar(old, 10)}),
+            (old, 0, {old}, {old: bar(old, 11)}),
+            (new, -1, {new}, {new: bar(new, 11)}),
+        ],
+        settlement_price={old: 100, new: 100},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={old: 0.1, new: 0.1},
+    )
+    assert not [fill for fill in result.fills if fill.symbol == new]
+    assert result.capital >= result.account_margin
+
+
+def test_overflowing_finite_allocation_fails_closed() -> None:
+    day = date(2025, 1, 2)
+    symbol = "CFFEX.IF2503"
+    bar = Bar(
+        timestamp=datetime(2025, 1, 2, 10),
+        open_time=datetime(2025, 1, 2, 9),
+        trading_date=day,
+        symbol=symbol,
+        open=1e200,
+        high=1e200,
+        low=1e200,
+        close=1e200,
+        volume=100,
+    )
+    with pytest.raises(ValueError, match="finite"):
+        TradingDayEngine(
+            initial_capital=1e300,
+            multiplier=1e200,
+            margin_rate=0.1,
+            commission_config=ProductCommissionConfig(rate=0),
+        ).replay_target_day(
+            trading_date=day,
+            symbol=symbol,
+            target_quantity=1,
+            managed_symbols={symbol},
+            bars=[{symbol: bar}],
+            settlement_price=1e200,
+            settlement_timestamp=datetime(2025, 1, 2, 15),
+            margin_rates={symbol: 0.1},
+        )
+
+
+def test_full_margin_roll_waits_for_next_batch() -> None:
+    day = date(2025, 1, 2)
+    old, new = "CFFEX.IF2503", "CFFEX.IF2506"
+
+    def bar(symbol: str, hour: int) -> Bar:
+        return Bar(
+            timestamp=datetime(2025, 1, 2, hour),
+            open_time=datetime(2025, 1, 2, hour - 1),
+            trading_date=day,
+            symbol=symbol,
+            open=100,
+            high=100,
+            low=100,
+            close=100,
+            volume=100,
+        )
+
+    result = TradingDayEngine(
+        initial_capital=100,
+        multiplier=10,
+        margin_rate=0.1,
+        commission_config=ProductCommissionConfig(rate=0),
+    ).replay_target_day(
+        trading_date=day,
+        opportunities=[
+            (old, 1, {old}, {old: bar(old, 10)}),
+            (new, 1, {old, new}, {old: bar(old, 11), new: bar(new, 11)}),
+            (new, 1, {old, new}, {old: bar(old, 12), new: bar(new, 12)}),
+        ],
+        settlement_price={old: 100, new: 100},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={old: 0.1, new: 0.1},
+    )
+    assert [(f.symbol, f.offset, f.timestamp.hour) for f in result.fills] == [
+        (old, "OPEN", 10),
+        (old, "CLOSE", 11),
+        (new, "OPEN", 12),
+    ]
+
+
+def test_unfilled_open_reservation_is_not_reallocated_within_batch() -> None:
+    day = date(2025, 1, 2)
+    first, second = "CFFEX.IC2503", "CFFEX.IF2503"
+
+    def bar(symbol: str, hour: int, limit_up: float | None = None) -> Bar:
+        return Bar(
+            timestamp=datetime(2025, 1, 2, hour),
+            open_time=datetime(2025, 1, 2, hour - 1),
+            trading_date=day,
+            symbol=symbol,
+            open=100,
+            high=100,
+            low=100,
+            close=100,
+            volume=100,
+            limit_up=limit_up,
+        )
+
+    result = TradingDayEngine(
+        initial_capital=100,
+        multiplier=10,
+        margin_rate=0.1,
+        commission_config=ProductCommissionConfig(rate=0),
+    ).replay_target_day(
+        trading_date=day,
+        opportunities=[
+            (first, 1, {first}, {first: bar(first, 10, 100)}),
+            (second, 1, {second}, {second: bar(second, 10)}),
+            (second, 1, {second}, {second: bar(second, 11)}),
+        ],
+        settlement_price={first: 100, second: 100},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={first: 0.1, second: 0.1},
+    )
+    assert [(f.symbol, f.timestamp.hour) for f in result.fills] == [(second, 11)]
+    assert result.orders[0].status == "CANCELLED"
+
+
+def test_margin_budget_defaults_to_account_balance() -> None:
+    day = date(2025, 1, 2)
+    symbol = "CFFEX.IF2503"
+    bar = Bar(
+        timestamp=datetime(2025, 1, 2, 10),
+        open_time=datetime(2025, 1, 2, 9),
+        trading_date=day,
+        symbol=symbol,
+        open=100,
+        high=100,
+        low=100,
+        close=100,
+        volume=1_000_000,
+    )
+    result = TradingDayEngine(
+        initial_capital=20_000_000,
+        multiplier=10,
+        margin_rate=0.1,
+        commission_config=ProductCommissionConfig(rate=0),
+    ).replay_target_day(
+        trading_date=day,
+        symbol=symbol,
+        target_quantity=150_000,
+        managed_symbols={symbol},
+        bars=[{symbol: bar}],
+        settlement_price=100,
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={symbol: 0.1},
+    )
+    assert result.fills[0].fill_quantity == pytest.approx(150_000)
+
+
+@pytest.mark.parametrize(
+    "config", [ProductCommissionConfig(rate=0.01), ProductCommissionConfig(fixed_per_lot=10)]
+)
+def test_allocation_reserves_configured_opening_commission(config: ProductCommissionConfig) -> None:
+    day = date(2025, 1, 2)
+    symbol = "CFFEX.IF2503"
+    bar = Bar(
+        timestamp=datetime(2025, 1, 2, 10),
+        open_time=datetime(2025, 1, 2, 9),
+        trading_date=day,
+        symbol=symbol,
+        open=100,
+        high=100,
+        low=100,
+        close=100,
+        volume=100,
+    )
+    result = TradingDayEngine(
+        initial_capital=100, multiplier=10, margin_rate=0.1, commission_config=config
+    ).replay_target_day(
+        trading_date=day,
+        symbol=symbol,
+        target_quantity=1,
+        managed_symbols={symbol},
+        bars=[{symbol: bar}],
+        settlement_price=100,
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={symbol: 0.1},
+    )
+    assert result.fills[0].fill_quantity == pytest.approx(100 / 110)
+    assert result.capital >= result.account_margin

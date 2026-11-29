@@ -1,0 +1,74 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from joseph_mini.trading.economics import (
+    AccountMarginBasis,
+    ProductCommissionConfig,
+    account_collateral_margin,
+    calculate_commission,
+)
+from joseph_mini.trading.ledger import EntryType, LedgerStore
+from joseph_mini.trading.models import Fill, Position
+from joseph_mini.trading.position import PositionManager
+
+
+@dataclass(frozen=True, slots=True)
+class FuturesAccountingResult:
+    commission: float
+    realized_pnl: float
+    capital: float
+    positions: tuple[Position, ...]
+    updated_position: Position
+    frozen_margin: float
+
+
+class FuturesFillAccounting:
+    def __init__(
+        self,
+        *,
+        ledger: LedgerStore,
+        position_manager: PositionManager,
+        margin_basis: AccountMarginBasis = "gross",
+    ) -> None:
+        account_collateral_margin(position_manager.get_all_positions(), margin_basis=margin_basis)
+        self._ledger = ledger
+        self._position_manager = position_manager
+        self._margin_basis = margin_basis
+
+    def apply(
+        self,
+        fill: Fill,
+        *,
+        multiplier: float,
+        margin_rate: float,
+        commission_config: ProductCommissionConfig,
+    ) -> FuturesAccountingResult:
+        commission = calculate_commission(fill, multiplier, commission_config)
+        realized_before = self._position_manager.daily_realized_pnl
+        position = self._position_manager.update(fill, multiplier, commission, margin_rate)
+        realized = self._position_manager.daily_realized_pnl - realized_before
+        positions = tuple(self._position_manager.get_all_positions())
+        self._ledger.append(
+            EntryType.COMMISSION,
+            -commission,
+            source_id=fill.fill_id,
+            symbol=fill.symbol,
+            timestamp=fill.timestamp,
+        )
+        if realized != 0:
+            self._ledger.append(
+                EntryType.FILL_PNL,
+                realized,
+                source_id=fill.fill_id,
+                symbol=fill.symbol,
+                timestamp=fill.timestamp,
+            )
+        return FuturesAccountingResult(
+            commission=commission,
+            realized_pnl=realized,
+            capital=self._ledger.balance(),
+            positions=positions,
+            updated_position=position,
+            frozen_margin=account_collateral_margin(positions, margin_basis=self._margin_basis),
+        )
