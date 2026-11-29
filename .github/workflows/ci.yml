@@ -17,6 +17,7 @@ jobs:
       - run: python3 -c "import sys; assert sys.version_info >= (3, 11), sys.version"
       - run: python3 -m venv .venv
       - run: .venv/bin/pip install -q -e ".[dev,ux]"
+      - run: .venv/bin/pre-commit run --all-files
       - run: .venv/bin/ruff check src tests tools
       - run: .venv/bin/ruff format --check src tests tools
       - run: .venv/bin/mypy

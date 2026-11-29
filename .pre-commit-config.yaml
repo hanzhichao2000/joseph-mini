@@ -1,0 +1,21 @@
+# Install: pre-commit install && pre-commit install --hook-type pre-push
+# Run manually: pre-commit run --all-files
+repos:
+  - repo: local
+    hooks:
+      - id: public-boundary
+        name: public-boundary (publishable markers; private-term scanning runs in the private hub)
+        entry: python3 tools/check_keywords.py keywords/public-boundary.txt .
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: detect-private-key
+        stages: [pre-commit]
+      - id: check-yaml
+        stages: [pre-commit]
+      - id: check-added-large-files
+        stages: [pre-push]
+default_stages: [pre-commit, pre-push]
