@@ -32,7 +32,13 @@ def coordinate(rows, day, symbol, field):
 
 
 def replay_capture_days(
-    capture, *, days, notional_basis, projected_targets=None, expected_decisions=None
+    capture,
+    *,
+    days,
+    notional_basis,
+    projected_targets=None,
+    expected_decisions=None,
+    finalize=False,
 ):
     if projected_targets is None:
         raise ValueError("explicit projected targets are required; captured decisions are weights")
@@ -158,6 +164,7 @@ def replay_capture_days(
             settlement_price=prices,
             margin_rates=rates,
             settlement_timestamp=datetime.combine(day, time(15)),
+            finalize=finalize and day == days[-1],
         )
         results.append(result)
         held = {position.symbol for position in result.positions}

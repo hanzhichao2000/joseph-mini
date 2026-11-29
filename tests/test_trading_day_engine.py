@@ -1395,3 +1395,59 @@ def test_session_admission_rejects_open_and_close_before_order_creation() -> Non
         (13, 0, "CLOSE"),
     ]
     assert len(result.orders) == 2
+
+
+def test_terminal_finalize_closes_at_final_bar_despite_session_gate() -> None:
+    engine = day_engine.TradingDayEngine(
+        initial_capital=10000,
+        multiplier=10,
+        margin_rate=0.1,
+        commission_config=ProductCommissionConfig(rate=0),
+        session_admission=True,
+    )
+    final_bar = bar(105, 15)
+    result = engine.replay_target_day(
+        trading_date=DAY,
+        opportunities=[
+            (SYMBOL, 1, {SYMBOL}, {SYMBOL: bar(100)}),
+            (SYMBOL, 0, {SYMBOL}, {SYMBOL: final_bar}),
+        ],
+        settlement_price=105,
+        settlement_timestamp=final_bar.timestamp,
+        margin_rates={SYMBOL: 0.1},
+        finalize=True,
+    )
+    assert [(f.offset, f.fill_price, f.timestamp) for f in result.fills] == [
+        ("OPEN", 100, bar(100).timestamp),
+        ("CLOSE", 105, final_bar.timestamp),
+    ]
+    assert not result.positions
+    assert result.capital == 10050
+
+
+def test_terminal_finalize_no_fill_rolls_back_day() -> None:
+    engine = day_engine.TradingDayEngine(
+        initial_capital=10000,
+        multiplier=10,
+        margin_rate=0.1,
+        commission_config=ProductCommissionConfig(rate=0),
+        session_admission=True,
+    )
+    limited = bar(105, 15).model_copy(update={"limit_down": 105})
+    kwargs = {
+        "trading_date": DAY,
+        "settlement_price": 105,
+        "settlement_timestamp": limited.timestamp,
+        "margin_rates": {SYMBOL: 0.1},
+        "finalize": True,
+    }
+    opening = (SYMBOL, 1, {SYMBOL}, {SYMBOL: bar(100)})
+    with pytest.raises(ValueError, match="forced close.*no fill"):
+        engine.replay_target_day(
+            **kwargs, opportunities=[opening, (SYMBOL, 0, {SYMBOL}, {SYMBOL: limited})]
+        )
+    result = engine.replay_target_day(
+        **kwargs, opportunities=[opening, (SYMBOL, 0, {SYMBOL}, {SYMBOL: bar(105, 15)})]
+    )
+    assert len(result.fills) == 2
+    assert not result.positions

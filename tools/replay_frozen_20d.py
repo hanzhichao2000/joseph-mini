@@ -95,7 +95,7 @@ def main() -> None:
     if len(days) != 20:
         raise ValueError(f"expected 20 trading days, found {len(days)}")
     results = replay_capture_days(
-        capture, days=days, notional_basis=10_000_000.0, projected_targets=targets
+        capture, days=days, notional_basis=10_000_000.0, projected_targets=targets, finalize=True
     )
     args.output.mkdir(parents=True, exist_ok=True)
     fills = []

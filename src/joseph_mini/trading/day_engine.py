@@ -44,6 +44,7 @@ def replay_day(
     _ledger: LedgerStore | None = None,
     _positions: PositionManager | None = None,
     _session_admission: bool = False,
+    _finalize: bool = False,
     _target: tuple[Sequence[tuple[str, float, set[str], Mapping[str, Bar]]], set[str]]
     | None = None,
 ) -> DayResult:
@@ -280,6 +281,30 @@ def replay_day(
                     if len(fills) == previous_count:
                         break
                     attempt += 1
+        if _finalize:
+            last_bars = {
+                bar.symbol: bar for _, bar in events if bar.timestamp == settlement_timestamp
+            }
+            for index, position in enumerate(positions.get_all_positions()):
+                if position.symbol not in last_bars:
+                    raise ValueError(f"missing final bar for {position.symbol}")
+                order_id = f"backtest-finalize-{trading_date.isoformat()}-{index}"
+                if order_id in used_ids:
+                    raise ValueError("order id already used")
+                used_ids.add(order_id)
+                yield (
+                    Order(
+                        order_id=order_id,
+                        timestamp=settlement_timestamp,
+                        symbol=position.symbol,
+                        side="SELL" if position.direction == "LONG" else "BUY",
+                        offset="CLOSE",
+                        quantity=position.quantity,
+                        intent_kind="FORCED_CLOSE",
+                        intent_source="BACKTEST_FINALIZE",
+                    ),
+                    last_bars[position.symbol],
+                )
 
     for order, bar in execution_events():
         if should_submit is not None and not should_submit(
@@ -321,6 +346,8 @@ def replay_day(
         oms.accept(order.order_id)
         simulated = simulator.simulate(order, bar)
         if not simulated:
+            if order.intent_source == "BACKTEST_FINALIZE":
+                raise ValueError(f"forced close returned no fill for {order.symbol}")
             snapshots.append(oms.cancel(order.order_id, "unfilled at day end"))
             continue
         for fill in simulated:
@@ -396,7 +423,9 @@ class TradingDayEngine:
         settlement_price: float | Mapping[str, float],
         settlement_timestamp: datetime,
         margin_rates: Mapping[str, float] | None = None,
+        finalize: bool = False,
     ) -> DayResult:
+        """Replay targets; finalization requires each open contract's bar at settlement time."""
         if opportunities is None:
             if symbol is None or target_quantity is None or managed_symbols is None or bars is None:
                 raise ValueError("single target and bars required")
@@ -472,6 +501,7 @@ class TradingDayEngine:
             _ledger=ledger,
             _positions=positions,
             _session_admission=self._session_admission,
+            _finalize=finalize,
             _target=(opportunities, used_ids),
         )
         self._ledger, self._positions = ledger, positions
