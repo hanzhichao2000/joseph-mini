@@ -21,6 +21,11 @@ Boundaries:
 - `joseph-live` wraps vn.py's EventEngine and gateways; it never owns JO orders.
 - Evidence attaches to GitHub Issues as run manifests; no report trees in this repository.
 
+## Local hooks
+
+Run `pip install -e ".[dev]" && pre-commit install && pre-commit install --hook-type pre-push`.
+The `keywords/public-boundary.txt` file holds publishable markers only; private-term scanning runs in the private hub on the PR head.
+
 ## Reproduce the public boundary check
 
 Run `python3 tools/check_keywords.py keywords/public-boundary.txt .`.
