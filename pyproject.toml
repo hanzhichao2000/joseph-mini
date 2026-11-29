@@ -8,13 +8,14 @@ version = "0.1.0"
 description = "Minimal Joseph runtime host"
 readme = "README.md"
 requires-python = ">=3.11"
+license = {text = "Apache-2.0"}
 dependencies = [
     "pydantic-settings==2.13.1",
-    "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@bce432db6836bed3ff2834946541617de285fa11",
+    "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@2e3dac1ecb3320acabb148289d8c892022a7b841",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff==0.17.6", "mypy==2.4.1", "pre-commit>=3"]
+dev = ["pytest>=8", "ruff==0.17.6", "mypy==2.4.1", "pre-commit>=3", "pandas>=2", "pyarrow>=14"]
 ux = ["rich==14.3.3"]
 
 [project.scripts]

@@ -1,0 +1,108 @@
+from datetime import date, datetime
+
+import pytest
+
+from joseph_mini.trading.models import Fill
+from joseph_mini.trading.position import PositionManager
+
+
+def fill(side, offset, price, quantity, trading_date=date(2025, 1, 2)):
+    return Fill(
+        timestamp=datetime(2025, 1, 2, 10),
+        symbol="CFFEX.IF2503",
+        side=side,
+        offset=offset,
+        fill_id="f",
+        order_id="o",
+        fill_price=price,
+        fill_quantity=quantity,
+        trading_date=trading_date,
+    )
+
+
+def test_weighted_long_open_partial_close_and_realized_pnl():
+    manager = PositionManager()
+    manager.update(fill("BUY", "OPEN", 100, 2), 10, commission=1)
+    position = manager.update(fill("BUY", "OPEN", 130, 1), 10)
+    assert (position.quantity, position.avg_price, position.margin) == (3, 110, 396)
+    position = manager.update(fill("SELL", "CLOSE", 120, 1), 10, commission=2)
+    assert (position.quantity, position.td_quantity, position.unrealized_pnl) == (2, 2, 200)
+    assert manager.get_daily_realized_pnl() == 100
+    assert manager.get_daily_commission() == 3
+
+
+def test_hedged_short_close_and_rollover_inventory():
+    manager = PositionManager()
+    manager.update(fill("SELL", "OPEN", 100, 2), 10)
+    manager.rollover()
+    manager.update(fill("SELL", "OPEN", 130, 1), 10)
+    manager.update(fill("BUY", "OPEN", 80, 1), 10)
+    assert manager.get_position("CFFEX.IF2503") is None
+    short = manager.update(fill("BUY", "CLOSE_YESTERDAY", 90, 1), 10)
+    assert (short.quantity, short.td_quantity, short.yd_quantity) == (2, 1, 1)
+    assert manager.get_daily_realized_pnl() == 200
+    short = manager.update(fill("BUY", "CLOSE", 100, 1), 10)
+    assert (short.td_quantity, short.yd_quantity) == (0, 1)
+    manager.update(fill("BUY", "CLOSE_YESTERDAY", 100, 1), 10)
+    assert manager.get_position("CFFEX.IF2503").direction == "LONG"
+
+
+def test_rejected_close_and_missing_open_date_do_not_mutate():
+    manager = PositionManager()
+    with pytest.raises(ValueError):
+        manager.update(fill("BUY", "OPEN", 100, 1, None), 10, commission=1)
+    position = manager.update(fill("BUY", "OPEN", 100, 1), 10)
+    with pytest.raises(ValueError):
+        manager.update(fill("SELL", "CLOSE_YESTERDAY", 110, 1), 10, commission=2)
+    with pytest.raises(ValueError):
+        manager.update(fill("SELL", "CLOSE_TODAY", 110, 2), 10, commission=2)
+    assert (position.quantity, position.td_quantity, position.yd_quantity) == (1, 1, 0)
+    assert manager.get_daily_realized_pnl() == manager.get_daily_commission() == 0
+    manager.update(fill("SELL", "CLOSE_TODAY", 110, 1), 10)
+    assert manager.get_position("CFFEX.IF2503") is None
+    assert manager.get_daily_realized_pnl() == 100
+    manager.reset_daily_pnl()
+    assert manager.get_daily_realized_pnl() == 0
+    with pytest.raises(ValueError):
+        manager.update(fill("SELL", "CLOSE", 110, 1), 10)
+
+
+def test_failed_new_position_construction_leaves_no_symbol_entry():
+    manager = PositionManager()
+    with pytest.raises(ValueError):
+        manager.update(fill("BUY", "OPEN", 100, 1), -1, commission=5)
+    assert manager._positions == {}
+    assert manager.get_daily_commission() == 0
+
+
+def test_validate_fill_batch_checks_inventory_in_order_without_mutation():
+    manager = PositionManager()
+    position = manager.update(fill("BUY", "OPEN", 100, 2), 10, commission=1)
+    manager.rollover()
+    manager.update(fill("BUY", "OPEN", 110, 1), 10)
+    before = position.model_dump()
+    manager.validate_fill_batch(
+        [fill("SELL", "CLOSE_TODAY", 120, 1), fill("SELL", "CLOSE_YESTERDAY", 120, 2)],
+        target_leg="LONG",
+    )
+    with pytest.raises(ValueError, match="Insufficient"):
+        manager.validate_fill_batch(
+            [fill("SELL", "CLOSE", 120, 2), fill("SELL", "CLOSE_YESTERDAY", 120, 2)],
+            target_leg="LONG",
+        )
+    assert position.model_dump() == before
+    assert manager.get_daily_realized_pnl() == 0
+    assert manager.get_daily_commission() == 1
+
+
+def test_validate_fill_batch_target_and_open_rules():
+    manager = PositionManager()
+    manager.update(fill("BUY", "OPEN", 100, 1), 10)
+    with pytest.raises(ValueError, match="target leg"):
+        manager.validate_fill_batch([fill("SELL", "CLOSE", 100, 1)], target_leg="NET")
+    with pytest.raises(ValueError, match="trading_date"):
+        manager.validate_fill_batch([fill("BUY", "OPEN", 100, 1, None)], target_leg=None)
+    with pytest.raises(ValueError, match="no SHORT leg"):
+        manager.validate_fill_batch(
+            [fill("SELL", "OPEN", 100, 1), fill("BUY", "CLOSE", 100, 1)], target_leg=None
+        )
