@@ -20,12 +20,12 @@ pytest -q
 
 CI also runs `.venv/bin/pre-commit run --all-files` after installing the development dependencies.
 
-Run `python3 tools/check_keywords.py keywords/public-boundary.txt .` to reproduce the CI check
-for publishable boundary rules. The repository-local checker and list mirror the public docs
-checker and run without a separate documentation checkout. CI reports counts for findings.
+The local pre-push hook runs `joseph-dev check-keywords keywords/public-boundary.txt .`
+for publishable boundary rules, warning and skipping if joseph-dev is not installed. CI does not run this check.
+Private-side scanning of public PRs is manual from the hub (`joseph-dev scan-pr`), plus the nightly default-branch scan.
 Keep internal roadmap and tracker details out of public documentation and examples.
 
-Run the checker from a clean checkout to reproduce CI. It reads paths from the
+Run the checker from a clean checkout. It reads paths from the
 Git index and content from the working tree. A run with local changes cannot
 verify the staged snapshot.
 
