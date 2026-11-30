@@ -28,7 +28,7 @@ The `keywords/public-boundary.txt` file holds publishable markers only; private-
 
 ## Reproduce the public boundary check
 
-Run `python3 tools/check_keywords.py keywords/public-boundary.txt .`.
+Run `joseph-dev check-keywords keywords/public-boundary.txt .`.
 Run the checker from a clean checkout to reproduce CI. It reads paths from the
 Git index and content from the working tree. A run with local changes cannot
 verify the staged snapshot.
