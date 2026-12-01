@@ -110,7 +110,7 @@ class PositionManager:
         else:
             td_reduce = min(quantity, td_available)
             yd_reduce = min(quantity - td_reduce, yd_available)
-        if td_reduce + yd_reduce < quantity:
+        if quantity - (td_reduce + yd_reduce) > 1e-9:
             raise ValueError(
                 f"Insufficient position to close: requested {quantity}, "
                 f"available today {td_available}, yesterday {yd_available}"

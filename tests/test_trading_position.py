@@ -95,6 +95,43 @@ def test_validate_fill_batch_checks_inventory_in_order_without_mutation():
     assert manager.get_daily_commission() == 1
 
 
+def test_close_float_rounding_shortfall_clears_position():
+    manager = PositionManager()
+    manager.update(fill("BUY", "OPEN", 100, 1.1717834544176235), 10)
+    manager.rollover()
+    close = fill("SELL", "CLOSE", 110, 1.1717834544176238)
+
+    manager.validate_fill_batch([close], target_leg="LONG")
+    position = manager.update(close, 10)
+
+    assert (position.quantity, position.td_quantity, position.yd_quantity) == (0.0, 0.0, 0.0)
+    assert manager.get_position("CFFEX.IF2503") is None
+    assert manager.get_all_positions() == []
+
+
+def test_close_material_shortfall_rejected_without_mutation():
+    manager = PositionManager()
+    position = manager.update(fill("BUY", "OPEN", 100, 1.1717834544176235), 10)
+    manager.rollover()
+    close = fill("SELL", "CLOSE", 110, 1.1717834544176235 + 1e-6)
+    message = (
+        "Insufficient position to close: requested 1.1717844544176235, "
+        "available today 0.0, yesterday 1.1717834544176235"
+    )
+
+    with pytest.raises(ValueError) as batch_error:
+        manager.validate_fill_batch([close], target_leg="LONG")
+    assert str(batch_error.value) == message
+    with pytest.raises(ValueError) as update_error:
+        manager.update(close, 10)
+    assert str(update_error.value) == message
+    assert (position.quantity, position.td_quantity, position.yd_quantity) == (
+        1.1717834544176235,
+        0.0,
+        1.1717834544176235,
+    )
+
+
 def test_validate_fill_batch_target_and_open_rules():
     manager = PositionManager()
     manager.update(fill("BUY", "OPEN", 100, 1), 10)
