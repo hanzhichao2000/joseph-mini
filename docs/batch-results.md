@@ -35,6 +35,8 @@ balance before deducting reserved margin. Fees are positive costs obtained
 from commission ledger entries. The ledger contains each cumulative entry once,
 on the replay day that generated it. Columns are non-nullable except where noted.
 Empty tables retain the v1 schema.
+An explicitly planned day with no signals and no open positions still has a
+daily row. It records zero fills and carries forward equity.
 
 Choose a new or empty directory for every run. A failed run can leave files in
 the reserved directory. The reader requires a complete manifest and all files.

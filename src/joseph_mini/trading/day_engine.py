@@ -51,7 +51,11 @@ def replay_day(
     """Replay index futures with scalar or per-contract fill economics."""
     if not isfinite(initial_capital) or initial_capital < 0:
         raise ValueError("invalid economics")
-    if not events and (_positions is None or not _positions.get_all_positions()):
+    if (
+        _target is None
+        and not events
+        and (_positions is None or not _positions.get_all_positions())
+    ):
         raise ValueError("at least one event or carried position is required")
     symbols = {order.symbol for order, _ in events}
     if _positions is not None:
@@ -98,8 +102,8 @@ def replay_day(
         raise ValueError("unsupported symbol for CFFEX index margin")
     if isinstance(settlement_price, Mapping):
         prices = settlement_price
-    elif len(symbols) == 1:
-        prices = {next(iter(symbols)): settlement_price}
+    elif len(symbols) <= 1:
+        prices = dict.fromkeys(symbols, settlement_price)
     else:
         raise ValueError("multiple contracts require per-symbol settlement prices")
     for symbol in symbols:
@@ -142,7 +146,10 @@ def replay_day(
     ledger = (
         _ledger
         if _ledger is not None
-        else LedgerStore(initial_capital, init_timestamp=events[0][1].timestamp)
+        else LedgerStore(
+            initial_capital,
+            init_timestamp=events[0][1].timestamp if events else settlement_timestamp,
+        )
     )
     positions = _positions if _positions is not None else PositionManager()
     accounting = FuturesFillAccounting(ledger=ledger, position_manager=positions)
@@ -425,7 +432,10 @@ class TradingDayEngine:
         margin_rates: Mapping[str, float] | None = None,
         finalize: bool = False,
     ) -> DayResult:
-        """Replay targets; finalization requires each open contract's bar at settlement time."""
+        """Replay targets, including explicitly planned days with no opportunities.
+
+        Finalization requires each open contract's bar at settlement time.
+        """
         if opportunities is None:
             if symbol is None or target_quantity is None or managed_symbols is None or bars is None:
                 raise ValueError("single target and bars required")
@@ -433,14 +443,17 @@ class TradingDayEngine:
                 (symbol, target_quantity, managed_symbols, opportunity) for opportunity in bars
             ]
             if not opportunities:
+                carried = self._positions.get_all_positions()
                 plan = plan_target_execution(
                     symbol=symbol,
                     target_quantity=target_quantity,
-                    positions=self._positions.get_all_positions(),
+                    positions=carried,
                     managed_symbols=managed_symbols,
                 )
                 if plan:
                     raise ValueError("missing bar for unmet target")
+                if not carried:
+                    raise ValueError("at least one event or carried position is required")
         elif any(value is not None for value in (symbol, target_quantity, managed_symbols, bars)):
             raise ValueError("choose single target or opportunities")
         events: list[tuple[Order, Bar]] = []
@@ -485,8 +498,11 @@ class TradingDayEngine:
         ledger = deepcopy(self._ledger) if self._ledger is not None else None
         positions = deepcopy(self._positions)
         positions.reset_daily_pnl()
-        if ledger is None and events:
-            ledger = LedgerStore(self._initial_capital, init_timestamp=events[0][1].timestamp)
+        if ledger is None:
+            ledger = LedgerStore(
+                self._initial_capital,
+                init_timestamp=events[0][1].timestamp if events else settlement_timestamp,
+            )
         used_ids = set(self._order_ids)
         result = replay_day(
             trading_date=trading_date,

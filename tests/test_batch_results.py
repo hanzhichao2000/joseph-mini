@@ -85,6 +85,58 @@ def test_round_trip_keeps_settlement_and_counts_cumulative_ledger_once(tmp_path,
     assert read_results(cold) == result
 
 
+def test_flat_no_signal_days_keep_daily_equity(tmp_path):
+    engine = TradingDayEngine(
+        initial_capital=10_000,
+        multiplier=10,
+        margin_rate=0.1,
+        commission_config=ProductCommissionConfig(fixed_per_lot=2),
+    )
+    timestamp = datetime.combine(END, time(10))
+    bar = Bar(
+        timestamp=timestamp,
+        open_time=timestamp - timedelta(minutes=5),
+        trading_date=END,
+        symbol=SYMBOL,
+        open=100,
+        high=100,
+        low=100,
+        close=100,
+        volume=10,
+    )
+    later = bar.model_copy(
+        update={
+            "timestamp": timestamp + timedelta(minutes=5),
+            "open_time": timestamp,
+        }
+    )
+    targets = [(SYMBOL, 1, {SYMBOL}, {SYMBOL: bar}), (SYMBOL, 0, {SYMBOL}, {SYMBOL: later})]
+    final_day = END + timedelta(days=1)
+    days = tuple(
+        (
+            day,
+            engine.replay_target_day(
+                trading_date=day,
+                opportunities=targets if day == END else [],
+                settlement_price=100,
+                margin_rates={SYMBOL: 0.1},
+                settlement_timestamp=datetime.combine(day, time(15)),
+                finalize=day == final_day,
+            ),
+        )
+        for day in (START, END, final_day)
+    )
+    instance = BatchInstanceResult("strategy-1", "Example", days, [], "same_close")
+    reserve_output(tmp_path)
+    write_results(tmp_path, START, final_day, [instance])
+    published = read_results(tmp_path).instances["strategy-1"]
+    assert published.tables["daily"]["trading_date"].to_pylist() == [START, END, final_day]
+    assert published.tables["daily"]["fill_count"].to_pylist() == [0, 2, 0]
+    assert published.tables["daily"]["equity"].to_pylist() == [10_000.0, 9_996.0, 9_996.0]
+    assert published.summary["terminal_equity"] == 9_996.0
+    assert published.tables["ledger"]["entry_type"].to_pylist().count("INIT") == 1
+
+
 def test_interrupted_publication_rejected(tmp_path, instance):
     reserve_output(tmp_path)
     (tmp_path / instance.instance_id).mkdir()
