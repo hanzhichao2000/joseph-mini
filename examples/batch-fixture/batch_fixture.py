@@ -1,0 +1,155 @@
+"""Local fixture plugin. The data file and credential are only for the example."""
+
+import hashlib
+import json
+import os
+from collections import defaultdict
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from joseph_api import AuthDeclaration, RevisionFile, RevisionRecord, RevisionWindow
+from joseph_dal import CapabilityDeclaration, CoverageCell, Window, publish_revision
+from joseph_dal.coverage import Coverage
+
+from joseph_mini.batch import ReplayDay
+from joseph_mini.trading.economics import ProductCommissionConfig
+from joseph_mini.trading.models import Bar
+
+
+def _count(event):
+    if log := os.environ.get("JOSEPH_BATCH_FIXTURE_CALLS"):
+        with Path(log).open("a", encoding="utf-8") as stream:
+            stream.write(event + "\n")
+
+
+def _cell(capability, row):
+    return CoverageCell(capability, date.fromisoformat(row["day"]), row["subject"])
+
+
+class FixtureProvider:
+    provider_id = "fixture"
+    transports = ("live",)
+    auth = AuthDeclaration("fixture", ("marker",))
+    capabilities = tuple(
+        CapabilityDeclaration(
+            capability_id=name, schema_version="1", source="fixture", history_mode="by_date"
+        )
+        for name in ("example-bars", "index-bars-5m", "contract-bars-5m", "contract-day")
+    )
+
+    def __init__(self, *, credentials):
+        _count("construct")
+        _count("authenticate")
+        if credentials.field("marker") != "local-sample":
+            raise ValueError("fixture authentication failed")
+
+    @staticmethod
+    def closed_week_before():
+        return date(2026, 1, 5)
+
+    @staticmethod
+    def compatible(revision):
+        return revision.record.schema_version == "1"
+
+    @staticmethod
+    def coverage(revision):
+        with revision.open_verified("rows.json") as stream:
+            rows = json.load(stream)
+        capability = revision.record.capability_id
+        return Coverage("fixture", "1", frozenset(_cell(capability, row) for row in rows), True)
+
+    @staticmethod
+    def iter_events(revision, capability):
+        with revision.open_verified("rows.json") as stream:
+            rows = json.load(stream)
+        for row in rows:
+            yield _cell(capability, row), datetime.fromisoformat(row["timestamp"]), row
+
+    def acquire(self, cells, *, target_dir):
+        _count("source")
+        capability = next(iter(cells)).capability_id
+        dataset = Path(os.environ["JOSEPH_BATCH_FIXTURE_DATA"]).read_text(encoding="utf-8")
+        rows = [
+            row
+            for row in json.loads(dataset).get(capability, [])
+            if _cell(capability, row) in cells
+        ]
+        if not rows:
+            return ()
+        rows.sort(key=lambda row: (datetime.fromisoformat(row["timestamp"]), row["subject"]))
+        covered_days = [_cell(capability, row).day for row in rows]
+        window = Window(start=min(covered_days), end=max(covered_days))
+        batch = _Rows(rows)
+        destination = target_dir / f"{capability}-{batch.digest}"
+        publish_revision(batch, capability, window, destination, receipt_name="receipt.json")
+        return (destination,)
+
+
+class _Rows:
+    def __init__(self, rows):
+        self.data = json.dumps(rows, sort_keys=True).encode()
+        self.digest = hashlib.sha256(self.data).hexdigest()
+
+    def export(self, capability, window, out_dir):
+        (out_dir / "rows.json").write_bytes(self.data)
+        files = (RevisionFile(path="rows.json", size=len(self.data), digest=self.digest),)
+        digest = RevisionRecord.compute_content_digest(capability, "1", "fixture", files)
+        return RevisionRecord(
+            revision_id=digest,
+            capability_id=capability,
+            schema_version="1",
+            source="fixture",
+            content_digest=digest,
+            window=RevisionWindow(start=window.start, end=window.end),
+            files=files,
+        )
+
+
+class FixtureStrategy:
+    initial_capital = 100_000.0
+    commission_config = ProductCommissionConfig(rate=0.0001)
+    session_admission = False
+    decision_timing = "same_close"
+
+    def __init__(self, *, quantity):
+        if type(quantity) is not int or quantity <= 0:
+            raise ValueError("quantity must be a positive integer")
+        self.quantity = quantity
+
+    def demands(self, start, end):
+        return [
+            CoverageCell("example-bars", start + timedelta(days=offset), "example")
+            for offset in range((end - start).days + 1)
+        ]
+
+    def prepare(self, start, end, events):
+        bars = defaultdict(list)
+        for row in events["example-bars"]:
+            stamp = datetime.fromisoformat(row["timestamp"])
+            day = date.fromisoformat(row["day"])
+            bars[day].append(
+                Bar(
+                    symbol=row["symbol"],
+                    timestamp=stamp,
+                    open_time=stamp - timedelta(minutes=5),
+                    trading_date=day,
+                    open=row["close"],
+                    high=row["close"],
+                    low=row["close"],
+                    close=row["close"],
+                    volume=100,
+                )
+            )
+        return {day: self._plan(values) for day, values in bars.items()}
+
+    def _plan(self, bars):
+        last = bars[-1]
+        symbol = last.symbol
+        plan = ReplayDay(
+            opportunities=[(symbol, self.quantity, {symbol}, {symbol: bar}) for bar in bars],
+            settlement_price={symbol: last.close},
+            margin_rates={symbol: 0.1},
+            multiplier={symbol: 10},
+            settlement_timestamp=last.timestamp,
+        )
+        return lambda positions: plan

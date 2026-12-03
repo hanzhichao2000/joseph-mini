@@ -32,3 +32,34 @@ Run the private dev CLI with `check-keywords keywords/public-boundary.txt .`.
 Run the checker from a clean checkout to reproduce CI. It reads paths from the
 Git index and content from the working tree. A run with local changes cannot
 verify the staged snapshot.
+
+## Run a configured batch
+
+Install Mini and a compatible DAL distribution together with the strategy and
+provider plugins named by your configuration. Run
+`joseph batch --path-config config.yaml --dir-output output/` from that
+environment. The output directory must be new or empty. See the
+[installed fixture example](examples/batch-fixture/README.md) and the
+[Batch result contract](docs/batch-results.md).
+
+JSON and YAML accept the same fields. Provide an inclusive `start` and `end`,
+a `plugins` list of installed distribution names, and ordered `strategies`
+entries with a registered `klass` and its `params`. Under `dal.sources`, list
+provider IDs in priority order for each requested capability. DAL checks and
+fetches coverage for the preferred provider before considering a lower priority.
+Only unsupported demands or insufficient coverage allow fallback. Operational
+and data errors fail the run.
+
+Relative DAL paths resolve from the configuration directory. Automatic lookup
+uses `dal.cache_dir` when set, or `.joseph-batch-cache` by default. For explicit
+offline replay, omit `cache_dir` and supply `dal.revisions` (capability to list of
+revision directories) or `dal.replay_manifests` (capability to DAL manifest file)
+for each capability with one selected provider each.
+
+A strategy entry point in the `joseph_mini.strategies` group implements
+`joseph_mini.batch.Strategy`. It declares DAL coverage cells and prepares day
+plans from validated data. Mini owns date ordering, day replay, finalization and
+result publication. This precomputed target path uses the day engine's
+same-close timing and fractional quantities. Results mark same-close timing as
+look-ahead-sensitive. Use `joseph-mini runtime-check` for the existing runtime
+diagnostic.
