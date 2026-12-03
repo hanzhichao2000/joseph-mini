@@ -44,7 +44,6 @@ python3 -m venv "$wheel_dir/venv"
 ```
 
 Keep the `joseph-api` dependency pinned to an immutable full commit SHA in `pyproject.toml`.
-The current pin is `2e3dac1ecb3320acabb148289d8c892022a7b841`.
 When this repository needs new API behavior, such as the option-row DTOs from
 [joseph-api PR #10](https://github.com/hanzhichao2000/joseph-api/pull/10),
 update the pin after the API PR merges, using the full SHA of the merged commit.
@@ -52,6 +51,7 @@ update the pin after the API PR merges, using the full SHA of the merged commit.
 ## Public changes and evidence
 
 - Use `codex/<topic>-<issue number>` for work branches.
+- Start bot replies to GitHub pull request review comments with `[Bot]`.
 - Keep planning issues in the internal tracker. Public PRs require approval from the private
   project lead.
 - In `joseph-docs-public` only, add new public-layer Markdown files to `public-layer.allow`

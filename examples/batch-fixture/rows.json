@@ -1,0 +1,8 @@
+{
+  "example-bars": [
+    {"day": "2025-01-02", "subject": "example", "timestamp": "2025-01-02T06:55:00Z", "symbol": "CFFEX.IF2501", "close": 1000},
+    {"day": "2025-01-02", "subject": "example", "timestamp": "2025-01-02T07:00:00Z", "symbol": "CFFEX.IF2501", "close": 1001},
+    {"day": "2025-01-03", "subject": "example", "timestamp": "2025-01-03T06:55:00Z", "symbol": "CFFEX.IF2501", "close": 1002},
+    {"day": "2025-01-03", "subject": "example", "timestamp": "2025-01-03T07:00:00Z", "symbol": "CFFEX.IF2501", "close": 1003}
+  ]
+}

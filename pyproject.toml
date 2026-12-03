@@ -4,21 +4,25 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "joseph-mini"
-version = "0.1.0"
+version = "0.2.0"
 description = "Minimal Joseph runtime host"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
 dependencies = [
     "pydantic-settings==2.13.1",
-    "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@2e3dac1ecb3320acabb148289d8c892022a7b841",
+    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@6504c37abea319a00a1fd4e51c49f9dfb9caff37",
+    "PyYAML>=6",
+    "pyarrow>=14",
+    "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@69493fb1560ce6469456ebc688da429591784b79",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff==0.17.6", "mypy==2.4.1", "pre-commit>=3", "pandas>=2", "pyarrow>=14"]
+dev = ["pytest>=8", "ruff==0.17.6", "mypy==2.4.1", "pre-commit>=3", "pandas>=2", "types-PyYAML>=6"]
 ux = ["rich==14.3.3"]
 
 [project.scripts]
+joseph = "joseph_mini.batch_cli:main"
 joseph-mini = "joseph_mini.cli:main"
 
 [tool.setuptools.packages.find]
@@ -34,3 +38,7 @@ files = ["src/joseph_mini"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[[tool.mypy.overrides]]
+module = ["pyarrow", "pyarrow.*"]
+ignore_missing_imports = true
