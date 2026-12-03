@@ -41,7 +41,7 @@ the Python import path. Run
 `joseph batch --path-config config.yaml --dir-output output/` from that
 environment. The output directory must be new or empty. See the
 [installed fixture example](examples/batch-fixture/README.md) and the
-[Batch result contract](docs/batch-results.md).
+[Batch result contract](https://github.com/hanzhichao2000/joseph-docs-public/blob/ba28f7273d50d9b26e230f4a124a3808f5e679ef/packages/joseph-mini/contracts/batch-results.md).
 
 JSON and YAML accept the same fields. Provide an inclusive `start` and `end`,
 a `plugins` list of Python import names such as `batch_fixture`, and ordered `strategies`
