@@ -153,3 +153,7 @@ class FixtureStrategy:
             settlement_timestamp=last.timestamp,
         )
         return lambda positions: plan
+
+
+DAL_PROVIDERS = {"fixture": FixtureProvider}
+STRATEGIES = {"FixtureStrategy": FixtureStrategy}

@@ -4,15 +4,16 @@ import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
+from importlib import import_module
 from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import ModuleType
 from typing import Any, Protocol, runtime_checkable
 
 from joseph_dal import (
     CoverageCell,
     discover_batch_providers,
-    scoped_entry_points,
     select_preflight,
 )
 from joseph_dal.preflight import GapError, PreflightResult
@@ -24,8 +25,6 @@ from joseph_mini.batch_results import BatchInstanceResult, reserve_output, write
 from joseph_mini.trading.day_engine import DayResult, TradingDayEngine
 from joseph_mini.trading.economics import ProductCommissionConfig
 from joseph_mini.trading.models import Bar, Position
-
-STRATEGY_ENTRY_POINT_GROUP = "joseph_mini.strategies"
 
 
 class BatchError(ValueError):
@@ -125,10 +124,34 @@ def _replay(
     return tuple(results)
 
 
+def _load_plugins(names: Sequence[str]) -> tuple[list[ModuleType], dict[str, type[Any]]]:
+    modules: list[ModuleType] = []
+    strategies: dict[str, type[Any]] = {}
+    for name in names:
+        try:
+            module = import_module(name)
+        except Exception as exc:
+            raise BatchError(f"cannot import plugin {name}") from exc
+        exports = vars(module)
+        if "STRATEGIES" not in exports and "DAL_PROVIDERS" not in exports:
+            raise BatchError(f"plugin {name} declares neither strategies nor providers")
+        registrations = exports.get("STRATEGIES", {})
+        if not isinstance(registrations, Mapping):
+            raise BatchError(f"invalid strategy registrations in plugin {name}")
+        for key, strategy in registrations.items():
+            if not isinstance(key, str) or not key or not isinstance(strategy, type):
+                raise BatchError(f"invalid strategy registration in plugin {name}")
+            if key in strategies:
+                raise BatchError(f"duplicate strategy registration in plugin {name}")
+            strategies[key] = strategy
+        modules.append(module)
+    return modules, strategies
+
+
 def run_batch(config: BatchConfig, *, base_dir: Path, output: Path) -> None:
     """Validate all registrations and demand routing, then replay and publish a batch."""
-    registrations = scoped_entry_points(config.plugins, STRATEGY_ENTRY_POINT_GROUP)
-    providers = discover_batch_providers(config.plugins)
+    modules, registrations = _load_plugins(config.plugins)
+    providers = discover_batch_providers(modules)
     for priority in config.dal.sources.values():
         if any(provider not in providers for provider in priority):
             raise BatchError("source priority references an unregistered provider")
@@ -138,10 +161,7 @@ def run_batch(config: BatchConfig, *, base_dir: Path, output: Path) -> None:
         if entry.klass not in registrations:
             raise BatchError("unregistered strategy class")
         try:
-            factory = registrations[entry.klass].load()
-            if not isinstance(factory, type):
-                raise TypeError("expected a registered strategy class")
-            strategy = factory(**entry.params)
+            strategy = registrations[entry.klass](**entry.params)
             if not isinstance(strategy, Strategy) or strategy.decision_timing != "same_close":
                 raise TypeError("invalid precomputed target strategy")
             if (

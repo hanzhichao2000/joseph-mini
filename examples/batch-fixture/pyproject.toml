@@ -8,11 +8,5 @@ version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = ["joseph-mini>=0.2.0"]
 
-[project.entry-points."joseph_dal.providers"]
-fixture = "batch_fixture:FixtureProvider"
-
-[project.entry-points."joseph_mini.strategies"]
-FixtureStrategy = "batch_fixture:FixtureStrategy"
-
 [tool.setuptools]
 py-modules = ["batch_fixture"]

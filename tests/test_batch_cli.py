@@ -1,9 +1,8 @@
 import json
-from types import SimpleNamespace
+from types import ModuleType
 
 import pytest
 import yaml
-from joseph_dal import ProviderDiscoveryError
 from pydantic import ValidationError
 
 from joseph_mini import batch
@@ -14,7 +13,7 @@ from joseph_mini.batch_config import load_config
 @pytest.fixture
 def config():
     return {
-        "plugins": ["example-plugin"],
+        "plugins": ["example_plugin"],
         "start": "2025-01-02",
         "end": "2025-01-03",
         "strategies": [{"klass": "Example", "params": {"quantity": 2}}],
@@ -48,16 +47,20 @@ def test_invalid_batch_fails_before_data_access(tmp_path, monkeypatch, capsys, c
         def __init__(self, *, quantity):
             raise ValueError("private strategy details")
 
-    def entries(_plugins, _group):
-        if invalid in {"missing", "collision"}:
-            raise ProviderDiscoveryError("private package details")
-        return {"Example": SimpleNamespace(load=lambda: Strategy)}
+    def import_plugin(name):
+        if invalid == "missing":
+            raise ModuleNotFoundError("private package details")
+        module = ModuleType(name)
+        module.STRATEGIES = {"Example": Strategy}
+        return module
 
-    monkeypatch.setattr(batch, "scoped_entry_points", entries)
+    monkeypatch.setattr(batch, "import_module", import_plugin)
     monkeypatch.setattr(batch, "discover_batch_providers", lambda _: {"example": object()})
     monkeypatch.setattr(batch, "select_preflight", _no_data)
     if invalid == "window":
         config["end"] = "2025-01-01"
+    elif invalid == "collision":
+        config["plugins"].append("another_plugin")
     elif invalid == "klass":
         config["strategies"][0]["klass"] = "Unknown"
     elif invalid == "params":
@@ -69,3 +72,15 @@ def test_invalid_batch_fails_before_data_access(tmp_path, monkeypatch, capsys, c
     assert main(["batch", "--path-config", str(path), "--dir-output", str(output)]) == 1
     assert "private" not in capsys.readouterr().err
     assert not output.exists()
+
+
+def test_plugin_imports_source_package_without_distribution_metadata(tmp_path, monkeypatch):
+    package = tmp_path / "example_source_only"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        'class Strategy: pass\nSTRATEGIES = {"Example": Strategy}\n'
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    modules, strategies = batch._load_plugins(["example_source_only"])
+    assert list(strategies) == ["Example"]
+    assert strategies["Example"] is modules[0].Strategy

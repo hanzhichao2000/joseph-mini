@@ -1,4 +1,4 @@
-plugins: [joseph-batch-fixture]
+plugins: [batch_fixture]
 start: 2025-01-02
 end: 2025-01-03
 strategies:

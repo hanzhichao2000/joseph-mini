@@ -36,14 +36,15 @@ verify the staged snapshot.
 ## Run a configured batch
 
 Install Mini and a compatible DAL distribution together with the strategy and
-provider plugins named by your configuration. Run
+provider plugins named by your configuration. Plugins can also be made available on
+the Python import path. Run
 `joseph batch --path-config config.yaml --dir-output output/` from that
 environment. The output directory must be new or empty. See the
 [installed fixture example](examples/batch-fixture/README.md) and the
 [Batch result contract](docs/batch-results.md).
 
 JSON and YAML accept the same fields. Provide an inclusive `start` and `end`,
-a `plugins` list of installed distribution names, and ordered `strategies`
+a `plugins` list of Python import names such as `batch_fixture`, and ordered `strategies`
 entries with a registered `klass` and its `params`. Under `dal.sources`, list
 provider IDs in priority order for each requested capability. DAL checks and
 fetches coverage for the preferred provider before considering a lower priority.
@@ -56,7 +57,10 @@ offline replay, omit `cache_dir` and supply `dal.revisions` (capability to list 
 revision directories) or `dal.replay_manifests` (capability to DAL manifest file)
 for each capability with one selected provider each.
 
-A strategy entry point in the `joseph_mini.strategies` group implements
+Each listed plugin module exports `STRATEGIES`, `DAL_PROVIDERS`, or both. Each
+mapping gives stable IDs and their classes. A package can expose these mappings
+from `__init__.py`. Importing only declares registrations. DAL handles provider
+activation when acquisition is needed. A strategy implements
 `joseph_mini.batch.Strategy`. It declares DAL coverage cells and prepares day
 plans from validated data. Mini owns date ordering, day replay, finalization and
 result publication. This precomputed target path uses the day engine's

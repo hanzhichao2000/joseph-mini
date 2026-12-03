@@ -18,6 +18,12 @@ from pydantic import (
 Name = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", strict=True)]
 
 
+ModuleName = Annotated[
+    str,
+    StringConstraints(pattern=r"^[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)*$", strict=True),
+]
+
+
 class StrategyConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -51,7 +57,7 @@ class DalConfig(BaseModel):
 class BatchConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    plugins: list[Name] = Field(min_length=1)
+    plugins: list[ModuleName] = Field(min_length=1)
     start: date
     end: date
     strategies: list[StrategyConfig] = Field(min_length=1)
@@ -70,6 +76,8 @@ class BatchConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_window(self) -> Self:
+        if len(self.plugins) != len(set(self.plugins)):
+            raise ValueError("plugins contains a duplicate module name")
         if self.start > self.end:
             raise ValueError("start must be on or before end")
         return self

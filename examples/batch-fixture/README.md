@@ -1,8 +1,10 @@
 # Installed Batch example
 
-Install the Mini and DAL wheels and then install this directory as a separate
-fixture plugin. Run the installed command from a temporary directory, outside
-the checkouts.
+Install Mini and its DAL dependency in the environment running the command. Make
+the `batch_fixture` module importable by installing this fixture directory with
+`python -m pip install path/to/batch-fixture` or by adding its absolute path to
+`PYTHONPATH`. Both use `plugins: [batch_fixture]`. Run the installed command
+from a temporary directory, outside the checkouts.
 
 ```sh
 cp /path/to/batch-fixture/{config.yaml,rows.json} .
