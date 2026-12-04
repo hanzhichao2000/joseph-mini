@@ -43,10 +43,21 @@ python3 -m venv "$wheel_dir/venv"
 )
 ```
 
-Keep the `joseph-api` dependency pinned to an immutable full commit SHA in `pyproject.toml`.
-When this repository needs new API behavior, such as the option-row DTOs from
-[joseph-api PR #10](https://github.com/hanzhichao2000/joseph-api/pull/10),
-update the pin after the API PR merges, using the full SHA of the merged commit.
+## Dependencies and releases
+
+Joseph dependencies are pinned to the full commit SHA of a released upstream tag, never to a
+branch or a version range. `pyproject.toml` pins both `joseph-api` and `joseph-dal`; read the
+current values there, keep this repository's `joseph-api` pin identical to the one declared by
+the selected `joseph-dal` revision, and move the pins only after the upstream tags exist. The
+dependency policy is the `jeco-dependency-versioning` skill in `joseph-dev`. Declare third-party
+dependencies with `>=` lower bounds.
+
+A release is one `release/vX.Y.Z` pull request from `main` that carries the version bump and
+any re-pin. After it merges and the `main` CI is green on the merge commit, place the annotated
+`vX.Y.Z` tag on that commit and create the GitHub Release with the changes since the previous
+tag, the resolved dependency SHAs and the CI run. Bump the patch level when nothing of the API
+changed, the minor level for backward-compatible API additions, and the major level for a
+breaking change or a large rewrite. Never push a version bump to `main` directly.
 
 ## Public changes and evidence
 
