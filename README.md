@@ -23,7 +23,7 @@ Boundaries:
 
 ## Local hooks
 
-Run `pip install -e ".[dev]" && pre-commit install && pre-commit install --hook-type pre-push`.
+Run `uv sync --locked --extra dev`, then `.venv/bin/pre-commit install && .venv/bin/pre-commit install --hook-type pre-push`.
 The `keywords/public-boundary.txt` file holds publishable markers only; private-term scanning runs in the private hub on the PR head.
 
 ## Reproduce the public boundary check
