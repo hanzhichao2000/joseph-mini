@@ -12,13 +12,14 @@ export JOSEPH_BATCH_FIXTURE_DATA="$PWD/rows.json"
 export XDG_CONFIG_HOME="$PWD/example-config"
 mkdir -p "$XDG_CONFIG_HOME/joseph"
 (umask 077 && printf 'JOSEPH_FIXTURE_MARKER=local-sample\n' > "$XDG_CONFIG_HOME/joseph/.env")
-JOSEPH_BATCH_FIXTURE_CALLS="$PWD/cold.calls" joseph batch --path-config config.yaml --dir-output cold/
-JOSEPH_BATCH_FIXTURE_CALLS="$PWD/warm.calls" joseph batch --path-config config.yaml --dir-output warm/
+JOSEPH_BATCH_FIXTURE_CALLS="$PWD/cold.calls" joseph batch --path-config config.yaml --dir-output cold/ --start 2025-01-02 --end 2025-01-03
+JOSEPH_BATCH_FIXTURE_CALLS="$PWD/warm.calls" joseph batch --path-config config.yaml --dir-output warm/ --start 2025-01-02 --end 2025-01-03
 ```
 
 `cold.calls` contains one construction, authentication, and data read. The warm
 run leaves `warm.calls` absent. The credential is a fixture marker. Both
-commands use the same configuration and DAL cache. To count credential file
+commands use the same date-free configuration, the same command-line dates and the DAL cache;
+the example strategy opts into calendar planning, so its sessions come from the fixture calendar. To count credential file
 opens on Linux, prefix each command with `strace -e trace=openat -o cold.opens`
 or the corresponding warm log, and count opens of `.env`.
 

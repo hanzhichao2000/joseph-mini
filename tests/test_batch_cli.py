@@ -29,6 +29,29 @@ def test_json_and_yaml_share_configuration(tmp_path, config):
     assert load_config(json_path) == load_config(yaml_path)
 
 
+def test_cli_dates_override_invalid_configured_window(tmp_path, config, monkeypatch):
+    config["start"] = "invalid"
+    config.pop("end")
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    received = []
+    monkeypatch.setattr(
+        "joseph_mini.batch_cli.run_batch",
+        lambda config, **kw: received.append((config, kw)),
+    )
+    command = ["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]
+    assert main([*command, "--start", "2025-02-01", "--end", "2025-02-02"]) == 0
+    loaded, options = received[0]
+    assert loaded.start.isoformat() == "2025-02-01"
+    assert loaded.end.isoformat() == "2025-02-02"
+    assert options["date_source"] == "cli"
+    assert main([*command, "--start", "2025-02-01"]) == 1
+    assert main([*command]) == 1
+    path.write_text(json.dumps({**config, "start": "2025-01-02", "end": "2025-01-03"}))
+    assert main(command) == 0
+    assert received[-1][1]["date_source"] == "config"
+
+
 def test_numeric_date_is_not_a_configured_day(tmp_path, config):
     config["start"] = 0
     path = tmp_path / "config.json"

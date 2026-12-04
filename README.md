@@ -38,13 +38,14 @@ verify the staged snapshot.
 Install Mini and a compatible DAL distribution together with the strategy and
 provider plugins named by your configuration. Plugins can also be made available on
 the Python import path. Run
-`joseph batch --path-config config.yaml --dir-output output/` from that
-environment. The output directory must be new or empty. See the
+`joseph batch --path-config config.yaml --dir-output output/ --start 2025-01-02 --end 2025-01-31`
+from that environment. The two date flags are optional and supplied together; without them the
+configuration's dates are used. The output directory must be new or empty. See the
 [installed fixture example](examples/batch-fixture/README.md) and the
-[Batch result contract](https://github.com/hanzhichao2000/joseph-docs-public/blob/ba28f7273d50d9b26e230f4a124a3808f5e679ef/packages/joseph-mini/contracts/batch-results.md).
+[batch invocation and result contract](https://github.com/hanzhichao2000/joseph-docs-public/blob/main/packages/joseph-mini/contracts/batch-results.md).
 
-JSON and YAML accept the same fields. Provide an inclusive `start` and `end`,
-a `plugins` list of Python import names such as `batch_fixture`, and ordered `strategies`
+JSON and YAML accept the same fields. Provide an inclusive `start` and `end`, in the
+configuration or on the command line, a `plugins` list of Python import names such as `batch_fixture`, and ordered `strategies`
 entries with a registered `klass` and its `params`. Under `dal.sources`, list
 provider IDs in priority order for each requested capability. DAL checks and
 fetches coverage for the preferred provider before considering a lower priority.
@@ -62,8 +63,11 @@ mapping gives stable IDs and their classes. A package can expose these mappings
 from `__init__.py`. Importing only declares registrations. DAL handles provider
 activation when acquisition is needed. A strategy implements
 `joseph_mini.batch.Strategy`. It declares DAL coverage cells and prepares day
-plans from validated data. Mini owns date ordering, day replay, finalization and
-result publication. This precomputed target path uses the day engine's
+plans from validated data. A strategy with `planning = "calendar"` and an integer
+`warmup_sessions` has its sessions derived from an admitted `trading_calendar` before
+its data demands. Mini owns date ordering, day replay, finalization and result
+publication; a result records its run metadata and the orders, decisions and
+allocations behind each fill. This precomputed target path uses the day engine's
 same-close timing and fractional quantities. Results mark same-close timing as
 look-ahead-sensitive. Use `joseph-mini runtime-check` for the existing runtime
 diagnostic.
