@@ -167,3 +167,116 @@ def test_reader_rejects_incompatible_or_missing_results(
         manifest.write_text(json.dumps(document))
     with pytest.raises(ValueError):
         read_results(tmp_path)
+
+
+def _trace_instance(instance):
+    from dataclasses import replace
+
+    from joseph_mini.trading.oms import OrderSnapshot
+
+    first_day, first = instance.days[0]
+    rejected = OrderSnapshot(
+        "target-2024-01-03-9-0",
+        SYMBOL,
+        "BUY",
+        "OPEN",
+        1.0,
+        "REJECTED",
+        0.0,
+        None,
+        "Insufficient funds for opening fee",
+    )
+    return replace(
+        instance,
+        days=((first_day, replace(first, orders=(*first.orders, rejected))), *instance.days[1:]),
+        provenance=[
+            {"capability": "trading_calendar", "provider": "fixture", "revisions": []},
+            *instance.provenance,
+        ],
+        planning=[{"capability": "trading_calendar", "provider": "fixture", "revisions": []}],
+        sessions=(START,),
+        identity={"name": "Example"},
+        decisions=[
+            {
+                "decision_id": f"{START}#0",
+                "trading_date": START,
+                "timestamp": datetime.combine(START, time(10)),
+                "symbol": SYMBOL,
+                "target_quantity": 1.0,
+                "weight": 1.0,
+                "inputs": {"reason": "breakout"},
+            }
+        ],
+        decisions_recorded=True,
+    )
+
+
+def test_v1_result_stays_readable_without_trace(tmp_path, instance):
+    reserve_output(tmp_path / "out")
+    write_results(tmp_path / "out", START, END, [instance])
+    result = read_results(tmp_path / "out")
+    assert result.manifest["format_version"] == "v1" and result.run is None
+    assert set(result.instances["strategy-1"].tables) == {
+        "daily",
+        "fills",
+        "positions",
+        "ledger",
+    }
+    assert not (tmp_path / "out" / "run.json").exists()
+
+
+def test_v2_publishes_trace_and_run_metadata(tmp_path, instance):
+    from joseph_mini.batch_results import _project
+
+    configuration = {
+        "start": "2024-01-03",
+        "dal": {"revisions": {"bars": [str(tmp_path.parent / "elsewhere" / "bars-rev")]}},
+        "API_SECRET": "hidden-value",
+        "note": f"see {Path.home() / 'private' / 'notes.txt'} and {tmp_path / 'inside.txt'}",
+    }
+    reserve_output(tmp_path / "out")
+    write_results(
+        tmp_path / "out",
+        START,
+        END,
+        [_trace_instance(instance)],
+        date_source="cli",
+        configuration=configuration,
+        base_dir=tmp_path,
+    )
+    result = read_results(tmp_path / "out")
+    assert result.manifest["format_version"] == "v2"
+    assert result.manifest["date_source"] == "cli" and result.manifest["run"] == "run.json"
+    entry = result.manifest["instances"][0]
+    assert entry["decisions_recorded"] is True
+    assert entry["provenance"][0]["capability"] == "trading_calendar"
+    tables = result.instances["strategy-1"].tables
+    orders = tables["orders"].to_pylist()
+    rejected = next(row for row in orders if row["status"] == "REJECTED")
+    assert rejected["decision_id"] == "2024-01-03#9" and rejected["kind"] == "decision"
+    assert rejected["reason"] == "Insufficient funds for opening fee"
+    assert {row["decision_id"] for row in tables["decisions"].to_pylist()} == {f"{START}#0"}
+    assert tables["decisions"].to_pylist()[0]["payload"] == '{"reason": "breakout"}'
+    assert all(
+        row["admitted_quantity"] == row["requested_quantity"]
+        for row in tables["allocations"].to_pylist()
+    )
+    run = result.run
+    assert run["date_source"] == "cli"
+    assert run["strategies"][0]["identity"] == {"name": "Example"}
+    assert run["strategies"][0]["sessions"] == ["2024-01-03"]
+    assert run["versions"]["python"] and run["versions"]["joseph-mini"]
+    recorded = run["configuration"]
+    assert recorded["dal"]["revisions"]["bars"] == ["bars-rev"]
+    assert recorded["API_SECRET"] == "[REDACTED]"
+    assert recorded["note"] == "see notes.txt and inside.txt"
+    assert "hidden-value" not in json.dumps(run) and str(Path.home()) not in json.dumps(run)
+    assert _project({"a": ["/x/y/z.txt"]}, None) == {"a": ["z.txt"]}
+
+
+def test_v2_reader_rejects_missing_run_file(tmp_path, instance):
+    reserve_output(tmp_path / "out")
+    write_results(tmp_path / "out", START, END, [instance], date_source="config")
+    (tmp_path / "out" / "run.json").unlink()
+    with pytest.raises(Exception, match="missing or invalid batch result file"):
+        read_results(tmp_path / "out")

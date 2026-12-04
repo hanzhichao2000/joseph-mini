@@ -58,35 +58,41 @@ class BatchConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     plugins: list[ModuleName] = Field(min_length=1)
-    start: date
-    end: date
+    start: date | None = None
+    end: date | None = None
     strategies: list[StrategyConfig] = Field(min_length=1)
     dal: DalConfig
 
     @field_validator("start", "end", mode="before")
     @classmethod
-    def check_date_format(cls, value: object) -> date:
+    def check_date_format(cls, value: object) -> date | None:
+        if value is None or type(value) is date:
+            return value
         if isinstance(value, str):
             parsed = date.fromisoformat(value)
             if parsed.isoformat() == value:
                 return parsed
-        if type(value) is date:
-            return value
         raise ValueError("expected a date in YYYY-MM-DD format")
 
     @model_validator(mode="after")
     def check_window(self) -> Self:
         if len(self.plugins) != len(set(self.plugins)):
             raise ValueError("plugins contains a duplicate module name")
+        if self.start is None or self.end is None:
+            raise ValueError("start and end dates are required")
         if self.start > self.end:
             raise ValueError("start must be on or before end")
         return self
 
 
-def load_config(path: Path) -> BatchConfig:
+def load_config(path: Path, *, start: str | None = None, end: str | None = None) -> BatchConfig:
     suffix = path.suffix.lower()
     if suffix not in {".yaml", ".yml", ".json"}:
         raise ValueError("expected a YAML or JSON configuration")
     text = path.read_text(encoding="utf-8")
     data = json.loads(text) if suffix == ".json" else yaml.safe_load(text)
+    if (start is None) != (end is None):
+        raise ValueError("start and end must be supplied together")
+    if start is not None and isinstance(data, dict):
+        data = {**data, "start": start, "end": end}
     return BatchConfig.model_validate(data)

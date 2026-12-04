@@ -34,7 +34,13 @@ class FixtureProvider:
         CapabilityDeclaration(
             capability_id=name, schema_version="1", source="fixture", history_mode="by_date"
         )
-        for name in ("example-bars", "index-bars-5m", "contract-bars-5m", "contract-day")
+        for name in (
+            "example-bars",
+            "index-bars-5m",
+            "contract-bars-5m",
+            "contract-day",
+            "trading_calendar",
+        )
     )
 
     def __init__(self, *, credentials):
@@ -110,6 +116,8 @@ class FixtureStrategy:
     commission_config = ProductCommissionConfig(rate=0.0001)
     session_admission = False
     decision_timing = "same_close"
+    planning = "calendar"
+    warmup_sessions = 2
 
     def __init__(self, *, quantity):
         if type(quantity) is not int or quantity <= 0:

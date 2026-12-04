@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import platform
+import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
+from importlib.metadata import PackageNotFoundError, version
 from math import fsum
 from pathlib import Path
 from typing import Any, Literal
@@ -19,6 +22,12 @@ from joseph_mini.trading.ledger import EntryType
 
 _INCOMPLETE = ".batch-incomplete"
 _MANIFEST = "manifest.json"
+_RUN = "run.json"
+_TABLES = ("daily", "fills", "positions", "ledger")
+_TRACE_TABLES = ("orders", "decisions", "allocations")
+_PACKAGES = ("joseph-mini", "joseph-dal", "joseph-api", "pyarrow")
+_SECRET_KEY = re.compile(r"TOKEN|KEY|SECRET|PASSWORD")
+_ABSOLUTE_PATH = re.compile(r"""(?<![\w/])/[^\s"'<>|,;\][{}()]+""")
 _SCHEMAS = {
     "daily": pa.schema(
         [
@@ -66,6 +75,42 @@ _SCHEMAS = {
             pa.field("symbol", pa.string()),
         ]
     ),
+    "orders": pa.schema(
+        [
+            pa.field("trading_date", pa.date32(), nullable=False),
+            pa.field("order_id", pa.string(), nullable=False),
+            pa.field("decision_id", pa.string()),
+            pa.field("kind", pa.string(), nullable=False),
+            pa.field("symbol", pa.string(), nullable=False),
+            pa.field("side", pa.string(), nullable=False),
+            pa.field("offset", pa.string(), nullable=False),
+            pa.field("quantity", pa.float64(), nullable=False),
+            pa.field("status", pa.string(), nullable=False),
+            pa.field("filled_quantity", pa.float64(), nullable=False),
+            pa.field("average_fill_price", pa.float64()),
+            pa.field("reason", pa.string()),
+        ]
+    ),
+    "decisions": pa.schema(
+        [
+            pa.field("trading_date", pa.date32(), nullable=False),
+            pa.field("decision_id", pa.string(), nullable=False),
+            pa.field("timestamp", pa.string(), nullable=False),
+            pa.field("symbol", pa.string(), nullable=False),
+            pa.field("target_quantity", pa.float64(), nullable=False),
+            pa.field("weight", pa.float64()),
+            pa.field("payload", pa.string()),
+        ]
+    ),
+    "allocations": pa.schema(
+        [
+            pa.field("trading_date", pa.date32(), nullable=False),
+            pa.field("decision_id", pa.string(), nullable=False),
+            pa.field("requested_quantity", pa.float64(), nullable=False),
+            pa.field("admitted_quantity", pa.float64()),
+            pa.field("reason", pa.string()),
+        ]
+    ),
 }
 
 
@@ -76,6 +121,12 @@ class BatchInstanceResult:
     days: tuple[tuple[date, DayResult], ...]
     provenance: list[dict[str, Any]]
     decision_timing: str
+    planning: list[dict[str, Any]] = field(default_factory=list)
+    sessions: tuple[date, ...] = ()
+    warmup_dates: tuple[date, ...] = ()
+    identity: dict[str, Any] = field(default_factory=dict)
+    decisions: list[dict[str, Any]] = field(default_factory=list)
+    decisions_recorded: bool = False
 
 
 @dataclass(frozen=True)
@@ -88,6 +139,7 @@ class PublishedInstance:
 class PublishedBatch:
     manifest: dict[str, Any]
     instances: dict[str, PublishedInstance]
+    run: dict[str, Any] | None = None
 
 
 class _Summary(BaseModel):
@@ -107,23 +159,65 @@ class _ManifestInstance(BaseModel):
     decision_timing: Literal["next_open", "same_close"]
     look_ahead_sensitive: bool
     files: dict[str, str]
+    decisions_recorded: bool | None = None
 
 
 class _Manifest(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    format_version: Literal["v1"]
+    format_version: Literal["v1", "v2"]
     status: Literal["complete"]
     start: date
     end: date
     instances: list[_ManifestInstance] = Field(min_length=1)
+    date_source: str | None = None
+    run: str | None = None
 
 
-def _files(instance_id: str) -> dict[str, str]:
+def _decision_id(order_id: str) -> str | None:
+    match = re.fullmatch(r"target-(\d{4}-\d{2}-\d{2})-(\d+)-\d+", order_id)
+    return f"{match[1]}#{int(match[2])}" if match else None
+
+
+def _files(instance_id: str, trace: bool) -> dict[str, str]:
     return {
         "summary": f"{instance_id}/summary.json",
-        **{name: f"{instance_id}/{name}.parquet" for name in _SCHEMAS},
+        **{
+            name: f"{instance_id}/{name}.parquet"
+            for name in _TABLES + (_TRACE_TABLES if trace else ())
+        },
     }
+
+
+def _project(value: Any, base_dir: Path | None) -> Any:
+    """Reduce paths outside the base directory to file names and secret-looking values to a marker."""
+    if isinstance(value, dict):
+        return {
+            key: "[REDACTED]" if _SECRET_KEY.search(str(key)) else _project(item, base_dir)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_project(item, base_dir) for item in value]
+    if not isinstance(value, str):
+        return value
+
+    def file_name(match: re.Match[str]) -> str:
+        path = Path(match.group())
+        if base_dir is not None:
+            try:
+                return str(path.resolve().relative_to(base_dir.resolve()))
+            except ValueError:
+                pass
+        return path.name or "[ROOT]"
+
+    return _ABSOLUTE_PATH.sub(file_name, value)
+
+
+def _version(package: str) -> str | None:
+    try:
+        return version(package)
+    except PackageNotFoundError:
+        return None
 
 
 def reserve_output(path: Path) -> None:
@@ -140,8 +234,9 @@ def _write_json(path: Path, data: dict[str, Any]) -> None:
         file.write("\n")
 
 
-def _instance_rows(instance: BatchInstanceResult) -> dict[str, list[dict[str, Any]]]:
-    rows: dict[str, list[dict[str, Any]]] = {name: [] for name in _SCHEMAS}
+def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list[dict[str, Any]]]:
+    names = _TABLES + (_TRACE_TABLES if trace else ())
+    rows: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
     seen_entries: set[str] = set()
     for day, result in instance.days:
         fees: dict[str, float] = {}
@@ -199,23 +294,118 @@ def _instance_rows(instance: BatchInstanceResult) -> dict[str, list[dict[str, An
                     "margin": position.margin,
                 }
             )
+        if trace:
+            for snapshot in result.orders:
+                decision_id = _decision_id(snapshot.order_id)
+                kind = (
+                    "finalization"
+                    if snapshot.order_id.startswith("backtest-finalize-")
+                    else "decision"
+                    if decision_id
+                    else "other"
+                )
+                rows["orders"].append(
+                    {
+                        "trading_date": day,
+                        "order_id": snapshot.order_id,
+                        "decision_id": decision_id,
+                        "kind": kind,
+                        "symbol": snapshot.symbol,
+                        "side": snapshot.side,
+                        "offset": snapshot.offset,
+                        "quantity": snapshot.quantity,
+                        "status": snapshot.status,
+                        "filled_quantity": snapshot.filled_quantity,
+                        "average_fill_price": snapshot.average_fill_price,
+                        "reason": snapshot.reason,
+                    }
+                )
+            for request in result.allocations:
+                rows["allocations"].append(
+                    {
+                        "trading_date": day,
+                        "decision_id": f"{day.isoformat()}#{request.opportunity_index}",
+                        "requested_quantity": request.requested_quantity,
+                        "admitted_quantity": request.admitted_quantity,
+                        "reason": request.reason,
+                    }
+                )
+    if trace:
+        for record in instance.decisions:
+            stamp = record["timestamp"]
+            rows["decisions"].append(
+                {
+                    "trading_date": record["trading_date"],
+                    "decision_id": record["decision_id"],
+                    "timestamp": stamp.isoformat() if hasattr(stamp, "isoformat") else str(stamp),
+                    "symbol": record["symbol"],
+                    "target_quantity": record["target_quantity"],
+                    "weight": record.get("weight"),
+                    "payload": json.dumps(record.get("inputs"), sort_keys=True, default=str),
+                }
+            )
     return rows
 
 
+def _run_document(
+    start: date,
+    end: date,
+    date_source: str,
+    configuration: Any,
+    instances: Sequence[BatchInstanceResult],
+    base_dir: Path | None,
+) -> dict[str, Any]:
+    dumped = (
+        configuration.model_dump(mode="json")
+        if hasattr(configuration, "model_dump")
+        else configuration
+    )
+    return {
+        "format_version": 1,
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "date_source": date_source,
+        "configuration": _project(dumped, base_dir),
+        "strategies": [
+            {
+                "instance_id": instance.instance_id,
+                "klass": instance.klass,
+                "identity": instance.identity,
+                "sessions": [day.isoformat() for day in instance.sessions],
+                "warmup_dates": [day.isoformat() for day in instance.warmup_dates],
+                "planning": instance.planning,
+            }
+            for instance in instances
+        ],
+        "versions": {"python": platform.python_version(), **{p: _version(p) for p in _PACKAGES}},
+    }
+
+
 def write_results(
-    path: Path, start: date, end: date, instances: Sequence[BatchInstanceResult]
+    path: Path,
+    start: date,
+    end: date,
+    instances: Sequence[BatchInstanceResult],
+    *,
+    date_source: str | None = None,
+    configuration: Any = None,
+    base_dir: Path | None = None,
 ) -> None:
-    """Write instance files, then atomically publish the complete manifest."""
+    """Write instance files, the run metadata for v2, then atomically publish the manifest."""
     reservation = path / _INCOMPLETE
     if set(path.iterdir()) != {reservation}:
         raise ValueError("batch output requires a fresh reservation")
     if start > end:
         raise ValueError("invalid batch result interval")
+    trace = date_source is not None
+    format_version: Literal["v1", "v2"] = "v2" if trace else "v1"
     manifest = _Manifest(
-        format_version="v1",
+        format_version=format_version,
         status="complete",
         start=start,
         end=end,
+        date_source=date_source if trace else None,
+        run=_RUN if trace else None,
         instances=[
             _ManifestInstance.model_validate(
                 {
@@ -224,7 +414,8 @@ def write_results(
                     "provenance": instance.provenance,
                     "decision_timing": instance.decision_timing,
                     "look_ahead_sensitive": instance.decision_timing == "same_close",
-                    "files": _files(instance.instance_id),
+                    "files": _files(instance.instance_id, trace),
+                    "decisions_recorded": instance.decisions_recorded if trace else None,
                 }
             )
             for instance in instances
@@ -237,7 +428,7 @@ def write_results(
         if not dates or dates != sorted(set(dates)) or dates[0] < start or dates[-1] > end:
             raise ValueError(f"invalid replay days for {instance.instance_id}")
         (path / instance.instance_id).mkdir()
-        rows = _instance_rows(instance)
+        rows = _instance_rows(instance, trace)
         summary = _Summary(
             terminal_equity=instance.days[-1][1].capital,
             total_fees=fsum(row["fee"] for row in rows["fills"]),
@@ -245,9 +436,16 @@ def write_results(
         )
         _write_json(path / registration.files["summary"], summary.model_dump())
         for name, schema in _SCHEMAS.items():
+            if name not in registration.files:
+                continue
             table = pa.Table.from_pylist(rows[name], schema=schema)
             with (path / registration.files[name]).open("xb") as file:
                 pq.write_table(table, file)
+    if date_source is not None:
+        _write_json(
+            path / _RUN,
+            _run_document(start, end, date_source, configuration, instances, base_dir),
+        )
     temporary_manifest = path / ".manifest.json.tmp"
     _write_json(temporary_manifest, manifest.model_dump(mode="json"))
     (path / _MANIFEST).hardlink_to(temporary_manifest)
@@ -262,27 +460,35 @@ def _required_file(path: Path) -> Path:
 
 
 def read_results(path: Path) -> PublishedBatch:
-    """Load a complete v1 manifest, summaries and all required tables."""
+    """Load a complete v1 or v2 manifest and all required files."""
     manifest = _Manifest.model_validate_json(_required_file(path / _MANIFEST).read_bytes())
     if manifest.start > manifest.end:
         raise ValueError("invalid batch result interval")
+    trace = manifest.format_version == "v2"
+    if trace != (manifest.run == _RUN) or (manifest.date_source is None) != (not trace):
+        raise ValueError("inconsistent result format version")
+    run = json.loads(_required_file(path / manifest.run).read_bytes()) if manifest.run else None
     instances = {}
     for index, instance in enumerate(manifest.instances, start=1):
         instance_id = f"strategy-{index}"
-        if instance.instance_id != instance_id or instance.files != _files(instance_id):
+        if instance.instance_id != instance_id or instance.files != _files(instance_id, trace):
             raise ValueError("invalid batch instance ID or result paths")
         if (path / instance_id).is_symlink():
             raise ValueError(f"invalid batch instance directory: {instance_id}")
         if instance.look_ahead_sensitive != (instance.decision_timing == "same_close"):
             raise ValueError(f"inconsistent decision timing for {instance_id}")
+        if trace != (instance.decisions_recorded is not None):
+            raise ValueError(f"inconsistent trace marker for {instance_id}")
         summary_file = _required_file(path / instance.files["summary"])
         summary = _Summary.model_validate_json(summary_file.read_bytes())
         tables = {}
         for name, schema in _SCHEMAS.items():
+            if name not in instance.files:
+                continue
             with pq.ParquetFile(_required_file(path / instance.files[name])) as file:
                 table = file.read()
             if not table.schema.equals(schema):
                 raise ValueError(f"incompatible schema for {instance_id}/{name}.parquet")
             tables[name] = table
         instances[instance_id] = PublishedInstance(summary.model_dump(), tables)
-    return PublishedBatch(manifest.model_dump(mode="json"), instances)
+    return PublishedBatch(manifest.model_dump(mode="json"), instances, run)

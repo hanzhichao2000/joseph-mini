@@ -1,6 +1,4 @@
 plugins: [batch_fixture]
-start: 2025-01-02
-end: 2025-01-03
 strategies:
   - klass: FixtureStrategy
     params: {quantity: 1}
@@ -10,3 +8,4 @@ dal:
   cache_dir: cache
   sources:
     example-bars: [fixture]
+    trading_calendar: [fixture]

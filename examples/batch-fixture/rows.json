@@ -1,8 +1,172 @@
 {
+  "trading_calendar": [
+    {
+      "day": "2024-12-12",
+      "subject": null,
+      "timestamp": "2024-12-12T00:00:00+00:00",
+      "is_trading": true
+    },
+    {
+      "day": "2024-12-13",
+      "subject": null,
+      "timestamp": "2024-12-13T00:00:00+00:00",
+      "is_trading": true
+    },
+    {
+      "day": "2024-12-14",
+      "subject": null,
+      "timestamp": "2024-12-14T00:00:00+00:00",
+      "is_trading": false
+    },
+    {
+      "day": "2024-12-15",
+      "subject": null,
+      "timestamp": "2024-12-15T00:00:00+00:00",
+      "is_trading": false
+    },
+    {
+      "day": "2024-12-16",
+      "subject": null,
+      "timestamp": "2024-12-16T00:00:00+00:00",
+      "is_trading": true
+    },
+    {
+      "day": "2024-12-17",
+      "subject": null,
+      "timestamp": "2024-12-17T00:00:00+00:00",
+      "is_trading": true
+    },
+    {
+      "day": "2024-12-18",
+      "subject": null,
+      "timestamp": "2024-12-18T00:00:00+00:00",
+      "is_trading": true
+    },
+    {
+      "day": "2024-12-19",
+      "subject": null,
+      "timestamp": "2024-12-19T00:00:00+00:00",
+      "is_trading": true
+    },
+    {
+      "day": "2024-12-20",
+      "subject": null,
+      "timestamp": "2024-12-20T00:00:00+00:00",
+      "is_trading": true
+    },
+    {
+      "day": "2024-12-21",
+      "subject": null,
+      "timestamp": "2024-12-21T00:00:00+00:00",
+      "is_trading": false
+    },
+    {
+      "day": "2024-12-22",
+      "subject": null,
+      "timestamp": "2024-12-22T00:00:00+00:00",
+      "is_trading": false
+    },
+    {
+      "day": "2024-12-23",
+      "subject": null,
+      "timestamp": "2024-12-23T00:00:00+00:00",
+      "is_trading": true
+    },
+    {
+      "day": "2024-12-24",
+      "subject": null,
+      "timestamp": "2024-12-24T00:00:00+00:00",
+      "is_trading": true
+    },
+    {
+      "day": "2024-12-25",
+      "subject": null,
+      "timestamp": "2024-12-25T00:00:00+00:00",
+      "is_trading": true
+    },
+    {
+      "day": "2024-12-26",
+      "subject": null,
+      "timestamp": "2024-12-26T00:00:00+00:00",
+      "is_trading": true
+    },
+    {
+      "day": "2024-12-27",
+      "subject": null,
+      "timestamp": "2024-12-27T00:00:00+00:00",
+      "is_trading": true
+    },
+    {
+      "day": "2024-12-28",
+      "subject": null,
+      "timestamp": "2024-12-28T00:00:00+00:00",
+      "is_trading": false
+    },
+    {
+      "day": "2024-12-29",
+      "subject": null,
+      "timestamp": "2024-12-29T00:00:00+00:00",
+      "is_trading": false
+    },
+    {
+      "day": "2024-12-30",
+      "subject": null,
+      "timestamp": "2024-12-30T00:00:00+00:00",
+      "is_trading": true
+    },
+    {
+      "day": "2024-12-31",
+      "subject": null,
+      "timestamp": "2024-12-31T00:00:00+00:00",
+      "is_trading": true
+    },
+    {
+      "day": "2025-01-01",
+      "subject": null,
+      "timestamp": "2025-01-01T00:00:00+00:00",
+      "is_trading": false
+    },
+    {
+      "day": "2025-01-02",
+      "subject": null,
+      "timestamp": "2025-01-02T00:00:00+00:00",
+      "is_trading": true
+    },
+    {
+      "day": "2025-01-03",
+      "subject": null,
+      "timestamp": "2025-01-03T00:00:00+00:00",
+      "is_trading": true
+    }
+  ],
   "example-bars": [
-    {"day": "2025-01-02", "subject": "example", "timestamp": "2025-01-02T06:55:00Z", "symbol": "CFFEX.IF2501", "close": 1000},
-    {"day": "2025-01-02", "subject": "example", "timestamp": "2025-01-02T07:00:00Z", "symbol": "CFFEX.IF2501", "close": 1001},
-    {"day": "2025-01-03", "subject": "example", "timestamp": "2025-01-03T06:55:00Z", "symbol": "CFFEX.IF2501", "close": 1002},
-    {"day": "2025-01-03", "subject": "example", "timestamp": "2025-01-03T07:00:00Z", "symbol": "CFFEX.IF2501", "close": 1003}
+    {
+      "day": "2025-01-02",
+      "subject": "example",
+      "timestamp": "2025-01-02T06:55:00Z",
+      "symbol": "CFFEX.IF2501",
+      "close": 1000
+    },
+    {
+      "day": "2025-01-02",
+      "subject": "example",
+      "timestamp": "2025-01-02T07:00:00Z",
+      "symbol": "CFFEX.IF2501",
+      "close": 1001
+    },
+    {
+      "day": "2025-01-03",
+      "subject": "example",
+      "timestamp": "2025-01-03T06:55:00Z",
+      "symbol": "CFFEX.IF2501",
+      "close": 1002
+    },
+    {
+      "day": "2025-01-03",
+      "subject": "example",
+      "timestamp": "2025-01-03T07:00:00Z",
+      "symbol": "CFFEX.IF2501",
+      "close": 1003
+    }
   ]
 }

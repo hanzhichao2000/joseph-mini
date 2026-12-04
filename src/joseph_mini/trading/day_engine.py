@@ -19,6 +19,17 @@ from joseph_mini.trading.target_execution import plan_target_execution
 
 
 @dataclass(frozen=True, slots=True)
+class AllocationRequest:
+    """One target opportunity as requested by the strategy and as admitted for execution."""
+
+    opportunity_index: int
+    symbol: str
+    requested_quantity: float
+    admitted_quantity: float | None
+    reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class DayResult:
     orders: tuple[OrderSnapshot, ...]
     fills: tuple[Fill, ...]
@@ -27,6 +38,7 @@ class DayResult:
     capital: float
     settlement_pnl: float
     account_margin: float
+    allocations: tuple[AllocationRequest, ...] = ()
 
 
 def replay_day(
@@ -158,6 +170,7 @@ def replay_day(
     margin_checker = SimpleMarginChecker(margin_basis="cffex_index_larger_side")
     fills: list[Fill] = []
     snapshots: list[OrderSnapshot] = []
+    allocations: list[AllocationRequest] = []
 
     def execution_events() -> Iterator[tuple[Order, Bar]]:
         if _target is None:
@@ -174,6 +187,10 @@ def replay_day(
                 time(11, 25) <= timestamp <= time(11, 30)
                 or time(14, 55) <= timestamp <= time(15, 0)
             ):
+                allocations.extend(
+                    AllocationRequest(index, symbol, quantity, None, "session admission window")
+                    for index, (symbol, quantity, _, _) in batch
+                )
                 continue
             held = positions.get_all_positions()
             long_margin = fsum(p.margin for p in held if p.direction == "LONG")
@@ -187,6 +204,7 @@ def replay_day(
             for index, (symbol, quantity, managed, opportunity) in sorted(
                 batch, key=lambda row: (row[1][0][6:-4], row[1][0])
             ):
+                requested = quantity
                 if symbol in seen or any(managed & other for other in admitted_scopes):
                     raise ValueError("overlapping targets in allocation batch")
                 seen.add(symbol)
@@ -256,6 +274,15 @@ def replay_day(
                         short_margin = fsum((short_margin, new * unit_margin))
                     quantity = target if quantity > 0 else -target
                 admitted.append((index, symbol, quantity, managed, opportunity))
+                allocations.append(
+                    AllocationRequest(
+                        index,
+                        symbol,
+                        requested,
+                        quantity,
+                        None if quantity == requested else "capital, fee or margin allocation",
+                    )
+                )
             for opportunity_index, symbol, quantity, managed, opportunity in admitted:
                 attempt = 0
                 while True:
@@ -392,6 +419,7 @@ def replay_day(
         ledger.balance(),
         settlement_pnl,
         account_margin,
+        tuple(allocations),
     )
 
 

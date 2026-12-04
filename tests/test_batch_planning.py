@@ -1,0 +1,128 @@
+import json
+from datetime import date, datetime, time
+from pathlib import Path
+
+import pytest
+import yaml
+
+from joseph_mini.batch import run_batch
+from joseph_mini.batch_config import load_config
+from joseph_mini.batch_results import read_results
+
+
+@pytest.fixture
+def fixture_config(tmp_path, monkeypatch):
+    fixture = Path(__file__).resolve().parents[1] / "examples" / "batch-fixture"
+    monkeypatch.syspath_prepend(str(fixture))
+    monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_DATA", str(fixture / "rows.json"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    credentials = tmp_path / "xdg" / "joseph" / ".env"
+    credentials.parent.mkdir(parents=True)
+    credentials.write_text("JOSEPH_FIXTURE_MARKER=local-sample\n")
+    credentials.chmod(0o600)
+    config = yaml.safe_load((fixture / "config.yaml").read_text())
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config))
+    return load_config(path, start="2025-01-02", end="2025-01-03")
+
+
+def test_calendar_planning_and_run_metadata(tmp_path, fixture_config):
+    output = tmp_path / "out"
+    run_batch(fixture_config, base_dir=tmp_path, output=output, date_source="cli")
+    manifest = json.loads((output / "manifest.json").read_text())
+    run = json.loads((output / "run.json").read_text())
+    assert manifest["run"] == "run.json"
+    assert run["date_source"] == "cli"
+    assert run["strategies"][0]["sessions"] == ["2025-01-02", "2025-01-03"]
+    assert len(run["strategies"][0]["warmup_dates"]) == 2
+    assert manifest["instances"][0]["provenance"][0]["capability"] == "trading_calendar"
+
+
+def test_calendar_failures_name_the_gap_and_publish_nothing(tmp_path, fixture_config, monkeypatch):
+    import batch_fixture
+
+    output = tmp_path / "missing-source"
+    fixture_config.dal.sources.pop("trading_calendar")
+    with pytest.raises(Exception, match="configure a source for trading_calendar"):
+        run_batch(fixture_config, base_dir=tmp_path, output=output)
+    assert not output.exists()
+
+    output = tmp_path / "short-warmup"
+    fixture_config.dal.sources["trading_calendar"] = ["fixture"]
+    monkeypatch.setattr(batch_fixture.FixtureStrategy, "warmup_sessions", 30)
+    with pytest.raises(
+        Exception, match=r"insufficient coverage for trading_calendar: \d+ missing cells on 2024-"
+    ):
+        run_batch(fixture_config, base_dir=tmp_path, output=output)
+    assert not output.exists()
+
+
+def test_strategy_without_opt_in_makes_no_calendar_demand(tmp_path, fixture_config, monkeypatch):
+    import batch_fixture
+
+    monkeypatch.setattr(batch_fixture.FixtureStrategy, "planning", "none")
+    output = tmp_path / "out"
+    run_batch(fixture_config, base_dir=tmp_path, output=output, date_source="config")
+    result = read_results(output)
+    for instance in result.manifest["instances"]:
+        assert "trading_calendar" not in [entry["capability"] for entry in instance["provenance"]]
+        assert instance["decisions_recorded"] is False
+    assert result.run["date_source"] == "config"
+    assert set(result.instances["strategy-1"].tables) == {
+        "daily",
+        "fills",
+        "positions",
+        "ledger",
+        "orders",
+        "decisions",
+        "allocations",
+    }
+    assert result.instances["strategy-1"].tables["decisions"].num_rows == 0
+
+
+def test_recorded_decisions_must_match_opportunities(tmp_path, fixture_config, monkeypatch):
+    import batch_fixture
+
+    class Recording(batch_fixture.FixtureStrategy):
+        short = False
+
+        def __init__(self, **params):
+            super().__init__(**params)
+            self.decisions = []
+
+        def prepare(self, start, end, events):
+            plans = super().prepare(start, end, events)
+            for day in plans:
+                count = sum(
+                    1 for row in events["example-bars"] if date.fromisoformat(row["day"]) == day
+                ) - int(self.short)
+                for index in range(count):
+                    self.decisions.append(
+                        {
+                            "decision_id": f"{day}#{index}",
+                            "trading_date": day,
+                            "timestamp": datetime.combine(day, time(10)),
+                            "symbol": "CFFEX.IF2401",
+                            "target_quantity": self.quantity,
+                            "weight": 1.0,
+                            "inputs": {},
+                        }
+                    )
+            return plans
+
+    monkeypatch.setattr(batch_fixture, "STRATEGIES", {"FixtureStrategy": Recording})
+    output = tmp_path / "out"
+    run_batch(fixture_config, base_dir=tmp_path, output=output, date_source="cli")
+    result = read_results(output)
+    tables = result.instances["strategy-1"].tables
+    decisions = {row["decision_id"] for row in tables["decisions"].to_pylist()}
+    order_links = {row["decision_id"] for row in tables["orders"].to_pylist() if row["decision_id"]}
+    assert decisions and order_links <= decisions
+    assert {row["kind"] for row in tables["orders"].to_pylist()} == {"decision", "finalization"}
+    allocations = tables["allocations"].to_pylist()
+    assert {row["decision_id"] for row in allocations} >= decisions
+    assert result.manifest["instances"][0]["decisions_recorded"] is True
+
+    monkeypatch.setattr(Recording, "short", True)
+    with pytest.raises(Exception, match="recorded decisions do not match opportunities"):
+        run_batch(fixture_config, base_dir=tmp_path, output=tmp_path / "short")
