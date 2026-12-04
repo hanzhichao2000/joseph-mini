@@ -88,6 +88,7 @@ def test_frozen_exchange_values():
         "SZSE",
         "HKEX",
         "NYSE",
+        "NYSE_ARCA",
         "NASDAQ",
     }
     assert Exchange("CFFEX").value == "CFFEX"
