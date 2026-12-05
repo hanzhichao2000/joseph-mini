@@ -11,10 +11,10 @@ requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
 dependencies = [
     "pydantic-settings>=2.13.1",
-    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@e66c77786b081260275423fa7a14d4385e890de1",
+    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@f60d9357710bf63ce7b2919b9fe569da4423aba7",
     "PyYAML>=6",
     "pyarrow>=14",
-    "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@5b6cc904c353df718d94928267e2a4dbc5d5ec3c",
+    "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@c4961a3c4fe152d7aed94eb9b61e501daac78c95",
 ]
 
 [project.optional-dependencies]
