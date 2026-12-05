@@ -184,6 +184,11 @@ def _decision_id(order_id: str) -> str | None:
     return f"{match[1]}#{int(match[2])}" if match else None
 
 
+def _opportunity(order_id: str) -> int | None:
+    match = re.fullmatch(r"target-\d{4}-\d{2}-\d{2}-(\d+)-\d+", order_id)
+    return int(match[1]) if match else None
+
+
 def _files(instance_id: str, trace: bool) -> dict[str, str]:
     return {
         "summary": f"{instance_id}/summary.json",
@@ -301,7 +306,13 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
             )
         if trace:
             for snapshot in result.orders:
-                decision_id = _decision_id(snapshot.order_id)
+                opportunity = _opportunity(snapshot.order_id)
+                linked = (
+                    instance.allocation_context.get((day, opportunity), {})
+                    if opportunity is not None
+                    else {}
+                )
+                decision_id = linked.get("decision_id") or _decision_id(snapshot.order_id)
                 kind = (
                     "finalization"
                     if snapshot.order_id.startswith("backtest-finalize-")
@@ -330,7 +341,9 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
                 rows["allocations"].append(
                     {
                         "trading_date": day,
-                        "decision_id": f"{day.isoformat()}#{request.opportunity_index}",
+                        "decision_id": context.get(
+                            "decision_id", f"{day.isoformat()}#{request.opportunity_index}"
+                        ),
                         "requested_quantity": request.requested_quantity,
                         "admitted_quantity": request.admitted_quantity,
                         "share": context.get("share"),

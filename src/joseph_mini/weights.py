@@ -77,7 +77,7 @@ class WeightReplay:
             self.bars[key] = Bar(
                 timestamp=stamp,
                 open_time=stamp - timedelta(minutes=5),
-                trading_date=stamp.date(),
+                trading_date=date.fromisoformat(str(row["day"])[:10]),
                 symbol=symbol,
                 open=row["open"],
                 high=row["high"],
@@ -110,6 +110,28 @@ class WeightReplay:
             raise WeightStrategyError("contract-day rows carry no timestamp")
         return max(stamps)
 
+    @staticmethod
+    def _clock(value: Any) -> datetime | None:
+        try:
+            stamp = datetime.fromisoformat(value) if isinstance(value, str) else value
+        except ValueError:
+            return None
+        return stamp if isinstance(stamp, datetime) and stamp.utcoffset() is not None else None
+
+    def _known_rows(
+        self, rows: Sequence[Mapping[str, Any]], as_of: datetime
+    ) -> list[Mapping[str, Any]]:
+        """Rows with a clock at or before the decision time; the bundle then excludes the
+        other fields of a row one by one. A row unknown as a whole is not an input yet."""
+        return [
+            row
+            for row in rows
+            if any(
+                (stamp := self._clock(value)) is not None and stamp <= as_of
+                for value in (row.get("known_at"), *(row.get("availability") or {}).values())
+            )
+        ]
+
     def prior(self, day: date) -> Resolution | None:
         """Resolve the trading day before `day` so the first decision has a current contract."""
         earlier = [value for value in self.calendar if value < day]
@@ -136,38 +158,37 @@ class WeightReplay:
         rows = self.rows_upto.get(day)
         if rows is None:
             raise WeightStrategyError(f"missing contract-day rows for {day}")
-        bundle = build_bundle(
-            rows,
-            self.calendar,
-            self.state,
-            cutoff=self._aware(max(target.timestamp for target in targets)),
-            identity=self.identity,
-        )
         declaration = UniverseDeclaration(products=list(self.products), rule=self.rule)
         resolution = previous
         held = {position.symbol for position in positions}
         opportunities: list[tuple[str, float, set[str], dict[str, Bar]]] = []
         for index, target in enumerate(targets):
             as_of = self._aware(target.timestamp)
+            # Every decision time is its own cutoff: a row not known yet is no input, and a
+            # field published later must not hide a value that is already known.
+            bundle = build_bundle(
+                self._known_rows(rows, as_of),
+                self.calendar,
+                self.state,
+                cutoff=as_of,
+                identity=self.identity,
+            )
             resolution = resolve(declaration, bundle, cutoff=as_of, previous=resolution)
             contract = effective(resolution, target.product, as_of)
             decision = next(d for d in resolution.decisions if d.product == target.product)
-            if not any(
-                entry["day"] == day.isoformat() and entry["product"] == target.product
-                for entry in self.universe
-            ):
-                self.universe.append(
-                    {
-                        "day": day.isoformat(),
-                        "product": target.product,
-                        "decision_id": decision.decision_id,
-                        "version": decision.version,
-                        "status": decision.status,
-                        "contract": contract,
-                        "gaps": [gap.reason for gap in decision.gaps],
-                        "rule": {"name": self.rule.name, "version": self.rule.version},
-                    }
-                )
+            self.universe.append(
+                {
+                    "day": day.isoformat(),
+                    "index": index,
+                    "product": target.product,
+                    "decision_id": decision.decision_id,
+                    "version": decision.version,
+                    "status": decision.status,
+                    "contract": contract,
+                    "gaps": [gap.reason for gap in decision.gaps],
+                    "rule": {"name": self.rule.name, "version": self.rule.version},
+                }
+            )
             if contract is None:
                 self.gaps.append(
                     {
@@ -185,6 +206,7 @@ class WeightReplay:
             self.context[(day, len(opportunities))] = {
                 "share": self.share,
                 "notional": self.share * abs(target.weight),
+                "decision_id": f"{day.isoformat()}#{index}",
             }
             managed = {contract} | held
             opportunities.append(

@@ -18,8 +18,9 @@ class WeightStub:
     session_admission = False
     decision_timing = "same_close"
 
-    def __init__(self, weight: float = 0.6):
+    def __init__(self, weight: float = 0.6, products: tuple[str, ...] = ("IF",)):
         self.weight = weight
+        self.products = tuple(products)
         self.decisions: list[dict] = []
 
     def plan(self, sessions, warmup_sessions):
@@ -27,21 +28,25 @@ class WeightStub:
         self.warmup_dates = list(warmup_sessions)
 
     def demands(self, start: date, end: date) -> Iterable[CoverageCell]:
-        return [CoverageCell("example-bars", day, "IF") for day in self.sessions]
+        return [
+            CoverageCell("example-bars", day, product)
+            for day in self.sessions
+            for product in self.products
+        ]
 
     def prepare(self, start, end, events):
         plans = {}
         for row in events["example-bars"]:
             day = date.fromisoformat(row["day"])
             stamp = datetime.fromisoformat(row["timestamp"]).astimezone(ZONE).replace(tzinfo=None)
-            plans.setdefault(day, []).append((stamp, "IF", self.weight))
+            plans.setdefault(day, []).append((stamp, row["subject"], self.weight))
             index = sum(record["trading_date"] == day for record in self.decisions)
             self.decisions.append(
                 {
                     "decision_id": f"{day.isoformat()}#{index}",
                     "trading_date": day,
                     "timestamp": stamp,
-                    "symbol": "IF",
+                    "symbol": row["subject"],
                     "weight": self.weight,
                     "inputs": {},
                 }

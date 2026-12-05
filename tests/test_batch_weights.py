@@ -119,7 +119,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(FIXTURE))
     monkeypatch.syspath_prepend(str(ROOT / "tests"))
 
-    def build(data, *, sources=None, universe=RULE, initial=None, weight=0.6):
+    def build(data, *, sources=None, universe=RULE, initial=None, weight=0.6, products=("IF",)):
         path = tmp_path / "rows.json"
         path.write_text(json.dumps(data))
         monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_DATA", str(path))
@@ -134,7 +134,9 @@ def env(tmp_path, monkeypatch):
                 "accounts": [{"initial_capital": 3_000_000, "commission": {"rate": 0.0001}}],
                 "allocation": "equal_notional",
             },
-            "strategies": [{"klass": "WeightStub", "params": {"weight": weight}}],
+            "strategies": [
+                {"klass": "WeightStub", "params": {"weight": weight, "products": list(products)}}
+            ],
             "dal": {
                 "cache_dir": "cache",
                 "sources": sources or {c: ["fixture"] for c in CAPABILITIES},
@@ -180,9 +182,11 @@ def test_weights_become_engine_days_sized_by_the_portfolio(tmp_path, env):
     assert orders[0]["quantity"] == 2.0 and orders[0]["decision_id"] == "2025-01-02#0"
     assert result.instances["strategy-1"].summary["fill_count"] == 2
     universe = result.run["strategies"][0]["universe"]
-    assert [(entry["day"], entry["contract"], entry["status"]) for entry in universe] == [
-        ("2025-01-02", "CFFEX.IF2502", "hold"),
-        ("2025-01-03", "CFFEX.IF2502", "gap"),
+    assert [(e["day"], e["index"], e["contract"], e["status"]) for e in universe] == [
+        ("2025-01-02", 0, "CFFEX.IF2502", "hold"),
+        ("2025-01-02", 1, "CFFEX.IF2502", "hold"),
+        ("2025-01-03", 0, "CFFEX.IF2502", "gap"),
+        ("2025-01-03", 1, "CFFEX.IF2502", "gap"),
     ]
     assert all(entry["rule"] == {"name": "oi", "version": "1"} for entry in universe)
 
@@ -192,7 +196,7 @@ def test_missing_initial_state_is_an_explicit_gap(tmp_path, env):
     tables = result.instances["strategy-1"].tables
     assert tables["orders"].num_rows == 0
     assert all("universe gap" in row["reason"] for row in tables["allocations"].to_pylist())
-    assert [entry["status"] for entry in result.run["strategies"][0]["universe"]] == ["gap", "gap"]
+    assert [entry["status"] for entry in result.run["strategies"][0]["universe"]] == ["gap"] * 4
     assert [row["weight"] for row in tables["decisions"].to_pylist()] == [0.6] * 4
 
 
@@ -228,8 +232,12 @@ def _decision_rows(result, decision_id):
     return decisions, allocations, orders, fills
 
 
-def _universe(result, day):
-    entries = [e for e in result.run["strategies"][0]["universe"] if e["day"] == day]
+def _universe(result, day, index=0):
+    entries = [
+        e
+        for e in result.run["strategies"][0]["universe"]
+        if e["day"] == day and e["index"] == index
+    ]
     assert len(entries) == 1
     return entries[0]
 
@@ -253,3 +261,137 @@ def test_intraday_truncation_leaves_the_morning_decision_unchanged(tmp_path, env
     for result, contract in ((baseline, "CFFEX.IF2502"), (altered, "CFFEX.IF2503")):
         entry = _universe(result, "2025-01-03")
         assert (entry["contract"], entry["status"]) == (contract, "gap")
+
+
+def test_a_later_field_does_not_hide_a_value_known_at_the_decision(tmp_path, env):
+    data = _after_cut_rows()
+    # IF2503's open interest is known at 14:40 and its settlement only at 14:55; the
+    # decision at 14:55 would pull that later field into a bundle shared by the day.
+    for row in data["contract-day"]:
+        if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2503":
+            row["known_at"] = shanghai("2025-01-02", "14:40")
+            row["availability"] = {"settle": shanghai("2025-01-02", "14:55")}
+    for day in ("2025-01-02", "2025-01-03"):
+        for clock in ("14:45", "14:55"):
+            stamp = shanghai(day, clock)
+            data["example-bars"].append(
+                {"day": day, "subject": "IF", "symbol": "IF", "timestamp": stamp, "close": 3000.0}
+            )
+            for symbol in ("CFFEX.IF2502", "CFFEX.IF2503"):
+                data["contract-bars-5m"].append(
+                    {
+                        "day": day,
+                        "subject": "IF",
+                        "symbol": symbol,
+                        "timestamp": stamp,
+                        "open": 3000.0,
+                        "high": 3000.0,
+                        "low": 3000.0,
+                        "close": 3000.0,
+                        "volume": 100.0,
+                    }
+                )
+    result = run(tmp_path, env(data))
+    entries = [
+        (e["index"], e["status"])
+        for e in result.run["strategies"][0]["universe"]
+        if e["day"] == "2025-01-02"
+    ]
+    assert entries == [(0, "hold"), (1, "roll"), (2, "roll"), (3, "roll")]
+    assert _universe(result, "2025-01-03")["contract"] == "CFFEX.IF2503"
+
+
+def test_allocation_rows_link_to_the_weight_decision_they_come_from(tmp_path, env):
+    data = rows()
+    ih = "CFFEX.IH2502"
+    for day in trading_days():
+        data["contract-day"].append(
+            {
+                "day": day,
+                "subject": "IH",
+                "product": "IH",
+                "symbol": ih,
+                "listing_date": "2024-06-01",
+                "timestamp": shanghai(day, "15:00"),
+                "known_at": shanghai(day, "15:00"),
+                "open_interest": 1500.0,
+                "volume": 10.0,
+                "multiplier": 300.0,
+                "margin_rate": 0.1,
+                "settle": 3000.0,
+                "maturity_date": "2025-02-21",
+            }
+        )
+    for day in ("2025-01-02", "2025-01-03"):
+        for clock in ("09:35", "15:00"):
+            stamp = shanghai(day, clock)
+            data["example-bars"].append(
+                {"day": day, "subject": "IH", "symbol": "IH", "timestamp": stamp, "close": 3000.0}
+            )
+            data["contract-bars-5m"].append(
+                {
+                    "day": day,
+                    "subject": "IH",
+                    "symbol": ih,
+                    "timestamp": stamp,
+                    "open": 3000.0,
+                    "high": 3000.0,
+                    "low": 3000.0,
+                    "close": 3000.0,
+                    "volume": 100.0,
+                }
+            )
+    # IF has no initial state, so its targets gap while IH's fill.
+    result = run(tmp_path, env(data, initial={"IH": ih}, products=("IF", "IH")))
+    tables = result.instances["strategy-1"].tables
+    decisions = tables["decisions"].to_pylist()
+    assert [(r["decision_id"], r["symbol"]) for r in decisions][:2] == [
+        ("2025-01-02#0", "IF"),
+        ("2025-01-02#1", "IH"),
+    ]
+    allocations = tables["allocations"].to_pylist()
+    assert [r["decision_id"] for r in allocations if r["requested_quantity"] is None] == [
+        "2025-01-02#0",
+        "2025-01-02#2",
+        "2025-01-03#0",
+        "2025-01-03#2",
+    ]
+    filled = [r for r in allocations if r["requested_quantity"] is not None]
+    assert [(r["decision_id"], r["requested_quantity"]) for r in filled] == [
+        ("2025-01-02#1", 2.0),
+        ("2025-01-02#3", 2.0),
+        ("2025-01-03#1", 2.0),
+        ("2025-01-03#3", 2.0),
+    ]
+    orders = [r for r in tables["orders"].to_pylist() if r["kind"] == "decision"]
+    assert [(r["decision_id"], r["symbol"]) for r in orders] == [("2025-01-02#1", ih)]
+
+
+def test_a_night_bar_keeps_the_trading_day_of_its_row(tmp_path, env):
+    data = rows()
+    # A bar stamped 21:00 on 2025-01-02 belongs to the 2025-01-03 trading day.
+    stamp = shanghai("2025-01-02", "21:00")
+    data["example-bars"].append(
+        {"day": "2025-01-03", "subject": "IF", "symbol": "IF", "timestamp": stamp, "close": 3000.0}
+    )
+    for symbol in ("CFFEX.IF2502", "CFFEX.IF2503"):
+        data["contract-bars-5m"].append(
+            {
+                "day": "2025-01-03",
+                "subject": "IF",
+                "symbol": symbol,
+                "timestamp": stamp,
+                "open": 3000.0,
+                "high": 3000.0,
+                "low": 3000.0,
+                "close": 3000.0,
+                "volume": 100.0,
+            }
+        )
+    result = run(tmp_path, env(data))
+    decisions = [
+        r["decision_id"]
+        for r in result.instances["strategy-1"].tables["decisions"].to_pylist()
+        if r["trading_date"].isoformat() == "2025-01-03"
+    ]
+    assert decisions == ["2025-01-03#0", "2025-01-03#1", "2025-01-03#2"]
