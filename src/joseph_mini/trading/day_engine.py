@@ -15,7 +15,7 @@ from joseph_mini.trading.models import Bar, Fill, Order, PhysicalAccount, Positi
 from joseph_mini.trading.oms import OrderManager, OrderSnapshot
 from joseph_mini.trading.position import PositionManager
 from joseph_mini.trading.settlement import settle_day
-from joseph_mini.trading.target_execution import plan_target_execution
+from joseph_mini.trading.target_execution import plan_target_execution, plan_target_legs
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +27,18 @@ class AllocationRequest:
     requested_quantity: float
     admitted_quantity: float | None
     reason: str | None
+    decision_day: date | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DeferredIntent:
+    order: Order
+    reference_price: float
+    multiplier: float
+    margin_rate: float
+    decision_day: date
+    opportunity_index: int
+    requested_quantity: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,14 +74,12 @@ def replay_day(
     _next_open: bool = False,
     _fill_bars: Sequence[Mapping[str, Bar | None]] | None = None,
     _open_bars: Mapping[str, Bar] | None = None,
-    _pending: list[Order] | None = None,
+    _pending: list[DeferredIntent] | None = None,
     _fill_policy: FillPolicy | None = None,
 ) -> DayResult:
     """Replay index futures with scalar or per-contract fill economics.
 
-    With ``_next_open`` a target order is submitted at its decision bar and filled at the
-    next tradable bar's open; an order without a next bar in the session is carried in
-    ``_pending`` to the next day's first bar, and cancelled at finalization.
+    Last-bar decisions under ``_next_open`` are deferred until a later session.
     """
     if not isfinite(initial_capital) or initial_capital < 0:
         raise ValueError("invalid economics")
@@ -80,7 +90,9 @@ def replay_day(
     ):
         raise ValueError("at least one event or carried position is required")
     symbols = {order.symbol for order, _ in events}
-    symbols.update(order.symbol for order in (_pending or ()))
+    if _target is not None:
+        symbols.update(symbol for _, _, _, bars in _target[0] for symbol in bars)
+    symbols.update(intent.order.symbol for intent in (_pending or ()))
     if _positions is not None:
         symbols.update(position.symbol for position in _positions.get_all_positions())
     multipliers: dict[str, float] = {}
@@ -178,8 +190,8 @@ def replay_day(
     accounting = FuturesFillAccounting(ledger=ledger, position_manager=positions)
     oms = OrderManager()
     policy = _fill_policy if _fill_policy is not None else default_fill_policy()
-    pending: list[Order] = _pending if _pending is not None else []
-    margin_checker = SimpleMarginChecker(margin_basis="cffex_index_larger_side")
+    pending: list[DeferredIntent] = _pending if _pending is not None else []
+    waiting: list[tuple[Order, Bar, Bar]] = []
     fills: list[Fill] = []
     snapshots: list[OrderSnapshot] = []
     allocations: list[AllocationRequest] = []
@@ -188,9 +200,8 @@ def replay_day(
         """Yield ``("submit", order, decision bar, fill bar)`` then ``("fill", ...)``.
 
         Every decision of one timestamp is planned against the positions known at that
-        time. Under ``_next_open`` the orders of a timestamp are submitted first and fill at
-        the next bar's open before the next decision; an order without a next bar in the
-        session is carried to the next day's first bar.
+        time. Under ``_next_open`` intraday orders fill at the next bar's open;
+        last-bar decisions become intents until a later session's first contract bar.
         """
         if _target is None:
             for order, bar in events:
@@ -200,26 +211,45 @@ def replay_day(
         open_bars = _open_bars or {}
         # A fill waits until its bar arrives: it is released at that bar's open, before the
         # decision at that bar's close, and never before an earlier decision.
-        waiting: list[tuple[Order, Bar, Bar]] = []
-        for order in list(pending):
-            first = open_bars.get(order.symbol)
-            if first is not None:
-                pending.remove(order)
-                waiting.append((order, first, first))
+        carried = [
+            (intent, open_bars[intent.order.symbol])
+            for intent in list(pending)
+            if intent.order.symbol in open_bars
+        ]
+
+        def release_until(stamp: datetime | None) -> Iterator[tuple[str, Order, Bar, Bar | None]]:
+            while True:
+                ready_open = [
+                    entry for entry in carried if stamp is None or entry[1].timestamp <= stamp
+                ]
+                ready_fill = [
+                    entry for entry in waiting if stamp is None or entry[2].timestamp <= stamp
+                ]
+                if not ready_open and not ready_fill:
+                    break
+                first_open = min(ready_open, key=lambda entry: entry[1].timestamp, default=None)
+                first_fill = min(ready_fill, key=lambda entry: entry[2].timestamp, default=None)
+                if first_open is not None and (
+                    first_fill is None or first_open[1].timestamp <= first_fill[2].timestamp
+                ):
+                    intent, first = first_open
+                    carried.remove(first_open)
+                    pending.remove(intent)
+                    order = intent.order.model_copy(update={"timestamp": first.timestamp})
+                    yield "open", order, first, first
+                else:
+                    assert first_fill is not None
+                    waiting.remove(first_fill)
+                    yield "fill", *first_fill
+
         indexed = enumerate(opportunities)
         for _, grouped in groupby(
             indexed, key=lambda row: next(iter(row[1][3].values())).timestamp
         ):
             batch = list(grouped)
             batch_stamp = next(iter(batch[0][1][3].values())).timestamp
+            yield from release_until(batch_stamp)
             timestamp = batch_stamp.time()
-            ready = sorted(
-                (entry for entry in waiting if entry[2].timestamp <= batch_stamp),
-                key=lambda entry: entry[2].timestamp,
-            )
-            for entry in ready:
-                waiting.remove(entry)
-                yield "fill", *entry
             if _session_admission and (
                 time(11, 25) <= timestamp <= time(11, 30)
                 or time(14, 55) <= timestamp <= time(15, 0)
@@ -229,7 +259,7 @@ def replay_day(
                     for index, (symbol, quantity, _, _) in batch
                 )
                 continue
-            pending_symbols = {order.symbol for order in pending}
+            pending_symbols = {intent.order.symbol for intent in pending}
             waiting_symbols = {order.symbol for order, _, _ in waiting}
             held = positions.get_all_positions()
             long_margin = fsum(p.margin for p in held if p.direction == "LONG")
@@ -248,6 +278,18 @@ def replay_day(
                     long_margin = fsum((long_margin, committed))
                 else:
                     short_margin = fsum((short_margin, committed))
+            for intent in pending:
+                if intent.order.offset == "OPEN":
+                    committed = (
+                        intent.reference_price
+                        * intent.order.quantity
+                        * intent.multiplier
+                        * intent.margin_rate
+                    )
+                    if intent.order.side == "BUY":
+                        long_margin = fsum((long_margin, committed))
+                    else:
+                        short_margin = fsum((short_margin, committed))
             balance = ledger.balance()
             capital = max(0.0, balance - max(long_margin, short_margin))
             margin = max(0.0, balance - max(long_margin, short_margin))
@@ -341,10 +383,13 @@ def replay_day(
                         None if quantity == requested else "capital, fee or margin allocation",
                     )
                 )
-            deferred: list[tuple[Order, Bar, Bar | None]] = []
-            for opportunity_index, symbol, quantity, managed, opportunity in admitted:
+            for opportunity_index, symbol, quantity, managed, opportunity in (
+                sorted(admitted) if _next_open else admitted
+            ):
                 if _next_open:
-                    plan = plan_target_execution(
+                    # Every leg leaves at the decision bar: a roll's opening leg does not
+                    # wait for its closing leg to fill.
+                    plan = plan_target_legs(
                         symbol=symbol,
                         target_quantity=quantity,
                         positions=positions.get_all_positions(),
@@ -371,8 +416,29 @@ def replay_day(
                         fill_bar = (_fill_bars[opportunity_index] if _fill_bars else {}).get(
                             leg.symbol
                         )
-                        deferred.append((candidate, current, fill_bar))
-                        yield "submit", candidate, current, fill_bar
+                        if fill_bar is None:
+                            request = next(
+                                a for a in allocations if a.opportunity_index == opportunity_index
+                            )
+                            pending.append(
+                                DeferredIntent(
+                                    candidate,
+                                    current.close,
+                                    multipliers[leg.symbol],
+                                    fill_rates[leg.symbol],
+                                    trading_date,
+                                    opportunity_index,
+                                    request.requested_quantity,
+                                )
+                            )
+                        else:
+                            yield "submit", candidate, current, fill_bar
+                            try:
+                                accepted = oms.snapshot(candidate.order_id).status == "ACCEPTED"
+                            except KeyError:
+                                accepted = False
+                            if accepted:
+                                waiting.append((candidate, current, fill_bar))
                     continue
                 attempt = 0
                 while True:
@@ -405,14 +471,7 @@ def replay_day(
                     if len(fills) == previous_count:
                         break
                     attempt += 1
-            for order, current, fill_bar in deferred:
-                if fill_bar is None:
-                    pending.append(order)
-                else:
-                    waiting.append((order, current, fill_bar))
-        # Fills whose bar is after the last decision land at that bar's open, in time order.
-        for order, current, fill_bar in sorted(waiting, key=lambda entry: entry[2].timestamp):
-            yield "fill", order, current, fill_bar
+        yield from release_until(None)
         if _finalize:
             last_bars = {
                 bar.symbol: bar for _, bar in events if bar.timestamp == settlement_timestamp
@@ -439,22 +498,56 @@ def replay_day(
                     last_bars[position.symbol],
                     last_bars[position.symbol],
                 )
-            for order in list(pending):
-                try:
-                    oms.snapshot(order.order_id)
-                except KeyError:
-                    oms.submit(order)
-                    oms.accept(order.order_id)
-                snapshots.append(oms.cancel(order.order_id, "window end"))
+            for intent in pending:
+                allocations.append(
+                    AllocationRequest(
+                        intent.opportunity_index,
+                        intent.order.symbol,
+                        intent.requested_quantity,
+                        None,
+                        "not submitted: no next session in the window",
+                        intent.decision_day,
+                    )
+                )
             pending.clear()
-
-    submitted_today: set[str] = set()
 
     def admit_opening(order: Order, price: float) -> bool:
         held = positions.get_all_positions()
+        long_hold = short_hold = 0.0
+        for candidate, decision_bar, _ in waiting:
+            if candidate.offset == "OPEN":
+                value = (
+                    candidate.quantity
+                    * decision_bar.close
+                    * multipliers[candidate.symbol]
+                    * fill_rates[candidate.symbol]
+                )
+                if candidate.side == "BUY":
+                    long_hold += value
+                else:
+                    short_hold += value
+        for intent in pending:
+            if intent.order.offset == "OPEN":
+                value = (
+                    intent.order.quantity
+                    * intent.reference_price
+                    * intent.multiplier
+                    * intent.margin_rate
+                )
+                if intent.order.side == "BUY":
+                    long_hold += value
+                else:
+                    short_hold += value
+        long_margin = fsum(p.margin for p in held if p.direction == "LONG")
+        short_margin = fsum(p.margin for p in held if p.direction == "SHORT")
+        margin_checker = SimpleMarginChecker(
+            margin_basis="cffex_index_larger_side",
+            reserved_open_long_margin=long_hold,
+            reserved_open_short_margin=short_hold,
+        )
         account = PhysicalAccount(
             balance=ledger.balance(),
-            frozen_margin=account_collateral_margin(held, margin_basis="cffex_index_larger_side"),
+            frozen_margin=max(long_margin + long_hold, short_margin + short_hold),
             frozen_cash=0.0,
         )
         decision = margin_checker.check_margin(
@@ -499,17 +592,14 @@ def replay_day(
         snapshots.append(snapshot)
 
     for kind, order, bar, fill_bar in execution_events():
-        if kind == "fill":
-            if order.order_id in submitted_today:
-                apply(order, policy.simulate(order, bar, fill_bar))
-                continue
-            # Carried from an earlier session: today's economics were validated above and the
-            # opening is admitted again at the fill price.
+        if kind == "open":
             oms.submit(order)
-            submitted_today.add(order.order_id)
             if order.offset == "OPEN" and not admit_opening(order, bar.open):
                 continue
             oms.accept(order.order_id)
+            apply(order, policy.simulate(order, bar, bar))
+            continue
+        if kind == "fill":
             apply(order, policy.simulate(order, bar, fill_bar))
             continue
         if should_submit is not None and not should_submit(
@@ -519,7 +609,6 @@ def replay_day(
         ):
             continue
         oms.submit(order)
-        submitted_today.add(order.order_id)
         if order.offset == "OPEN" and not admit_opening(order, bar.close):
             continue
         oms.accept(order.order_id)
@@ -577,11 +666,11 @@ class TradingDayEngine:
         self._date: date | None = None
         self._settlement_timestamp: datetime | None = None
         self._order_ids: set[str] = set()
-        self._pending: list[Order] = []
+        self._pending: list[DeferredIntent] = []
 
     def pending_symbols(self) -> tuple[str, ...]:
         """Contracts of orders still waiting for a fill from an earlier session."""
-        return tuple(dict.fromkeys(order.symbol for order in self._pending))
+        return tuple(dict.fromkeys(intent.order.symbol for intent in self._pending))
 
     def replay_target_day(
         self,
@@ -672,6 +761,7 @@ class TradingDayEngine:
                 init_timestamp=events[0][1].timestamp if events else settlement_timestamp,
             )
         used_ids = set(self._order_ids)
+        pending = list(self._pending)
         result = replay_day(
             trading_date=trading_date,
             events=events,
@@ -690,9 +780,10 @@ class TradingDayEngine:
             _next_open=next_open,
             _fill_bars=fill_bars,
             _open_bars=open_bars,
-            _pending=self._pending,
+            _pending=pending,
             _fill_policy=self._fill_policy,
         )
+        self._pending = pending
         self._ledger, self._positions = ledger, positions
         self._date, self._settlement_timestamp = trading_date, settlement_timestamp
         self._order_ids = used_ids

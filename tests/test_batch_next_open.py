@@ -61,16 +61,25 @@ def test_cross_session_pending_fills_at_first_open(tmp_path, env, next_open):
         shanghai("2025-01-03", "15:00"),
     )
     result = run(tmp_path, env(data))
-    fill = _decision_rows(result, "2025-01-02#0")[3][0]
-    assert fill["timestamp"].startswith("2025-01-03T09:35")
+    _, allocations, orders, fills = _decision_rows(result, "2025-01-02#0")
+    assert len(orders) == len(fills) == 1
+    assert orders[0]["trading_date"].isoformat() == "2025-01-03"
+    assert orders[0]["decision_id"] == "2025-01-02#0"
+    assert orders[0]["submitted_at"] == orders[0]["filled_at"] == fills[0]["filled_at"]
+    assert fills[0]["submitted_at"] == fills[0]["filled_at"]
+    assert fills[0]["fill_price"] == 3000.0
+    assert allocations[0]["requested_quantity"] == 2.0
+    assert fills[0]["timestamp"].startswith("2025-01-03T09:35")
 
 
-def test_window_end_cancels_pending(tmp_path, env, next_open):
+def test_window_end_reports_unsubmitted_intent(tmp_path, env, next_open):
     data = data_at(shanghai("2025-01-02", "15:00"), shanghai("2025-01-03", "15:00"))
     # The last decision raises the weight, so its top-up order has no next bar.
     result = run(tmp_path, env(data, weights_by_day={"2025-01-03": 0.9}))
-    order = _decision_rows(result, "2025-01-03#0")[2][0]
-    assert (order["status"], order["reason"]) == ("CANCELLED", "window end")
+    _, allocations, orders, fills = _decision_rows(result, "2025-01-03#0")
+    assert not orders and not fills
+    assert allocations[0]["admitted_quantity"] is None
+    assert allocations[0]["reason"] == "not submitted: no next session in the window"
 
 
 def test_open_change_does_not_change_submission_or_prior_ledger(tmp_path, env, next_open):
@@ -433,3 +442,251 @@ def test_a_carried_order_with_a_late_first_bar_fills_after_the_earlier_decision(
     assert "no contract bar" in if_gap["reason"]
     ih = next(r for r in allocations if r["decision_id"] == "2025-01-03#1")
     assert ih["admitted_quantity"] == 2.0
+
+
+class PoisonedAllocationStub(NextOpenStub):
+    def build_targets(self, as_of, weights, context):
+        for product, weight in weights:
+            contract = context.main(product, as_of)
+            if contract:
+                context.allocation.target(
+                    product, contract, weight, 1.0, context.multiplier(contract, as_of)
+                )
+        return super().build_targets(as_of, weights, context)
+
+
+def test_builder_cannot_poison_allocation_cache(tmp_path, env, monkeypatch):
+    import weight_stub
+
+    monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", PoisonedAllocationStub)
+    with pytest.raises(BatchError, match="quantity must come from the injected allocation"):
+        run(tmp_path, env(rows()))
+
+
+def engine_bar(day, clock, symbol, price=100.0):
+    from datetime import datetime
+
+    from joseph_mini.trading.models import Bar
+
+    stamp = datetime.fromisoformat(f"2025-01-{day:02}T{clock}:00")
+    return Bar(
+        timestamp=stamp,
+        open_time=stamp,
+        trading_date=stamp.date(),
+        symbol=symbol,
+        open=price,
+        high=price,
+        low=price,
+        close=price,
+        volume=1000,
+    )
+
+
+def make_engine(capital=100):
+    from joseph_mini.trading.day_engine import TradingDayEngine
+    from joseph_mini.trading.economics import ProductCommissionConfig
+    from joseph_mini.trading.simulator import NextBarOpenFillSimulator
+
+    return TradingDayEngine(
+        initial_capital=capital,
+        multiplier=1,
+        margin_rate=1,
+        commission_config=ProductCommissionConfig(rate=0),
+        fill_policy=NextBarOpenFillSimulator(),
+    )
+
+
+def engine_day(engine, day, opportunities, fill_bars, open_bars=None, finalize=False):
+    from datetime import date, datetime
+
+    return engine.replay_target_day(
+        trading_date=date(2025, 1, day),
+        opportunities=opportunities,
+        settlement_price={"CFFEX.IF2502": 100, "CFFEX.IH2502": 100},
+        margin_rates={"CFFEX.IF2502": 1, "CFFEX.IH2502": 1},
+        settlement_timestamp=datetime(2025, 1, day, 15),
+        fill_bars=fill_bars,
+        open_bars=open_bars,
+        next_open=True,
+        finalize=finalize,
+    )
+
+
+def test_deferred_hold_limits_other_product_without_affecting_settlement():
+    a, b = "CFFEX.IF2502", "CFFEX.IH2502"
+    engine = make_engine()
+    first = engine_bar(2, "10:00", a)
+    later = engine_bar(2, "11:00", b)
+    result = engine_day(
+        engine, 2, [(a, 0.75, {a}, {a: first}), (b, 1, {b}, {b: later})], [{a: None}, {b: None}]
+    )
+    assert result.allocations[1].admitted_quantity == pytest.approx(0.25)
+    assert result.capital == 100 and result.settlement_pnl == 0 and result.account_margin == 0
+    assert not result.orders and not result.fills
+
+
+def test_rejected_intent_releases_hold_for_later_admission():
+    a, b = "CFFEX.IF2502", "CFFEX.IH2502"
+    engine = make_engine()
+    first = engine_bar(2, "10:00", a)
+    engine_day(engine, 2, [(a, 0.75, {a}, {a: first})], [{a: None}])
+    opening = engine_bar(3, "09:35", a, 200)
+    later = engine_bar(3, "10:00", b)
+    result = engine_day(engine, 3, [(b, 1, {b}, {b: later})], [{b: None}], {a: opening})
+    assert result.orders[0].status == "REJECTED"
+    assert "Insufficient margin" in result.orders[0].reason
+    assert result.allocations[0].admitted_quantity == 1
+    assert engine.pending_symbols() == (b,)
+
+
+def test_intent_waits_through_session_without_contract_bar():
+    a = "CFFEX.IF2502"
+    engine = make_engine()
+    first = engine_bar(2, "10:00", a)
+    engine_day(engine, 2, [(a, 0.75, {a}, {a: first})], [{a: None}])
+    middle = engine_day(engine, 3, [], [], {})
+    assert not middle.orders and not middle.fills and engine.pending_symbols() == (a,)
+    opening = engine_bar(4, "09:35", a)
+    result = engine_day(engine, 4, [], [], {a: opening})
+    assert result.orders[0].status == "FILLED" and result.fills[0].timestamp == opening.timestamp
+    assert not engine.pending_symbols()
+
+
+def test_skipped_intraday_order_is_not_enqueued():
+    from datetime import datetime
+
+    from joseph_mini.trading.day_engine import replay_day
+    from joseph_mini.trading.economics import ProductCommissionConfig
+    from joseph_mini.trading.simulator import NextBarOpenFillSimulator
+
+    a = "CFFEX.IF2502"
+    first, later = engine_bar(2, "10:00", a), engine_bar(2, "11:00", a)
+    pending = []
+    result = replay_day(
+        trading_date=first.trading_date,
+        events=[],
+        initial_capital=100,
+        multiplier=1,
+        margin_rate=1,
+        commission_config=ProductCommissionConfig(rate=0),
+        settlement_price={a: 100},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={a: 1},
+        should_submit=lambda *_: False,
+        _target=([(a, 1, {a}, {a: first})], set()),
+        _next_open=True,
+        _fill_bars=[{a: later}],
+        _pending=pending,
+        _fill_policy=NextBarOpenFillSimulator(),
+    )
+    assert not result.orders and not result.fills and not pending
+
+
+def test_rejected_intraday_order_is_not_enqueued(monkeypatch):
+    from datetime import datetime
+
+    from joseph_mini.trading.day_engine import replay_day
+    from joseph_mini.trading.economics import ProductCommissionConfig
+    from joseph_mini.trading.hard_risk import MarginCheckResult, SimpleMarginChecker
+    from joseph_mini.trading.simulator import NextBarOpenFillSimulator
+
+    monkeypatch.setattr(
+        SimpleMarginChecker,
+        "check_margin",
+        lambda *args: MarginCheckResult(False, 1, 0, "rejected"),
+    )
+    a = "CFFEX.IF2502"
+    first, later = engine_bar(2, "10:00", a), engine_bar(2, "11:00", a)
+    pending = []
+    result = replay_day(
+        trading_date=first.trading_date,
+        events=[],
+        initial_capital=100,
+        multiplier=1,
+        margin_rate=1,
+        commission_config=ProductCommissionConfig(rate=0),
+        settlement_price={a: 100},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={a: 1},
+        _target=([(a, 1, {a}, {a: first})], set()),
+        _next_open=True,
+        _fill_bars=[{a: later}],
+        _pending=pending,
+        _fill_policy=NextBarOpenFillSimulator(),
+    )
+    assert len(result.orders) == 1 and result.orders[0].status == "REJECTED"
+    assert not result.fills and not pending
+
+
+def test_two_deferred_intents_are_submitted_in_decision_order(tmp_path, env, next_open):
+    data = with_ih(
+        data_at(
+            shanghai("2025-01-02", "15:00"),
+            shanghai("2025-01-03", "09:35"),
+            shanghai("2025-01-03", "15:00"),
+        )
+    )
+    # Without IH's morning bars both products first decide at the last bar of 2025-01-02.
+    morning = shanghai("2025-01-02", "09:35")
+    for name in ("example-bars", "contract-bars-5m"):
+        data[name] = [row for row in data[name] if row["timestamp"] != morning]
+    result = run(
+        tmp_path,
+        env(data, initial={"IF": "CFFEX.IF2502", "IH": "CFFEX.IH2502"}, products=("IF", "IH")),
+    )
+    tables = result.instances["strategy-1"].tables
+    assert not [
+        r for r in tables["orders"].to_pylist() if r["trading_date"].isoformat() == "2025-01-02"
+    ]
+    opened = [
+        r
+        for r in tables["orders"].to_pylist()
+        if r["trading_date"].isoformat() == "2025-01-03" and r["kind"] == "decision"
+    ]
+    assert [r["order_id"] for r in opened] == [
+        "target-2025-01-02-0-0",
+        "target-2025-01-02-1-0",
+    ]
+    assert {(r["submitted_at"], r["filled_at"], r["status"]) for r in opened} == {
+        ("2025-01-03T09:35:00", "2025-01-03T09:35:00", "FILLED")
+    }
+
+
+def test_a_roll_target_submits_both_legs_at_the_decision_bar(tmp_path, env, next_open):
+    from test_batch_weights import _after_cut_rows
+
+    # IF2503 becomes the main contract on 2025-01-03: the morning target rolls the position.
+    result = run(tmp_path, env(_after_cut_rows()))
+    orders = [
+        r
+        for r in result.instances["strategy-1"].tables["orders"].to_pylist()
+        if r["decision_id"] == "2025-01-03#0"
+    ]
+    assert [(r["order_id"], r["symbol"], r["side"], r["offset"]) for r in orders] == [
+        ("target-2025-01-03-0-0", "CFFEX.IF2502", "SELL", "CLOSE"),
+        ("target-2025-01-03-0-1", "CFFEX.IF2503", "BUY", "OPEN"),
+    ]
+    assert {(r["submitted_at"], r["filled_at"], r["status"]) for r in orders} == {
+        ("2025-01-03T09:35:00", "2025-01-03T15:00:00", "FILLED")
+    }
+
+
+def test_a_deferred_roll_closes_then_opens_at_the_next_session_open():
+    old, new = "CFFEX.IF2502", "CFFEX.IH2502"
+
+    def bars(day, clock):
+        return {name: engine_bar(day, clock, name) for name in (old, new)}
+
+    engine = make_engine(capital=1000)
+    engine_day(engine, 1, [(old, 1, {old}, bars(1, "10:00"))], [bars(1, "11:00")])
+    held = engine_day(engine, 2, [(new, 1, {old, new}, bars(2, "15:00"))], [{old: None, new: None}])
+    assert not held.orders and not held.fills
+    assert engine.pending_symbols() == (old, new)
+    result = engine_day(engine, 3, [], [], bars(3, "09:35"))
+    assert [(o.symbol, o.side, o.offset, o.status) for o in result.orders] == [
+        (old, "SELL", "CLOSE", "FILLED"),
+        (new, "BUY", "OPEN", "FILLED"),
+    ]
+    assert all(order.filled_at == result.fills[0].timestamp for order in result.orders)
+    assert [(p.symbol, p.direction, p.quantity) for p in result.positions] == [(new, "LONG", 1)]
+    assert not engine.pending_symbols()

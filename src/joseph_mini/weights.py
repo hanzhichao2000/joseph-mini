@@ -4,6 +4,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from itertools import groupby
+from math import isclose
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
@@ -60,6 +61,9 @@ class WeightReplay:
     context: dict[tuple[date, int], dict[str, Any]] = field(default_factory=dict, init=False)
     target_counts: dict[date, int] = field(default_factory=dict, init=False)
     gaps: list[dict[str, Any]] = field(default_factory=list, init=False)
+    _sizing_inputs: dict[str, tuple[str, float, float, float]] = field(
+        default_factory=dict, init=False
+    )
 
     def __post_init__(self) -> None:
         try:
@@ -223,14 +227,17 @@ class WeightReplay:
                 if contract is not None and quantity is None:
                     raise WeightStrategyError("a sized target must carry the allocation's quantity")
                 if contract is not None and quantity is not None:
-                    expected = self.allocation.target(
-                        product,
-                        contract,
-                        weight,
-                        self._bar(stamp, contract).close,
-                        float(self._quote(day, contract)["multiplier"]),
-                    )
-                    if quantity != expected:
+                    previous_sizing = self._sizing_inputs.get(product)
+                    if previous_sizing is None or previous_sizing[:2] != (contract, weight):
+                        previous_sizing = (
+                            contract,
+                            weight,
+                            self._bar(stamp, contract).close,
+                            float(self._quote(day, contract)["multiplier"]),
+                        )
+                        self._sizing_inputs[product] = previous_sizing
+                    expected = self.share * weight / (previous_sizing[2] * previous_sizing[3])
+                    if not isclose(quantity, expected):
                         raise WeightStrategyError(
                             "a target's quantity must come from the injected allocation"
                         )
