@@ -53,6 +53,15 @@ class ReplayDay:
 
 
 @runtime_checkable
+class TargetBuilder(Protocol):
+    """A strategy that turns a decision's weights into targets through the host's context."""
+
+    def build_targets(
+        self, as_of: datetime, weights: Sequence[tuple[str, float]], context: Any
+    ) -> Sequence[Any]: ...
+
+
+@runtime_checkable
 class Strategy(Protocol):
     session_admission: bool
     decision_timing: str
@@ -461,6 +470,8 @@ def _weight_strategy(strategy: Strategy, config: BatchConfig) -> tuple[str, ...]
         raise BatchError("a weight strategy opts into calendar planning")
     if config.universe is None:
         raise BatchError("a weight strategy needs a universe rule in the configuration")
+    if not isinstance(strategy, TargetBuilder):
+        raise BatchError("a weight strategy builds its targets through build_targets")
     return products
 
 
@@ -513,7 +524,9 @@ def _replay_weights(
         RolloverState(product, contract, ())
         for product, contract in config.universe.initial.items()
     )
-    replay = WeightReplay(products, weight_strategy.timezone, rule, policy, share, identity, state)
+    replay = WeightReplay(
+        products, weight_strategy.timezone, rule, policy, share, identity, weight_strategy, state
+    )
     replay.load(events, calendar)
     try:
         plans = weight_strategy.prepare(start, end, events)

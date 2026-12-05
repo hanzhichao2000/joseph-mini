@@ -3,6 +3,7 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from itertools import groupby
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
@@ -19,7 +20,7 @@ from joseph_dal.universe import (
 from joseph_mini.portfolio import Allocation
 
 if TYPE_CHECKING:
-    from joseph_mini.batch import ReplayDay
+    from joseph_mini.batch import ReplayDay, TargetBuilder
 from joseph_mini.trading.models import Bar, Position
 
 CONTRACT_BARS = "contract-bars-5m"
@@ -47,6 +48,7 @@ class WeightReplay:
     allocation: Allocation
     share: float
     identity: str
+    builder: "TargetBuilder"
     state: tuple[RolloverState, ...] = ()
     calendar: tuple[date, ...] = ()
     zone: ZoneInfo = field(init=False)
@@ -170,8 +172,8 @@ class WeightReplay:
         open_bars = {
             name: min(bars, key=lambda bar: bar.timestamp) for name, bars in day_bars.items()
         }
-        for index, target in enumerate(targets):
-            as_of = self._aware(target.timestamp)
+        index = 0
+        for as_of, batch in groupby(targets, key=lambda target: self._aware(target.timestamp)):
             # Every decision time is its own cutoff: a row not known yet is no input, and a
             # field published later must not hide a value that is already known.
             bundle = build_bundle(
@@ -182,53 +184,58 @@ class WeightReplay:
                 identity=self.identity,
             )
             resolution = resolve(declaration, bundle, cutoff=as_of, previous=resolution)
-            contract = effective(resolution, target.product, as_of)
-            decision = next(d for d in resolution.decisions if d.product == target.product)
-            self.universe.append(
-                {
-                    "day": day.isoformat(),
-                    "index": index,
-                    "product": target.product,
-                    "decision_id": decision.decision_id,
-                    "version": decision.version,
-                    "status": decision.status,
-                    "contract": contract,
-                    "gaps": [gap.reason for gap in decision.gaps],
-                    "rule": {"name": self.rule.name, "version": self.rule.version},
-                }
-            )
-            if contract is None:
-                self.gaps.append(
+            context = _Context(self, day, resolution)
+            weights = [(target.product, target.weight) for target in batch]
+            built = self.builder.build_targets(as_of, weights, context)
+            stamp = as_of.replace(tzinfo=None)
+            if len(built) != len(weights):
+                raise WeightStrategyError("a target builder must return one target per weight")
+            for (product, weight), target in zip(weights, built, strict=True):
+                contract = getattr(target, "contract", None)
+                quantity = getattr(target, "quantity", None)
+                decision = next(d for d in resolution.decisions if d.product == product)
+                self.universe.append(
                     {
-                        "trading_date": day,
-                        "decision_id": f"{day.isoformat()}#{index}",
-                        "reason": "universe gap: no effective main contract",
+                        "day": day.isoformat(),
+                        "index": index,
+                        "product": product,
+                        "decision_id": decision.decision_id,
+                        "version": decision.version,
+                        "status": decision.status,
+                        "contract": contract,
+                        "gaps": [gap.reason for gap in decision.gaps],
+                        "rule": {"name": self.rule.name, "version": self.rule.version},
                     }
                 )
-                continue
-            quote = self._quote(day, contract)
-            price = self._bar(target.timestamp, contract).close
-            quantity = self.allocation.target(
-                target.product, contract, target.weight, price, float(quote["multiplier"])
-            )
-            self.context[(day, len(opportunities))] = {
-                "share": self.share,
-                "notional": self.share * abs(target.weight),
-                "decision_id": f"{day.isoformat()}#{index}",
-            }
-            managed = {contract} | held
-            opportunities.append(
-                (contract, quantity, managed, self._opportunity(target.timestamp, managed))
-            )
-            fills.append(
-                {
-                    name: next(
-                        (bar for bar in day_bars.get(name, ()) if bar.timestamp > target.timestamp),
-                        None,
+                if contract is None or quantity is None:
+                    self.gaps.append(
+                        {
+                            "trading_date": day,
+                            "decision_id": f"{day.isoformat()}#{index}",
+                            "reason": getattr(target, "reason", None)
+                            or "universe gap: no effective main contract",
+                        }
                     )
-                    for name in managed
+                    index += 1
+                    continue
+                self.context[(day, len(opportunities))] = {
+                    "share": self.share,
+                    "notional": self.share * abs(weight),
+                    "decision_id": f"{day.isoformat()}#{index}",
                 }
-            )
+                managed = {contract} | held
+                opportunities.append(
+                    (contract, quantity, managed, self._opportunity(stamp, managed))
+                )
+                fills.append(
+                    {
+                        name: next(
+                            (bar for bar in day_bars.get(name, ()) if bar.timestamp > stamp), None
+                        )
+                        for name in managed
+                    }
+                )
+                index += 1
         from joseph_mini.batch import ReplayDay
 
         day_rows = self.contract_days.get(day, ())
@@ -263,3 +270,25 @@ class WeightReplay:
             raise WeightStrategyError(
                 f"missing contract bar for {symbol} at {timestamp.isoformat()}"
             ) from exc
+
+
+class _Context:
+    """What the host injects into a strategy's target builder at one decision time."""
+
+    def __init__(self, replay: "WeightReplay", day: date, resolution: Resolution) -> None:
+        self.replay = replay
+        self.day = day
+        self.resolution = resolution
+
+    def main(self, product: str, as_of: datetime) -> str | None:
+        return effective(self.resolution, product, as_of)
+
+    def price(self, contract: str, as_of: datetime) -> float:
+        return self.replay._bar(as_of.replace(tzinfo=None), contract).close
+
+    def multiplier(self, contract: str, as_of: datetime) -> float:
+        return float(self.replay._quote(self.day, contract)["multiplier"])
+
+    @property
+    def allocation(self) -> Allocation:
+        return self.replay.allocation

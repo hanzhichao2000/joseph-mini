@@ -33,6 +33,25 @@ class WeightStub:
         self.sessions = list(sessions)
         self.warmup_dates = list(warmup_sessions)
 
+    def build_targets(self, as_of, weights, context):
+        targets = []
+        for product, weight in weights:
+            contract = context.main(product, as_of)
+            if contract is None:
+                targets.append(
+                    type("Target", (), {"contract": None, "quantity": None, "reason": None})()
+                )
+                continue
+            quantity = context.allocation.target(
+                product,
+                contract,
+                weight,
+                context.price(contract, as_of),
+                context.multiplier(contract, as_of),
+            )
+            targets.append(type("Target", (), {"contract": contract, "quantity": quantity})())
+        return targets
+
     def demands(self, start: date, end: date) -> Iterable[CoverageCell]:
         return [
             CoverageCell("example-bars", day, product)
