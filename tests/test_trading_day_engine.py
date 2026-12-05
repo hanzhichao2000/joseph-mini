@@ -6,6 +6,7 @@ from joseph_mini.trading import day_engine
 from joseph_mini.trading.day_engine import replay_day
 from joseph_mini.trading.economics import ProductCommissionConfig
 from joseph_mini.trading.models import Bar, Fill, Order
+from joseph_mini.trading.simulator import ClosePriceFillSimulator
 
 DAY = date(2025, 1, 2)
 SYMBOL = "CFFEX.IF2503"
@@ -147,17 +148,17 @@ def test_flat_zero_target_without_bars_is_rejected_without_committing_day() -> N
     assert result.capital == 10000
 
 
-def test_partial_target_fill_fails_closed_and_rolls_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    engine = day_engine.TradingDayEngine(
-        initial_capital=10000,
-        multiplier=10,
-        margin_rate=0.1,
-        commission_config=ProductCommissionConfig(fixed_per_lot=2),
+def test_partial_target_fill_fails_closed_and_rolls_back() -> None:
+    economics = {
+        "initial_capital": 10000,
+        "multiplier": 10,
+        "margin_rate": 0.1,
+        "commission_config": ProductCommissionConfig(fixed_per_lot=2),
+    }
+    limited = day_engine.TradingDayEngine(
+        **economics, fill_policy=ClosePriceFillSimulator(volume_limit_ratio=0.1)
     )
-    simulator = day_engine.ClosePriceFillSimulator
-    monkeypatch.setattr(
-        day_engine, "ClosePriceFillSimulator", lambda: simulator(volume_limit_ratio=0.1)
-    )
+    engine = day_engine.TradingDayEngine(**economics)
     kwargs = {
         "trading_date": DAY,
         "symbol": SYMBOL,
@@ -169,8 +170,7 @@ def test_partial_target_fill_fails_closed_and_rolls_back(monkeypatch: pytest.Mon
         "margin_rates": {SYMBOL: 0.1},
     }
     with pytest.raises(ValueError, match="partial"):
-        engine.replay_target_day(**kwargs)
-    monkeypatch.setattr(day_engine, "ClosePriceFillSimulator", simulator)
+        limited.replay_target_day(**kwargs)
     result = engine.replay_target_day(**kwargs)
     assert len(result.orders) == len(result.fills) == 1
     assert result.orders[0].status == "FILLED"
