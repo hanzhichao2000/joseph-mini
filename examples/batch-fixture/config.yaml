@@ -1,4 +1,10 @@
 plugins: [batch_fixture]
+portfolio:
+  accounts:
+    - initial_capital: 200000
+      kind: virtual
+      commission: {rate: 0.0001, fixed_per_lot: 0}
+  allocation: equal_notional
 strategies:
   - klass: FixtureStrategy
     params: {quantity: 1}

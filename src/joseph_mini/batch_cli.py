@@ -8,7 +8,7 @@ import yaml
 from joseph_dal import ProviderDiscoveryError
 
 from joseph_mini.batch import BatchError, run_batch
-from joseph_mini.batch_config import load_config
+from joseph_mini.batch_config import ConfigError, load_config
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -24,6 +24,9 @@ def main(argv: list[str] | None = None) -> int:
         if (args.start is None) != (args.end is None):
             raise ValueError("start and end must be supplied together")
         config = load_config(args.path_config, start=args.start, end=args.end)
+    except ConfigError as exc:
+        print(f"joseph batch: {exc}", file=sys.stderr)
+        return 1
     except (OSError, ValueError, yaml.YAMLError, KeyboardInterrupt):
         print("joseph batch: cannot read or validate the configuration", file=sys.stderr)
         return 1

@@ -5,7 +5,6 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from importlib import import_module
-from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
@@ -22,6 +21,7 @@ from joseph_dal.verify import AdmittedRevision
 
 from joseph_mini.batch_config import BatchConfig
 from joseph_mini.batch_results import BatchInstanceResult, reserve_output, write_results
+from joseph_mini.portfolio import EqualNotionalAllocation
 from joseph_mini.trading.day_engine import DayResult, TradingDayEngine
 from joseph_mini.trading.economics import ProductCommissionConfig
 from joseph_mini.trading.models import Bar, Position
@@ -44,8 +44,6 @@ class ReplayDay:
 
 @runtime_checkable
 class Strategy(Protocol):
-    initial_capital: float
-    commission_config: ProductCommissionConfig
     session_admission: bool
     decision_timing: str
 
@@ -92,7 +90,11 @@ def _decode(
 
 
 def _replay(
-    config: BatchConfig, strategy: Strategy, events: Mapping[str, Sequence[Any]]
+    config: BatchConfig,
+    strategy: Strategy,
+    events: Mapping[str, Sequence[Any]],
+    initial_capital: float,
+    commission: ProductCommissionConfig,
 ) -> tuple[tuple[date, DayResult], ...]:
     start, end = _window(config)
     plans = strategy.prepare(start, end, events)
@@ -102,10 +104,10 @@ def _replay(
     multiplier: dict[str, float] = {}
     margin_rates: dict[str, float] = {}
     engine = TradingDayEngine(
-        initial_capital=strategy.initial_capital,
+        initial_capital=initial_capital,
         multiplier=multiplier,
         margin_rate=margin_rates,
-        commission_config=strategy.commission_config,
+        commission_config=commission,
         session_admission=strategy.session_admission,
     )
     results: list[tuple[date, DayResult]] = []
@@ -271,6 +273,9 @@ def run_batch(
 ) -> None:
     """Validate registrations, plan sessions, resolve demands, then replay and publish a batch."""
     start, end = _window(config)
+    account = config.portfolio.accounts[0]
+    share = EqualNotionalAllocation(account.initial_capital).share(len(config.strategies))
+    commission = ProductCommissionConfig(**account.commission.model_dump())
     modules, registrations = _load_plugins(config.plugins)
     providers = discover_batch_providers(modules)
     for priority in config.dal.sources.values():
@@ -307,15 +312,10 @@ def run_batch(
                 strategy = registrations[entry.klass](**entry.params)
                 if not isinstance(strategy, Strategy) or strategy.decision_timing != "same_close":
                     raise TypeError("invalid precomputed target strategy")
-                if (
-                    isinstance(strategy.initial_capital, bool)
-                    or not isfinite(strategy.initial_capital)
-                    or strategy.initial_capital < 0
-                    or not isinstance(strategy.commission_config, ProductCommissionConfig)
-                    or not isinstance(strategy.session_admission, bool)
-                    or not callable(strategy.prepare)
+                if not isinstance(strategy.session_admission, bool) or not callable(
+                    strategy.prepare
                 ):
-                    raise TypeError("invalid strategy economics or preparation")
+                    raise TypeError("invalid strategy preparation")
             except Exception as exc:
                 raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
             planning: list[dict[str, Any]] = []
@@ -370,7 +370,7 @@ def run_batch(
                 )
                 provenance.append(source)
             try:
-                days = _replay(config, strategy, events)
+                days = _replay(config, strategy, events, share, commission)
             except BatchError:
                 raise
             except Exception as exc:

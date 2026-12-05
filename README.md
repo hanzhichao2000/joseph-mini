@@ -46,7 +46,11 @@ configuration's dates are used. The output directory must be new or empty. See t
 
 JSON and YAML accept the same fields. Provide an inclusive `start` and `end`, in the
 configuration or on the command line, a `plugins` list of Python import names such as `batch_fixture`, and ordered `strategies`
-entries with a registered `klass` and its `params`. Under `dal.sources`, list
+entries with a registered `klass` and its `params`. Supply one `portfolio` with one
+account (`initial_capital`, `kind`, and `commission` with `rate` and/or
+`fixed_per_lot`) and `allocation: equal_notional`. The account capital is divided
+equally among all configured instances; capital and commission do not belong in
+strategy parameters. Under `dal.sources`, list
 provider IDs in priority order for each requested capability. DAL checks and
 fetches coverage for the preferred provider before considering a lower priority.
 Only unsupported demands or insufficient coverage allow fallback. Operational
