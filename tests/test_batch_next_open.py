@@ -1016,7 +1016,7 @@ def test_a_skipped_closing_leg_keeps_the_opening_leg_from_leaving():
     assert [(p.symbol, p.direction) for p in result.positions] == [(old, "LONG")]
 
 
-def test_a_roll_whose_opening_leg_would_fill_first_waits_for_the_next_session():
+def test_an_opening_leg_whose_bar_precedes_its_closing_leg_is_cancelled():
     old, new = "CFFEX.IF2502", "CFFEX.IH2502"
 
     def bars(day, clock):
@@ -1024,17 +1024,56 @@ def test_a_roll_whose_opening_leg_would_fill_first_waits_for_the_next_session():
 
     engine = make_engine(capital=1000)
     engine_day(engine, 1, [(old, 1, {old}, bars(1, "10:00"))], [bars(1, "11:00")])
-    # The new contract has a bar at 14:59 and the old one only at 15:00.
+    # The new contract has a bar at 14:59 and the old one only at 15:00: the opening leg's
+    # bar arrives while the closing leg still waits, so it is cancelled, not filled late.
     result = engine_day(
         engine,
         2,
         [(new, 1, {old, new}, bars(2, "14:55"))],
         [{old: engine_bar(2, "15:00", old), new: engine_bar(2, "14:59", new)}],
     )
-    assert not result.orders and not result.fills
-    assert engine.pending_symbols() == (old, new)
-    opened = engine_day(engine, 3, [], [], bars(3, "09:35"))
-    assert [(o.symbol, o.side, o.offset, o.status) for o in opened.orders] == [
-        (old, "SELL", "CLOSE", "FILLED"),
-        (new, "BUY", "OPEN", "FILLED"),
+    assert sorted((o.symbol, o.side, o.status) for o in result.orders) == sorted(
+        [(old, "SELL", "FILLED"), (new, "BUY", "CANCELLED")]
+    )
+    assert [o.reason for o in result.orders if o.symbol == new] == [
+        "a closing leg had not filled at its bar"
+    ]
+    assert not result.positions
+    assert not engine.pending_symbols()
+
+
+def test_submission_does_not_read_the_order_of_later_bars():
+    from datetime import datetime
+
+    old, new = "CFFEX.IF2502", "CFFEX.IH2502"
+
+    def bars(day, clock):
+        return {name: engine_bar(day, clock, name) for name in (old, new)}
+
+    def roll_day(opening_bar):
+        engine = make_engine(capital=1000)
+        engine_day(engine, 1, [(old, 1, {old}, bars(1, "10:00"))], [bars(1, "11:00")])
+        # The 09:35 decision rolls; the closing leg's fill bar is 10:05 in both runs.
+        return engine_day(
+            engine,
+            2,
+            [(new, 1, {old, new}, bars(2, "09:35"))],
+            [{old: engine_bar(2, "10:05", old), new: opening_bar}],
+        )
+
+    late = roll_day(engine_bar(2, "10:10", new))
+    early = roll_day(engine_bar(2, "10:00", new))
+    # Moving the opening leg's bar from 10:10 to 10:00 changes nothing about what leaves at 09:35.
+    for result in (late, early):
+        assert sorted((o.order_id, o.submitted_at) for o in result.orders) == [
+            ("target-2025-01-02-0-0", datetime(2025, 1, 2, 9, 35)),
+            ("target-2025-01-02-0-1", datetime(2025, 1, 2, 9, 35)),
+        ]
+    assert [(o.symbol, o.status) for o in late.orders] == [
+        (old, "FILLED"),
+        (new, "FILLED"),
+    ]
+    assert [(o.symbol, o.status) for o in early.orders] == [
+        (old, "FILLED"),
+        (new, "CANCELLED"),
     ]
