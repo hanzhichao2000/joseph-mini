@@ -198,17 +198,28 @@ def replay_day(
             return
         opportunities, used_ids = _target
         open_bars = _open_bars or {}
+        # A fill waits until its bar arrives: it is released at that bar's open, before the
+        # decision at that bar's close, and never before an earlier decision.
+        waiting: list[tuple[Order, Bar, Bar]] = []
         for order in list(pending):
             first = open_bars.get(order.symbol)
             if first is not None:
                 pending.remove(order)
-                yield "fill", order, first, first
+                waiting.append((order, first, first))
         indexed = enumerate(opportunities)
         for _, grouped in groupby(
             indexed, key=lambda row: next(iter(row[1][3].values())).timestamp
         ):
             batch = list(grouped)
-            timestamp = next(iter(batch[0][1][3].values())).timestamp.time()
+            batch_stamp = next(iter(batch[0][1][3].values())).timestamp
+            timestamp = batch_stamp.time()
+            ready = sorted(
+                (entry for entry in waiting if entry[2].timestamp <= batch_stamp),
+                key=lambda entry: entry[2].timestamp,
+            )
+            for entry in ready:
+                waiting.remove(entry)
+                yield "fill", *entry
             if _session_admission and (
                 time(11, 25) <= timestamp <= time(11, 30)
                 or time(14, 55) <= timestamp <= time(15, 0)
@@ -219,9 +230,24 @@ def replay_day(
                 )
                 continue
             pending_symbols = {order.symbol for order in pending}
+            waiting_symbols = {order.symbol for order, _, _ in waiting}
             held = positions.get_all_positions()
             long_margin = fsum(p.margin for p in held if p.direction == "LONG")
             short_margin = fsum(p.margin for p in held if p.direction == "SHORT")
+            # Margin committed to orders that have not filled yet is not free capital.
+            for order, decision_bar, _ in waiting:
+                if order.offset != "OPEN":
+                    continue
+                committed = (
+                    decision_bar.close
+                    * order.quantity
+                    * multipliers[order.symbol]
+                    * fill_rates[order.symbol]
+                )
+                if order.side == "BUY":
+                    long_margin = fsum((long_margin, committed))
+                else:
+                    short_margin = fsum((short_margin, committed))
             balance = ledger.balance()
             capital = max(0.0, balance - max(long_margin, short_margin))
             margin = max(0.0, balance - max(long_margin, short_margin))
@@ -236,7 +262,7 @@ def replay_day(
                     raise ValueError("overlapping targets in allocation batch")
                 seen.add(symbol)
                 admitted_scopes.append(managed)
-                if symbol in pending_symbols:
+                if symbol in pending_symbols or symbol in waiting_symbols:
                     allocations.append(
                         AllocationRequest(index, symbol, quantity, None, "order pending")
                     )
@@ -383,7 +409,10 @@ def replay_day(
                 if fill_bar is None:
                     pending.append(order)
                 else:
-                    yield "fill", order, current, fill_bar
+                    waiting.append((order, current, fill_bar))
+        # Fills whose bar is after the last decision land at that bar's open, in time order.
+        for order, current, fill_bar in sorted(waiting, key=lambda entry: entry[2].timestamp):
+            yield "fill", order, current, fill_bar
         if _finalize:
             last_bars = {
                 bar.symbol: bar for _, bar in events if bar.timestamp == settlement_timestamp

@@ -173,7 +173,7 @@ class WeightReplay:
         open_bars = {
             name: min(bars, key=lambda bar: bar.timestamp) for name, bars in day_bars.items()
         }
-        index = 0
+        consumed = 0
         for as_of, batch in groupby(targets, key=lambda target: self._aware(target.timestamp)):
             # Every decision time is its own cutoff: a row not known yet is no input, and a
             # field published later must not hide a value that is already known.
@@ -187,13 +187,41 @@ class WeightReplay:
             resolution = resolve(declaration, bundle, cutoff=as_of, previous=resolution)
             context = _Context(self, day, resolution)
             weights = [(target.product, target.weight) for target in batch]
-            built = self.builder.build_targets(as_of, weights, context)
             stamp = as_of.replace(tzinfo=None)
-            if len(built) != len(weights):
+            # A resolved contract with no bar at the decision time cannot be priced; its
+            # weight stays visible as a gap instead of reaching the builder.
+            unpriced = {
+                index
+                for index, (product, _) in enumerate(weights)
+                if (resolved := effective(resolution, product, as_of)) is not None
+                and (stamp, resolved) not in self.bars
+            }
+            priced = [weight for index, weight in enumerate(weights) if index not in unpriced]
+            built = list(self.builder.build_targets(as_of, priced, context)) if priced else []
+            if len(built) != len(priced):
                 raise WeightStrategyError("a target builder must return one target per weight")
-            for (product, weight), target in zip(weights, built, strict=True):
+            for offset, (product, weight) in enumerate(weights):
+                index = consumed + offset
+                if index in unpriced:
+                    resolved = effective(resolution, product, as_of)
+                    self.gaps.append(
+                        {
+                            "trading_date": day,
+                            "decision_id": f"{day.isoformat()}#{index}",
+                            "reason": f"no contract bar for {resolved} at the decision time",
+                        }
+                    )
+                    continue
+                target = built.pop(0)
                 contract = getattr(target, "contract", None)
                 quantity = getattr(target, "quantity", None)
+                expected_contract = effective(resolution, product, as_of)
+                if contract != expected_contract:
+                    raise WeightStrategyError(
+                        "a target's contract must be the one the host resolved"
+                    )
+                if contract is not None and quantity is None:
+                    raise WeightStrategyError("a sized target must carry the allocation's quantity")
                 if contract is not None and quantity is not None:
                     expected = self.allocation.target(
                         product,
@@ -229,7 +257,6 @@ class WeightReplay:
                             or "universe gap: no effective main contract",
                         }
                     )
-                    index += 1
                     continue
                 self.context[(day, len(opportunities))] = {
                     "share": self.share,
@@ -248,7 +275,7 @@ class WeightReplay:
                         for name in managed
                     }
                 )
-                index += 1
+            consumed += len(weights)
         from joseph_mini.batch import ReplayDay
 
         day_rows = self.contract_days.get(day, ())

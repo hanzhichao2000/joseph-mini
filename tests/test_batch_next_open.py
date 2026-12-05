@@ -216,12 +216,8 @@ def test_a_carried_order_fills_before_the_first_decision_of_the_day(tmp_path, en
     assert [(r["decision_id"], r["filled_at"][11:19]) for r in decision_orders] == [
         ("2025-01-02#0", "09:35:00")
     ]
-    later = [
-        r
-        for r in result.instances["strategy-1"].tables["allocations"].to_pylist()
-        if r["decision_id"] == "2025-01-03#0"
-    ]
-    assert later[0]["requested_quantity"] == 2.0
+    # The 10:00 decision on IH finds its position already at target and orders nothing.
+    assert len(orders) == 2
 
 
 def test_a_carried_order_needs_todays_contract_row(tmp_path, env, next_open):
@@ -282,3 +278,146 @@ def test_a_builder_cannot_set_its_own_quantity(tmp_path, env, next_open, monkeyp
     monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", WrongQuantityStub)
     with pytest.raises(BatchError, match="quantity must come from the injected allocation"):
         run(tmp_path, env(rows()))
+
+
+class SwappingStub(NextOpenStub):
+    def build_targets(self, as_of, weights, context):
+        targets = super().build_targets(as_of, weights, context)
+        for target in targets:
+            if getattr(target, "contract", None):
+                target.contract = "CFFEX.IF2503"
+        return targets
+
+
+class SuppressingStub(NextOpenStub):
+    def build_targets(self, as_of, weights, context):
+        return [
+            type("Target", (), {"contract": None, "quantity": None, "reason": None})()
+            for _ in weights
+        ]
+
+
+def test_a_builder_cannot_choose_its_own_contract(tmp_path, env, next_open, monkeypatch):
+    import weight_stub
+
+    monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", SwappingStub)
+    with pytest.raises(BatchError, match="contract must be the one the host resolved"):
+        run(tmp_path, env(rows()))
+
+
+def test_a_builder_cannot_suppress_a_resolvable_target(tmp_path, env, next_open, monkeypatch):
+    import weight_stub
+
+    monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", SuppressingStub)
+    # A suppressed target carries no contract, which the host reads as a swapped contract.
+    with pytest.raises(BatchError, match="contract must be the one the host resolved"):
+        run(tmp_path, env(rows()))
+
+
+def sparse(data, symbol, day, keep):
+    """Drop a contract's bars of one day except the given Shanghai clocks."""
+    kept = {shanghai(day, clock) for clock in keep}
+    data["contract-bars-5m"] = [
+        row
+        for row in data["contract-bars-5m"]
+        if not (row["day"] == day and row["symbol"] == symbol) or row["timestamp"] in kept
+    ]
+
+
+def test_a_fill_whose_bar_is_later_waits_for_the_earlier_decision(tmp_path, env, next_open):
+    # IF has no bar between 09:35 and 10:30, so its morning order fills at 10:30; IH's
+    # 10:00 decision is planned before that fill lands.
+    data = with_ih(rows())
+    sparse(data, "CFFEX.IF2502", "2025-01-02", {"09:35", "10:30", "15:00"})
+    stamp = shanghai("2025-01-02", "10:00")
+    data["example-bars"].append(
+        {"day": "2025-01-02", "subject": "IH", "symbol": "IH", "timestamp": stamp, "close": 3000.0}
+    )
+    for symbol in ("CFFEX.IF2503", "CFFEX.IH2502"):
+        data["contract-bars-5m"].append(
+            {
+                "day": "2025-01-02",
+                "subject": symbol[6:8],
+                "symbol": symbol,
+                "timestamp": stamp,
+                "open": 3000.0,
+                "high": 3000.0,
+                "low": 3000.0,
+                "close": 3000.0,
+                "volume": 100.0,
+            }
+        )
+    data["contract-bars-5m"].append(
+        {
+            "day": "2025-01-02",
+            "subject": "IF",
+            "symbol": "CFFEX.IF2502",
+            "timestamp": shanghai("2025-01-02", "10:30"),
+            "open": 3000.0,
+            "high": 3000.0,
+            "low": 3000.0,
+            "close": 3000.0,
+            "volume": 100.0,
+        }
+    )
+    result = run(
+        tmp_path,
+        env(data, initial={"IF": "CFFEX.IF2502", "IH": "CFFEX.IH2502"}, products=("IF", "IH")),
+    )
+    tables = result.instances["strategy-1"].tables
+    orders = [r for r in tables["orders"].to_pylist() if r["kind"] == "decision"]
+    # IH's morning order fills at 10:00 and is recorded first; IF's waits for its 10:30 bar.
+    assert [r["order_id"] for r in orders] == ["target-2025-01-02-1-0", "target-2025-01-02-0-0"]
+    assert [r["filled_at"][11:19] for r in orders] == ["10:00:00", "10:30:00"]
+    # The 10:00 decision on IH finds its position already at target and orders nothing.
+    assert len(orders) == 2
+
+
+def test_a_carried_order_with_a_late_first_bar_fills_after_the_earlier_decision(
+    tmp_path, env, next_open
+):
+    data = with_ih(
+        data_at(
+            shanghai("2025-01-02", "15:00"),
+            shanghai("2025-01-03", "09:35"),
+            shanghai("2025-01-03", "15:00"),
+        )
+    )
+    # On the second day IF's first bar is at 10:00; both products decide at 09:35, and
+    # IF's own decision is skipped while its carried order waits.
+    sparse(data, "CFFEX.IF2502", "2025-01-03", {"10:00", "15:00"})
+    data["contract-bars-5m"].append(
+        {
+            "day": "2025-01-03",
+            "subject": "IF",
+            "symbol": "CFFEX.IF2502",
+            "timestamp": shanghai("2025-01-03", "10:00"),
+            "open": 3000.0,
+            "high": 3000.0,
+            "low": 3000.0,
+            "close": 3000.0,
+            "volume": 100.0,
+        }
+    )
+    result = run(
+        tmp_path,
+        env(data, initial={"IF": "CFFEX.IF2502", "IH": "CFFEX.IH2502"}, products=("IF", "IH")),
+    )
+    orders = [
+        r
+        for r in result.instances["strategy-1"].tables["orders"].to_pylist()
+        if r["kind"] == "decision"
+    ]
+    carried = next(
+        r
+        for r in orders
+        if r["symbol"] == "CFFEX.IF2502" and r["order_id"].startswith("target-2025-01-02")
+    )
+    assert carried["filled_at"][11:19] == "10:00:00"
+    allocations = result.instances["strategy-1"].tables["allocations"].to_pylist()
+    # IF's own 09:35 decision has no IF bar to price and stays visible as a gap.
+    if_gap = next(r for r in allocations if r["decision_id"] == "2025-01-03#0")
+    assert if_gap["requested_quantity"] is None
+    assert "no contract bar" in if_gap["reason"]
+    ih = next(r for r in allocations if r["decision_id"] == "2025-01-03#1")
+    assert ih["admitted_quantity"] == 2.0
