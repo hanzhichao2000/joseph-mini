@@ -202,7 +202,7 @@ def replay_day(
         Every decision of one timestamp is planned against the positions known at that
         time. Under ``_next_open`` intraday orders fill at the next bar's open; a decision
         with a leg that has no later bar, a last-bar decision included, becomes intents
-        until a later session's first contract bar.
+        until a later session in which every leg of the decision can leave, closes first.
         """
         if _target is None:
             for order, bar in events:
@@ -210,14 +210,33 @@ def replay_day(
             return
         opportunities, used_ids = _target
         open_bars = _open_bars or {}
-        # A fill waits until its bar arrives: it is released at that bar's open, before the
-        # decision at that bar's close, and never before an earlier decision.
+
+        def leaves_today(intent: DeferredIntent) -> bool:
+            """Whether every leg of the intent's decision leaves in this session, closes first."""
+            closes: list[datetime] = []
+            opens: list[datetime] = []
+            for leg in pending:
+                if (leg.decision_day, leg.opportunity_index) != (
+                    intent.decision_day,
+                    intent.opportunity_index,
+                ):
+                    continue
+                bar = open_bars.get(leg.order.symbol)
+                if bar is None:
+                    return False
+                (opens if leg.order.offset == "OPEN" else closes).append(bar.timestamp)
+            return all(close <= open for close in closes for open in opens)
+
+        # The legs of one decision leave a session together, each at its own first bar, so a
+        # closing leg is always released before an opening leg of the same decision.
         carried = [
             (intent, open_bars[intent.order.symbol])
             for intent in list(pending)
-            if intent.order.symbol in open_bars
+            if intent.order.symbol in open_bars and leaves_today(intent)
         ]
 
+        # A fill waits until its bar arrives: it is released at that bar's open, before the
+        # decision at that bar's close, and never before an earlier decision.
         def release_until(stamp: datetime | None) -> Iterator[tuple[str, Order, Bar, Bar | None]]:
             while True:
                 ready_open = [
@@ -305,7 +324,10 @@ def replay_day(
                     raise ValueError("overlapping targets in allocation batch")
                 seen.add(symbol)
                 admitted_scopes.append(managed)
-                if symbol in pending_symbols or symbol in waiting_symbols:
+                # An opportunity that manages a contract with a leg still waiting, the old
+                # contract of a deferred roll included, is skipped: planning again would
+                # order the same position twice.
+                if managed & (pending_symbols | waiting_symbols):
                     allocations.append(
                         AllocationRequest(index, symbol, quantity, None, "order pending")
                     )
