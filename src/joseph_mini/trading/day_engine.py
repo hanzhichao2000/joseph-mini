@@ -202,7 +202,7 @@ def replay_day(
         Every decision of one timestamp is planned against the positions known at that
         time. Under ``_next_open`` intraday orders fill at the next bar's open; a decision
         with a leg that has no later bar, a last-bar decision included, becomes intents
-        until a later session in which every leg of the decision can leave, closes first.
+        until a later session brings its bar, an opening leg after its closing legs.
         """
         if _target is None:
             for order, bar in events:
@@ -210,37 +210,39 @@ def replay_day(
             return
         opportunities, used_ids = _target
         open_bars = _open_bars or {}
+        released_closes: dict[tuple[date, int], list[datetime]] = {}
 
-        def leaves_today(intent: DeferredIntent) -> bool:
-            """Whether every leg of the intent's decision leaves in this session, closes first."""
-            closes: list[datetime] = []
-            opens: list[datetime] = []
-            for leg in pending:
-                if (leg.decision_day, leg.opportunity_index) != (
-                    intent.decision_day,
-                    intent.opportunity_index,
-                ):
-                    continue
-                bar = open_bars.get(leg.order.symbol)
-                if bar is None:
-                    return False
-                (opens if leg.order.offset == "OPEN" else closes).append(bar.timestamp)
-            return all(close <= open for close in closes for open in opens)
+        def decision_of(intent: DeferredIntent) -> tuple[date, int]:
+            return intent.decision_day, intent.opportunity_index
 
-        # The legs of one decision leave a session together, each at its own first bar, so a
-        # closing leg is always released before an opening leg of the same decision.
+        def may_leave(intent: DeferredIntent, first: Bar) -> bool:
+            """A closing leg leaves when its bar arrives. An opening leg leaves only after every
+            closing leg of its decision and at a bar no earlier than theirs, so a roll never
+            opens its new contract while the old one is still held."""
+            if intent.order.offset != "OPEN":
+                return True
+            return not any(
+                leg.order.offset != "OPEN" and decision_of(leg) == decision_of(intent)
+                for leg in pending
+            ) and all(
+                stamp <= first.timestamp for stamp in released_closes.get(decision_of(intent), ())
+            )
+
         carried = [
             (intent, open_bars[intent.order.symbol])
             for intent in list(pending)
-            if intent.order.symbol in open_bars and leaves_today(intent)
+            if intent.order.symbol in open_bars
         ]
 
         # A fill waits until its bar arrives: it is released at that bar's open, before the
-        # decision at that bar's close, and never before an earlier decision.
+        # decision at that bar's close, and never before an earlier decision. Which legs may
+        # leave is judged from the bars that have arrived, never from a later one.
         def release_until(stamp: datetime | None) -> Iterator[tuple[str, Order, Bar, Bar | None]]:
             while True:
                 ready_open = [
-                    entry for entry in carried if stamp is None or entry[1].timestamp <= stamp
+                    entry
+                    for entry in carried
+                    if (stamp is None or entry[1].timestamp <= stamp) and may_leave(*entry)
                 ]
                 ready_fill = [
                     entry for entry in waiting if stamp is None or entry[2].timestamp <= stamp
@@ -255,6 +257,8 @@ def replay_day(
                     intent, first = first_open
                     carried.remove(first_open)
                     pending.remove(intent)
+                    if intent.order.offset != "OPEN":
+                        released_closes.setdefault(decision_of(intent), []).append(first.timestamp)
                     order = intent.order.model_copy(update={"timestamp": first.timestamp})
                     yield "open", order, first, first
                 else:

@@ -738,15 +738,18 @@ def test_a_deferred_roll_leaves_together_in_a_later_session():
     # Only the new contract trades: the opening leg does not leave ahead of the closing leg.
     alone = engine_day(engine, 3, [], [], {new: engine_bar(3, "09:35", new)})
     assert not alone.orders and engine.pending_symbols() == (old, new)
-    # Both trade but the new contract opens first: the roll still waits.
+    # Both trade but the new contract opens first: the closing leg leaves at its own bar and
+    # the opening leg, which would then fill before it, waits for a later session.
     skewed = engine_day(
         engine, 4, [], [], {new: engine_bar(4, "09:30", new), old: engine_bar(4, "09:35", old)}
     )
-    assert not skewed.orders and engine.pending_symbols() == (old, new)
-    result = engine_day(engine, 5, [], [], bars(5, "09:35"))
+    assert [(o.symbol, o.side, o.offset, o.status) for o in skewed.orders] == [
+        (old, "SELL", "CLOSE", "FILLED")
+    ]
+    assert engine.pending_symbols() == (new,)
+    result = engine_day(engine, 5, [], [], {new: engine_bar(5, "09:35", new)})
     assert [(o.symbol, o.side, o.offset, o.status) for o in result.orders] == [
-        (old, "SELL", "CLOSE", "FILLED"),
-        (new, "BUY", "OPEN", "FILLED"),
+        (new, "BUY", "OPEN", "FILLED")
     ]
     assert not engine.pending_symbols()
 
@@ -803,3 +806,96 @@ def test_a_later_opportunity_cannot_manage_a_contract_with_a_leg_waiting():
         (other, None, "order pending"),
     ]
     assert engine.pending_symbols() == (old, new)
+
+
+def test_a_closing_leg_does_not_wait_for_the_opening_legs_bar():
+    from datetime import datetime
+
+    old, new, third = "CFFEX.IF2502", "CFFEX.IH2502", "CFFEX.IC2502"
+
+    def bars(day, clock, names):
+        return {name: engine_bar(day, clock, name) for name in names}
+
+    def third_day(open_bars):
+        engine = make_engine(capital=1000)
+        engine_day(
+            engine, 1, [(old, 1, {old}, bars(1, "10:00", (old,)))], [bars(1, "11:00", (old,))]
+        )
+        engine_day(
+            engine,
+            2,
+            [(new, 1, {old, new}, bars(2, "15:00", (old, new)))],
+            [{old: None, new: None}],
+        )
+        # Another product decides at 09:35 and 10:05; the opening leg's contract opens at 10:05.
+        result = engine_day(
+            engine,
+            3,
+            [
+                (third, 1, {third}, bars(3, "09:35", (third,))),
+                (third, 1, {third}, bars(3, "10:05", (third,))),
+            ],
+            [bars(3, "09:40", (third,)), bars(3, "10:10", (third,))],
+            open_bars,
+            symbols=(old, new, third),
+        )
+        return engine, result
+
+    engine, with_bar = third_day(
+        {old: engine_bar(3, "09:35", old), new: engine_bar(3, "10:05", new)}
+    )
+    _, without = third_day({old: engine_bar(3, "09:35", old)})
+    # Removing a bar that only arrives at 10:05 changes nothing about the 09:35 closing leg.
+    closing = [
+        [
+            (o.order_id, o.status, o.submitted_at, o.filled_at)
+            for o in result.orders
+            if o.symbol == old
+        ]
+        for result in (with_bar, without)
+    ]
+    assert closing[0] == closing[1]
+    assert closing[0] == [
+        (
+            "target-2025-01-02-0-0",
+            "FILLED",
+            datetime(2025, 1, 3, 9, 35),
+            datetime(2025, 1, 3, 9, 35),
+        )
+    ]
+    assert [(o.status, o.submitted_at) for o in with_bar.orders if o.symbol == new] == [
+        ("FILLED", datetime(2025, 1, 3, 10, 5))
+    ]
+    assert not [o for o in without.orders if o.symbol == new]
+    assert engine.pending_symbols() == ()
+
+
+def test_an_opening_leg_that_misses_its_bar_waits_for_a_later_session():
+    old, new, third = "CFFEX.IF2502", "CFFEX.IH2502", "CFFEX.IC2502"
+    symbols = (old, new, third)
+
+    def bars(day, clock, names):
+        return {name: engine_bar(day, clock, name) for name in names}
+
+    engine = make_engine(capital=1000)
+    engine_day(engine, 1, [(old, 1, {old}, bars(1, "10:00", (old,)))], [bars(1, "11:00", (old,))])
+    engine_day(
+        engine, 2, [(new, 1, {old, new}, bars(2, "15:00", (old, new)))], [{old: None, new: None}]
+    )
+    # The opening leg's contract opens at 09:30, the closing leg's at 09:35, and a decision
+    # falls at 09:30: a fill given later would be one that decision never saw.
+    skewed = engine_day(
+        engine,
+        3,
+        [(third, 1, {third}, bars(3, "09:30", (third,)))],
+        [bars(3, "09:40", (third,))],
+        {old: engine_bar(3, "09:35", old), new: engine_bar(3, "09:30", new)},
+        symbols=symbols,
+    )
+    assert sorted(
+        (o.symbol, o.status, o.submitted_at.hour, o.submitted_at.minute) for o in skewed.orders
+    ) == sorted([(third, "FILLED", 9, 30), (old, "FILLED", 9, 35)])
+    assert engine.pending_symbols() == (new,)
+    result = engine_day(engine, 4, [], [], {new: engine_bar(4, "09:35", new)}, symbols=symbols)
+    assert [(o.symbol, o.status) for o in result.orders] == [(new, "FILLED")]
+    assert not engine.pending_symbols()
