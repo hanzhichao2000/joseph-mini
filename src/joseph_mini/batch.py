@@ -25,6 +25,7 @@ from joseph_mini.portfolio import EqualNotionalAllocation
 from joseph_mini.trading.day_engine import DayResult, TradingDayEngine
 from joseph_mini.trading.economics import ProductCommissionConfig
 from joseph_mini.trading.models import Bar, Position
+from joseph_mini.trading.simulator import ClosePriceFillSimulator, NextBarOpenFillSimulator
 from joseph_mini.weights import (
     CONTRACT_BARS,
     CONTRACT_DAY,
@@ -118,6 +119,7 @@ def _replay(
         margin_rate=margin_rates,
         commission_config=commission,
         session_admission=strategy.session_admission,
+        fill_policy=ClosePriceFillSimulator(),
     )
     results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()
@@ -539,6 +541,11 @@ def _replay_weights(
         margin_rate=margin_rates,
         commission_config=commission,
         session_admission=strategy.session_admission,
+        fill_policy=(
+            NextBarOpenFillSimulator()
+            if weight_strategy.decision_timing == "next_open"
+            else ClosePriceFillSimulator()
+        ),
     )
     results: list[tuple[_date, DayResult]] = []
     positions: tuple[Position, ...] = ()

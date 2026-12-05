@@ -8,13 +8,13 @@ from math import fsum, isfinite, nextafter
 
 from joseph_mini.trading.accounting import FuturesFillAccounting
 from joseph_mini.trading.economics import ProductCommissionConfig, account_collateral_margin
+from joseph_mini.trading.fill_policy import FillPolicy, default_fill_policy
 from joseph_mini.trading.hard_risk import SimpleMarginChecker
 from joseph_mini.trading.ledger import LedgerEntry, LedgerStore
 from joseph_mini.trading.models import Bar, Fill, Order, PhysicalAccount, Position
 from joseph_mini.trading.oms import OrderManager, OrderSnapshot
 from joseph_mini.trading.position import PositionManager
 from joseph_mini.trading.settlement import settle_day
-from joseph_mini.trading.simulator import ClosePriceFillSimulator, NextBarOpenFillSimulator
 from joseph_mini.trading.target_execution import plan_target_execution
 
 
@@ -63,6 +63,7 @@ def replay_day(
     _fill_bars: Sequence[Mapping[str, Bar | None]] | None = None,
     _open_bars: Mapping[str, Bar] | None = None,
     _pending: list[Order] | None = None,
+    _fill_policy: FillPolicy | None = None,
 ) -> DayResult:
     """Replay index futures with scalar or per-contract fill economics.
 
@@ -175,8 +176,7 @@ def replay_day(
     positions = _positions if _positions is not None else PositionManager()
     accounting = FuturesFillAccounting(ledger=ledger, position_manager=positions)
     oms = OrderManager()
-    simulator = ClosePriceFillSimulator()
-    opener = NextBarOpenFillSimulator()
+    policy = _fill_policy if _fill_policy is not None else default_fill_policy()
     pending: list[Order] = _pending if _pending is not None else []
     carried = {order.order_id for order in pending}
     margin_checker = SimpleMarginChecker(margin_basis="cffex_index_larger_side")
@@ -417,13 +417,10 @@ def replay_day(
                 )
                 continue
         oms.accept(order.order_id)
-        if _next_open:
-            if fill_bar is None:
-                pending.append(order)
-                continue
-            simulated = opener.simulate(order, bar, fill_bar)
-        else:
-            simulated = simulator.simulate(order, bar)
+        if _next_open and fill_bar is None:
+            pending.append(order)
+            continue
+        simulated = policy.simulate(order, bar, fill_bar if _next_open else None)
         if not simulated:
             if order.intent_source == "BACKTEST_FINALIZE":
                 raise ValueError(f"forced close returned no fill for {order.symbol}")
@@ -479,8 +476,10 @@ class TradingDayEngine:
         margin_rate: float | Mapping[str, float],
         commission_config: ProductCommissionConfig | Mapping[str, ProductCommissionConfig],
         session_admission: bool = False,
+        fill_policy: FillPolicy | None = None,
     ) -> None:
         self._session_admission = session_admission
+        self._fill_policy = fill_policy
         self._initial_capital = initial_capital
         self._multiplier = multiplier
         self._margin_rate = margin_rate
@@ -600,6 +599,7 @@ class TradingDayEngine:
             _fill_bars=fill_bars,
             _open_bars=open_bars,
             _pending=self._pending,
+            _fill_policy=self._fill_policy,
         )
         self._ledger, self._positions = ledger, positions
         self._date, self._settlement_timestamp = trading_date, settlement_timestamp
@@ -646,6 +646,7 @@ class TradingDayEngine:
             should_submit=should_submit,
             _ledger=ledger,
             _positions=positions,
+            _fill_policy=self._fill_policy,
         )
         self._ledger = ledger
         self._positions = positions

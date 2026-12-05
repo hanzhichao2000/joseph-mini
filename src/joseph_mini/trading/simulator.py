@@ -1,17 +1,11 @@
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
-
 from joseph_api.enums import Exchange
 
+from joseph_mini.trading.fill_policy import FillPolicy
 from joseph_mini.trading.models import Bar, BarData, Fill, Order
 
-
-@runtime_checkable
-class FillSimulator(Protocol):
-    def simulate(
-        self, order: Order, current_bar: Bar | BarData, next_bar: Bar | BarData | None = None
-    ) -> list[Fill]: ...
+FillSimulator = FillPolicy
 
 
 class BaseFillSimulator:
