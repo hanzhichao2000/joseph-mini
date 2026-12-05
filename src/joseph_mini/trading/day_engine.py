@@ -14,7 +14,7 @@ from joseph_mini.trading.models import Bar, Fill, Order, PhysicalAccount, Positi
 from joseph_mini.trading.oms import OrderManager, OrderSnapshot
 from joseph_mini.trading.position import PositionManager
 from joseph_mini.trading.settlement import settle_day
-from joseph_mini.trading.simulator import ClosePriceFillSimulator
+from joseph_mini.trading.simulator import ClosePriceFillSimulator, NextBarOpenFillSimulator
 from joseph_mini.trading.target_execution import plan_target_execution
 
 
@@ -59,8 +59,17 @@ def replay_day(
     _finalize: bool = False,
     _target: tuple[Sequence[tuple[str, float, set[str], Mapping[str, Bar]]], set[str]]
     | None = None,
+    _next_open: bool = False,
+    _fill_bars: Sequence[Mapping[str, Bar | None]] | None = None,
+    _open_bars: Mapping[str, Bar] | None = None,
+    _pending: list[Order] | None = None,
 ) -> DayResult:
-    """Replay index futures with scalar or per-contract fill economics."""
+    """Replay index futures with scalar or per-contract fill economics.
+
+    With ``_next_open`` a target order is submitted at its decision bar and filled at the
+    next tradable bar's open; an order without a next bar in the session is carried in
+    ``_pending`` to the next day's first bar, and cancelled at finalization.
+    """
     if not isfinite(initial_capital) or initial_capital < 0:
         raise ValueError("invalid economics")
     if (
@@ -167,16 +176,26 @@ def replay_day(
     accounting = FuturesFillAccounting(ledger=ledger, position_manager=positions)
     oms = OrderManager()
     simulator = ClosePriceFillSimulator()
+    opener = NextBarOpenFillSimulator()
+    pending: list[Order] = _pending if _pending is not None else []
+    carried = {order.order_id for order in pending}
     margin_checker = SimpleMarginChecker(margin_basis="cffex_index_larger_side")
     fills: list[Fill] = []
     snapshots: list[OrderSnapshot] = []
     allocations: list[AllocationRequest] = []
 
-    def execution_events() -> Iterator[tuple[Order, Bar]]:
+    def execution_events() -> Iterator[tuple[Order, Bar, Bar | None]]:
         if _target is None:
-            yield from events
+            for order, bar in events:
+                yield order, bar, bar
             return
         opportunities, used_ids = _target
+        open_bars = _open_bars or {}
+        for order in list(pending):
+            first = open_bars.get(order.symbol)
+            if first is not None:
+                pending.remove(order)
+                yield order, first, first
         indexed = enumerate(opportunities)
         for _, grouped in groupby(
             indexed, key=lambda row: next(iter(row[1][3].values())).timestamp
@@ -192,6 +211,7 @@ def replay_day(
                     for index, (symbol, quantity, _, _) in batch
                 )
                 continue
+            pending_symbols = {order.symbol for order in pending}
             held = positions.get_all_positions()
             long_margin = fsum(p.margin for p in held if p.direction == "LONG")
             short_margin = fsum(p.margin for p in held if p.direction == "SHORT")
@@ -209,6 +229,11 @@ def replay_day(
                     raise ValueError("overlapping targets in allocation batch")
                 seen.add(symbol)
                 admitted_scopes.append(managed)
+                if symbol in pending_symbols:
+                    allocations.append(
+                        AllocationRequest(index, symbol, quantity, None, "order pending")
+                    )
+                    continue
                 if symbol not in opportunity:
                     raise ValueError(f"missing bar for {symbol}")
                 direction = "LONG" if quantity > 0 else "SHORT"
@@ -311,7 +336,12 @@ def replay_day(
                         quantity=leg.quantity,
                     )
                     previous_count = len(fills)
-                    yield candidate, current
+                    fill_bar: Bar | None = current
+                    if _next_open:
+                        fill_bar = (_fill_bars[opportunity_index] if _fill_bars else {}).get(
+                            leg.symbol
+                        )
+                    yield candidate, current, fill_bar
                     if len(fills) == previous_count:
                         break
                     attempt += 1
@@ -338,9 +368,18 @@ def replay_day(
                         intent_source="BACKTEST_FINALIZE",
                     ),
                     last_bars[position.symbol],
+                    last_bars[position.symbol],
                 )
+            for order in list(pending):
+                try:
+                    oms.snapshot(order.order_id)
+                except KeyError:
+                    oms.submit(order)
+                    oms.accept(order.order_id)
+                snapshots.append(oms.cancel(order.order_id, "window end"))
+            pending.clear()
 
-    for order, bar in execution_events():
+    for order, bar, fill_bar in execution_events():
         if should_submit is not None and not should_submit(
             order.model_copy(deep=True),
             bar.model_copy(deep=True),
@@ -348,7 +387,7 @@ def replay_day(
         ):
             continue
         oms.submit(order)
-        if order.offset == "OPEN":
+        if order.offset == "OPEN" and order.order_id not in carried:
             held = positions.get_all_positions()
             account = PhysicalAccount(
                 balance=ledger.balance(),
@@ -378,7 +417,13 @@ def replay_day(
                 )
                 continue
         oms.accept(order.order_id)
-        simulated = simulator.simulate(order, bar)
+        if _next_open:
+            if fill_bar is None:
+                pending.append(order)
+                continue
+            simulated = opener.simulate(order, bar, fill_bar)
+        else:
+            simulated = simulator.simulate(order, bar)
         if not simulated:
             if order.intent_source == "BACKTEST_FINALIZE":
                 raise ValueError(f"forced close returned no fill for {order.symbol}")
@@ -445,6 +490,7 @@ class TradingDayEngine:
         self._date: date | None = None
         self._settlement_timestamp: datetime | None = None
         self._order_ids: set[str] = set()
+        self._pending: list[Order] = []
 
     def replay_target_day(
         self,
@@ -459,6 +505,9 @@ class TradingDayEngine:
         settlement_timestamp: datetime,
         margin_rates: Mapping[str, float] | None = None,
         finalize: bool = False,
+        fill_bars: Sequence[Mapping[str, Bar | None]] | None = None,
+        open_bars: Mapping[str, Bar] | None = None,
+        next_open: bool = False,
     ) -> DayResult:
         """Replay targets, including explicitly planned days with no opportunities.
 
@@ -547,6 +596,10 @@ class TradingDayEngine:
             _session_admission=self._session_admission,
             _finalize=finalize,
             _target=(opportunities, used_ids),
+            _next_open=next_open,
+            _fill_bars=fill_bars,
+            _open_bars=open_bars,
+            _pending=self._pending,
         )
         self._ledger, self._positions = ledger, positions
         self._date, self._settlement_timestamp = trading_date, settlement_timestamp

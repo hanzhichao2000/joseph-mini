@@ -6,6 +6,7 @@ venue reports, or recover incomplete financial applications. It is not a live ga
 """
 
 from dataclasses import dataclass, replace
+from datetime import datetime
 from math import isfinite
 from threading import RLock
 from typing import Literal
@@ -26,6 +27,8 @@ class OrderSnapshot:
     filled_quantity: float = 0.0
     average_fill_price: float | None = None
     reason: str | None = None
+    submitted_at: datetime | None = None
+    filled_at: datetime | None = None
 
 
 class OrderManager:
@@ -45,7 +48,12 @@ class OrderManager:
             if not isfinite(order.quantity) or order.quantity <= 0:
                 raise ValueError("invalid quantity")
             state = OrderSnapshot(
-                order.order_id, order.symbol, order.side, order.offset, order.quantity
+                order.order_id,
+                order.symbol,
+                order.side,
+                order.offset,
+                order.quantity,
+                submitted_at=order.timestamp,
             )
             self._orders[order.order_id] = state
             return state
@@ -104,6 +112,7 @@ class OrderManager:
                 status="FILLED" if total == state.quantity else "PARTIAL",
                 filled_quantity=total,
                 average_fill_price=average,
+                filled_at=fill.timestamp,
             )
             self._orders[fill.order_id] = state
             self._fills[fill.fill_id] = fill.model_copy(deep=True)

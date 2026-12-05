@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from importlib import import_module
 from pathlib import Path
@@ -47,6 +47,8 @@ class ReplayDay:
     margin_rates: Mapping[str, float]
     multiplier: Mapping[str, float]
     settlement_timestamp: datetime
+    fill_bars: Sequence[Mapping[str, Bar | None]] = ()
+    open_bars: Mapping[str, Bar] = field(default_factory=dict)
 
 
 @runtime_checkable
@@ -318,7 +320,9 @@ def run_batch(
             strategy = registrations[entry.klass](**entry.params)
             if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
                 raise TypeError("strategy must not declare capital or commission")
-            if not isinstance(strategy, Strategy) or strategy.decision_timing != "same_close":
+            weights = getattr(strategy, "target_kind", None) == "weights"
+            allowed = ("same_close", "next_open") if weights else ("same_close",)
+            if not isinstance(strategy, Strategy) or strategy.decision_timing not in allowed:
                 raise TypeError("invalid precomputed target strategy")
             if not isinstance(strategy.session_admission, bool) or not callable(strategy.prepare):
                 raise TypeError("invalid strategy preparation")
@@ -553,6 +557,9 @@ def _replay_weights(
             margin_rates=plan.margin_rates,
             settlement_timestamp=plan.settlement_timestamp,
             finalize=day == days[-1],
+            fill_bars=plan.fill_bars,
+            open_bars=plan.open_bars,
+            next_open=weight_strategy.decision_timing == "next_open",
         )
         results.append((day, result))
         positions = result.positions

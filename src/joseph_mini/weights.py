@@ -51,6 +51,7 @@ class WeightReplay:
     calendar: tuple[date, ...] = ()
     zone: ZoneInfo = field(init=False)
     bars: dict[tuple[datetime, str], Bar] = field(default_factory=dict, init=False)
+    bars_by_day: dict[date, dict[str, list[Bar]]] = field(default_factory=dict, init=False)
     contract_days: dict[date, list[dict[str, Any]]] = field(default_factory=dict, init=False)
     rows_upto: dict[date, list[dict[str, Any]]] = field(default_factory=dict, init=False)
     universe: list[dict[str, Any]] = field(default_factory=list, init=False)
@@ -74,7 +75,7 @@ class WeightReplay:
             key = (stamp, symbol)
             if key in self.bars:
                 raise WeightStrategyError("duplicate contract bar")
-            self.bars[key] = Bar(
+            bar = Bar(
                 timestamp=stamp,
                 open_time=stamp - timedelta(minutes=5),
                 trading_date=date.fromisoformat(str(row["day"])[:10]),
@@ -85,6 +86,8 @@ class WeightReplay:
                 close=row["close"],
                 volume=row["volume"],
             )
+            self.bars[key] = bar
+            self.bars_by_day.setdefault(bar.trading_date, {}).setdefault(symbol, []).append(bar)
         for row in events.get(CONTRACT_DAY, ()):
             self.contract_days.setdefault(date.fromisoformat(str(row["day"])[:10]), []).append(
                 dict(row)
@@ -162,6 +165,11 @@ class WeightReplay:
         resolution = previous
         held = {position.symbol for position in positions}
         opportunities: list[tuple[str, float, set[str], dict[str, Bar]]] = []
+        fills: list[Mapping[str, Bar | None]] = []
+        day_bars = self.bars_by_day.get(day, {})
+        open_bars = {
+            name: min(bars, key=lambda bar: bar.timestamp) for name, bars in day_bars.items()
+        }
         for index, target in enumerate(targets):
             as_of = self._aware(target.timestamp)
             # Every decision time is its own cutoff: a row not known yet is no input, and a
@@ -212,6 +220,15 @@ class WeightReplay:
             opportunities.append(
                 (contract, quantity, managed, self._opportunity(target.timestamp, managed))
             )
+            fills.append(
+                {
+                    name: next(
+                        (bar for bar in day_bars.get(name, ()) if bar.timestamp > target.timestamp),
+                        None,
+                    )
+                    for name in managed
+                }
+            )
         from joseph_mini.batch import ReplayDay
 
         day_rows = self.contract_days.get(day, ())
@@ -225,6 +242,8 @@ class WeightReplay:
             margin_rates={name: float(row["margin_rate"]) for name, row in economics.items()},
             multiplier={name: float(row["multiplier"]) for name, row in economics.items()},
             settlement_timestamp=self._cutoff(day_rows),
+            fill_bars=fills,
+            open_bars=open_bars,
         )
         return replay, resolution
 

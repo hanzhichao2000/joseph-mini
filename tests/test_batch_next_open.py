@@ -1,17 +1,22 @@
-from copy import deepcopy
 import sys
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from test_batch_weights import _decision_rows, env, rows, run, shanghai
+from test_batch_weights import _decision_rows, env_builder, rows, run, shanghai
 from weight_stub import WeightStub
 
 
 class NextOpenStub(WeightStub):
     decision_timing = "next_open"
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    return env_builder(tmp_path, monkeypatch)
 
 
 @pytest.fixture
@@ -41,21 +46,30 @@ def test_same_weights_use_selected_timing(tmp_path, env, monkeypatch):
 
 
 def test_cross_session_pending_fills_at_first_open(tmp_path, env, next_open):
-    data = data_at(shanghai("2025-01-02", "15:00"), shanghai("2025-01-03", "09:35"))
+    data = data_at(
+        shanghai("2025-01-02", "15:00"),
+        shanghai("2025-01-03", "09:35"),
+        shanghai("2025-01-03", "15:00"),
+    )
     result = run(tmp_path, env(data))
     fill = _decision_rows(result, "2025-01-02#0")[3][0]
     assert fill["timestamp"].startswith("2025-01-03T09:35")
 
 
 def test_window_end_cancels_pending(tmp_path, env, next_open):
-    data = data_at(shanghai("2025-01-03", "15:00"))
-    result = run(tmp_path, env(data))
+    data = data_at(shanghai("2025-01-02", "15:00"), shanghai("2025-01-03", "15:00"))
+    # The last decision raises the weight, so its top-up order has no next bar.
+    result = run(tmp_path, env(data, weights_by_day={"2025-01-03": 0.9}))
     order = _decision_rows(result, "2025-01-03#0")[2][0]
     assert (order["status"], order["reason"]) == ("CANCELLED", "window end")
 
 
 def test_open_change_does_not_change_submission_or_prior_ledger(tmp_path, env, next_open):
-    data = data_at(shanghai("2025-01-02", "09:55"), shanghai("2025-01-03", "09:35"))
+    data = data_at(
+        shanghai("2025-01-02", "09:55"),
+        shanghai("2025-01-03", "09:35"),
+        shanghai("2025-01-03", "15:00"),
+    )
     data["example-bars"].append(
         {
             "day": "2025-01-02",

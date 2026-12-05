@@ -114,12 +114,20 @@ def rows(prior=True):
     }
 
 
-@pytest.fixture
-def env(tmp_path, monkeypatch):
+def env_builder(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(FIXTURE))
     monkeypatch.syspath_prepend(str(ROOT / "tests"))
 
-    def build(data, *, sources=None, universe=RULE, initial=None, weight=0.6, products=("IF",)):
+    def build(
+        data,
+        *,
+        sources=None,
+        universe=RULE,
+        initial=None,
+        weight=0.6,
+        products=("IF",),
+        weights_by_day=None,
+    ):
         path = tmp_path / "rows.json"
         path.write_text(json.dumps(data))
         monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_DATA", str(path))
@@ -135,7 +143,14 @@ def env(tmp_path, monkeypatch):
                 "allocation": "equal_notional",
             },
             "strategies": [
-                {"klass": "WeightStub", "params": {"weight": weight, "products": list(products)}}
+                {
+                    "klass": "WeightStub",
+                    "params": {
+                        "weight": weight,
+                        "products": list(products),
+                        "weights_by_day": weights_by_day,
+                    },
+                }
             ],
             "dal": {
                 "cache_dir": "cache",
@@ -152,6 +167,11 @@ def env(tmp_path, monkeypatch):
         return path
 
     return build
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    return env_builder(tmp_path, monkeypatch)
 
 
 def run(tmp_path, config, output="out"):
