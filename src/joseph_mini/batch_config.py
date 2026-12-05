@@ -78,6 +78,29 @@ class PortfolioConfig(BaseModel):
         return self
 
 
+class RuleConfig(BaseModel):
+    """The consumer's main-contract selection rule; DAL chooses no rule."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    name: Name
+    version: Name
+    min_open_interest: float | None = Field(default=None, ge=0)
+    min_volume: float | None = Field(default=None, ge=0)
+    min_days_before_expiry: int | None = Field(default=None, ge=0)
+    metric: Literal["open_interest", "volume"]
+    ratio: float | None = Field(default=None, gt=0)
+
+
+class UniverseConfig(BaseModel):
+    """The consumer's main-contract rule and, when no earlier history exists, its initial state."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rule: RuleConfig
+    initial: dict[Name, Name] = Field(default_factory=dict)
+
+
 class DalConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -110,6 +133,7 @@ class BatchConfig(BaseModel):
     portfolio: PortfolioConfig
     strategies: list[StrategyConfig] = Field(min_length=1)
     dal: DalConfig
+    universe: UniverseConfig | None = None
 
     @field_validator("start", "end", mode="before")
     @classmethod
