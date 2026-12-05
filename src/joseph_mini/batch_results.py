@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import platform
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from importlib.metadata import PackageNotFoundError, version
@@ -97,7 +97,7 @@ _SCHEMAS = {
             pa.field("decision_id", pa.string(), nullable=False),
             pa.field("timestamp", pa.string(), nullable=False),
             pa.field("symbol", pa.string(), nullable=False),
-            pa.field("target_quantity", pa.float64(), nullable=False),
+            pa.field("target_quantity", pa.float64()),
             pa.field("weight", pa.float64()),
             pa.field("payload", pa.string()),
         ]
@@ -106,8 +106,10 @@ _SCHEMAS = {
         [
             pa.field("trading_date", pa.date32(), nullable=False),
             pa.field("decision_id", pa.string(), nullable=False),
-            pa.field("requested_quantity", pa.float64(), nullable=False),
+            pa.field("requested_quantity", pa.float64()),
             pa.field("admitted_quantity", pa.float64()),
+            pa.field("share", pa.float64()),
+            pa.field("notional", pa.float64()),
             pa.field("reason", pa.string()),
         ]
     ),
@@ -127,6 +129,9 @@ class BatchInstanceResult:
     identity: dict[str, Any] = field(default_factory=dict)
     decisions: list[dict[str, Any]] = field(default_factory=list)
     decisions_recorded: bool = False
+    universe: list[dict[str, Any]] = field(default_factory=list)
+    allocation_context: Mapping[tuple[date, int], dict[str, Any]] = field(default_factory=dict)
+    universe_gaps: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -321,13 +326,29 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
                     }
                 )
             for request in result.allocations:
+                context = instance.allocation_context.get((day, request.opportunity_index), {})
                 rows["allocations"].append(
                     {
                         "trading_date": day,
                         "decision_id": f"{day.isoformat()}#{request.opportunity_index}",
                         "requested_quantity": request.requested_quantity,
                         "admitted_quantity": request.admitted_quantity,
+                        "share": context.get("share"),
+                        "notional": context.get("notional"),
                         "reason": request.reason,
+                    }
+                )
+        for gap in instance.universe_gaps:
+            if gap["trading_date"] == day:
+                rows["allocations"].append(
+                    {
+                        "trading_date": day,
+                        "decision_id": gap["decision_id"],
+                        "requested_quantity": None,
+                        "admitted_quantity": None,
+                        "share": None,
+                        "notional": None,
+                        "reason": gap["reason"],
                     }
                 )
     if trace:
@@ -339,7 +360,7 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
                     "decision_id": record["decision_id"],
                     "timestamp": stamp.isoformat() if hasattr(stamp, "isoformat") else str(stamp),
                     "symbol": record["symbol"],
-                    "target_quantity": record["target_quantity"],
+                    "target_quantity": record.get("target_quantity"),
                     "weight": record.get("weight"),
                     "payload": json.dumps(record.get("inputs"), sort_keys=True, default=str),
                 }
@@ -374,6 +395,7 @@ def _run_document(
                 "sessions": [day.isoformat() for day in instance.sessions],
                 "warmup_dates": [day.isoformat() for day in instance.warmup_dates],
                 "planning": instance.planning,
+                "universe": instance.universe,
             }
             for instance in instances
         ],

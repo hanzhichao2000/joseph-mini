@@ -1,0 +1,52 @@
+"""A weight strategy stub for batch tests: one target per signal bar, no factor library."""
+
+from collections.abc import Iterable
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
+
+from joseph_dal.coverage import CoverageCell
+
+ZONE = ZoneInfo("Asia/Shanghai")
+
+
+class WeightStub:
+    target_kind = "weights"
+    products = ("IF",)
+    timezone = "Asia/Shanghai"
+    planning = "calendar"
+    warmup_sessions = 1
+    session_admission = False
+    decision_timing = "same_close"
+
+    def __init__(self, weight: float = 0.6):
+        self.weight = weight
+        self.decisions: list[dict] = []
+
+    def plan(self, sessions, warmup_sessions):
+        self.sessions = list(sessions)
+        self.warmup_dates = list(warmup_sessions)
+
+    def demands(self, start: date, end: date) -> Iterable[CoverageCell]:
+        return [CoverageCell("example-bars", day, "IF") for day in self.sessions]
+
+    def prepare(self, start, end, events):
+        plans = {}
+        for row in events["example-bars"]:
+            day = date.fromisoformat(row["day"])
+            stamp = datetime.fromisoformat(row["timestamp"]).astimezone(ZONE).replace(tzinfo=None)
+            plans.setdefault(day, []).append((stamp, "IF", self.weight))
+            index = sum(record["trading_date"] == day for record in self.decisions)
+            self.decisions.append(
+                {
+                    "decision_id": f"{day.isoformat()}#{index}",
+                    "trading_date": day,
+                    "timestamp": stamp,
+                    "symbol": "IF",
+                    "weight": self.weight,
+                    "inputs": {},
+                }
+            )
+        return plans
+
+
+STRATEGIES = {"WeightStub": WeightStub}
