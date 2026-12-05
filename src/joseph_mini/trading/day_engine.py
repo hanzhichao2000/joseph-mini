@@ -200,8 +200,9 @@ def replay_day(
         """Yield ``("submit", order, decision bar, fill bar)`` then ``("fill", ...)``.
 
         Every decision of one timestamp is planned against the positions known at that
-        time. Under ``_next_open`` intraday orders fill at the next bar's open;
-        last-bar decisions become intents until a later session's first contract bar.
+        time. Under ``_next_open`` intraday orders fill at the next bar's open; a decision
+        with a leg that has no later bar, a last-bar decision included, becomes intents
+        until a later session's first contract bar.
         """
         if _target is None:
             for order, bar in events:
@@ -387,14 +388,16 @@ def replay_day(
                 sorted(admitted) if _next_open else admitted
             ):
                 if _next_open:
-                    # Every leg leaves at the decision bar: a roll's opening leg does not
-                    # wait for its closing leg to fill.
                     plan = plan_target_legs(
                         symbol=symbol,
                         target_quantity=quantity,
                         positions=positions.get_all_positions(),
                         managed_symbols=managed,
                     )
+                    later = _fill_bars[opportunity_index] if _fill_bars else {}
+                    # Legs leave together: when one of them has no later bar in this session,
+                    # the whole target waits for the next session's open.
+                    together = all(later.get(leg.symbol) is not None for leg in plan)
                     for attempt, leg in enumerate(plan):
                         if leg.symbol not in opportunity:
                             raise ValueError(f"missing bar for {leg.symbol}")
@@ -413,10 +416,8 @@ def replay_day(
                             offset=leg.offset,
                             quantity=leg.quantity,
                         )
-                        fill_bar = (_fill_bars[opportunity_index] if _fill_bars else {}).get(
-                            leg.symbol
-                        )
-                        if fill_bar is None:
+                        fill_bar = later.get(leg.symbol)
+                        if fill_bar is None or not together:
                             request = next(
                                 a for a in allocations if a.opportunity_index == opportunity_index
                             )

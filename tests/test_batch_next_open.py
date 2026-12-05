@@ -690,3 +690,29 @@ def test_a_deferred_roll_closes_then_opens_at_the_next_session_open():
     assert all(order.filled_at == result.fills[0].timestamp for order in result.orders)
     assert [(p.symbol, p.direction, p.quantity) for p in result.positions] == [(new, "LONG", 1)]
     assert not engine.pending_symbols()
+
+
+def test_a_roll_waits_whole_when_one_leg_has_no_later_bar():
+    old, new = "CFFEX.IF2502", "CFFEX.IH2502"
+
+    def bars(day, clock):
+        return {name: engine_bar(day, clock, name) for name in (old, new)}
+
+    engine = make_engine(capital=1000)
+    engine_day(engine, 1, [(old, 1, {old}, bars(1, "10:00"))], [bars(1, "11:00")])
+    # The old contract has no later bar while the new one has: the roll is not split
+    # across the session boundary, which would hold both contracts overnight.
+    held = engine_day(
+        engine,
+        2,
+        [(new, 1, {old, new}, bars(2, "14:55"))],
+        [{old: None, new: engine_bar(2, "15:00", new)}],
+    )
+    assert not held.orders and not held.fills
+    assert engine.pending_symbols() == (old, new)
+    result = engine_day(engine, 3, [], [], bars(3, "09:35"))
+    assert [(o.symbol, o.side, o.offset, o.status) for o in result.orders] == [
+        (old, "SELL", "CLOSE", "FILLED"),
+        (new, "BUY", "OPEN", "FILLED"),
+    ]
+    assert [(p.symbol, p.direction, p.quantity) for p in result.positions] == [(new, "LONG", 1)]
