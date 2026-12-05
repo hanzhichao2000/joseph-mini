@@ -1,8 +1,8 @@
 """The fill seam: the engine submits an order to a fill policy and applies the reports.
 
-The engine imports no concrete simulator. The package registers the default policy (close
-price) at import; the batch injects one per run, and the trading gateway will carry the
-contract and the simulators out unchanged.
+This is Mini's internal, bar-driven interim seam: it carries no commands, reports or venue
+clock and is not the gateway contract. The host injects a policy; the default is a pure
+factory with no import-time registration.
 """
 
 from typing import Protocol, runtime_checkable
@@ -17,15 +17,8 @@ class FillPolicy(Protocol):
     ) -> list[Fill]: ...
 
 
-_default: FillPolicy | None = None
-
-
-def set_default_fill_policy(policy: FillPolicy) -> None:
-    global _default
-    _default = policy
-
-
 def default_fill_policy() -> FillPolicy:
-    if _default is None:
-        raise RuntimeError("no fill policy registered; construct the engine with fill_policy")
-    return _default
+    """A fresh close-price policy; importing the package registers nothing."""
+    from joseph_mini.trading.simulator import ClosePriceFillSimulator
+
+    return ClosePriceFillSimulator()

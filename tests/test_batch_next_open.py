@@ -114,3 +114,15 @@ def test_open_change_does_not_change_submission_or_prior_ledger(tmp_path, env, n
         _decision_rows(left, "2025-01-02#0")[3][0]["fill_price"]
         != _decision_rows(right, "2025-01-02#0")[3][0]["fill_price"]
     )
+
+
+def test_importing_the_package_registers_nothing(tmp_path):
+    import subprocess
+    import sys
+
+    code = (
+        "import joseph_mini.trading as t, joseph_mini.trading.day_engine as d\n"
+        "print(hasattr(t, 'set_default_fill_policy'))\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "False"
