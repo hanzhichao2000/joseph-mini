@@ -155,7 +155,7 @@ def env(tmp_path, monkeypatch):
 def run(tmp_path, config, output="out"):
     run_batch(
         load_config(config, start="2025-01-02", end="2025-01-03"),
-        base_dir=tmp_path,
+        base_dir=tmp_path / f"{output}-work",  # each run keeps its own DAL cache
         output=tmp_path / output,
         date_source="cli",
     )
@@ -203,3 +203,53 @@ def test_framework_demands_need_sources_and_a_rule(tmp_path, env):
         run(tmp_path, env(data, sources=sources))
     with pytest.raises(BatchError, match="needs a universe rule"):
         run(tmp_path, env(data, universe=None))
+
+
+def _after_cut_rows():
+    """The 15:00 bars and the end-of-day open interest of 2025-01-02 favour IF2503."""
+    data = rows()
+    for row in data["contract-bars-5m"]:
+        if row["day"] == "2025-01-02" and row["timestamp"].endswith("07:00:00+00:00"):
+            row.update(open=3100.0, high=3100.0, low=3100.0, close=3100.0)
+    for row in data["contract-day"]:
+        if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2503":
+            row["open_interest"] = 9000.0
+    return data
+
+
+def _decision_rows(result, decision_id):
+    """The decision record, its allocation and the orders and fills it produced."""
+    tables = result.instances["strategy-1"].tables
+    decisions = [r for r in tables["decisions"].to_pylist() if r["decision_id"] == decision_id]
+    allocations = [r for r in tables["allocations"].to_pylist() if r["decision_id"] == decision_id]
+    orders = [r for r in tables["orders"].to_pylist() if r["decision_id"] == decision_id]
+    order_ids = {r["order_id"] for r in orders}
+    fills = [r for r in tables["fills"].to_pylist() if r["order_id"] in order_ids]
+    return decisions, allocations, orders, fills
+
+
+def _universe(result, day):
+    entries = [e for e in result.run["strategies"][0]["universe"] if e["day"] == day]
+    assert len(entries) == 1
+    return entries[0]
+
+
+def test_intraday_truncation_leaves_the_morning_decision_unchanged(tmp_path, env):
+    baseline = run(tmp_path, env(rows()), output="base")
+    altered = run(tmp_path, env(_after_cut_rows()), output="altered")
+    morning = "2025-01-02#0"  # the 09:35 decision
+    for name, left, right in zip(
+        ("decisions", "allocations", "orders", "fills"),
+        _decision_rows(baseline, morning),
+        _decision_rows(altered, morning),
+        strict=True,
+    ):
+        assert left, f"{name}: the morning decision produced no rows"
+        assert left == right, name
+    # The 15:00 data is unknown at 09:35, so the morning mapping is the same in both runs.
+    # The 15:00 decision reads it and moves the main contract from the next trading day on;
+    # that day only reports a gap because the calendar ends there.
+    assert _universe(altered, "2025-01-02") == _universe(baseline, "2025-01-02")
+    for result, contract in ((baseline, "CFFEX.IF2502"), (altered, "CFFEX.IF2503")):
+        entry = _universe(result, "2025-01-03")
+        assert (entry["contract"], entry["status"]) == (contract, "gap")
