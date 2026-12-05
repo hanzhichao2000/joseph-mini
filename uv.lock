@@ -145,23 +145,23 @@ wheels = [
 
 [[package]]
 name = "joseph-api"
-version = "0.1.0"
-source = { git = "https://github.com/hanzhichao2000/joseph-api.git?rev=b79c2cc07772de4846a359f58d6f67337b3e8490#b79c2cc07772de4846a359f58d6f67337b3e8490" }
+version = "0.1.1"
+source = { git = "https://github.com/hanzhichao2000/joseph-api.git?rev=5b6cc904c353df718d94928267e2a4dbc5d5ec3c#5b6cc904c353df718d94928267e2a4dbc5d5ec3c" }
 dependencies = [
     { name = "pydantic" },
 ]
 
 [[package]]
 name = "joseph-dal"
-version = "0.3.0"
-source = { git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=f35807aabe6759c980ed7ce2926dc9b709b82d07#f35807aabe6759c980ed7ce2926dc9b709b82d07" }
+version = "0.3.1"
+source = { git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=e66c77786b081260275423fa7a14d4385e890de1#e66c77786b081260275423fa7a14d4385e890de1" }
 dependencies = [
     { name = "joseph-api" },
 ]
 
 [[package]]
 name = "joseph-mini"
-version = "0.2.0"
+version = "0.2.1"
 source = { editable = "." }
 dependencies = [
     { name = "joseph-api" },
@@ -186,8 +186,8 @@ ux = [
 
 [package.metadata]
 requires-dist = [
-    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=b79c2cc07772de4846a359f58d6f67337b3e8490" },
-    { name = "joseph-dal", git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=f35807aabe6759c980ed7ce2926dc9b709b82d07" },
+    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=5b6cc904c353df718d94928267e2a4dbc5d5ec3c" },
+    { name = "joseph-dal", git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=e66c77786b081260275423fa7a14d4385e890de1" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=2.4.1" },
     { name = "pandas", marker = "extra == 'dev'", specifier = ">=2" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=3" },

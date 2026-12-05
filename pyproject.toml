@@ -4,17 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "joseph-mini"
-version = "0.2.0"
+version = "0.2.1"
 description = "Minimal Joseph runtime host"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
 dependencies = [
     "pydantic-settings>=2.13.1",
-    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@f35807aabe6759c980ed7ce2926dc9b709b82d07",
+    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@e66c77786b081260275423fa7a14d4385e890de1",
     "PyYAML>=6",
     "pyarrow>=14",
-    "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@b79c2cc07772de4846a359f58d6f67337b3e8490",
+    "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@5b6cc904c353df718d94928267e2a4dbc5d5ec3c",
 ]
 
 [project.optional-dependencies]
