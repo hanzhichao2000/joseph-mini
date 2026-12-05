@@ -192,6 +192,7 @@ def replay_day(
     policy = _fill_policy if _fill_policy is not None else default_fill_policy()
     pending: list[DeferredIntent] = _pending if _pending is not None else []
     waiting: list[tuple[Order, Bar, Bar]] = []
+    waiting_keys: dict[str, tuple[date, int]] = {}
     fills: list[Fill] = []
     snapshots: list[OrderSnapshot] = []
     allocations: list[AllocationRequest] = []
@@ -234,6 +235,31 @@ def replay_day(
             if intent.order.symbol in open_bars
         ]
 
+        def drop_open_legs(key: tuple[date, int], reason: str) -> None:
+            """A decision whose closing leg did not leave must not open its new contract."""
+            for intent in [
+                leg for leg in pending if leg.order.offset == "OPEN" and decision_of(leg) == key
+            ]:
+                pending.remove(intent)
+                carried[:] = [entry for entry in carried if entry[0] is not intent]
+                allocations.append(
+                    AllocationRequest(
+                        intent.opportunity_index,
+                        intent.order.symbol,
+                        intent.requested_quantity,
+                        None,
+                        f"not submitted: {reason}",
+                        intent.decision_day,
+                    )
+                )
+            for entry in [
+                e
+                for e in waiting
+                if e[0].offset == "OPEN" and waiting_keys.get(e[0].order_id) == key
+            ]:
+                waiting.remove(entry)
+                snapshots.append(oms.cancel(entry[0].order_id, reason))
+
         # A fill waits until its bar arrives: it is released at that bar's open, before the
         # decision at that bar's close, and never before an earlier decision. Which legs may
         # leave is judged from the bars that have arrived, never from a later one.
@@ -257,14 +283,24 @@ def replay_day(
                     intent, first = first_open
                     carried.remove(first_open)
                     pending.remove(intent)
-                    if intent.order.offset != "OPEN":
-                        released_closes.setdefault(decision_of(intent), []).append(first.timestamp)
                     order = intent.order.model_copy(update={"timestamp": first.timestamp})
                     yield "open", order, first, first
+                    if order.offset == "OPEN":
+                        continue
+                    if oms.snapshot(order.order_id).status == "FILLED":
+                        released_closes.setdefault(decision_of(intent), []).append(first.timestamp)
+                    else:
+                        drop_open_legs(decision_of(intent), "a closing leg was not filled")
                 else:
                     assert first_fill is not None
                     waiting.remove(first_fill)
                     yield "fill", *first_fill
+                    if first_fill[0].offset != "OPEN" and (
+                        oms.snapshot(first_fill[0].order_id).status != "FILLED"
+                    ):
+                        drop_open_legs(
+                            waiting_keys[first_fill[0].order_id], "a closing leg was not filled"
+                        )
 
         indexed = enumerate(opportunities)
         for _, grouped in groupby(
@@ -421,9 +457,25 @@ def replay_day(
                         managed_symbols=managed,
                     )
                     later = _fill_bars[opportunity_index] if _fill_bars else {}
+                    request = next(
+                        a for a in allocations if a.opportunity_index == opportunity_index
+                    )
                     # Legs leave together: when one of them has no later bar in this session,
-                    # the whole target waits for the next session's open.
-                    together = all(later.get(leg.symbol) is not None for leg in plan)
+                    # or an opening leg would fill before a closing leg, the whole target
+                    # waits for the next session's open.
+                    closes: list[datetime] = []
+                    opens: list[datetime] = []
+                    together = True
+                    for leg in plan:
+                        later_bar = later.get(leg.symbol)
+                        if later_bar is None:
+                            together = False
+                        else:
+                            (opens if leg.offset == "OPEN" else closes).append(later_bar.timestamp)
+                    together = together and all(
+                        close <= opening for close in closes for opening in opens
+                    )
+                    closes_placed = True
                     for attempt, leg in enumerate(plan):
                         if leg.symbol not in opportunity:
                             raise ValueError(f"missing bar for {leg.symbol}")
@@ -444,9 +496,6 @@ def replay_day(
                         )
                         fill_bar = later.get(leg.symbol)
                         if fill_bar is None or not together:
-                            request = next(
-                                a for a in allocations if a.opportunity_index == opportunity_index
-                            )
                             pending.append(
                                 DeferredIntent(
                                     candidate,
@@ -458,6 +507,17 @@ def replay_day(
                                     request.requested_quantity,
                                 )
                             )
+                        elif leg.offset == "OPEN" and not closes_placed:
+                            allocations.append(
+                                AllocationRequest(
+                                    opportunity_index,
+                                    leg.symbol,
+                                    request.requested_quantity,
+                                    None,
+                                    "not submitted: a closing leg was not placed",
+                                    trading_date,
+                                )
+                            )
                         else:
                             yield "submit", candidate, current, fill_bar
                             try:
@@ -466,6 +526,9 @@ def replay_day(
                                 accepted = False
                             if accepted:
                                 waiting.append((candidate, current, fill_bar))
+                                waiting_keys[candidate.order_id] = (trading_date, opportunity_index)
+                            elif leg.offset != "OPEN":
+                                closes_placed = False
                     continue
                 attempt = 0
                 while True:

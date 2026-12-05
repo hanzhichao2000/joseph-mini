@@ -899,3 +899,142 @@ def test_an_opening_leg_that_misses_its_bar_waits_for_a_later_session():
     result = engine_day(engine, 4, [], [], {new: engine_bar(4, "09:35", new)}, symbols=symbols)
     assert [(o.symbol, o.status) for o in result.orders] == [(new, "FILLED")]
     assert not engine.pending_symbols()
+
+
+def make_volume_limited_engine(capital=1000):
+    from joseph_mini.trading.day_engine import TradingDayEngine
+    from joseph_mini.trading.economics import ProductCommissionConfig
+    from joseph_mini.trading.simulator import NextBarOpenFillSimulator
+
+    return TradingDayEngine(
+        initial_capital=capital,
+        multiplier=1,
+        margin_rate=1,
+        commission_config=ProductCommissionConfig(rate=0),
+        fill_policy=NextBarOpenFillSimulator(volume_limit_ratio=0.1),
+    )
+
+
+def test_an_unfilled_deferred_close_drops_the_opening_leg():
+    from datetime import date
+
+    old, new = "CFFEX.IF2502", "CFFEX.IH2502"
+
+    def bars(day, clock):
+        return {name: engine_bar(day, clock, name) for name in (old, new)}
+
+    engine = make_volume_limited_engine()
+    engine_day(engine, 1, [(old, 1, {old}, bars(1, "10:00"))], [bars(1, "11:00")])
+    engine_day(engine, 2, [(new, 1, {old, new}, bars(2, "15:00"))], [{old: None, new: None}])
+    # The old contract's first bar has no volume: its closing leg is cancelled at the open.
+    quiet = engine_bar(3, "09:35", old).model_copy(update={"volume": 0})
+    result = engine_day(engine, 3, [], [], {old: quiet, new: engine_bar(3, "09:35", new)})
+    assert [(o.symbol, o.side, o.status, o.reason) for o in result.orders] == [
+        (old, "SELL", "CANCELLED", "unfilled at day end")
+    ]
+    assert [
+        (a.symbol, a.admitted_quantity, a.reason, a.decision_day) for a in result.allocations
+    ] == [(new, None, "not submitted: a closing leg was not filled", date(2025, 1, 2))]
+    assert [(p.symbol, p.direction, p.quantity) for p in result.positions] == [(old, "LONG", 1)]
+    assert not engine.pending_symbols()
+
+
+def test_an_unfilled_intraday_close_cancels_the_opening_leg():
+    old, new = "CFFEX.IF2502", "CFFEX.IH2502"
+
+    def bars(day, clock):
+        return {name: engine_bar(day, clock, name) for name in (old, new)}
+
+    engine = make_volume_limited_engine()
+    engine_day(engine, 1, [(old, 1, {old}, bars(1, "10:00"))], [bars(1, "11:00")])
+    quiet = engine_bar(2, "15:00", old).model_copy(update={"volume": 0})
+    result = engine_day(
+        engine,
+        2,
+        [(new, 1, {old, new}, bars(2, "14:55"))],
+        [{old: quiet, new: engine_bar(2, "15:00", new)}],
+    )
+    assert sorted((o.symbol, o.status, o.reason) for o in result.orders) == sorted(
+        [
+            (old, "CANCELLED", "unfilled at day end"),
+            (new, "CANCELLED", "a closing leg was not filled"),
+        ]
+    )
+    assert [(p.symbol, p.direction) for p in result.positions] == [(old, "LONG")]
+    assert not engine.pending_symbols()
+
+
+def test_a_skipped_closing_leg_keeps_the_opening_leg_from_leaving():
+    from datetime import date, datetime
+
+    from joseph_mini.trading.day_engine import replay_day
+    from joseph_mini.trading.economics import ProductCommissionConfig
+    from joseph_mini.trading.models import Fill
+    from joseph_mini.trading.position import PositionManager
+    from joseph_mini.trading.simulator import NextBarOpenFillSimulator
+
+    old, new = "CFFEX.IF2502", "CFFEX.IH2502"
+    held = PositionManager()
+    held.update(
+        Fill(
+            timestamp=datetime(2025, 1, 1, 11),
+            symbol=old,
+            side="BUY",
+            offset="OPEN",
+            fill_id="f",
+            order_id="o",
+            fill_price=100,
+            fill_quantity=1,
+            trading_date=date(2025, 1, 1),
+        ),
+        multiplier=1,
+    )
+    decision = {name: engine_bar(2, "14:55", name) for name in (old, new)}
+    later = {name: engine_bar(2, "15:00", name) for name in (old, new)}
+    result = replay_day(
+        trading_date=decision[old].trading_date,
+        events=[],
+        initial_capital=1000,
+        multiplier=1,
+        margin_rate=1,
+        commission_config=ProductCommissionConfig(rate=0),
+        settlement_price={old: 100, new: 100},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={old: 1, new: 1},
+        should_submit=lambda order, *_: order.offset == "OPEN",
+        _target=([(new, 1, {old, new}, decision)], set()),
+        _next_open=True,
+        _fill_bars=[later],
+        _positions=held,
+        _fill_policy=NextBarOpenFillSimulator(),
+    )
+    assert not result.orders and not result.fills
+    assert [(a.symbol, a.admitted_quantity, a.reason) for a in result.allocations] == [
+        (new, 1, None),
+        (new, None, "not submitted: a closing leg was not placed"),
+    ]
+    assert [(p.symbol, p.direction) for p in result.positions] == [(old, "LONG")]
+
+
+def test_a_roll_whose_opening_leg_would_fill_first_waits_for_the_next_session():
+    old, new = "CFFEX.IF2502", "CFFEX.IH2502"
+
+    def bars(day, clock):
+        return {name: engine_bar(day, clock, name) for name in (old, new)}
+
+    engine = make_engine(capital=1000)
+    engine_day(engine, 1, [(old, 1, {old}, bars(1, "10:00"))], [bars(1, "11:00")])
+    # The new contract has a bar at 14:59 and the old one only at 15:00.
+    result = engine_day(
+        engine,
+        2,
+        [(new, 1, {old, new}, bars(2, "14:55"))],
+        [{old: engine_bar(2, "15:00", old), new: engine_bar(2, "14:59", new)}],
+    )
+    assert not result.orders and not result.fills
+    assert engine.pending_symbols() == (old, new)
+    opened = engine_day(engine, 3, [], [], bars(3, "09:35"))
+    assert [(o.symbol, o.side, o.offset, o.status) for o in opened.orders] == [
+        (old, "SELL", "CLOSE", "FILLED"),
+        (new, "BUY", "OPEN", "FILLED"),
+    ]
