@@ -270,6 +270,15 @@ def replay_day(
                 waiting.remove(entry)
                 snapshots.append(oms.cancel(entry[0].order_id, reason))
 
+        def cancel_passed_openings(limit: datetime) -> None:
+            """A submitted opening leg whose bar has passed while a closing leg of its decision
+            had not filled is cancelled now, so nothing later sees it waiting."""
+            for entry in [e for e in waiting if e[0].offset == "OPEN" and e[2].timestamp < limit]:
+                waiting.remove(entry)
+                snapshots.append(
+                    oms.cancel(entry[0].order_id, "a closing leg had not filled at its bar")
+                )
+
         # A fill waits until its bar arrives: it is released at that bar's open, before the
         # decision at that bar's close, and never before an earlier decision. Which legs may
         # leave is judged from the bars that have arrived, never from a later one.
@@ -289,6 +298,16 @@ def replay_day(
                     break
                 first_open = min(ready_open, key=lambda entry: entry[1].timestamp, default=None)
                 first_fill = min(ready_fill, key=lambda entry: entry[2].timestamp, default=None)
+                cancel_passed_openings(
+                    min(
+                        at
+                        for at in (
+                            first_open[1].timestamp if first_open else None,
+                            first_fill[2].timestamp if first_fill else None,
+                        )
+                        if at is not None
+                    )
+                )
                 if first_open is not None and (
                     first_fill is None or first_open[1].timestamp <= first_fill[2].timestamp
                 ):
@@ -313,9 +332,9 @@ def replay_day(
                             closed_at.setdefault(key, []).append(first_fill[2].timestamp)
                         else:
                             drop_open_legs(key, "a closing leg was not filled")
-            # A submitted opening leg whose bar arrived while a closing leg of its decision had
-            # not filled does not fill later: that fill would be stamped before a decision that
-            # did not see it.
+            # The same at the end of the release point: an opening leg gated at a bar the
+            # release point has passed does not fill later, because that fill would be stamped
+            # before a decision that did not see it.
             for entry in [
                 e
                 for e in waiting

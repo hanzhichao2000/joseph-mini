@@ -1069,11 +1069,48 @@ def test_submission_does_not_read_the_order_of_later_bars():
             ("target-2025-01-02-0-0", datetime(2025, 1, 2, 9, 35)),
             ("target-2025-01-02-0-1", datetime(2025, 1, 2, 9, 35)),
         ]
-    assert [(o.symbol, o.status) for o in late.orders] == [
-        (old, "FILLED"),
-        (new, "FILLED"),
+    assert sorted((o.symbol, o.status) for o in late.orders) == sorted(
+        [(old, "FILLED"), (new, "FILLED")]
+    )
+    # The opening leg is cancelled when its 10:00 bar passes, before the closing leg fills.
+    assert [(o.symbol, o.status) for o in early.orders] == [(new, "CANCELLED"), (old, "FILLED")]
+
+
+def test_a_passed_opening_leg_is_cancelled_before_a_later_admission():
+    old, new, third = "CFFEX.IF2502", "CFFEX.IH2502", "CFFEX.IC2502"
+    symbols = (old, new, third)
+
+    def bars(day, clock, names, price=100.0):
+        return {name: engine_bar(day, clock, name, price) for name in names}
+
+    engine = make_engine(capital=450)
+    # The old contract is opened in the morning; a third contract's target waits in the
+    # afternoon for a contract bar, so it is deferred.
+    engine_day(
+        engine,
+        1,
+        [
+            (old, 1, {old}, bars(1, "10:00", (old,))),
+            (third, 1, {third}, bars(1, "14:55", (third,))),
+        ],
+        [{old: engine_bar(1, "11:00", old)}, {third: None}],
+        symbols=symbols,
+    )
+    assert engine.pending_symbols() == (third,)
+    # The next session submits a roll at 09:55: the opening leg's bar is 10:00, the closing
+    # leg's 10:05, and the third contract's first bar opens at 10:03.
+    result = engine_day(
+        engine,
+        2,
+        [(new, 1, {old, new}, bars(2, "09:55", (old, new)))],
+        [{old: engine_bar(2, "10:05", old), new: engine_bar(2, "10:00", new)}],
+        bars(2, "10:03", (third,), 300.0),
+        symbols=symbols,
+    )
+    # The opening leg is cancelled at its bar, so the 10:03 admission reserves nothing for it.
+    assert [(o.order_id, o.status) for o in result.orders] == [
+        ("target-2025-01-02-0-1", "CANCELLED"),
+        ("target-2025-01-01-1-0", "FILLED"),
+        ("target-2025-01-02-0-0", "FILLED"),
     ]
-    assert [(o.symbol, o.status) for o in early.orders] == [
-        (old, "FILLED"),
-        (new, "CANCELLED"),
-    ]
+    assert not engine.pending_symbols()
