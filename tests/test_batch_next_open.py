@@ -330,9 +330,16 @@ def test_a_fill_whose_bar_is_later_waits_for_the_earlier_decision(tmp_path, env,
     data = with_ih(rows())
     sparse(data, "CFFEX.IF2502", "2025-01-02", {"09:35", "10:30", "15:00"})
     stamp = shanghai("2025-01-02", "10:00")
-    data["example-bars"].append(
-        {"day": "2025-01-02", "subject": "IH", "symbol": "IH", "timestamp": stamp, "close": 3000.0}
-    )
+    for subject in ("IF", "IH"):
+        data["example-bars"].append(
+            {
+                "day": "2025-01-02",
+                "subject": subject,
+                "symbol": subject,
+                "timestamp": stamp,
+                "close": 3000.0,
+            }
+        )
     for symbol in ("CFFEX.IF2503", "CFFEX.IH2502"):
         data["contract-bars-5m"].append(
             {
@@ -369,8 +376,13 @@ def test_a_fill_whose_bar_is_later_waits_for_the_earlier_decision(tmp_path, env,
     # IH's morning order fills at 10:00 and is recorded first; IF's waits for its 10:30 bar.
     assert [r["order_id"] for r in orders] == ["target-2025-01-02-1-0", "target-2025-01-02-0-0"]
     assert [r["filled_at"][11:19] for r in orders] == ["10:00:00", "10:30:00"]
-    # The 10:00 decision on IH finds its position already at target and orders nothing.
+    # The 10:00 decision on IH finds its position already at target and orders nothing;
+    # the one on IF has no IF bar to price and stays visible as a gap.
     assert len(orders) == 2
+    gap = [r for r in tables["allocations"].to_pylist() if r["decision_id"] == "2025-01-02#2"]
+    assert [(r["requested_quantity"], r["reason"]) for r in gap] == [
+        (None, "no contract bar for CFFEX.IF2502 at the decision time")
+    ]
 
 
 def test_a_carried_order_with_a_late_first_bar_fills_after_the_earlier_decision(

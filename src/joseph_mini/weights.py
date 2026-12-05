@@ -202,7 +202,7 @@ class WeightReplay:
                 raise WeightStrategyError("a target builder must return one target per weight")
             for offset, (product, weight) in enumerate(weights):
                 index = consumed + offset
-                if index in unpriced:
+                if offset in unpriced:
                     resolved = effective(resolution, product, as_of)
                     self.gaps.append(
                         {
