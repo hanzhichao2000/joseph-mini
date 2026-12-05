@@ -12,7 +12,6 @@ from joseph_dal import CapabilityDeclaration, CoverageCell, Window, publish_revi
 from joseph_dal.coverage import Coverage
 
 from joseph_mini.batch import ReplayDay
-from joseph_mini.trading.economics import ProductCommissionConfig
 from joseph_mini.trading.models import Bar
 
 
@@ -112,8 +111,6 @@ class _Rows:
 
 
 class FixtureStrategy:
-    initial_capital = 100_000.0
-    commission_config = ProductCommissionConfig(rate=0.0001)
     session_admission = False
     decision_timing = "same_close"
     planning = "calendar"

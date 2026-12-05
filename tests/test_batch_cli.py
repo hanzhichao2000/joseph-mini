@@ -7,7 +7,7 @@ from pydantic import ValidationError
 
 from joseph_mini import batch
 from joseph_mini.batch_cli import main
-from joseph_mini.batch_config import load_config
+from joseph_mini.batch_config import ConfigError, load_config
 
 
 @pytest.fixture
@@ -16,6 +16,16 @@ def config():
         "plugins": ["example_plugin"],
         "start": "2025-01-02",
         "end": "2025-01-03",
+        "portfolio": {
+            "accounts": [
+                {
+                    "initial_capital": 200000,
+                    "kind": "virtual",
+                    "commission": {"rate": 0.0001, "fixed_per_lot": 0},
+                }
+            ],
+            "allocation": "equal_notional",
+        },
         "strategies": [{"klass": "Example", "params": {"quantity": 2}}],
         "dal": {"sources": {"bars": ["example"]}},
     }
@@ -107,3 +117,60 @@ def test_plugin_imports_source_package_without_distribution_metadata(tmp_path, m
     modules, strategies = batch._load_plugins(["example_source_only"])
     assert list(strategies) == ["Example"]
     assert strategies["Example"] is modules[0].Strategy
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "initial_capital",
+        "capital",
+        "commission",
+        "commission_config",
+        "commission_rate",
+        "fixed_per_lot",
+    ],
+)
+def test_money_in_strategy_params_is_rejected_before_data(tmp_path, monkeypatch, config, key):
+    monkeypatch.setattr(batch, "select_preflight", _no_data)
+    config["strategies"][0]["params"][key] = 1
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 1
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    ("invalid", "error", "message"),
+    [
+        ("accounts", ConfigError, "exactly one account is supported in a portfolio, got 2"),
+        ("allocations", ValidationError, "Input should be 'equal_notional'"),
+        ("portfolios", ValidationError, "Extra inputs are not permitted"),
+    ],
+)
+def test_unsupported_portfolio_shapes_are_rejected(tmp_path, config, invalid, error, message):
+    if invalid == "accounts":
+        config["portfolio"]["accounts"] *= 2
+    elif invalid == "allocations":
+        config["portfolio"]["allocation"] = ["equal_notional", "equal_notional"]
+    else:
+        config["portfolios"] = [config["portfolio"], config["portfolio"]]
+        del config["portfolio"]
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    with pytest.raises(error, match=message):
+        load_config(path)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (lambda c: c["portfolio"]["accounts"].append(dict(c["portfolio"]["accounts"][0])), "got 2"),
+        (lambda c: c["strategies"][0]["params"].update({"initial_capital": 5}), "portfolio"),
+    ],
+)
+def test_cli_names_safe_configuration_errors(tmp_path, config, capsys, mutate, message):
+    mutate(config)
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 1
+    assert message in capsys.readouterr().err

@@ -36,6 +36,12 @@ def test_calendar_planning_and_run_metadata(tmp_path, fixture_config):
     assert run["strategies"][0]["sessions"] == ["2025-01-02", "2025-01-03"]
     assert len(run["strategies"][0]["warmup_dates"]) == 2
     assert manifest["instances"][0]["provenance"][0]["capability"] == "trading_calendar"
+    results = read_results(output)
+    for instance in results.instances.values():
+        ledger = instance.tables["ledger"].to_pylist()
+        assert ledger[0]["entry_type"] == "INIT"
+        assert ledger[0]["amount"] == 100_000
+        assert any(row["entry_type"] == "COMMISSION" and row["amount"] < 0 for row in ledger)
 
 
 def test_calendar_failures_name_the_gap_and_publish_nothing(tmp_path, fixture_config, monkeypatch):

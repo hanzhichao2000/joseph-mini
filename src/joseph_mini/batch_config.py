@@ -3,7 +3,7 @@
 import json
 from datetime import date
 from pathlib import Path
-from typing import Annotated, Any, Self
+from typing import Annotated, Any, Literal, Self
 
 import yaml
 from pydantic import (
@@ -11,6 +11,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -24,11 +25,57 @@ ModuleName = Annotated[
 ]
 
 
+class ConfigError(ValueError):
+    """A configuration error whose message is safe to show at the command boundary."""
+
+
 class StrategyConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     klass: Name
     params: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("params")
+    @classmethod
+    def reject_money(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if any(
+            "capital" in key.lower()
+            or "commission" in key.lower()
+            or key.lower() == "fixed_per_lot"
+            for key in value
+        ):
+            raise ConfigError("capital and commission belong in the portfolio")
+        return value
+
+
+class CommissionConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    rate: float = Field(default=0, ge=0)
+    fixed_per_lot: float = Field(default=0, ge=0)
+
+
+class AccountConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    initial_capital: float = Field(ge=0)
+    kind: Literal["virtual", "physical"] = "virtual"
+    commission: CommissionConfig
+
+
+class PortfolioConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    accounts: list[AccountConfig] = Field(min_length=1)
+    allocation: Literal["equal_notional"]
+
+    @model_validator(mode="after")
+    def check_accounts(self) -> Self:
+        if len(self.accounts) != 1:
+            raise ConfigError(
+                f"exactly one account is supported in a portfolio, got {len(self.accounts)}"
+            )
+        return self
 
 
 class DalConfig(BaseModel):
@@ -60,6 +107,7 @@ class BatchConfig(BaseModel):
     plugins: list[ModuleName] = Field(min_length=1)
     start: date | None = None
     end: date | None = None
+    portfolio: PortfolioConfig
     strategies: list[StrategyConfig] = Field(min_length=1)
     dal: DalConfig
 
@@ -95,4 +143,11 @@ def load_config(path: Path, *, start: str | None = None, end: str | None = None)
         raise ValueError("start and end must be supplied together")
     if start is not None and isinstance(data, dict):
         data = {**data, "start": start, "end": end}
-    return BatchConfig.model_validate(data)
+    try:
+        return BatchConfig.model_validate(data)
+    except ValidationError as exc:
+        for error in exc.errors():
+            cause = error.get("ctx", {}).get("error")
+            if isinstance(cause, ConfigError):
+                raise cause from exc
+        raise
