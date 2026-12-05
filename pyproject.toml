@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
 dependencies = [
-    "pydantic-settings==2.13.1",
+    "pydantic-settings>=2.13.1",
     "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@f35807aabe6759c980ed7ce2926dc9b709b82d07",
     "PyYAML>=6",
     "pyarrow>=14",
@@ -18,8 +18,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff==0.17.6", "mypy==2.4.1", "pre-commit>=3", "pandas>=2", "types-PyYAML>=6"]
-ux = ["rich==14.3.3"]
+dev = ["pytest>=8", "ruff>=0.17.6", "mypy>=2.4.1", "pre-commit>=3", "pandas>=2", "types-PyYAML>=6"]
+ux = ["rich>=14.3.3"]
 
 [project.scripts]
 joseph = "joseph_mini.batch_cli:main"

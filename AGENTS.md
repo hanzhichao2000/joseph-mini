@@ -4,18 +4,17 @@ Keep changes focused on reusable execution and venue-simulator contracts.
 
 ## Local checks
 
-Use Python 3.11 or newer. From the repository root, create a temporary virtual environment
-for development. CI uses the same editable install.
+Use Python 3.11 or newer. From the repository root, install the locked development environment
+into a temporary directory. CI uses the same locked install.
 
 ```sh
 dev_env="$(mktemp -d)"
-python3 -m venv "$dev_env"
-. "$dev_env/bin/activate"
-python -m pip install -e '.[dev,ux]'
-ruff check src tests tools
-ruff format --check src tests tools
-mypy
-pytest -q
+uv lock --check
+UV_PROJECT_ENVIRONMENT="$dev_env" uv sync --locked --extra dev --extra ux
+"$dev_env/bin/ruff" check src tests tools
+"$dev_env/bin/ruff" format --check src tests tools
+"$dev_env/bin/mypy"
+"$dev_env/bin/pytest" -q
 ```
 
 CI also runs `.venv/bin/pre-commit run --all-files` after installing the development dependencies.
@@ -34,7 +33,7 @@ into a separate, clean venv. Run the installed CLI from outside the checkout.
 
 ```sh
 wheel_dir="$(mktemp -d)"
-python -m pip wheel --no-deps --wheel-dir "$wheel_dir" .
+uv build --wheel --out-dir "$wheel_dir" .
 python3 -m venv "$wheel_dir/venv"
 (
     cd "$wheel_dir" || exit 1
@@ -50,7 +49,9 @@ branch or a version range. `pyproject.toml` pins both `joseph-api` and `joseph-d
 current values there, keep this repository's `joseph-api` pin identical to the one declared by
 the selected `joseph-dal` revision, and move the pins only after the upstream tags exist. The
 dependency policy is the `jeco-dependency-versioning` skill in `joseph-dev`. Declare third-party
-dependencies with `>=` lower bounds.
+dependencies with `>=` lower bounds; exact versions live in `uv.lock`. Regenerate the lock in the
+same change as a dependency edit (`uv lock`; `uv lock --upgrade` moves versions); CI fails when
+the lock is stale.
 
 A release is one `release/vX.Y.Z` pull request from `main` that carries the version bump and
 any re-pin. After it merges and the `main` CI is green on the merge commit, place the annotated
