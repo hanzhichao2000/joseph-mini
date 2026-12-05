@@ -29,9 +29,9 @@ from joseph_mini.trading.simulator import ClosePriceFillSimulator, NextBarOpenFi
 from joseph_mini.weights import (
     CONTRACT_BARS,
     CONTRACT_DAY,
-    Target,
     WeightReplay,
     WeightStrategyError,
+    WeightTarget,
 )
 
 CALENDAR = "trading_calendar"
@@ -532,7 +532,7 @@ def _replay_weights(
         plans = weight_strategy.prepare(start, end, events)
         targets = {
             day: [
-                Target(*target) if not isinstance(target, Target) else target
+                WeightTarget(*target) if not isinstance(target, WeightTarget) else target
                 for target in plans[day]
             ]
             for day in plans
@@ -565,7 +565,9 @@ def _replay_weights(
     previous = replay.prior(days[0])
     for day in days:
         try:
-            plan, previous = replay.plan(day, targets[day], positions, previous)
+            plan, previous = replay.plan(
+                day, targets[day], positions, previous, engine.pending_symbols()
+            )
         except WeightStrategyError as exc:
             raise BatchError(str(exc)) from exc
         multiplier.update(plan.multiplier)

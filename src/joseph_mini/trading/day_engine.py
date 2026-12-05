@@ -80,6 +80,7 @@ def replay_day(
     ):
         raise ValueError("at least one event or carried position is required")
     symbols = {order.symbol for order, _ in events}
+    symbols.update(order.symbol for order in (_pending or ()))
     if _positions is not None:
         symbols.update(position.symbol for position in _positions.get_all_positions())
     multipliers: dict[str, float] = {}
@@ -178,16 +179,22 @@ def replay_day(
     oms = OrderManager()
     policy = _fill_policy if _fill_policy is not None else default_fill_policy()
     pending: list[Order] = _pending if _pending is not None else []
-    carried = {order.order_id for order in pending}
     margin_checker = SimpleMarginChecker(margin_basis="cffex_index_larger_side")
     fills: list[Fill] = []
     snapshots: list[OrderSnapshot] = []
     allocations: list[AllocationRequest] = []
 
-    def execution_events() -> Iterator[tuple[Order, Bar, Bar | None]]:
+    def execution_events() -> Iterator[tuple[str, Order, Bar, Bar | None]]:
+        """Yield ``("submit", order, decision bar, fill bar)`` then ``("fill", ...)``.
+
+        Every decision of one timestamp is planned against the positions known at that
+        time. Under ``_next_open`` the orders of a timestamp are submitted first and fill at
+        the next bar's open before the next decision; an order without a next bar in the
+        session is carried to the next day's first bar.
+        """
         if _target is None:
             for order, bar in events:
-                yield order, bar, bar
+                yield "submit", order, bar, bar
             return
         opportunities, used_ids = _target
         open_bars = _open_bars or {}
@@ -195,7 +202,7 @@ def replay_day(
             first = open_bars.get(order.symbol)
             if first is not None:
                 pending.remove(order)
-                yield order, first, first
+                yield "fill", order, first, first
         indexed = enumerate(opportunities)
         for _, grouped in groupby(
             indexed, key=lambda row: next(iter(row[1][3].values())).timestamp
@@ -308,7 +315,39 @@ def replay_day(
                         None if quantity == requested else "capital, fee or margin allocation",
                     )
                 )
+            deferred: list[tuple[Order, Bar, Bar | None]] = []
             for opportunity_index, symbol, quantity, managed, opportunity in admitted:
+                if _next_open:
+                    plan = plan_target_execution(
+                        symbol=symbol,
+                        target_quantity=quantity,
+                        positions=positions.get_all_positions(),
+                        managed_symbols=managed,
+                    )
+                    for attempt, leg in enumerate(plan):
+                        if leg.symbol not in opportunity:
+                            raise ValueError(f"missing bar for {leg.symbol}")
+                        current = opportunity[leg.symbol]
+                        order_id = (
+                            f"target-{trading_date.isoformat()}-{opportunity_index}-{attempt}"
+                        )
+                        if order_id in used_ids:
+                            raise ValueError("order id already used")
+                        used_ids.add(order_id)
+                        candidate = Order(
+                            order_id=order_id,
+                            timestamp=current.timestamp,
+                            symbol=leg.symbol,
+                            side=leg.side,
+                            offset=leg.offset,
+                            quantity=leg.quantity,
+                        )
+                        fill_bar = (_fill_bars[opportunity_index] if _fill_bars else {}).get(
+                            leg.symbol
+                        )
+                        deferred.append((candidate, current, fill_bar))
+                        yield "submit", candidate, current, fill_bar
+                    continue
                 attempt = 0
                 while True:
                     plan = plan_target_execution(
@@ -336,15 +375,15 @@ def replay_day(
                         quantity=leg.quantity,
                     )
                     previous_count = len(fills)
-                    fill_bar: Bar | None = current
-                    if _next_open:
-                        fill_bar = (_fill_bars[opportunity_index] if _fill_bars else {}).get(
-                            leg.symbol
-                        )
-                    yield candidate, current, fill_bar
+                    yield "submit", candidate, current, current
                     if len(fills) == previous_count:
                         break
                     attempt += 1
+            for order, current, fill_bar in deferred:
+                if fill_bar is None:
+                    pending.append(order)
+                else:
+                    yield "fill", order, current, fill_bar
         if _finalize:
             last_bars = {
                 bar.symbol: bar for _, bar in events if bar.timestamp == settlement_timestamp
@@ -357,6 +396,7 @@ def replay_day(
                     raise ValueError("order id already used")
                 used_ids.add(order_id)
                 yield (
+                    "submit",
                     Order(
                         order_id=order_id,
                         timestamp=settlement_timestamp,
@@ -379,53 +419,41 @@ def replay_day(
                 snapshots.append(oms.cancel(order.order_id, "window end"))
             pending.clear()
 
-    for order, bar, fill_bar in execution_events():
-        if should_submit is not None and not should_submit(
-            order.model_copy(deep=True),
-            bar.model_copy(deep=True),
-            tuple(fill.model_copy(deep=True) for fill in fills),
-        ):
-            continue
-        oms.submit(order)
-        if order.offset == "OPEN" and order.order_id not in carried:
-            held = positions.get_all_positions()
-            account = PhysicalAccount(
-                balance=ledger.balance(),
-                frozen_margin=account_collateral_margin(
-                    held, margin_basis="cffex_index_larger_side"
-                ),
-                frozen_cash=0.0,
+    submitted_today: set[str] = set()
+
+    def admit_opening(order: Order, price: float) -> bool:
+        held = positions.get_all_positions()
+        account = PhysicalAccount(
+            balance=ledger.balance(),
+            frozen_margin=account_collateral_margin(held, margin_basis="cffex_index_larger_side"),
+            frozen_cash=0.0,
+        )
+        decision = margin_checker.check_margin(
+            order.model_copy(update={"price": price}),
+            account,
+            multipliers[order.symbol],
+            fill_rates[order.symbol],
+            held,
+        )
+        config = configs[order.symbol]
+        gross = price * order.quantity * multipliers[order.symbol]
+        fee = gross * config.rate + order.quantity * config.fixed_per_lot
+        collateral_after = account.frozen_margin + decision.required_margin
+        if not isfinite(fee) or not isfinite(collateral_after):
+            raise ValueError("opening requires finite economics")
+        if not decision.approved or account.balance - fee < collateral_after:
+            snapshots.append(
+                oms.reject(order.order_id, decision.reason or "Insufficient funds for opening fee")
             )
-            decision = margin_checker.check_margin(
-                order.model_copy(update={"price": bar.close}),
-                account,
-                multipliers[order.symbol],
-                fill_rates[order.symbol],
-                held,
-            )
-            config = configs[order.symbol]
-            gross = bar.close * order.quantity * multipliers[order.symbol]
-            fee = gross * config.rate + order.quantity * config.fixed_per_lot
-            collateral_after = account.frozen_margin + decision.required_margin
-            if not isfinite(fee) or not isfinite(collateral_after):
-                raise ValueError("opening requires finite economics")
-            if not decision.approved or account.balance - fee < collateral_after:
-                snapshots.append(
-                    oms.reject(
-                        order.order_id, decision.reason or "Insufficient funds for opening fee"
-                    )
-                )
-                continue
-        oms.accept(order.order_id)
-        if _next_open and fill_bar is None:
-            pending.append(order)
-            continue
-        simulated = policy.simulate(order, bar, fill_bar if _next_open else None)
+            return False
+        return True
+
+    def apply(order: Order, simulated: list[Fill]) -> None:
         if not simulated:
             if order.intent_source == "BACKTEST_FINALIZE":
                 raise ValueError(f"forced close returned no fill for {order.symbol}")
             snapshots.append(oms.cancel(order.order_id, "unfilled at day end"))
-            continue
+            return
         for fill in simulated:
             positions.validate_fill_batch([fill], target_leg=None)
             oms.apply_fill(fill)
@@ -440,6 +468,37 @@ def replay_day(
         if _target is not None and snapshot.status == "PARTIAL":
             raise ValueError("partial target order cannot be safely replanned")
         snapshots.append(snapshot)
+
+    for kind, order, bar, fill_bar in execution_events():
+        if kind == "fill":
+            if order.order_id in submitted_today:
+                apply(order, policy.simulate(order, bar, fill_bar))
+                continue
+            # Carried from an earlier session: today's economics were validated above and the
+            # opening is admitted again at the fill price.
+            oms.submit(order)
+            submitted_today.add(order.order_id)
+            if order.offset == "OPEN" and not admit_opening(order, bar.open):
+                continue
+            oms.accept(order.order_id)
+            apply(order, policy.simulate(order, bar, fill_bar))
+            continue
+        if should_submit is not None and not should_submit(
+            order.model_copy(deep=True),
+            bar.model_copy(deep=True),
+            tuple(fill.model_copy(deep=True) for fill in fills),
+        ):
+            continue
+        oms.submit(order)
+        submitted_today.add(order.order_id)
+        if order.offset == "OPEN" and not admit_opening(order, bar.close):
+            continue
+        oms.accept(order.order_id)
+        if _next_open and order.intent_source != "BACKTEST_FINALIZE":
+            continue
+        # A forced close fills at its settlement bar under either timing.
+        apply(order, policy.simulate(order, bar, bar if _next_open else None))
+
     settlement_pnl = settle_day(
         positions,
         ledger,
@@ -490,6 +549,10 @@ class TradingDayEngine:
         self._settlement_timestamp: datetime | None = None
         self._order_ids: set[str] = set()
         self._pending: list[Order] = []
+
+    def pending_symbols(self) -> tuple[str, ...]:
+        """Contracts of orders still waiting for a fill from an earlier session."""
+        return tuple(dict.fromkeys(order.symbol for order in self._pending))
 
     def replay_target_day(
         self,

@@ -32,7 +32,7 @@ class WeightStrategyError(ValueError):
 
 
 @dataclass(frozen=True)
-class Target:
+class WeightTarget:
     timestamp: datetime
     product: str
     weight: float
@@ -154,9 +154,10 @@ class WeightReplay:
     def plan(
         self,
         day: date,
-        targets: Sequence[Target],
+        targets: Sequence[WeightTarget],
         positions: tuple[Position, ...],
         previous: Resolution | None,
+        pending: Sequence[str] = (),
     ) -> tuple["ReplayDay", Resolution | None]:
         """Build the engine's day from the targets, resolving the main contract at each `as_of`."""
         self.target_counts[day] = len(targets)
@@ -193,6 +194,18 @@ class WeightReplay:
             for (product, weight), target in zip(weights, built, strict=True):
                 contract = getattr(target, "contract", None)
                 quantity = getattr(target, "quantity", None)
+                if contract is not None and quantity is not None:
+                    expected = self.allocation.target(
+                        product,
+                        contract,
+                        weight,
+                        self._bar(stamp, contract).close,
+                        float(self._quote(day, contract)["multiplier"]),
+                    )
+                    if quantity != expected:
+                        raise WeightStrategyError(
+                            "a target's quantity must come from the injected allocation"
+                        )
                 decision = next(d for d in resolution.decisions if d.product == product)
                 self.universe.append(
                     {
@@ -223,7 +236,7 @@ class WeightReplay:
                     "notional": self.share * abs(weight),
                     "decision_id": f"{day.isoformat()}#{index}",
                 }
-                managed = {contract} | held
+                managed = {contract} | (held & self._product_symbols(product, resolution))
                 opportunities.append(
                     (contract, quantity, managed, self._opportunity(stamp, managed))
                 )
@@ -240,7 +253,7 @@ class WeightReplay:
 
         day_rows = self.contract_days.get(day, ())
         economics = {row["symbol"]: row for row in day_rows}
-        for name in held | {opportunity[0] for opportunity in opportunities}:
+        for name in held | {opportunity[0] for opportunity in opportunities} | set(pending):
             if name not in economics:
                 raise WeightStrategyError(f"missing contract-day row for {name} on {day}")
         replay = ReplayDay(
@@ -253,6 +266,17 @@ class WeightReplay:
             open_bars=open_bars,
         )
         return replay, resolution
+
+    def _product_symbols(self, product: str, resolution: Resolution) -> set[str]:
+        """Contracts a product has been mapped to, so a target manages only its own positions."""
+        symbols = {sym for (name, _), sym in resolution.mapping.items() if name == product}
+        for state in self.state:
+            if state.product == product and state.current:
+                symbols.add(state.current)
+            symbols.update(
+                sym for state in self.state if state.product == product for _, sym in state.history
+            )
+        return symbols
 
     def _opportunity(self, timestamp: datetime, managed: set[str]) -> dict[str, Bar]:
         return {name: self._bar(timestamp, name) for name in sorted(managed)}

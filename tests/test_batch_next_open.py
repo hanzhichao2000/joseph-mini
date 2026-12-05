@@ -6,8 +6,17 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from test_batch_weights import _decision_rows, env_builder, rows, run, shanghai
+from test_batch_weights import (
+    _decision_rows,
+    env_builder,
+    rows,
+    run,
+    shanghai,
+    trading_days,
+)
 from weight_stub import WeightStub
+
+from joseph_mini.batch import BatchError
 
 
 class NextOpenStub(WeightStub):
@@ -116,13 +125,160 @@ def test_open_change_does_not_change_submission_or_prior_ledger(tmp_path, env, n
     )
 
 
-def test_importing_the_package_registers_nothing(tmp_path):
+def test_importing_the_package_registers_nothing():
     import subprocess
     import sys
 
+    from joseph_mini.trading import fill_policy
+
     code = (
-        "import joseph_mini.trading as t, joseph_mini.trading.day_engine as d\n"
-        "print(hasattr(t, 'set_default_fill_policy'))\n"
+        "import joseph_mini.trading as t, joseph_mini.trading.fill_policy as f\n"
+        "print(sorted(n for n in vars(f) if 'default' in n or 'register' in n))\n"
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
-    assert out.stdout.strip() == "False"
+    assert out.stdout.strip() == "['default_fill_policy']"
+    assert not hasattr(fill_policy, "_default")
+    assert not hasattr(fill_policy, "set_default_fill_policy")
+    assert fill_policy.default_fill_policy() is not fill_policy.default_fill_policy()
+
+
+def with_ih(data):
+    ih = "CFFEX.IH2502"
+    for day in trading_days():
+        data["contract-day"].append(
+            {
+                "day": day,
+                "subject": "IH",
+                "product": "IH",
+                "symbol": ih,
+                "listing_date": "2024-06-01",
+                "timestamp": shanghai(day, "15:00"),
+                "known_at": shanghai(day, "15:00"),
+                "open_interest": 1500.0,
+                "volume": 10.0,
+                "multiplier": 300.0,
+                "margin_rate": 0.1,
+                "settle": 3000.0,
+                "maturity_date": "2025-02-21",
+            }
+        )
+    for day in ("2025-01-02", "2025-01-03"):
+        for clock in ("09:35", "15:00"):
+            stamp = shanghai(day, clock)
+            data["example-bars"].append(
+                {"day": day, "subject": "IH", "symbol": "IH", "timestamp": stamp, "close": 3000.0}
+            )
+            data["contract-bars-5m"].append(
+                {
+                    "day": day,
+                    "subject": "IH",
+                    "symbol": ih,
+                    "timestamp": stamp,
+                    "open": 3000.0,
+                    "high": 3000.0,
+                    "low": 3000.0,
+                    "close": 3000.0,
+                    "volume": 100.0,
+                }
+            )
+    return data
+
+
+def test_two_products_at_one_timestamp_fill_before_the_later_decision(tmp_path, env, next_open):
+    data = with_ih(rows())
+    result = run(
+        tmp_path,
+        env(data, initial={"IF": "CFFEX.IF2502", "IH": "CFFEX.IH2502"}, products=("IF", "IH")),
+    )
+    tables = result.instances["strategy-1"].tables
+    sized = [r for r in tables["allocations"].to_pylist() if r["requested_quantity"] is not None]
+    # Two products at each of the two timestamps of the two days, all sized and admitted.
+    assert len(sized) == 8
+    assert {(r["requested_quantity"], r["admitted_quantity"]) for r in sized} == {(2.0, 2.0)}
+    fills = tables["fills"].to_pylist()
+    decision_fills = [r for r in fills if r["order_id"].startswith("target-")]
+    # Both morning orders fill at the afternoon bar's open; the afternoon decisions find the
+    # positions already at target and order nothing.
+    assert sorted(r["timestamp"][11:19] for r in decision_fills) == ["15:00:00", "15:00:00"]
+    orders = [r for r in tables["orders"].to_pylist() if r["kind"] == "decision"]
+    assert len(orders) == 2 and all(r["status"] == "FILLED" for r in orders)
+
+
+def test_a_carried_order_fills_before_the_first_decision_of_the_day(tmp_path, env, next_open):
+    data = data_at(
+        shanghai("2025-01-02", "15:00"),
+        shanghai("2025-01-03", "09:35"),
+        shanghai("2025-01-03", "15:00"),
+    )
+    result = run(tmp_path, env(data))
+    orders = [r for r in result.instances["strategy-1"].tables["orders"].to_pylist()]
+    decision_orders = [r for r in orders if r["kind"] == "decision"]
+    assert [(r["decision_id"], r["filled_at"][11:19]) for r in decision_orders] == [
+        ("2025-01-02#0", "09:35:00")
+    ]
+    later = [
+        r
+        for r in result.instances["strategy-1"].tables["allocations"].to_pylist()
+        if r["decision_id"] == "2025-01-03#0"
+    ]
+    assert later[0]["requested_quantity"] == 2.0
+
+
+def test_a_carried_order_needs_todays_contract_row(tmp_path, env, next_open):
+    data = data_at(
+        shanghai("2025-01-02", "15:00"),
+        shanghai("2025-01-03", "09:35"),
+        shanghai("2025-01-03", "15:00"),
+    )
+    data["contract-day"] = [
+        row
+        for row in data["contract-day"]
+        if not (row["day"] == "2025-01-03" and row["symbol"] == "CFFEX.IF2502")
+    ]
+    with pytest.raises(BatchError, match="missing contract-day row for CFFEX.IF2502 on 2025-01-03"):
+        run(tmp_path, env(data))
+
+
+def test_a_carried_opening_is_admitted_again_at_the_fill_price(tmp_path, env, next_open):
+    data = data_at(
+        shanghai("2025-01-02", "15:00"),
+        shanghai("2025-01-03", "09:35"),
+        shanghai("2025-01-03", "15:00"),
+    )
+    for row in data["contract-day"]:
+        if row["day"] == "2025-01-03" and row["symbol"] == "CFFEX.IF2502":
+            row["margin_rate"] = 0.95
+    # The market gaps fivefold overnight: the fill price needs more margin than the share.
+    for row in data["contract-bars-5m"]:
+        if (
+            row["day"] == "2025-01-03"
+            and row["symbol"] == "CFFEX.IF2502"
+            and row["timestamp"].endswith("01:35:00+00:00")
+        ):
+            row.update(open=15000.0, high=15000.0, low=15000.0, close=15000.0)
+    result = run(tmp_path, env(data))
+    orders = [r for r in result.instances["strategy-1"].tables["orders"].to_pylist()]
+    carried = [r for r in orders if r["decision_id"] == "2025-01-02#0"]
+    assert len(carried) == 1 and carried[0]["status"] == "REJECTED"
+    assert not [
+        r
+        for r in result.instances["strategy-1"].tables["fills"].to_pylist()
+        if r["order_id"] == carried[0]["order_id"]
+    ]
+
+
+class WrongQuantityStub(NextOpenStub):
+    def build_targets(self, as_of, weights, context):
+        targets = super().build_targets(as_of, weights, context)
+        for target in targets:
+            if getattr(target, "quantity", None) is not None:
+                target.quantity += 1.0
+        return targets
+
+
+def test_a_builder_cannot_set_its_own_quantity(tmp_path, env, next_open, monkeypatch):
+    import weight_stub
+
+    monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", WrongQuantityStub)
+    with pytest.raises(BatchError, match="quantity must come from the injected allocation"):
+        run(tmp_path, env(rows()))
