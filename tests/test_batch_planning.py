@@ -146,6 +146,7 @@ def test_a_batch_run_names_the_gateway_it_was_given(tmp_path, fixture_config):
 
 def test_a_strategy_can_be_bound_to_its_account_before_it_prepares(tmp_path, monkeypatch):
     import importlib
+    from uuid import uuid4
 
     from joseph_mini.batch import run_batch
     from joseph_mini.batch_config import load_config
@@ -154,12 +155,13 @@ def test_a_strategy_can_be_bound_to_its_account_before_it_prepares(tmp_path, mon
     monkeypatch.syspath_prepend(str(fixture))
     stub_dir = tmp_path / "stubs"
     stub_dir.mkdir()
-    (stub_dir / "bind_stub.py").write_text(
+    stub_name = f"bind_stub_{uuid4().hex}"
+    (stub_dir / f"{stub_name}.py").write_text(
         "import batch_fixture\n\n"
         "BOUND = []\n\n"
         "class BoundStrategy(batch_fixture.FixtureStrategy):\n"
-        "    def bind_account(self, capital, commission):\n"
-        "        BOUND.append((capital, commission.rate))\n\n"
+        "    def bind_account(self, share):\n"
+        "        BOUND.append(share)\n\n"
         "    def prepare(self, start, end, events):\n"
         "        assert BOUND, 'the batch binds the account before the strategy prepares'\n"
         "        return super().prepare(start, end, events)\n\n"
@@ -173,7 +175,7 @@ def test_a_strategy_can_be_bound_to_its_account_before_it_prepares(tmp_path, mon
     credentials.write_text("JOSEPH_FIXTURE_MARKER=local-sample\n")
     credentials.chmod(0o600)
     config = yaml.safe_load((fixture / "config.yaml").read_text())
-    config["plugins"] = ["bind_stub", "batch_fixture"]
+    config["plugins"] = [stub_name, "batch_fixture"]
     config["strategies"][0]["klass"] = "Bound"
     account = config["portfolio"]["accounts"][0]
     path = tmp_path / "config.yaml"
@@ -184,7 +186,97 @@ def test_a_strategy_can_be_bound_to_its_account_before_it_prepares(tmp_path, mon
         output=tmp_path / "out",
         date_source="cli",
     )
-    bound = importlib.import_module("bind_stub").BOUND
-    assert bound == [
-        (account["initial_capital"] / len(config["strategies"]), account["commission"]["rate"])
+    bound = importlib.import_module(stub_name).BOUND
+    assert bound == [account["initial_capital"] / len(config["strategies"])]
+
+
+def _bound_batch(tmp_path, monkeypatch, strategies, stub_body=""):
+    """Run the example batch with stub strategies that record the share they are bound to."""
+    import importlib
+    from uuid import uuid4
+
+    from joseph_mini.batch import run_batch
+    from joseph_mini.batch_config import load_config
+
+    fixture = Path(__file__).resolve().parents[1] / "examples" / "batch-fixture"
+    monkeypatch.syspath_prepend(str(fixture))
+    stub_dir = tmp_path / "stubs"
+    stub_dir.mkdir(exist_ok=True)
+    name = f"bind_stub_{uuid4().hex}"
+    (stub_dir / f"{name}.py").write_text(
+        "import batch_fixture\n\n"
+        "BOUND = []\n\n"
+        "class BoundStrategy(batch_fixture.FixtureStrategy):\n"
+        "    def bind_account(self, share):\n"
+        "        BOUND.append(share)\n\n"
+        "    def prepare(self, start, end, events):\n"
+        "        assert BOUND, 'the batch binds the account before the strategy prepares'\n"
+        "        return super().prepare(start, end, events)\n"
+        + stub_body
+        + "STRATEGIES = {'Bound': BoundStrategy}\n"
+    )
+    monkeypatch.syspath_prepend(str(stub_dir))
+    monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_DATA", str(fixture / "rows.json"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    credentials = tmp_path / "xdg" / "joseph" / ".env"
+    credentials.parent.mkdir(parents=True, exist_ok=True)
+    credentials.write_text("JOSEPH_FIXTURE_MARKER=local-sample\n")
+    credentials.chmod(0o600)
+    config = yaml.safe_load((fixture / "config.yaml").read_text())
+    config["plugins"] = [name, "batch_fixture"]
+    first = config["strategies"][0]
+    first["klass"] = "Bound"
+    config["strategies"] = [first, *strategies]
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config))
+    run_batch(
+        load_config(path, start="2025-01-02", end="2025-01-03"),
+        base_dir=tmp_path,
+        output=tmp_path / "out",
+        date_source="cli",
+    )
+    return importlib.import_module(name).BOUND, config["portfolio"]["accounts"][0][
+        "initial_capital"
     ]
+
+
+def test_each_instance_is_bound_to_its_own_share(tmp_path, monkeypatch):
+    bound, capital = _bound_batch(tmp_path, monkeypatch, strategies=[])
+    assert bound == [capital]
+
+
+def test_two_instances_are_bound_to_half_the_account_each(tmp_path, monkeypatch):
+    bound, capital = _bound_batch(
+        tmp_path,
+        monkeypatch,
+        strategies=[
+            {
+                "klass": "Bound",
+                "params": yaml.safe_load(
+                    (
+                        Path(__file__).resolve().parents[1]
+                        / "examples"
+                        / "batch-fixture"
+                        / "config.yaml"
+                    ).read_text()
+                )["strategies"][0]["params"],
+            }
+        ],
+    )
+    assert bound == [capital / 2, capital / 2]
+
+
+def test_a_strategy_that_declares_capital_is_still_rejected(tmp_path, monkeypatch):
+    import pytest
+
+    from joseph_mini.batch import BatchError
+
+    with pytest.raises(BatchError, match="invalid strategy or parameters"):
+        _bound_batch(
+            tmp_path,
+            monkeypatch,
+            strategies=[],
+            stub_body="    def __init__(self, **params):\n"
+            "        super().__init__(**params)\n"
+            "        self.initial_capital = 1.0\n\n",
+        )
