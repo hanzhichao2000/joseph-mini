@@ -33,6 +33,7 @@ def test_calendar_planning_and_run_metadata(tmp_path, fixture_config):
     run = json.loads((output / "run.json").read_text())
     assert manifest["run"] == "run.json"
     assert run["date_source"] == "cli"
+    assert run["configuration"]["gateway"] == "gw-bar"
     assert run["strategies"][0]["sessions"] == ["2025-01-02", "2025-01-03"]
     assert len(run["strategies"][0]["warmup_dates"]) == 2
     assert manifest["instances"][0]["provenance"][0]["capability"] == "trading_calendar"

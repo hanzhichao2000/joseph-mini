@@ -56,6 +56,10 @@ fetches coverage for the preferred provider before considering a lower priority.
 Only unsupported demands or insufficient coverage allow fallback. Operational
 and data errors fail the run.
 
+## Gateway setting
+
+The `gateway` setting names an installed gateway plugin. When omitted, it defaults to `gw-bar`.
+
 Relative DAL paths resolve from the configuration directory. Automatic lookup
 uses `dal.cache_dir` when set, or `.joseph-batch-cache` by default. For explicit
 offline replay, omit `cache_dir` and supply `dal.revisions` (capability to list of

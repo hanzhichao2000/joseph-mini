@@ -5,6 +5,7 @@ from datetime import date
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
+import joseph_trading_gw  # type: ignore[import-untyped]
 import yaml
 from pydantic import (
     BaseModel,
@@ -134,6 +135,7 @@ class BatchConfig(BaseModel):
     strategies: list[StrategyConfig] = Field(min_length=1)
     dal: DalConfig
     universe: UniverseConfig | None = None
+    gateway: str = "gw-bar"
 
     @field_validator("start", "end", mode="before")
     @classmethod
@@ -148,6 +150,8 @@ class BatchConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_window(self) -> Self:
+        if self.gateway not in joseph_trading_gw.discover_gateways():
+            raise ConfigError("unknown gateway")
         if len(self.plugins) != len(set(self.plugins)):
             raise ValueError("plugins contains a duplicate module name")
         if self.start is None or self.end is None:

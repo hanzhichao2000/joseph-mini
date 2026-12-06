@@ -247,6 +247,22 @@ def test_action_round_trip(tmp_path, instance):
     ]
 
 
+def test_orders_placement_clock_round_trip(tmp_path, instance):
+    from dataclasses import replace
+
+    day, result = instance.days[0]
+    stamp = datetime.combine(day, time(10, 1))
+    placed = replace(result.orders[0], placed_at=stamp)
+    traced = _trace_instance(instance)
+    traced = replace(traced, days=((day, replace(result, orders=(placed,))), *instance.days[1:]))
+    reserve_output(tmp_path)
+    write_results(tmp_path, START, END, [traced], date_source="cli", configuration={})
+    orders = read_results(tmp_path).instances["strategy-1"].tables["orders"]
+    assert orders.schema.field("placed_at").nullable
+    assert orders["placed_at"].to_pylist()[0] == stamp.isoformat()
+    assert all(value is None for value in orders["placed_at"].to_pylist()[1:])
+
+
 def test_v1_result_stays_readable_without_trace(tmp_path, instance):
     reserve_output(tmp_path / "out")
     write_results(tmp_path / "out", START, END, [instance])

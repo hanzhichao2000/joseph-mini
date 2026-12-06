@@ -29,6 +29,7 @@ class OrderSnapshot:
     reason: str | None = None
     submitted_at: datetime | None = None
     filled_at: datetime | None = None
+    placed_at: datetime | None = None
 
 
 class OrderManager:
