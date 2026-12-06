@@ -195,3 +195,24 @@ def test_a_fill_after_the_cancellation_confirmation_fails_the_day():
     )
     with pytest.raises(ValueError, match="cannot receive fills"):
         held_order_engine(session)
+
+
+def test_an_engine_without_a_session_uses_the_bar_gateway():
+    engine = TradingDayEngine(
+        initial_capital=1000,
+        multiplier=1,
+        margin_rate=1,
+        commission_config=ProductCommissionConfig(rate=0),
+    )
+    result = engine.replay_target_day(
+        trading_date=DAY,
+        opportunities=[(SYMBOL, 1, {SYMBOL}, {SYMBOL: bar("10:00")})],
+        settlement_price={SYMBOL: 100},
+        margin_rates={SYMBOL: 1},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        next_open=True,
+        contract_bars=[{SYMBOL: bar("11:00")}],
+    )
+    assert [(o.status, o.filled_at.isoformat()) for o in result.orders] == [
+        ("FILLED", "2025-01-02T11:00:00")
+    ]

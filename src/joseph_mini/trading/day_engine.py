@@ -846,12 +846,19 @@ class TradingDayEngine:
         margin_rate: float | Mapping[str, float],
         commission_config: ProductCommissionConfig | Mapping[str, ProductCommissionConfig],
         session_admission: bool = False,
-        gateway: GatewaySession,
-        feed: GatewayFeed,
+        gateway: GatewaySession | None = None,
+        feed: GatewayFeed | None = None,
     ) -> None:
+        """Carry settled state between day replays. Without a session, the bar gateway `gw-bar`
+        is opened on a fresh feed."""
         self._session_admission = session_admission
-        self._gateway = _CountingSession(gateway)
-        self._feed = feed
+        self._feed = feed if feed is not None else GatewayFeed()
+        session = gateway
+        if session is None:
+            import joseph_trading_gw
+
+            session = joseph_trading_gw.open_session("gw-bar", feed=self._feed)
+        self._gateway = _CountingSession(session)
         self._held_orders: dict[str, tuple[Order, Bar, tuple[date, int]]] = {}
         self._known_orders: dict[str, Order] = {}
         self._cancel_reasons: dict[str, str] = {}
