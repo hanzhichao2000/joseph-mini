@@ -17,6 +17,8 @@ def test_no_gateway_plugin_imports():
                 names = [alias.name for alias in node.names]
             elif isinstance(node, ast.ImportFrom):
                 names = [node.module or ""]
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                names = [node.value]
             else:
                 continue
             assert not any(name.startswith("joseph_trading_gw_") for name in names), path

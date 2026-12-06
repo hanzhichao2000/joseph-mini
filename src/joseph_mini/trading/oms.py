@@ -78,7 +78,7 @@ class OrderManager:
     def reject(self, order_id: str, reason: str) -> OrderSnapshot:
         if not reason.strip():
             raise ValueError("rejection reason required")
-        return self._transition(order_id, "REJECTED", {"PENDING"}, reason)
+        return self._transition(order_id, "REJECTED", {"PENDING", "ACCEPTED", "PARTIAL"}, reason)
 
     def cancel(self, order_id: str, reason: str | None = None) -> OrderSnapshot:
         return self._transition(order_id, "CANCELLED", {"PENDING", "ACCEPTED", "PARTIAL"}, reason)

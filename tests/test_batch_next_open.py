@@ -84,15 +84,6 @@ def test_open_change_does_not_change_submission_or_prior_ledger(tmp_path, env, n
                     "volume": 100.0,
                 }
             )
-    data["example-bars"].append(
-        {
-            "day": "2025-01-02",
-            "subject": "IF",
-            "symbol": "IF",
-            "timestamp": shanghai("2025-01-02", "10:05"),
-            "close": 3000.0,
-        }
-    )
     altered = deepcopy(data)
     for row in altered["contract-bars-5m"]:
         if row["symbol"] == "CFFEX.IF2502" and row["timestamp"] == shanghai("2025-01-02", "10:05"):
@@ -109,6 +100,9 @@ def test_open_change_does_not_change_submission_or_prior_ledger(tmp_path, env, n
         assert [r for r in a if r["timestamp"] <= "2025-01-02T10:00"] == [
             r for r in b if r["timestamp"] <= "2025-01-02T10:00"
         ]
+    # No decision happens at 10:05: the held order still fills at its contract's next bar there.
+    for result in (left, right):
+        assert _decision_rows(result, "2025-01-02#0")[2][0]["filled_at"].endswith("10:05:00")
     assert (
         _decision_rows(left, "2025-01-02#0")[3][0]["fill_price"]
         != _decision_rows(right, "2025-01-02#0")[3][0]["fill_price"]

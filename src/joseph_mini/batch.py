@@ -49,6 +49,7 @@ class ReplayDay:
     margin_rates: Mapping[str, float]
     multiplier: Mapping[str, float]
     settlement_timestamp: datetime
+    bars: Sequence[Mapping[str, Bar]] = ()
 
 
 @runtime_checkable
@@ -140,6 +141,7 @@ def _replay(
         result = engine.replay_target_day(
             trading_date=day,
             opportunities=plan.opportunities,
+            contract_bars=plan.bars,
             settlement_price=plan.settlement_price,
             margin_rates=plan.margin_rates,
             settlement_timestamp=plan.settlement_timestamp,
@@ -572,6 +574,7 @@ def _replay_weights(
         result = engine.replay_target_day(
             trading_date=day,
             opportunities=plan.opportunities,
+            contract_bars=plan.bars,
             settlement_price=plan.settlement_price,
             margin_rates=plan.margin_rates,
             settlement_timestamp=plan.settlement_timestamp,

@@ -116,6 +116,7 @@ def replay_day(
     _target: tuple[Sequence[tuple[str, float, set[str], Mapping[str, Bar]]], set[str]]
     | None = None,
     _next_open: bool = False,
+    _bars: Sequence[Mapping[str, Bar]] | None = None,
 ) -> DayResult:
     """Replay index futures with scalar or per-contract fill economics."""
     if not isfinite(initial_capital) or initial_capital < 0:
@@ -245,7 +246,13 @@ def replay_day(
         held = positions.get_all_positions()
         long_hold = short_hold = 0.0
         for candidate, _, _ in held_orders.values():
-            if candidate.offset == "OPEN" and candidate.order_id != exclude:
+            # An order the owner asked to cancel frees its reservation at the request; it stays
+            # tracked until the gateway confirms, so a fill that raced the cancellation is applied.
+            if (
+                candidate.offset == "OPEN"
+                and candidate.order_id != exclude
+                and candidate.order_id not in cancel_reasons
+            ):
                 value = waiting_margins[candidate.order_id].reserved_margin
                 if candidate.side == "BUY":
                     long_hold += value
@@ -290,7 +297,11 @@ def replay_day(
         refresh_margins()
         cancelled = False
         marked = sorted(
-            (key for key, (order, _, _) in held_orders.items() if order.offset == "OPEN"),
+            (
+                key
+                for key, (order, _, _) in held_orders.items()
+                if order.offset == "OPEN" and key not in cancel_reasons
+            ),
             key=lambda key: held_orders[key][2],
             reverse=True,
         )
@@ -307,7 +318,6 @@ def replay_day(
             if reason is not None:
                 _gateway.cancel(order_id)
                 cancel_reasons[order_id] = reason
-                forget(order_id)
                 refresh_margins()
                 cancelled = True
                 day, index = decision
@@ -329,29 +339,42 @@ def replay_day(
         """Push each moment's bars, then yield its submissions in decision-time order."""
         nonlocal last_pushed
         if _target is None:
-            for order, bar in events:
-                _feed.push(bar)
-                observe(bar)
-                last_pushed = bar.timestamp
+            for _, grouped in groupby(events, key=lambda event: event[1].timestamp):
+                same_time = list(grouped)
+                for observed in {bar.symbol: bar for _, bar in same_time}.values():
+                    _feed.push(observed)
+                    observe(observed)
+                    last_pushed = observed.timestamp
                 yield "drain"
-                yield _Submit(order, bar)
+                for order, bar in same_time:
+                    yield _Submit(order, bar)
             return
         opportunities, used_ids = _target
 
-        indexed = enumerate(opportunities)
-        for _, grouped in groupby(
-            indexed, key=lambda row: next(iter(row[1][3].values())).timestamp
-        ):
-            batch = list(grouped)
-            batch_stamp = next(iter(batch[0][1][3].values())).timestamp
-            batch_bars = [
-                bar for _, (_, _, _, opportunity) in batch for bar in opportunity.values()
-            ]
-            for observed in sorted(batch_bars, key=lambda bar: bar.timestamp):
+        decisions: dict[
+            datetime, list[tuple[int, tuple[str, float, set[str], Mapping[str, Bar]]]]
+        ] = {}
+        for row in enumerate(opportunities):
+            decisions.setdefault(next(iter(row[1][3].values())).timestamp, []).append(row)
+        arriving: dict[datetime, dict[str, Bar]] = {}
+        for mapping in _bars or ():
+            for bar in mapping.values():
+                arriving.setdefault(bar.timestamp, {})[bar.symbol] = bar
+        # Every bar of a moment is pushed once, before anything is decided at that moment.
+        for batch_stamp in sorted(decisions.keys() | arriving.keys()):
+            moment = arriving.get(batch_stamp, {})
+            for _, (_, _, _, opportunity) in decisions.get(batch_stamp, ()):
+                for bar in opportunity.values():
+                    if bar.timestamp == batch_stamp:
+                        moment[bar.symbol] = bar
+            for observed in moment.values():
                 _feed.push(observed)
                 observe(observed)
                 last_pushed = observed.timestamp
             yield "drain"
+            batch = decisions.get(batch_stamp)
+            if not batch:
+                continue
             timestamp = batch_stamp.time()
             if _session_admission and (
                 time(11, 25) <= timestamp <= time(11, 30)
@@ -553,7 +576,9 @@ def replay_day(
                     attempt += 1
         if _finalize:
             last_bars = {
-                bar.symbol: bar for _, bar in events if bar.timestamp == settlement_timestamp
+                symbol: bar
+                for symbol, bar in latest.items()
+                if bar.timestamp == settlement_timestamp
             }
             for index, position in enumerate(positions.get_all_positions()):
                 if position.symbol not in last_bars:
@@ -821,6 +846,7 @@ class TradingDayEngine:
         margin_rates: Mapping[str, float] | None = None,
         finalize: bool = False,
         next_open: bool = False,
+        contract_bars: Sequence[Mapping[str, Bar]] | None = None,
     ) -> DayResult:
         """Replay targets, including explicitly planned days with no opportunities.
 
@@ -899,6 +925,7 @@ class TradingDayEngine:
         self._require_usable()
         held_before, known_before = self._held_orders.copy(), self._known_orders.copy()
         reasons_before = self._cancel_reasons.copy()
+        pushed_before = self._feed.pushed
         try:
             result = replay_day(
                 trading_date=trading_date,
@@ -923,9 +950,14 @@ class TradingDayEngine:
                 _finalize=finalize,
                 _target=(opportunities, used_ids),
                 _next_open=next_open,
+                _bars=contract_bars,
             )
         except BaseException:
-            reached_gateway = len(self._known_orders) > len(known_before)
+            # Bars alone leave nothing to diverge on a retry; a command, or a bar seen while an
+            # order was held (it may have filled), does.
+            reached_gateway = len(self._known_orders) > len(known_before) or (
+                bool(held_before) and self._feed.pushed > pushed_before
+            )
             self._held_orders, self._known_orders = held_before, known_before
             self._cancel_reasons = reasons_before
             self._failed = self._failed or reached_gateway
@@ -968,6 +1000,7 @@ class TradingDayEngine:
         self._require_usable()
         held_before, known_before = self._held_orders.copy(), self._known_orders.copy()
         reasons_before = self._cancel_reasons.copy()
+        pushed_before = self._feed.pushed
         try:
             result = replay_day(
                 trading_date=trading_date,
@@ -991,7 +1024,11 @@ class TradingDayEngine:
                 _cancel_reasons=self._cancel_reasons,
             )
         except BaseException:
-            reached_gateway = len(self._known_orders) > len(known_before)
+            # Bars alone leave nothing to diverge on a retry; a command, or a bar seen while an
+            # order was held (it may have filled), does.
+            reached_gateway = len(self._known_orders) > len(known_before) or (
+                bool(held_before) and self._feed.pushed > pushed_before
+            )
             self._held_orders, self._known_orders = held_before, known_before
             self._cancel_reasons = reasons_before
             self._failed = self._failed or reached_gateway

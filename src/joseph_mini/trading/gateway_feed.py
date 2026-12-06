@@ -7,11 +7,13 @@ class GatewayFeed:
     def __init__(self) -> None:
         self._bars: deque[Bar] = deque()
         self._closed = False
+        self.pushed = 0
 
     def push(self, bar: Bar) -> None:
         if self._closed:
             raise ValueError("feed is closed")
         self._bars.append(bar)
+        self.pushed += 1
 
     def fetch(self) -> Bar | None:
         return self._bars.popleft() if self._bars else None
