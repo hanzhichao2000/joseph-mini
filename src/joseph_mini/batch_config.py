@@ -5,7 +5,7 @@ from datetime import date
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
-import joseph_trading_gw  # type: ignore[import-untyped]
+import joseph_trading_gw
 import yaml
 from pydantic import (
     BaseModel,

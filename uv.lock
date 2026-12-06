@@ -145,16 +145,16 @@ wheels = [
 
 [[package]]
 name = "joseph-api"
-version = "0.2.0"
-source = { git = "https://github.com/hanzhichao2000/joseph-api.git?rev=37b011db8b74e7e73f826fa825da68d2059ecb03#37b011db8b74e7e73f826fa825da68d2059ecb03" }
+version = "0.2.1"
+source = { git = "https://github.com/hanzhichao2000/joseph-api.git?rev=f3fd16c7fb1bc301a37f276d7909de0dda58644a#f3fd16c7fb1bc301a37f276d7909de0dda58644a" }
 dependencies = [
     { name = "pydantic" },
 ]
 
 [[package]]
 name = "joseph-dal"
-version = "0.4.1"
-source = { git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=86866478a5134682c7d5c05358019dbb75ec517b#86866478a5134682c7d5c05358019dbb75ec517b" }
+version = "0.4.2"
+source = { git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=535fa444667f0be5c154112b4a1f1b7fb1e5f25c#535fa444667f0be5c154112b4a1f1b7fb1e5f25c" }
 dependencies = [
     { name = "joseph-api" },
 ]
@@ -188,10 +188,10 @@ ux = [
 
 [package.metadata]
 requires-dist = [
-    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=37b011db8b74e7e73f826fa825da68d2059ecb03" },
-    { name = "joseph-dal", git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=86866478a5134682c7d5c05358019dbb75ec517b" },
-    { name = "joseph-trading-gw", git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?rev=a11af3159511132c9e8d80127c4ba3fad147d74b" },
-    { name = "joseph-trading-gw-bar", git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?subdirectory=plugins%2Fbar&rev=a11af3159511132c9e8d80127c4ba3fad147d74b" },
+    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=f3fd16c7fb1bc301a37f276d7909de0dda58644a" },
+    { name = "joseph-dal", git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=535fa444667f0be5c154112b4a1f1b7fb1e5f25c" },
+    { name = "joseph-trading-gw", git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?rev=641cccd98e0b84e3580defbec2d5d44c43ca9714" },
+    { name = "joseph-trading-gw-bar", git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?subdirectory=plugins%2Fbar&rev=641cccd98e0b84e3580defbec2d5d44c43ca9714" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=2.4.1" },
     { name = "pandas", marker = "extra == 'dev'", specifier = ">=2" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=3" },
@@ -207,16 +207,16 @@ provides-extras = ["dev", "ux"]
 
 [[package]]
 name = "joseph-trading-gw"
-version = "0.1.0"
-source = { git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?rev=a11af3159511132c9e8d80127c4ba3fad147d74b#a11af3159511132c9e8d80127c4ba3fad147d74b" }
+version = "0.1.2"
+source = { git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?rev=641cccd98e0b84e3580defbec2d5d44c43ca9714#641cccd98e0b84e3580defbec2d5d44c43ca9714" }
 dependencies = [
     { name = "joseph-api" },
 ]
 
 [[package]]
 name = "joseph-trading-gw-bar"
-version = "0.1.0"
-source = { git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?subdirectory=plugins%2Fbar&rev=a11af3159511132c9e8d80127c4ba3fad147d74b#a11af3159511132c9e8d80127c4ba3fad147d74b" }
+version = "0.1.2"
+source = { git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?subdirectory=plugins%2Fbar&rev=641cccd98e0b84e3580defbec2d5d44c43ca9714#641cccd98e0b84e3580defbec2d5d44c43ca9714" }
 dependencies = [
     { name = "joseph-api" },
     { name = "joseph-trading-gw" },
