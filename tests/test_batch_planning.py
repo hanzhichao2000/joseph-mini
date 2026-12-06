@@ -82,6 +82,7 @@ def test_strategy_without_opt_in_makes_no_calendar_demand(tmp_path, fixture_conf
         "orders",
         "decisions",
         "allocations",
+        "actions",
     }
     assert result.instances["strategy-1"].tables["decisions"].num_rows == 0
 

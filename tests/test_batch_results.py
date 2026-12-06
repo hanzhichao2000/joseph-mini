@@ -211,6 +211,42 @@ def _trace_instance(instance):
     )
 
 
+def test_action_round_trip(tmp_path, instance):
+    from dataclasses import replace
+
+    from joseph_mini.trading.day_engine import OrderAction
+
+    stamp = datetime.combine(START, time(11))
+    action = OrderAction(START, stamp, "order-1", "decision-1", "cancel", "margin", 200.0, 150.0)
+    day, result = instance.days[0]
+    traced = replace(_trace_instance(instance), days=((day, replace(result, actions=(action,))),))
+    reserve_output(tmp_path)
+    write_results(tmp_path, START, END, [traced], date_source="cli", configuration={})
+    table = read_results(tmp_path).instances["strategy-1"].tables["actions"]
+    assert table.column_names == [
+        "trading_date",
+        "timestamp",
+        "order_id",
+        "decision_id",
+        "action",
+        "reason",
+        "required_margin",
+        "available_margin",
+    ]
+    assert table.to_pylist() == [
+        {
+            "trading_date": START,
+            "timestamp": stamp.isoformat(),
+            "order_id": "order-1",
+            "decision_id": "decision-1",
+            "action": "cancel",
+            "reason": "margin",
+            "required_margin": 200.0,
+            "available_margin": 150.0,
+        }
+    ]
+
+
 def test_v1_result_stays_readable_without_trace(tmp_path, instance):
     reserve_output(tmp_path / "out")
     write_results(tmp_path / "out", START, END, [instance])

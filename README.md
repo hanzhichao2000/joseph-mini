@@ -71,7 +71,9 @@ plans from validated data. A strategy with `planning = "calendar"` and an intege
 `warmup_sessions` has its sessions derived from an admitted `trading_calendar` before
 its data demands. Mini owns date ordering, day replay, finalization and result
 publication; a result records its run metadata and the orders, decisions and
-allocations behind each fill. This precomputed target path uses the day engine's
+allocations behind each fill. The `actions` trace table records risk cancellations with
+`trading_date`, `timestamp`, `order_id`, `decision_id`, `action`, `reason`,
+`required_margin`, and `available_margin`. This precomputed target path uses the day engine's
 same-close timing and fractional quantities. Results mark same-close timing as
 look-ahead-sensitive. Use `joseph-mini runtime-check` for the existing runtime
 diagnostic.
