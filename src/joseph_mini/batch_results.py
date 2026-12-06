@@ -24,7 +24,7 @@ _INCOMPLETE = ".batch-incomplete"
 _MANIFEST = "manifest.json"
 _RUN = "run.json"
 _TABLES = ("daily", "fills", "positions", "ledger")
-_TRACE_TABLES = ("orders", "decisions", "allocations")
+_TRACE_TABLES = ("orders", "decisions", "allocations", "actions")
 _PACKAGES = ("joseph-mini", "joseph-dal", "joseph-api", "pyarrow")
 _SECRET_KEY = re.compile(r"TOKEN|KEY|SECRET|PASSWORD")
 _ABSOLUTE_PATH = re.compile(r"""(?<![\w/])/[^\s"'<>|,;\][{}()]+""")
@@ -93,6 +93,18 @@ _SCHEMAS = {
             pa.field("reason", pa.string()),
             pa.field("submitted_at", pa.string()),
             pa.field("filled_at", pa.string()),
+        ]
+    ),
+    "actions": pa.schema(
+        [
+            pa.field("trading_date", pa.date32(), nullable=False),
+            pa.field("timestamp", pa.string(), nullable=False),
+            pa.field("order_id", pa.string(), nullable=False),
+            pa.field("decision_id", pa.string(), nullable=False),
+            pa.field("action", pa.string(), nullable=False),
+            pa.field("reason", pa.string(), nullable=False),
+            pa.field("required_margin", pa.float64(), nullable=False),
+            pa.field("available_margin", pa.float64(), nullable=False),
         ]
     ),
     "decisions": pa.schema(
@@ -347,6 +359,21 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
                         ),
                         "filled_at": snapshot.filled_at.isoformat() if snapshot.filled_at else None,
                         "reason": snapshot.reason,
+                    }
+                )
+            for action in result.actions:
+                submission = _submission(action.order_id)
+                linked = instance.allocation_context.get(submission, {}) if submission else {}
+                rows["actions"].append(
+                    {
+                        "trading_date": action.trading_date,
+                        "timestamp": action.timestamp.isoformat(),
+                        "order_id": action.order_id,
+                        "decision_id": linked.get("decision_id") or action.decision_id,
+                        "action": action.action,
+                        "reason": action.reason,
+                        "required_margin": action.required_margin,
+                        "available_margin": action.available_margin,
                     }
                 )
             for request in result.allocations:

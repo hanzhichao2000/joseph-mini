@@ -1,0 +1,172 @@
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+from test_batch_next_open import engine_bar, engine_day, make_engine
+
+A = "CFFEX.IF2502"
+B = "CFFEX.IH2502"
+
+
+def test_recheck_later_mark_releases_reservation():
+    a = engine_bar(2, "10:00", A)
+    marked = engine_bar(2, "10:30", A, 200)
+    b = engine_bar(2, "10:30", B)
+    result = engine_day(
+        make_engine(150),
+        2,
+        [(A, 1, {A}, {A: a}), (B, 1, {B}, {A: marked, B: b})],
+        [{A: None}, {B: engine_bar(2, "11:00", B)}],
+    )
+    assert [(o.symbol, o.status) for o in result.orders] == [(A, "CANCELLED"), (B, "FILLED")]
+    action = result.actions[0]
+    assert (action.required_margin, action.available_margin) == (200, 150)
+    assert action.reason.startswith("Insufficient margin:")
+    assert result.orders[0].reason == action.reason
+    assert action.timestamp == marked.timestamp
+
+
+def test_recheck_keeps_decision_price_when_no_new_bar():
+    a = engine_bar(2, "10:00", A)
+    b = engine_bar(2, "10:30", B)
+    result = engine_day(
+        make_engine(150),
+        2,
+        [(A, 1, {A}, {A: a}), (B, 1, {B}, {B: b})],
+        [{A: None}, {B: None}],
+    )
+    assert not result.actions
+    assert result.allocations[1].admitted_quantity == 0.5
+    assert all(o.reason == "unfilled at session end" for o in result.orders)
+
+
+def test_reverse_decision_order_and_reserved_decision_price():
+    a = engine_bar(2, "10:00", A)
+    b = engine_bar(2, "10:10", B)
+    a_mark = engine_bar(2, "10:20", A, 130)
+    b_mark = engine_bar(2, "10:20", B, 130)
+    result = engine_day(
+        make_engine(200),
+        2,
+        [(A, 1, {A}, {A: a}), (B, 1, {B}, {B: b}), (A, 1, {A}, {A: a_mark, B: b_mark})],
+        [{A: None}, {B: None}, {A: None}],
+    )
+    assert len(result.actions) == 1
+    action = result.actions[0]
+    assert action.order_id == "target-2025-01-02-1-0"
+    assert (action.required_margin, action.available_margin) == (130, 100)
+    assert [(o.order_id, o.reason) for o in result.orders] == [
+        (action.order_id, action.reason),
+        ("target-2025-01-02-0-0", "unfilled at session end"),
+    ]
+
+
+def test_recheck_leaves_closing_order_alone():
+    engine = make_engine(200)
+    engine_day(
+        engine, 1, [(A, 1, {A}, {A: engine_bar(1, "10:00", A)})], [{A: engine_bar(1, "11:00", A)}]
+    )
+    result = engine_day(engine, 2, [(A, 0, {A}, {A: engine_bar(2, "10:00", A)})], [{A: None}])
+    assert not result.actions
+    assert [(o.offset, o.reason) for o in result.orders] == [("CLOSE", "unfilled at session end")]
+
+
+def test_cancelled_order_rejects_fill():
+    from joseph_mini.trading.models import Fill, Order
+    from joseph_mini.trading.oms import OrderManager
+
+    bar = engine_bar(2, "10:00", A)
+    order = Order(
+        order_id="order", timestamp=bar.timestamp, symbol=A, side="BUY", offset="OPEN", quantity=1
+    )
+    oms = OrderManager()
+    oms.submit(order)
+    oms.accept(order.order_id)
+    oms.cancel(order.order_id, "risk")
+    fill = Fill(
+        timestamp=bar.timestamp,
+        symbol=A,
+        side="BUY",
+        offset="OPEN",
+        fill_id="fill",
+        order_id="order",
+        fill_price=100,
+        fill_quantity=1,
+        trading_date=bar.trading_date,
+    )
+    with pytest.raises(ValueError):
+        oms.apply_fill(fill)
+    assert oms.snapshot(order.order_id).filled_quantity == 0
+
+
+def test_day_end_recheck_before_session_end(monkeypatch):
+    from joseph_mini.trading.hard_risk import MarginCheckResult, SimpleMarginChecker
+
+    original = SimpleMarginChecker.check_margin
+    calls = 0
+
+    def check(self, *args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            return MarginCheckResult(False, 100, 100, "end risk")
+        return original(self, *args)
+
+    monkeypatch.setattr(SimpleMarginChecker, "check_margin", check)
+    bar = engine_bar(2, "10:00", A)
+    result = engine_day(make_engine(), 2, [(A, 1, {A}, {A: bar})], [{A: None}])
+    assert result.orders[0].reason == "end risk"
+    assert result.actions[0].reason == "end risk"
+    assert result.actions[0].timestamp.hour == 15
+    assert calls == 2
+
+
+def test_batch_publishes_margin_cancellation(tmp_path, monkeypatch):
+    import weight_stub
+    from test_batch_next_open import NextOpenStub, with_ih
+    from test_batch_weights import env_builder, rows, run, shanghai
+
+    monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", NextOpenStub)
+    data = with_ih(rows())
+    for row in data["contract-day"]:
+        if row["day"] in ("2025-01-02", "2025-01-03"):
+            row["margin_rate"] = 0.5
+    stamp = shanghai("2025-01-03", "11:00")
+    data["example-bars"].append(
+        {"day": "2025-01-03", "subject": "IF", "symbol": "IF", "timestamp": stamp, "close": 3000.0}
+    )
+    data["contract-bars-5m"].append(
+        {
+            "day": "2025-01-03",
+            "subject": "IF",
+            "symbol": A,
+            "timestamp": stamp,
+            "open": 7500.0,
+            "high": 7500.0,
+            "low": 3000.0,
+            "close": 3000.0,
+            "volume": 100.0,
+        }
+    )
+    config = env_builder(tmp_path, monkeypatch)(
+        data,
+        initial={"IF": A, "IH": B},
+        products=("IF", "IH"),
+        weights_by_day={"2025-01-03": 0.9},
+    )
+    tables = run(tmp_path, config).instances["strategy-1"].tables
+    actions = tables["actions"].to_pylist()
+    assert len(actions) == 1
+    action = actions[0]
+    order = next(
+        row for row in tables["orders"].to_pylist() if row["order_id"] == action["order_id"]
+    )
+    assert order["symbol"] == B and order["status"] == "CANCELLED"
+    assert order["reason"] == action["reason"]
+    assert action["reason"] == (
+        "Insufficient margin: required 450000.00, available 74415.00, shortfall 375585.00"
+    )
+    assert (action["required_margin"], action["available_margin"]) == (450000.0, 74415.0)
