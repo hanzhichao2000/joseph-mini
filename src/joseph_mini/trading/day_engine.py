@@ -92,6 +92,8 @@ def replay_day(
     should_submit: Callable[[Order, Bar, tuple[Fill, ...]], bool] | None = None,
     _ledger: LedgerStore | None = None,
     _positions: PositionManager | None = None,
+    _oms: OrderManager | None = None,
+    _reserved_margins: dict[str, OpeningMargin] | None = None,
     _session_admission: bool = False,
     _finalize: bool = False,
     _target: tuple[Sequence[tuple[str, float, set[str], Mapping[str, Bar]]], set[str]]
@@ -207,11 +209,11 @@ def replay_day(
     )
     positions = _positions if _positions is not None else PositionManager()
     accounting = FuturesFillAccounting(ledger=ledger, position_manager=positions)
-    oms = OrderManager()
+    oms = _oms if _oms is not None else OrderManager()
     policy = _fill_policy if _fill_policy is not None else default_fill_policy()
     waiting: list[tuple[Order, Bar, Bar | None]] = []
     waiting_keys: dict[str, tuple[date, int]] = {}
-    waiting_margins: dict[str, OpeningMargin] = {}
+    waiting_margins = _reserved_margins if _reserved_margins is not None else {}
     admitted_record: OpeningMargin | None = None
     fills: list[Fill] = []
     snapshots: list[OrderSnapshot] = []
@@ -787,6 +789,8 @@ class TradingDayEngine:
         self._commission_config = commission_config
         self._ledger: LedgerStore | None = None
         self._positions = PositionManager()
+        self._oms = OrderManager()
+        self._reserved_margins: dict[str, OpeningMargin] = {}
         self._date: date | None = None
         self._settlement_timestamp: datetime | None = None
         self._order_ids: set[str] = set()
@@ -879,6 +883,8 @@ class TradingDayEngine:
                 init_timestamp=events[0][1].timestamp if events else settlement_timestamp,
             )
         used_ids = set(self._order_ids)
+        oms = deepcopy(self._oms)
+        reserved_margins = self._reserved_margins.copy()
         result = replay_day(
             trading_date=trading_date,
             events=events,
@@ -891,6 +897,8 @@ class TradingDayEngine:
             margin_rates=margin_rates,
             _ledger=ledger,
             _positions=positions,
+            _oms=oms,
+            _reserved_margins=reserved_margins,
             _session_admission=self._session_admission,
             _finalize=finalize,
             _target=(opportunities, used_ids),
@@ -899,6 +907,7 @@ class TradingDayEngine:
             _fill_policy=self._fill_policy,
         )
         self._ledger, self._positions = ledger, positions
+        self._oms, self._reserved_margins = oms, reserved_margins
         self._date, self._settlement_timestamp = trading_date, settlement_timestamp
         self._order_ids = used_ids
         return result
@@ -930,6 +939,8 @@ class TradingDayEngine:
         positions.reset_daily_pnl()
         if ledger is None and events:
             ledger = LedgerStore(self._initial_capital, init_timestamp=events[0][1].timestamp)
+        oms = deepcopy(self._oms)
+        reserved_margins = self._reserved_margins.copy()
         result = replay_day(
             trading_date=trading_date,
             events=events,
@@ -943,10 +954,13 @@ class TradingDayEngine:
             should_submit=should_submit,
             _ledger=ledger,
             _positions=positions,
+            _oms=oms,
+            _reserved_margins=reserved_margins,
             _fill_policy=self._fill_policy,
         )
         self._ledger = ledger
         self._positions = positions
+        self._oms, self._reserved_margins = oms, reserved_margins
         self._date = trading_date
         self._settlement_timestamp = settlement_timestamp
         self._order_ids.update(order.order_id for order, _ in events)

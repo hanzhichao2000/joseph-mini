@@ -5,6 +5,7 @@ application: it does not perform accounting, persist state, reconcile targets, o
 venue reports, or recover incomplete financial applications. It is not a live gateway.
 """
 
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
 from math import isfinite
@@ -39,6 +40,14 @@ class OrderManager:
         self._lock = RLock()
         self._orders: dict[str, OrderSnapshot] = {}
         self._fills: dict[str, Fill] = {}
+
+    def __deepcopy__(self, memo: dict[int, object]) -> "OrderManager":
+        with self._lock:
+            result = OrderManager()
+            memo[id(self)] = result
+            result._orders = deepcopy(self._orders, memo)
+            result._fills = deepcopy(self._fills, memo)
+            return result
 
     def submit(self, order: Order) -> OrderSnapshot:
         with self._lock:
