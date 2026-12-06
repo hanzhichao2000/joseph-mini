@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from importlib import import_module
 from pathlib import Path
@@ -49,7 +49,6 @@ class ReplayDay:
     multiplier: Mapping[str, float]
     settlement_timestamp: datetime
     fill_bars: Sequence[Mapping[str, Bar | None]] = ()
-    open_bars: Mapping[str, Bar] = field(default_factory=dict)
 
 
 @runtime_checkable
@@ -565,9 +564,7 @@ def _replay_weights(
     previous = replay.prior(days[0])
     for day in days:
         try:
-            plan, previous = replay.plan(
-                day, targets[day], positions, previous, engine.pending_symbols()
-            )
+            plan, previous = replay.plan(day, targets[day], positions, previous)
         except WeightStrategyError as exc:
             raise BatchError(str(exc)) from exc
         multiplier.update(plan.multiplier)
@@ -580,7 +577,6 @@ def _replay_weights(
             settlement_timestamp=plan.settlement_timestamp,
             finalize=day == days[-1],
             fill_bars=plan.fill_bars,
-            open_bars=plan.open_bars,
             next_open=weight_strategy.decision_timing == "next_open",
         )
         results.append((day, result))

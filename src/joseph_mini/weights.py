@@ -161,7 +161,6 @@ class WeightReplay:
         targets: Sequence[WeightTarget],
         positions: tuple[Position, ...],
         previous: Resolution | None,
-        pending: Sequence[str] = (),
     ) -> tuple["ReplayDay", Resolution | None]:
         """Build the engine's day from the targets, resolving the main contract at each `as_of`."""
         self.target_counts[day] = len(targets)
@@ -174,9 +173,6 @@ class WeightReplay:
         opportunities: list[tuple[str, float, set[str], dict[str, Bar]]] = []
         fills: list[Mapping[str, Bar | None]] = []
         day_bars = self.bars_by_day.get(day, {})
-        open_bars = {
-            name: min(bars, key=lambda bar: bar.timestamp) for name, bars in day_bars.items()
-        }
         consumed = 0
         for as_of, batch in groupby(targets, key=lambda target: self._aware(target.timestamp)):
             # Every decision time is its own cutoff: a row not known yet is no input, and a
@@ -287,7 +283,7 @@ class WeightReplay:
 
         day_rows = self.contract_days.get(day, ())
         economics = {row["symbol"]: row for row in day_rows}
-        for name in held | {opportunity[0] for opportunity in opportunities} | set(pending):
+        for name in held | {opportunity[0] for opportunity in opportunities}:
             if name not in economics:
                 raise WeightStrategyError(f"missing contract-day row for {name} on {day}")
         replay = ReplayDay(
@@ -297,7 +293,6 @@ class WeightReplay:
             multiplier={name: float(row["multiplier"]) for name, row in economics.items()},
             settlement_timestamp=self._cutoff(day_rows),
             fill_bars=fills,
-            open_bars=open_bars,
         )
         return replay, resolution
 

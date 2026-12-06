@@ -253,12 +253,6 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
     names = _TABLES + (_TRACE_TABLES if trace else ())
     rows: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
     seen_entries: set[str] = set()
-    not_submitted = {
-        (r.decision_day, r.opportunity_index): r
-        for _, result in instance.days
-        for r in result.allocations
-        if r.decision_day is not None
-    }
     for day, result in instance.days:
         fees: dict[str, float] = {}
         for entry in result.entries:
@@ -356,9 +350,6 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
                     }
                 )
             for request in result.allocations:
-                if request.decision_day is not None:
-                    continue
-                request = not_submitted.get((day, request.opportunity_index), request)
                 context = instance.allocation_context.get((day, request.opportunity_index), {})
                 rows["allocations"].append(
                     {

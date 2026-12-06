@@ -54,34 +54,6 @@ def test_same_weights_use_selected_timing(tmp_path, env, monkeypatch):
     assert _decision_rows(later, "2025-01-02#0")[3][0]["timestamp"].endswith("15:00:00")
 
 
-def test_cross_session_pending_fills_at_first_open(tmp_path, env, next_open):
-    data = data_at(
-        shanghai("2025-01-02", "15:00"),
-        shanghai("2025-01-03", "09:35"),
-        shanghai("2025-01-03", "15:00"),
-    )
-    result = run(tmp_path, env(data))
-    _, allocations, orders, fills = _decision_rows(result, "2025-01-02#0")
-    assert len(orders) == len(fills) == 1
-    assert orders[0]["trading_date"].isoformat() == "2025-01-03"
-    assert orders[0]["decision_id"] == "2025-01-02#0"
-    assert orders[0]["submitted_at"] == orders[0]["filled_at"] == fills[0]["filled_at"]
-    assert fills[0]["submitted_at"] == fills[0]["filled_at"]
-    assert fills[0]["fill_price"] == 3000.0
-    assert allocations[0]["requested_quantity"] == 2.0
-    assert fills[0]["timestamp"].startswith("2025-01-03T09:35")
-
-
-def test_window_end_reports_unsubmitted_intent(tmp_path, env, next_open):
-    data = data_at(shanghai("2025-01-02", "15:00"), shanghai("2025-01-03", "15:00"))
-    # The last decision raises the weight, so its top-up order has no next bar.
-    result = run(tmp_path, env(data, weights_by_day={"2025-01-03": 0.9}))
-    _, allocations, orders, fills = _decision_rows(result, "2025-01-03#0")
-    assert not orders and not fills
-    assert allocations[0]["admitted_quantity"] is None
-    assert allocations[0]["reason"] == "not submitted: no next session in the window"
-
-
 def test_open_change_does_not_change_submission_or_prior_ledger(tmp_path, env, next_open):
     data = data_at(
         shanghai("2025-01-02", "09:55"),
@@ -213,65 +185,6 @@ def test_two_products_at_one_timestamp_fill_before_the_later_decision(tmp_path, 
     assert len(orders) == 2 and all(r["status"] == "FILLED" for r in orders)
 
 
-def test_a_carried_order_fills_before_the_first_decision_of_the_day(tmp_path, env, next_open):
-    data = data_at(
-        shanghai("2025-01-02", "15:00"),
-        shanghai("2025-01-03", "09:35"),
-        shanghai("2025-01-03", "15:00"),
-    )
-    result = run(tmp_path, env(data))
-    orders = [r for r in result.instances["strategy-1"].tables["orders"].to_pylist()]
-    decision_orders = [r for r in orders if r["kind"] == "decision"]
-    assert [(r["decision_id"], r["filled_at"][11:19]) for r in decision_orders] == [
-        ("2025-01-02#0", "09:35:00")
-    ]
-    # The 10:00 decision on IH finds its position already at target and orders nothing.
-    assert len(orders) == 2
-
-
-def test_a_carried_order_needs_todays_contract_row(tmp_path, env, next_open):
-    data = data_at(
-        shanghai("2025-01-02", "15:00"),
-        shanghai("2025-01-03", "09:35"),
-        shanghai("2025-01-03", "15:00"),
-    )
-    data["contract-day"] = [
-        row
-        for row in data["contract-day"]
-        if not (row["day"] == "2025-01-03" and row["symbol"] == "CFFEX.IF2502")
-    ]
-    with pytest.raises(BatchError, match="missing contract-day row for CFFEX.IF2502 on 2025-01-03"):
-        run(tmp_path, env(data))
-
-
-def test_a_carried_opening_is_admitted_again_at_the_fill_price(tmp_path, env, next_open):
-    data = data_at(
-        shanghai("2025-01-02", "15:00"),
-        shanghai("2025-01-03", "09:35"),
-        shanghai("2025-01-03", "15:00"),
-    )
-    for row in data["contract-day"]:
-        if row["day"] == "2025-01-03" and row["symbol"] == "CFFEX.IF2502":
-            row["margin_rate"] = 0.95
-    # The market gaps fivefold overnight: the fill price needs more margin than the share.
-    for row in data["contract-bars-5m"]:
-        if (
-            row["day"] == "2025-01-03"
-            and row["symbol"] == "CFFEX.IF2502"
-            and row["timestamp"].endswith("01:35:00+00:00")
-        ):
-            row.update(open=15000.0, high=15000.0, low=15000.0, close=15000.0)
-    result = run(tmp_path, env(data))
-    orders = [r for r in result.instances["strategy-1"].tables["orders"].to_pylist()]
-    carried = [r for r in orders if r["decision_id"] == "2025-01-02#0"]
-    assert len(carried) == 1 and carried[0]["status"] == "REJECTED"
-    assert not [
-        r
-        for r in result.instances["strategy-1"].tables["fills"].to_pylist()
-        if r["order_id"] == carried[0]["order_id"]
-    ]
-
-
 class WrongQuantityStub(NextOpenStub):
     def build_targets(self, as_of, weights, context):
         targets = super().build_targets(as_of, weights, context)
@@ -394,56 +307,6 @@ def test_a_fill_whose_bar_is_later_waits_for_the_earlier_decision(tmp_path, env,
     ]
 
 
-def test_a_carried_order_with_a_late_first_bar_fills_after_the_earlier_decision(
-    tmp_path, env, next_open
-):
-    data = with_ih(
-        data_at(
-            shanghai("2025-01-02", "15:00"),
-            shanghai("2025-01-03", "09:35"),
-            shanghai("2025-01-03", "15:00"),
-        )
-    )
-    # On the second day IF's first bar is at 10:00; both products decide at 09:35, and
-    # IF's own decision is skipped while its carried order waits.
-    sparse(data, "CFFEX.IF2502", "2025-01-03", {"10:00", "15:00"})
-    data["contract-bars-5m"].append(
-        {
-            "day": "2025-01-03",
-            "subject": "IF",
-            "symbol": "CFFEX.IF2502",
-            "timestamp": shanghai("2025-01-03", "10:00"),
-            "open": 3000.0,
-            "high": 3000.0,
-            "low": 3000.0,
-            "close": 3000.0,
-            "volume": 100.0,
-        }
-    )
-    result = run(
-        tmp_path,
-        env(data, initial={"IF": "CFFEX.IF2502", "IH": "CFFEX.IH2502"}, products=("IF", "IH")),
-    )
-    orders = [
-        r
-        for r in result.instances["strategy-1"].tables["orders"].to_pylist()
-        if r["kind"] == "decision"
-    ]
-    carried = next(
-        r
-        for r in orders
-        if r["symbol"] == "CFFEX.IF2502" and r["order_id"].startswith("target-2025-01-02")
-    )
-    assert carried["filled_at"][11:19] == "10:00:00"
-    allocations = result.instances["strategy-1"].tables["allocations"].to_pylist()
-    # IF's own 09:35 decision has no IF bar to price and stays visible as a gap.
-    if_gap = next(r for r in allocations if r["decision_id"] == "2025-01-03#0")
-    assert if_gap["requested_quantity"] is None
-    assert "no contract bar" in if_gap["reason"]
-    ih = next(r for r in allocations if r["decision_id"] == "2025-01-03#1")
-    assert ih["admitted_quantity"] == 2.0
-
-
 class PoisonedAllocationStub(NextOpenStub):
     def build_targets(self, as_of, weights, context):
         for product, weight in weights:
@@ -501,7 +364,6 @@ def engine_day(
     day,
     opportunities,
     fill_bars,
-    open_bars=None,
     finalize=False,
     symbols=("CFFEX.IF2502", "CFFEX.IH2502"),
 ):
@@ -514,50 +376,9 @@ def engine_day(
         margin_rates=dict.fromkeys(symbols, 1),
         settlement_timestamp=datetime(2025, 1, day, 15),
         fill_bars=fill_bars,
-        open_bars=open_bars,
         next_open=True,
         finalize=finalize,
     )
-
-
-def test_deferred_hold_limits_other_product_without_affecting_settlement():
-    a, b = "CFFEX.IF2502", "CFFEX.IH2502"
-    engine = make_engine()
-    first = engine_bar(2, "10:00", a)
-    later = engine_bar(2, "11:00", b)
-    result = engine_day(
-        engine, 2, [(a, 0.75, {a}, {a: first}), (b, 1, {b}, {b: later})], [{a: None}, {b: None}]
-    )
-    assert result.allocations[1].admitted_quantity == pytest.approx(0.25)
-    assert result.capital == 100 and result.settlement_pnl == 0 and result.account_margin == 0
-    assert not result.orders and not result.fills
-
-
-def test_rejected_intent_releases_hold_for_later_admission():
-    a, b = "CFFEX.IF2502", "CFFEX.IH2502"
-    engine = make_engine()
-    first = engine_bar(2, "10:00", a)
-    engine_day(engine, 2, [(a, 0.75, {a}, {a: first})], [{a: None}])
-    opening = engine_bar(3, "09:35", a, 200)
-    later = engine_bar(3, "10:00", b)
-    result = engine_day(engine, 3, [(b, 1, {b}, {b: later})], [{b: None}], {a: opening})
-    assert result.orders[0].status == "REJECTED"
-    assert "Insufficient margin" in result.orders[0].reason
-    assert result.allocations[0].admitted_quantity == 1
-    assert engine.pending_symbols() == (b,)
-
-
-def test_intent_waits_through_session_without_contract_bar():
-    a = "CFFEX.IF2502"
-    engine = make_engine()
-    first = engine_bar(2, "10:00", a)
-    engine_day(engine, 2, [(a, 0.75, {a}, {a: first})], [{a: None}])
-    middle = engine_day(engine, 3, [], [], {})
-    assert not middle.orders and not middle.fills and engine.pending_symbols() == (a,)
-    opening = engine_bar(4, "09:35", a)
-    result = engine_day(engine, 4, [], [], {a: opening})
-    assert result.orders[0].status == "FILLED" and result.fills[0].timestamp == opening.timestamp
-    assert not engine.pending_symbols()
 
 
 def test_skipped_intraday_order_is_not_enqueued():
@@ -569,7 +390,6 @@ def test_skipped_intraday_order_is_not_enqueued():
 
     a = "CFFEX.IF2502"
     first, later = engine_bar(2, "10:00", a), engine_bar(2, "11:00", a)
-    pending = []
     result = replay_day(
         trading_date=first.trading_date,
         events=[],
@@ -584,10 +404,9 @@ def test_skipped_intraday_order_is_not_enqueued():
         _target=([(a, 1, {a}, {a: first})], set()),
         _next_open=True,
         _fill_bars=[{a: later}],
-        _pending=pending,
         _fill_policy=NextBarOpenFillSimulator(),
     )
-    assert not result.orders and not result.fills and not pending
+    assert not result.orders and not result.fills
 
 
 def test_rejected_intraday_order_is_not_enqueued(monkeypatch):
@@ -605,7 +424,6 @@ def test_rejected_intraday_order_is_not_enqueued(monkeypatch):
     )
     a = "CFFEX.IF2502"
     first, later = engine_bar(2, "10:00", a), engine_bar(2, "11:00", a)
-    pending = []
     result = replay_day(
         trading_date=first.trading_date,
         events=[],
@@ -619,45 +437,10 @@ def test_rejected_intraday_order_is_not_enqueued(monkeypatch):
         _target=([(a, 1, {a}, {a: first})], set()),
         _next_open=True,
         _fill_bars=[{a: later}],
-        _pending=pending,
         _fill_policy=NextBarOpenFillSimulator(),
     )
     assert len(result.orders) == 1 and result.orders[0].status == "REJECTED"
-    assert not result.fills and not pending
-
-
-def test_two_deferred_intents_are_submitted_in_decision_order(tmp_path, env, next_open):
-    data = with_ih(
-        data_at(
-            shanghai("2025-01-02", "15:00"),
-            shanghai("2025-01-03", "09:35"),
-            shanghai("2025-01-03", "15:00"),
-        )
-    )
-    # Without IH's morning bars both products first decide at the last bar of 2025-01-02.
-    morning = shanghai("2025-01-02", "09:35")
-    for name in ("example-bars", "contract-bars-5m"):
-        data[name] = [row for row in data[name] if row["timestamp"] != morning]
-    result = run(
-        tmp_path,
-        env(data, initial={"IF": "CFFEX.IF2502", "IH": "CFFEX.IH2502"}, products=("IF", "IH")),
-    )
-    tables = result.instances["strategy-1"].tables
-    assert not [
-        r for r in tables["orders"].to_pylist() if r["trading_date"].isoformat() == "2025-01-02"
-    ]
-    opened = [
-        r
-        for r in tables["orders"].to_pylist()
-        if r["trading_date"].isoformat() == "2025-01-03" and r["kind"] == "decision"
-    ]
-    assert [r["order_id"] for r in opened] == [
-        "target-2025-01-02-0-0",
-        "target-2025-01-02-1-0",
-    ]
-    assert {(r["submitted_at"], r["filled_at"], r["status"]) for r in opened} == {
-        ("2025-01-03T09:35:00", "2025-01-03T09:35:00", "FILLED")
-    }
+    assert not result.fills
 
 
 def test_a_roll_target_submits_both_legs_at_the_decision_bar(tmp_path, env, next_open):
@@ -679,108 +462,6 @@ def test_a_roll_target_submits_both_legs_at_the_decision_bar(tmp_path, env, next
     }
 
 
-def test_a_deferred_roll_closes_then_opens_at_the_next_session_open():
-    old, new = "CFFEX.IF2502", "CFFEX.IH2502"
-
-    def bars(day, clock):
-        return {name: engine_bar(day, clock, name) for name in (old, new)}
-
-    engine = make_engine(capital=1000)
-    engine_day(engine, 1, [(old, 1, {old}, bars(1, "10:00"))], [bars(1, "11:00")])
-    held = engine_day(engine, 2, [(new, 1, {old, new}, bars(2, "15:00"))], [{old: None, new: None}])
-    assert not held.orders and not held.fills
-    assert engine.pending_symbols() == (old, new)
-    result = engine_day(engine, 3, [], [], bars(3, "09:35"))
-    assert [(o.symbol, o.side, o.offset, o.status) for o in result.orders] == [
-        (old, "SELL", "CLOSE", "FILLED"),
-        (new, "BUY", "OPEN", "FILLED"),
-    ]
-    assert all(order.filled_at == result.fills[0].timestamp for order in result.orders)
-    assert [(p.symbol, p.direction, p.quantity) for p in result.positions] == [(new, "LONG", 1)]
-    assert not engine.pending_symbols()
-
-
-def test_a_roll_waits_whole_when_one_leg_has_no_later_bar():
-    old, new = "CFFEX.IF2502", "CFFEX.IH2502"
-
-    def bars(day, clock):
-        return {name: engine_bar(day, clock, name) for name in (old, new)}
-
-    engine = make_engine(capital=1000)
-    engine_day(engine, 1, [(old, 1, {old}, bars(1, "10:00"))], [bars(1, "11:00")])
-    # The old contract has no later bar while the new one has: the roll is not split
-    # across the session boundary, which would hold both contracts overnight.
-    held = engine_day(
-        engine,
-        2,
-        [(new, 1, {old, new}, bars(2, "14:55"))],
-        [{old: None, new: engine_bar(2, "15:00", new)}],
-    )
-    assert not held.orders and not held.fills
-    assert engine.pending_symbols() == (old, new)
-    result = engine_day(engine, 3, [], [], bars(3, "09:35"))
-    assert [(o.symbol, o.side, o.offset, o.status) for o in result.orders] == [
-        (old, "SELL", "CLOSE", "FILLED"),
-        (new, "BUY", "OPEN", "FILLED"),
-    ]
-    assert [(p.symbol, p.direction, p.quantity) for p in result.positions] == [(new, "LONG", 1)]
-
-
-def test_a_deferred_roll_leaves_together_in_a_later_session():
-    old, new = "CFFEX.IF2502", "CFFEX.IH2502"
-
-    def bars(day, clock):
-        return {name: engine_bar(day, clock, name) for name in (old, new)}
-
-    engine = make_engine(capital=1000)
-    engine_day(engine, 1, [(old, 1, {old}, bars(1, "10:00"))], [bars(1, "11:00")])
-    engine_day(engine, 2, [(new, 1, {old, new}, bars(2, "15:00"))], [{old: None, new: None}])
-    # Only the new contract trades: the opening leg does not leave ahead of the closing leg.
-    alone = engine_day(engine, 3, [], [], {new: engine_bar(3, "09:35", new)})
-    assert not alone.orders and engine.pending_symbols() == (old, new)
-    # Both trade but the new contract opens first: the closing leg leaves at its own bar and
-    # the opening leg, which would then fill before it, waits for a later session.
-    skewed = engine_day(
-        engine, 4, [], [], {new: engine_bar(4, "09:30", new), old: engine_bar(4, "09:35", old)}
-    )
-    assert [(o.symbol, o.side, o.offset, o.status) for o in skewed.orders] == [
-        (old, "SELL", "CLOSE", "FILLED")
-    ]
-    assert engine.pending_symbols() == (new,)
-    result = engine_day(engine, 5, [], [], {new: engine_bar(5, "09:35", new)})
-    assert [(o.symbol, o.side, o.offset, o.status) for o in result.orders] == [
-        (new, "BUY", "OPEN", "FILLED")
-    ]
-    assert not engine.pending_symbols()
-
-
-def test_window_end_reports_each_unsubmitted_leg():
-    old, new = "CFFEX.IF2502", "CFFEX.IH2502"
-    engine = make_engine(capital=1000)
-    engine_day(
-        engine,
-        1,
-        [(old, 1, {old}, {old: engine_bar(1, "10:00", old)})],
-        [{old: engine_bar(1, "11:00", old)}],
-    )
-    last_old, last_new = engine_bar(2, "15:00", old), engine_bar(2, "15:00", new)
-    result = engine_day(
-        engine,
-        2,
-        [(new, 1, {old, new}, {old: last_old, new: last_new})],
-        [{old: None, new: None}],
-        finalize=True,
-    )
-    assert not [order for order in result.orders if order.order_id.startswith("target-")]
-    assert [
-        (a.symbol, a.admitted_quantity, a.reason) for a in result.allocations if a.decision_day
-    ] == [
-        (old, None, "not submitted: no next session in the window"),
-        (new, None, "not submitted: no next session in the window"),
-    ]
-    assert not engine.pending_symbols()
-
-
 def test_a_later_opportunity_cannot_manage_a_contract_with_a_leg_waiting():
     old, new, other = "CFFEX.IF2502", "CFFEX.IH2502", "CFFEX.IC2502"
 
@@ -789,7 +470,7 @@ def test_a_later_opportunity_cannot_manage_a_contract_with_a_leg_waiting():
 
     engine = make_engine(capital=1000)
     engine_day(engine, 1, [(old, 1, {old}, bars(1, "10:00", (old,)))], [bars(1, "11:00", (old,))])
-    # The roll to the new contract waits as a whole; a later decision on the same product
+    # The roll waits; a later decision on the same product
     # names a third contract and still manages the position the closing leg is waiting for.
     held = engine_day(
         engine,
@@ -805,100 +486,6 @@ def test_a_later_opportunity_cannot_manage_a_contract_with_a_leg_waiting():
         (new, 1, None),
         (other, None, "order pending"),
     ]
-    assert engine.pending_symbols() == (old, new)
-
-
-def test_a_closing_leg_does_not_wait_for_the_opening_legs_bar():
-    from datetime import datetime
-
-    old, new, third = "CFFEX.IF2502", "CFFEX.IH2502", "CFFEX.IC2502"
-
-    def bars(day, clock, names):
-        return {name: engine_bar(day, clock, name) for name in names}
-
-    def third_day(open_bars):
-        engine = make_engine(capital=1000)
-        engine_day(
-            engine, 1, [(old, 1, {old}, bars(1, "10:00", (old,)))], [bars(1, "11:00", (old,))]
-        )
-        engine_day(
-            engine,
-            2,
-            [(new, 1, {old, new}, bars(2, "15:00", (old, new)))],
-            [{old: None, new: None}],
-        )
-        # Another product decides at 09:35 and 10:05; the opening leg's contract opens at 10:05.
-        result = engine_day(
-            engine,
-            3,
-            [
-                (third, 1, {third}, bars(3, "09:35", (third,))),
-                (third, 1, {third}, bars(3, "10:05", (third,))),
-            ],
-            [bars(3, "09:40", (third,)), bars(3, "10:10", (third,))],
-            open_bars,
-            symbols=(old, new, third),
-        )
-        return engine, result
-
-    engine, with_bar = third_day(
-        {old: engine_bar(3, "09:35", old), new: engine_bar(3, "10:05", new)}
-    )
-    _, without = third_day({old: engine_bar(3, "09:35", old)})
-    # Removing a bar that only arrives at 10:05 changes nothing about the 09:35 closing leg.
-    closing = [
-        [
-            (o.order_id, o.status, o.submitted_at, o.filled_at)
-            for o in result.orders
-            if o.symbol == old
-        ]
-        for result in (with_bar, without)
-    ]
-    assert closing[0] == closing[1]
-    assert closing[0] == [
-        (
-            "target-2025-01-02-0-0",
-            "FILLED",
-            datetime(2025, 1, 3, 9, 35),
-            datetime(2025, 1, 3, 9, 35),
-        )
-    ]
-    assert [(o.status, o.submitted_at) for o in with_bar.orders if o.symbol == new] == [
-        ("FILLED", datetime(2025, 1, 3, 10, 5))
-    ]
-    assert not [o for o in without.orders if o.symbol == new]
-    assert engine.pending_symbols() == ()
-
-
-def test_an_opening_leg_that_misses_its_bar_waits_for_a_later_session():
-    old, new, third = "CFFEX.IF2502", "CFFEX.IH2502", "CFFEX.IC2502"
-    symbols = (old, new, third)
-
-    def bars(day, clock, names):
-        return {name: engine_bar(day, clock, name) for name in names}
-
-    engine = make_engine(capital=1000)
-    engine_day(engine, 1, [(old, 1, {old}, bars(1, "10:00", (old,)))], [bars(1, "11:00", (old,))])
-    engine_day(
-        engine, 2, [(new, 1, {old, new}, bars(2, "15:00", (old, new)))], [{old: None, new: None}]
-    )
-    # The opening leg's contract opens at 09:30, the closing leg's at 09:35, and a decision
-    # falls at 09:30: a fill given later would be one that decision never saw.
-    skewed = engine_day(
-        engine,
-        3,
-        [(third, 1, {third}, bars(3, "09:30", (third,)))],
-        [bars(3, "09:40", (third,))],
-        {old: engine_bar(3, "09:35", old), new: engine_bar(3, "09:30", new)},
-        symbols=symbols,
-    )
-    assert sorted(
-        (o.symbol, o.status, o.submitted_at.hour, o.submitted_at.minute) for o in skewed.orders
-    ) == sorted([(third, "FILLED", 9, 30), (old, "FILLED", 9, 35)])
-    assert engine.pending_symbols() == (new,)
-    result = engine_day(engine, 4, [], [], {new: engine_bar(4, "09:35", new)}, symbols=symbols)
-    assert [(o.symbol, o.status) for o in result.orders] == [(new, "FILLED")]
-    assert not engine.pending_symbols()
 
 
 def make_volume_limited_engine(capital=1000):
@@ -913,30 +500,6 @@ def make_volume_limited_engine(capital=1000):
         commission_config=ProductCommissionConfig(rate=0),
         fill_policy=NextBarOpenFillSimulator(volume_limit_ratio=0.1),
     )
-
-
-def test_an_unfilled_deferred_close_drops_the_opening_leg():
-    from datetime import date
-
-    old, new = "CFFEX.IF2502", "CFFEX.IH2502"
-
-    def bars(day, clock):
-        return {name: engine_bar(day, clock, name) for name in (old, new)}
-
-    engine = make_volume_limited_engine()
-    engine_day(engine, 1, [(old, 1, {old}, bars(1, "10:00"))], [bars(1, "11:00")])
-    engine_day(engine, 2, [(new, 1, {old, new}, bars(2, "15:00"))], [{old: None, new: None}])
-    # The old contract's first bar has no volume: its closing leg is cancelled at the open.
-    quiet = engine_bar(3, "09:35", old).model_copy(update={"volume": 0})
-    result = engine_day(engine, 3, [], [], {old: quiet, new: engine_bar(3, "09:35", new)})
-    assert [(o.symbol, o.side, o.status, o.reason) for o in result.orders] == [
-        (old, "SELL", "CANCELLED", "unfilled at day end")
-    ]
-    assert [
-        (a.symbol, a.admitted_quantity, a.reason, a.decision_day) for a in result.allocations
-    ] == [(new, None, "not submitted: a closing leg was not filled", date(2025, 1, 2))]
-    assert [(p.symbol, p.direction, p.quantity) for p in result.positions] == [(old, "LONG", 1)]
-    assert not engine.pending_symbols()
 
 
 def test_an_unfilled_intraday_close_cancels_the_opening_leg():
@@ -956,12 +519,11 @@ def test_an_unfilled_intraday_close_cancels_the_opening_leg():
     )
     assert sorted((o.symbol, o.status, o.reason) for o in result.orders) == sorted(
         [
-            (old, "CANCELLED", "unfilled at day end"),
+            (old, "CANCELLED", "unfilled at session end"),
             (new, "CANCELLED", "a closing leg was not filled"),
         ]
     )
     assert [(p.symbol, p.direction) for p in result.positions] == [(old, "LONG")]
-    assert not engine.pending_symbols()
 
 
 def test_a_skipped_closing_leg_keeps_the_opening_leg_from_leaving():
@@ -1039,7 +601,6 @@ def test_an_opening_leg_whose_bar_precedes_its_closing_leg_is_cancelled():
         "a closing leg had not filled at its bar"
     ]
     assert not result.positions
-    assert not engine.pending_symbols()
 
 
 def test_submission_does_not_read_the_order_of_later_bars():
@@ -1084,33 +645,83 @@ def test_a_passed_opening_leg_is_cancelled_before_a_later_admission():
         return {name: engine_bar(day, clock, name, price) for name in names}
 
     engine = make_engine(capital=450)
-    # The old contract is opened in the morning; a third contract's target waits in the
-    # afternoon for a contract bar, so it is deferred.
     engine_day(
         engine,
         1,
-        [
-            (old, 1, {old}, bars(1, "10:00", (old,))),
-            (third, 1, {third}, bars(1, "14:55", (third,))),
-        ],
-        [{old: engine_bar(1, "11:00", old)}, {third: None}],
+        [(old, 1, {old}, bars(1, "10:00", (old,)))],
+        [{old: engine_bar(1, "11:00", old)}],
         symbols=symbols,
     )
-    assert engine.pending_symbols() == (third,)
-    # The next session submits a roll at 09:55: the opening leg's bar is 10:00, the closing
-    # leg's 10:05, and the third contract's first bar opens at 10:03.
     result = engine_day(
         engine,
         2,
-        [(new, 1, {old, new}, bars(2, "09:55", (old, new)))],
-        [{old: engine_bar(2, "10:05", old), new: engine_bar(2, "10:00", new)}],
-        bars(2, "10:03", (third,), 300.0),
+        [
+            (new, 1, {old, new}, bars(2, "09:55", (old, new))),
+            (third, 1, {third}, bars(2, "10:03", (third,), 300.0)),
+        ],
+        [
+            {old: engine_bar(2, "10:05", old), new: engine_bar(2, "10:00", new)},
+            {third: engine_bar(2, "10:04", third, 300.0)},
+        ],
         symbols=symbols,
     )
-    # The opening leg is cancelled at its bar, so the 10:03 admission reserves nothing for it.
     assert [(o.order_id, o.status) for o in result.orders] == [
         ("target-2025-01-02-0-1", "CANCELLED"),
-        ("target-2025-01-01-1-0", "FILLED"),
+        ("target-2025-01-02-1-0", "FILLED"),
         ("target-2025-01-02-0-0", "FILLED"),
     ]
-    assert not engine.pending_symbols()
+
+
+def test_unfilled_order_cancelled_at_session_end():
+    symbol = "CFFEX.IF2502"
+    decision = engine_bar(2, "15:00", symbol)
+    result = engine_day(
+        make_engine(), 2, [(symbol, 1, {symbol}, {symbol: decision})], [{symbol: None}]
+    )
+    assert [(o.status, o.reason) for o in result.orders] == [
+        ("CANCELLED", "unfilled at session end")
+    ]
+    assert not result.fills
+
+
+def test_last_bar_roll_cancels_both_legs():
+    old, new = "CFFEX.IF2502", "CFFEX.IH2502"
+    engine = make_engine(capital=1000)
+    engine_day(
+        engine,
+        1,
+        [(old, 1, {old}, {old: engine_bar(1, "10:00", old)})],
+        [{old: engine_bar(1, "11:00", old)}],
+    )
+    result = engine_day(
+        engine,
+        2,
+        [(new, 1, {old, new}, {s: engine_bar(2, "15:00", s) for s in (old, new)})],
+        [{old: None, new: None}],
+    )
+    assert [(o.symbol, o.status, o.reason) for o in result.orders] == [
+        (old, "CANCELLED", "unfilled at session end"),
+        (new, "CANCELLED", "a closing leg was not filled"),
+    ]
+    assert [(p.symbol, p.quantity) for p in result.positions] == [(old, 1)]
+
+
+def test_submission_is_identical_with_or_without_later_bar():
+    symbol = "CFFEX.IF2502"
+    decision = engine_bar(2, "10:00", symbol)
+
+    def replay(later):
+        return engine_day(
+            make_engine(), 2, [(symbol, 1, {symbol}, {symbol: decision})], [{symbol: later}]
+        )
+
+    a = replay(engine_bar(2, "11:00", symbol)).orders[0]
+    b = replay(None).orders[0]
+    assert (a.order_id, a.symbol, a.side, a.offset, a.quantity, a.submitted_at) == (
+        b.order_id,
+        b.symbol,
+        b.side,
+        b.offset,
+        b.quantity,
+        b.submitted_at,
+    )
