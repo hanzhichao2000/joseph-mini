@@ -5,7 +5,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from test_batch_next_open import engine_bar, engine_day, make_engine
+from test_margin_release_points import engine_bar, engine_day, make_engine
 
 A = "CFFEX.IF2502"
 B = "CFFEX.IH2502"
@@ -13,20 +13,25 @@ B = "CFFEX.IH2502"
 
 def test_recheck_later_mark_releases_reservation():
     a = engine_bar(2, "10:00", A)
-    marked = engine_bar(2, "10:30", A, 200)
-    b = engine_bar(2, "10:30", B)
+    marked = engine_bar(2, "10:00", A, 200)
+    b = engine_bar(2, "10:10", B)
+    engine = make_engine(150)
     result = engine_day(
-        make_engine(150),
+        engine,
         2,
-        [(A, 1, {A}, {A: a}), (B, 1, {B}, {A: marked, B: b})],
-        [{A: None}, {B: engine_bar(2, "11:00", B)}],
+        [
+            (A, 1, {A}, {A: a, B: engine_bar(2, "10:00", B)}),
+            (B, 0, {B}, {B: engine_bar(2, "10:00", B), A: marked}),
+            (B, 1, {B}, {B: b}),
+        ],
+        [{B: engine_bar(2, "11:00", B)}],
     )
-    assert [(o.symbol, o.status) for o in result.orders] == [(A, "CANCELLED"), (B, "FILLED")]
+    assert [(o.symbol, o.status) for o in result.orders] == [(B, "FILLED"), (A, "CANCELLED")]
     action = result.actions[0]
-    assert (action.required_margin, action.available_margin) == (200, 150)
+    assert (action.required_margin, action.available_margin) == (200, 100)
     assert action.reason.startswith("Insufficient margin:")
-    assert result.orders[0].reason == action.reason
-    assert action.timestamp == marked.timestamp
+    assert result.orders[1].reason == action.reason
+    assert action.timestamp == engine_bar(2, "11:00", B).timestamp
 
 
 def test_recheck_keeps_decision_price_when_no_new_bar():
@@ -40,28 +45,36 @@ def test_recheck_keeps_decision_price_when_no_new_bar():
     )
     assert not result.actions
     assert result.allocations[1].admitted_quantity == 0.5
-    assert all(o.reason == "unfilled at session end" for o in result.orders)
+    assert all(o.reason == None for o in result.orders)
 
 
 def test_reverse_decision_order_and_reserved_decision_price():
     a = engine_bar(2, "10:00", A)
-    b = engine_bar(2, "10:10", B)
-    a_mark = engine_bar(2, "10:20", A, 130)
-    b_mark = engine_bar(2, "10:20", B, 130)
+    b = engine_bar(2, "10:00", B)
+    c = "CFFEX.IC2502"
+    b_mark = engine_bar(2, "10:00", B, 130)
+    engine = make_engine(200)
     result = engine_day(
-        make_engine(200),
+        engine,
         2,
-        [(A, 1, {A}, {A: a}), (B, 1, {B}, {B: b}), (A, 1, {A}, {A: a_mark, B: b_mark})],
-        [{A: None}, {B: None}, {A: None}],
+        [
+            (A, 1, {A}, {A: a}),
+            (B, 1, {B}, {B: b}),
+            (c, 0, {c}, {c: engine_bar(2, "10:00", c, 50), B: b_mark}),
+            (c, 1, {c}, {c: engine_bar(2, "10:10", c, 50)}),
+        ],
+        [{c: engine_bar(2, "10:20", c, 50)}],
+        symbols=(A, B, c),
     )
     assert len(result.actions) == 1
     action = result.actions[0]
     assert action.order_id == "target-2025-01-02-1-0"
     assert (action.required_margin, action.available_margin) == (130, 100)
-    assert [(o.order_id, o.reason) for o in result.orders] == [
-        (action.order_id, action.reason),
-        ("target-2025-01-02-0-0", "unfilled at session end"),
-    ]
+    assert [(o.order_id, o.reason) for o in result.orders] == [(action.order_id, action.reason)]
+    remaining = engine._oms.snapshot("target-2025-01-02-0-0")
+    assert remaining.status == "ACCEPTED"
+    assert remaining.reason is None
+    assert engine._reserved_margins[remaining.order_id].reserved_margin == 100
 
 
 def test_recheck_leaves_closing_order_alone():
@@ -71,7 +84,10 @@ def test_recheck_leaves_closing_order_alone():
     )
     result = engine_day(engine, 2, [(A, 0, {A}, {A: engine_bar(2, "10:00", A)})], [{A: None}])
     assert not result.actions
-    assert [(o.offset, o.reason) for o in result.orders] == [("CLOSE", "unfilled at session end")]
+    assert not result.fills
+    assert [(order.offset, order.symbol) for order, _, _ in engine._held_orders.values()] == [
+        ("CLOSE", A)
+    ]
 
 
 def test_cancelled_order_rejects_fill():

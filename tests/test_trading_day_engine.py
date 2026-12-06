@@ -1,12 +1,14 @@
 from datetime import date, datetime
 
+import joseph_trading_gw
 import pytest
+from gateway_stub import gateway_engine as TradingDayEngine
+from gateway_stub import gateway_replay as replay_day
 
 from joseph_mini.trading import day_engine
-from joseph_mini.trading.day_engine import replay_day
 from joseph_mini.trading.economics import ProductCommissionConfig
+from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.models import Bar, Fill, Order
-from joseph_mini.trading.simulator import ClosePriceFillSimulator
 
 DAY = date(2025, 1, 2)
 SYMBOL = "CFFEX.IF2503"
@@ -37,9 +39,21 @@ def order(id_: str, side: str, offset: str, hour: int = 10) -> Order:
     )
 
 
+def carried_state(engine):
+    return (
+        engine._positions.get_all_positions(),
+        None if engine._ledger is None else engine._ledger.entries(),
+        engine._oms._orders.copy(),
+        engine._oms._fills.copy(),
+        engine._reserved_margins.copy(),
+        engine._held_orders.copy(),
+        engine._known_orders.copy(),
+    )
+
+
 def test_intraday_targets_multiple_products_and_roll() -> None:
     other, new = "CFFEX.IH2503", "CFFEX.IF2506"
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
@@ -78,7 +92,7 @@ def test_intraday_targets_multiple_products_and_roll() -> None:
 
 
 def test_intraday_missing_bar_rolls_back_fills_and_date() -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
@@ -106,7 +120,7 @@ def test_intraday_missing_bar_rolls_back_fills_and_date() -> None:
 
 
 def test_empty_bars_with_unmet_target_fails_explicitly() -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
@@ -126,7 +140,7 @@ def test_empty_bars_with_unmet_target_fails_explicitly() -> None:
 
 
 def test_flat_zero_target_without_bars_is_rejected_without_committing_day() -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
@@ -155,10 +169,13 @@ def test_partial_target_fill_fails_closed_and_rolls_back() -> None:
         "margin_rate": 0.1,
         "commission_config": ProductCommissionConfig(fixed_per_lot=2),
     }
+    feed = GatewayFeed()
     limited = day_engine.TradingDayEngine(
-        **economics, fill_policy=ClosePriceFillSimulator(volume_limit_ratio=0.1)
+        **economics,
+        gateway=joseph_trading_gw.open_session("gw-bar", feed=feed, participation=0.1),
+        feed=feed,
     )
-    engine = day_engine.TradingDayEngine(**economics)
+    engine = TradingDayEngine(**economics)
     kwargs = {
         "trading_date": DAY,
         "symbol": SYMBOL,
@@ -179,7 +196,7 @@ def test_partial_target_fill_fails_closed_and_rolls_back() -> None:
 
 
 def test_target_settlement_failure_after_fill_rolls_back_day() -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=150,
         multiplier=10,
         margin_rate=0.1,
@@ -194,9 +211,19 @@ def test_target_settlement_failure_after_fill_rolls_back_day() -> None:
         "settlement_price": 100,
         "settlement_timestamp": datetime(2025, 1, 2, 15),
     }
+    before = carried_state(engine)
     with pytest.raises(ValueError, match="deficit"):
         engine.replay_target_day(**kwargs, margin_rates={SYMBOL: 0.2})
-    result = engine.replay_target_day(**kwargs, margin_rates={SYMBOL: 0.1})
+    assert carried_state(engine) == before
+    with pytest.raises(ValueError, match="open a new engine"):
+        engine.replay_target_day(**kwargs, margin_rates={SYMBOL: 0.1})
+    fresh = TradingDayEngine(
+        initial_capital=150,
+        multiplier=10,
+        margin_rate=0.1,
+        commission_config=ProductCommissionConfig(fixed_per_lot=2),
+    )
+    result = fresh.replay_target_day(**kwargs, margin_rates={SYMBOL: 0.1})
     assert len(result.orders) == len(result.fills) == 1
     assert result.positions[0].quantity == 1
     assert result.capital == 148
@@ -204,7 +231,7 @@ def test_target_settlement_failure_after_fill_rolls_back_day() -> None:
 
 
 def test_target_reversal_replans_after_close() -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
@@ -237,7 +264,7 @@ def test_target_reversal_replans_after_close() -> None:
 def test_target_roll_uses_old_bar_and_stops_on_unfilled_close(blocked: bool) -> None:
     new = "CFFEX.IF2506"
     unrelated = "CFFEX.IH2503"
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
@@ -297,7 +324,7 @@ def test_target_rejected_open_does_not_retry_forever(monkeypatch: pytest.MonkeyP
         "check_margin",
         lambda *args, **kwargs: MarginCheckResult(False, 100, 0, "rejected"),
     )
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=50,
         multiplier=10,
         margin_rate=0.1,
@@ -318,7 +345,7 @@ def test_target_rejected_open_does_not_retry_forever(monkeypatch: pytest.MonkeyP
 
 
 def test_target_insufficient_capital_admits_fractional_open() -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=50,
         multiplier=10,
         margin_rate=0.1,
@@ -358,7 +385,7 @@ def test_replay_open_reserves_commission_before_admission(capital: float, status
 
 
 def test_target_open_still_allocates_after_reserving_commission() -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=100,
         multiplier=10,
         margin_rate=0.1,
@@ -471,7 +498,7 @@ def test_unfilled_limit_up_order_is_cancelled() -> None:
 
 
 def test_two_days_carry_positions_and_ledger() -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
@@ -505,7 +532,7 @@ def test_two_days_carry_positions_and_ledger() -> None:
 
 
 def test_no_event_day_settles_carried_position_and_can_close_next_day() -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
@@ -557,7 +584,7 @@ def test_no_event_day_settles_carried_position_and_can_close_next_day() -> None:
 
 
 def test_failed_day_does_not_change_carried_state() -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
@@ -574,6 +601,7 @@ def test_failed_day_does_not_change_carried_state() -> None:
     next_time = datetime(2025, 1, 3, 10)
     next_bar = bar(120).model_copy(update={"timestamp": next_time, "trading_date": next_day})
     bad_close = order("b", "SELL", "CLOSE_TODAY").model_copy(update={"timestamp": next_time})
+    before = carried_state(engine)
     with pytest.raises(ValueError):
         engine.replay_day(
             trading_date=next_day,
@@ -582,8 +610,30 @@ def test_failed_day_does_not_change_carried_state() -> None:
             settlement_timestamp=datetime(2025, 1, 3, 15),
             margin_rates={SYMBOL: 0.1},
         )
+    assert carried_state(engine) == before
     good_close = bad_close.model_copy(update={"offset": "CLOSE_YESTERDAY"})
-    second = engine.replay_day(
+    with pytest.raises(ValueError, match="open a new engine"):
+        engine.replay_day(
+            trading_date=next_day,
+            events=[(good_close, next_bar)],
+            settlement_price=120,
+            settlement_timestamp=datetime(2025, 1, 3, 15),
+            margin_rates={SYMBOL: 0.1},
+        )
+    fresh = TradingDayEngine(
+        initial_capital=10000,
+        multiplier=10,
+        margin_rate=0.1,
+        commission_config=ProductCommissionConfig(rate=0),
+    )
+    fresh.replay_day(
+        trading_date=DAY,
+        events=[(order("a", "BUY", "OPEN"), bar(100))],
+        settlement_price=110,
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={SYMBOL: 0.1},
+    )
+    second = fresh.replay_day(
         trading_date=next_day,
         events=[(good_close, next_bar)],
         settlement_price=120,
@@ -595,7 +645,7 @@ def test_failed_day_does_not_change_carried_state() -> None:
 
 
 def test_rejects_replayed_day_and_changed_symbol() -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
@@ -629,7 +679,7 @@ def test_rejects_replayed_day_and_changed_symbol() -> None:
 
 
 def test_rejects_order_id_reused_on_later_day() -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
@@ -658,7 +708,7 @@ def test_rejects_order_id_reused_on_later_day() -> None:
 
 
 def test_settlement_margin_revalues_hedged_legs_across_days() -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
@@ -694,7 +744,7 @@ def test_settlement_margin_revalues_hedged_legs_across_days() -> None:
 
 @pytest.mark.parametrize("rates", [None, {}, {SYMBOL: 0}, {SYMBOL: 1.1}, {SYMBOL: float("nan")}])
 def test_rejects_missing_or_invalid_settlement_rate_without_committing_day(rates: object) -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
@@ -732,7 +782,7 @@ def test_rejects_unqualified_symbol_even_when_no_fill() -> None:
 
 def test_multi_contract_settlement_uses_account_larger_side_across_days() -> None:
     other = "CFFEX.IH2503"
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
@@ -1049,7 +1099,7 @@ def test_rejected_open_does_not_consume_cash_for_later_order() -> None:
 
 
 def test_admission_uses_position_margin_not_gross_market_value() -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=200,
         multiplier=10,
         margin_rate=0.1,
@@ -1234,7 +1284,7 @@ def test_rejection_keeps_original_market_order_unmodified() -> None:
 
 
 def test_day_engine_records_rejected_order_id_across_days() -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=50,
         multiplier=10,
         margin_rate=0.1,
@@ -1265,7 +1315,7 @@ def test_day_engine_records_rejected_order_id_across_days() -> None:
 
 def test_per_contract_economics_fills_and_carried_settlement() -> None:
     other = "CFFEX.IH2503"
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier={SYMBOL: 10, other: 20},
         margin_rate={SYMBOL: 0.1, other: 0.2},
@@ -1313,7 +1363,7 @@ def test_missing_contract_economics_rejected_without_committing(field: str) -> N
         },
     }
     economics[field] = {SYMBOL: economics[field][SYMBOL]}
-    engine = day_engine.TradingDayEngine(initial_capital=10000, **economics)
+    engine = TradingDayEngine(initial_capital=10000, **economics)
     with pytest.raises(ValueError):
         engine.replay_day(
             trading_date=DAY,
@@ -1332,7 +1382,7 @@ def test_missing_contract_economics_rejected_without_committing(field: str) -> N
 
 @pytest.mark.parametrize("blocked", [False, True])
 def test_decide_open_after_observing_close_fill(blocked: bool) -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
@@ -1367,7 +1417,7 @@ def test_decide_open_after_observing_close_fill(blocked: bool) -> None:
 
 
 def test_session_admission_rejects_open_and_close_before_order_creation() -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
@@ -1398,7 +1448,7 @@ def test_session_admission_rejects_open_and_close_before_order_creation() -> Non
 
 
 def test_terminal_finalize_closes_at_final_bar_despite_session_gate() -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
@@ -1426,7 +1476,7 @@ def test_terminal_finalize_closes_at_final_bar_despite_session_gate() -> None:
 
 
 def test_terminal_finalize_no_fill_rolls_back_day() -> None:
-    engine = day_engine.TradingDayEngine(
+    engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
@@ -1442,12 +1492,22 @@ def test_terminal_finalize_no_fill_rolls_back_day() -> None:
         "finalize": True,
     }
     opening = (SYMBOL, 1, {SYMBOL}, {SYMBOL: bar(100)})
+    before = carried_state(engine)
     with pytest.raises(ValueError, match="forced close.*no fill"):
         engine.replay_target_day(
             **kwargs, opportunities=[opening, (SYMBOL, 0, {SYMBOL}, {SYMBOL: limited})]
         )
-    result = engine.replay_target_day(
-        **kwargs, opportunities=[opening, (SYMBOL, 0, {SYMBOL}, {SYMBOL: bar(105, 15)})]
+    assert carried_state(engine) == before
+    opportunities = [opening, (SYMBOL, 0, {SYMBOL}, {SYMBOL: bar(105, 15)})]
+    with pytest.raises(ValueError, match="open a new engine"):
+        engine.replay_target_day(**kwargs, opportunities=opportunities)
+    fresh = TradingDayEngine(
+        initial_capital=10000,
+        multiplier=10,
+        margin_rate=0.1,
+        commission_config=ProductCommissionConfig(rate=0),
+        session_admission=True,
     )
+    result = fresh.replay_target_day(**kwargs, opportunities=opportunities)
     assert len(result.fills) == 2
     assert not result.positions

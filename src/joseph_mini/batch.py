@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from types import ModuleType
 from typing import Any, Protocol, runtime_checkable
 
+import joseph_trading_gw
 from joseph_dal import (
     CoverageCell,
     discover_batch_providers,
@@ -24,8 +25,8 @@ from joseph_mini.batch_results import BatchInstanceResult, reserve_output, write
 from joseph_mini.portfolio import EqualNotionalAllocation
 from joseph_mini.trading.day_engine import DayResult, TradingDayEngine
 from joseph_mini.trading.economics import ProductCommissionConfig
+from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.models import Bar, Position
-from joseph_mini.trading.simulator import ClosePriceFillSimulator, NextBarOpenFillSimulator
 from joseph_mini.weights import (
     CONTRACT_BARS,
     CONTRACT_DAY,
@@ -48,7 +49,7 @@ class ReplayDay:
     margin_rates: Mapping[str, float]
     multiplier: Mapping[str, float]
     settlement_timestamp: datetime
-    fill_bars: Sequence[Mapping[str, Bar | None]] = ()
+    bars: Sequence[Mapping[str, Bar]] = ()
 
 
 @runtime_checkable
@@ -121,13 +122,15 @@ def _replay(
         raise BatchError("strategy must prepare replay days within the configured interval")
     multiplier: dict[str, float] = {}
     margin_rates: dict[str, float] = {}
+    feed = GatewayFeed()
     engine = TradingDayEngine(
         initial_capital=initial_capital,
         multiplier=multiplier,
         margin_rate=margin_rates,
         commission_config=commission,
         session_admission=strategy.session_admission,
-        fill_policy=ClosePriceFillSimulator(),
+        gateway=joseph_trading_gw.open_session(config.gateway, feed=feed),
+        feed=feed,
     )
     results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()
@@ -138,6 +141,7 @@ def _replay(
         result = engine.replay_target_day(
             trading_date=day,
             opportunities=plan.opportunities,
+            contract_bars=plan.bars,
             settlement_price=plan.settlement_price,
             margin_rates=plan.margin_rates,
             settlement_timestamp=plan.settlement_timestamp,
@@ -547,17 +551,15 @@ def _replay_weights(
         raise BatchError("strategy must prepare replay days within the configured interval")
     multiplier: dict[str, float] = {}
     margin_rates: dict[str, float] = {}
+    feed = GatewayFeed()
     engine = TradingDayEngine(
         initial_capital=share,
         multiplier=multiplier,
         margin_rate=margin_rates,
         commission_config=commission,
         session_admission=strategy.session_admission,
-        fill_policy=(
-            NextBarOpenFillSimulator()
-            if weight_strategy.decision_timing == "next_open"
-            else ClosePriceFillSimulator()
-        ),
+        gateway=joseph_trading_gw.open_session(config.gateway, feed=feed),
+        feed=feed,
     )
     results: list[tuple[_date, DayResult]] = []
     positions: tuple[Position, ...] = ()
@@ -572,11 +574,11 @@ def _replay_weights(
         result = engine.replay_target_day(
             trading_date=day,
             opportunities=plan.opportunities,
+            contract_bars=plan.bars,
             settlement_price=plan.settlement_price,
             margin_rates=plan.margin_rates,
             settlement_timestamp=plan.settlement_timestamp,
             finalize=day == days[-1],
-            fill_bars=plan.fill_bars,
             next_open=weight_strategy.decision_timing == "next_open",
         )
         results.append((day, result))

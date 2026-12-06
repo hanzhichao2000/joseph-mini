@@ -171,8 +171,6 @@ class WeightReplay:
         resolution = previous
         held = {position.symbol for position in positions}
         opportunities: list[tuple[str, float, set[str], dict[str, Bar]]] = []
-        fills: list[Mapping[str, Bar | None]] = []
-        day_bars = self.bars_by_day.get(day, {})
         consumed = 0
         for as_of, batch in groupby(targets, key=lambda target: self._aware(target.timestamp)):
             # Every decision time is its own cutoff: a row not known yet is no input, and a
@@ -270,14 +268,6 @@ class WeightReplay:
                 opportunities.append(
                     (contract, quantity, managed, self._opportunity(stamp, managed))
                 )
-                fills.append(
-                    {
-                        name: next(
-                            (bar for bar in day_bars.get(name, ()) if bar.timestamp > stamp), None
-                        )
-                        for name in managed
-                    }
-                )
             consumed += len(weights)
         from joseph_mini.batch import ReplayDay
 
@@ -292,7 +282,7 @@ class WeightReplay:
             margin_rates={name: float(row["margin_rate"]) for name, row in economics.items()},
             multiplier={name: float(row["multiplier"]) for name, row in economics.items()},
             settlement_timestamp=self._cutoff(day_rows),
-            fill_bars=fills,
+            bars=list(_bars_of_the_day(self.bars_by_day.get(day, {})).values()),
         )
         return replay, resolution
 
@@ -345,3 +335,13 @@ class _Context:
     @property
     def allocation(self) -> Allocation:
         return self.replay.allocation
+
+
+def _bars_of_the_day(day_bars: Mapping[str, Sequence[Bar]]) -> dict[datetime, dict[str, Bar]]:
+    """Every bar of the day, by timestamp: the gateway fills a held order at its contract's next
+    bar, not at the next decision, and an order can wait on a contract no decision names today."""
+    grouped: dict[datetime, dict[str, Bar]] = {}
+    for name in sorted(day_bars):
+        for bar in day_bars[name]:
+            grouped.setdefault(bar.timestamp, {})[name] = bar
+    return grouped

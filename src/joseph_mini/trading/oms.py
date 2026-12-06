@@ -5,6 +5,7 @@ application: it does not perform accounting, persist state, reconcile targets, o
 venue reports, or recover incomplete financial applications. It is not a live gateway.
 """
 
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
 from math import isfinite
@@ -29,6 +30,7 @@ class OrderSnapshot:
     reason: str | None = None
     submitted_at: datetime | None = None
     filled_at: datetime | None = None
+    placed_at: datetime | None = None
 
 
 class OrderManager:
@@ -38,6 +40,14 @@ class OrderManager:
         self._lock = RLock()
         self._orders: dict[str, OrderSnapshot] = {}
         self._fills: dict[str, Fill] = {}
+
+    def __deepcopy__(self, memo: dict[int, object]) -> "OrderManager":
+        with self._lock:
+            result = OrderManager()
+            memo[id(self)] = result
+            result._orders = deepcopy(self._orders, memo)
+            result._fills = deepcopy(self._fills, memo)
+            return result
 
     def submit(self, order: Order) -> OrderSnapshot:
         with self._lock:
@@ -68,10 +78,23 @@ class OrderManager:
     def reject(self, order_id: str, reason: str) -> OrderSnapshot:
         if not reason.strip():
             raise ValueError("rejection reason required")
-        return self._transition(order_id, "REJECTED", {"PENDING"}, reason)
+        return self._transition(order_id, "REJECTED", {"PENDING", "ACCEPTED", "PARTIAL"}, reason)
 
     def cancel(self, order_id: str, reason: str | None = None) -> OrderSnapshot:
         return self._transition(order_id, "CANCELLED", {"PENDING", "ACCEPTED", "PARTIAL"}, reason)
+
+    def has_fill(self, fill_id: str) -> bool:
+        with self._lock:
+            return fill_id in self._fills
+
+    def mark_placed(self, order_id: str, at: datetime) -> OrderSnapshot:
+        """Record when the gateway placed the order, the first time it reports it."""
+        with self._lock:
+            state = self._orders[order_id]
+            if state.placed_at is None:
+                state = replace(state, placed_at=at)
+                self._orders[order_id] = state
+            return state
 
     def _transition(
         self, order_id: str, status: OrderStatus, allowed: set[str], reason: str | None = None

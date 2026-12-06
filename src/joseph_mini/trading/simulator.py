@@ -1,11 +1,22 @@
+"""Deprecated bar fill simulators.
+
+Unused by the engine since 0.5.0, which fills through a trading gateway; removed in a major
+release."""
+
 from __future__ import annotations
+
+from typing import Protocol, runtime_checkable
 
 from joseph_api.enums import Exchange
 
-from joseph_mini.trading.fill_policy import FillPolicy
 from joseph_mini.trading.models import Bar, BarData, Fill, Order
 
-FillSimulator = FillPolicy
+
+@runtime_checkable
+class FillSimulator(Protocol):
+    def simulate(
+        self, order: Order, current_bar: Bar | BarData, next_bar: Bar | BarData | None = None
+    ) -> list[Fill]: ...
 
 
 class BaseFillSimulator:

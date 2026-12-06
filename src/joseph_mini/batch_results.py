@@ -92,6 +92,7 @@ _SCHEMAS = {
             pa.field("average_fill_price", pa.float64()),
             pa.field("reason", pa.string()),
             pa.field("submitted_at", pa.string()),
+            pa.field("placed_at", pa.string()),
             pa.field("filled_at", pa.string()),
         ]
     ),
@@ -357,6 +358,7 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
                         "submitted_at": (
                             snapshot.submitted_at.isoformat() if snapshot.submitted_at else None
                         ),
+                        "placed_at": snapshot.placed_at.isoformat() if snapshot.placed_at else None,
                         "filled_at": snapshot.filled_at.isoformat() if snapshot.filled_at else None,
                         "reason": snapshot.reason,
                     }

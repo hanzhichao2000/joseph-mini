@@ -1,7 +1,7 @@
 # joseph-mini
 
-Trading core for the joseph-* family: runtime, portfolio, account, OMS, hard-risk, the day-bar
-venue simulator and the venue-simulator contract. **One real account has one active JO execution
+Trading core for the joseph-* family: runtime, portfolio, account, OMS, hard-risk and the day
+loop; orders travel through a trading gateway. **One real account has one active JO execution
 authority at a time**, and Runtime alone owns the account HALT latch.
 
 Route A (dismantle-and-adopt), Project `joseph-build` #6:
@@ -11,14 +11,15 @@ Route A (dismantle-and-adopt), Project `joseph-build` #6:
 - A unit counts as adopted only when the clean-environment proof passes: install and start without
   the package, then install it and verify every supported entry point and must-run test.
 - Strategy-specific replay and experimentation remain in the private sandbox; mini owns only
-  reusable execution and venue-simulator contracts.
+  reusable execution and the gateway seam.
 
 Boundaries:
 
 - `joseph-api` supplies the shared data model; `joseph-dal` supplies pinned revisions;
   `joseph-alpha` supplies factor/strategy definitions and the pure-Python backend.
-- The venue-simulator contract is public; its tick implementation is the private tick kernel.
-- `joseph-live` wraps vn.py's EventEngine and gateways; it never owns JO orders.
+- The trading gateway protocol is public and lives in `joseph-trading-gw`; bar fills are its
+  `gw-bar` plugin, and tick fills are the private tick kernel, a plugin of the same protocol.
+- A live venue is a gateway plugin; none ships yet, and a plugin never owns JO orders.
 - Evidence attaches to GitHub Issues as run manifests; no report trees in this repository.
 
 ## Local hooks
@@ -56,6 +57,33 @@ fetches coverage for the preferred provider before considering a lower priority.
 Only unsupported demands or insufficient coverage allow fallback. Operational
 and data errors fail the run.
 
+## Gateway setting
+
+The `gateway` setting names an installed gateway plugin; it defaults to `gw-bar`, the bar gateway
+of `joseph-trading-gw`. An id that is not installed fails before any data is read, and the run
+record names the gateway that was attached. Mini imports the gateway host only: the bar plugin is
+a dependency so that the default is installed, and a test fails on any import of a plugin.
+
+How orders travel:
+
+- The engine admits an order once, at its decision, and submits it to the gateway; it never
+  reschedules it or submits it again.
+- `same_close` fills at the decision bar's close and is marked look-ahead-sensitive. `next_open`,
+  a weight strategy's declared `decision_timing`, is held by the gateway and filled at the open of
+  the contract's next bar: the next bar of the day, or the first bar of the next trading day
+  across a session boundary, on the admission of its decision. An order still held when the
+  window ends is cancelled with the reason `window end`. Finalization orders use `same_close`.
+- The legs of a roll leave together, the closing legs first and the opening leg waiting for them;
+  an opening leg whose closing leg did not fill is cancelled with `dependency unfilled`.
+- A cancelled order's published reason is the owner's when the risk re-check asked for the
+  cancellation, and the gateway's otherwise: `window end`, `no fill at the bar`, `participation`
+  or `dependency unfilled`. A cancellation takes effect when the gateway confirms it; a fill
+  reported before that is applied.
+- An order row carries `submitted_at`, the decision time, `placed_at`, when the gateway placed
+  the order, and `filled_at`.
+- A day that fails after its orders reached the gateway leaves the carried state at the previous
+  successful day; a `TradingDayEngine` that saw such a day must be replaced before replaying.
+
 Relative DAL paths resolve from the configuration directory. Automatic lookup
 uses `dal.cache_dir` when set, or `.joseph-batch-cache` by default. For explicit
 offline replay, omit `cache_dir` and supply `dal.revisions` (capability to list of
@@ -73,7 +101,7 @@ its data demands. Mini owns date ordering, day replay, finalization and result
 publication; a result records its run metadata and the orders, decisions and
 allocations behind each fill. The `actions` trace table records risk cancellations with
 `trading_date`, `timestamp`, `order_id`, `decision_id`, `action`, `reason`,
-`required_margin`, and `available_margin`. This precomputed target path uses the day engine's
-same-close timing and fractional quantities. Results mark same-close timing as
-look-ahead-sensitive. Use `joseph-mini runtime-check` for the existing runtime
+`required_margin`, and `available_margin`. The precomputed target path runs through the day
+engine with fractional quantities; a weight strategy's `decision_timing` selects `same_close` or
+`next_open` as described under Gateway setting. Use `joseph-mini runtime-check` for the existing runtime
 diagnostic.

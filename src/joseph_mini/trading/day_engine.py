@@ -6,9 +6,12 @@ from datetime import date, datetime, time
 from itertools import groupby
 from math import fsum, isfinite, nextafter
 
+from joseph_api.execution import ExecutionReport, ExecutionReportKind, OrderCommand
+from joseph_trading_gw import GatewaySession
+
 from joseph_mini.trading.accounting import FuturesFillAccounting
 from joseph_mini.trading.economics import ProductCommissionConfig, account_collateral_margin
-from joseph_mini.trading.fill_policy import FillPolicy, default_fill_policy
+from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.hard_risk import SimpleMarginChecker
 from joseph_mini.trading.ledger import LedgerEntry, LedgerStore
 from joseph_mini.trading.models import Bar, Fill, Order, PhysicalAccount, Position
@@ -39,6 +42,37 @@ class OrderAction:
     reason: str
     required_margin: float
     available_margin: float
+
+
+class _CountingSession:
+    """The gateway session with a count of what was asked of it and of what it reported."""
+
+    def __init__(self, session: GatewaySession) -> None:
+        self._session = session
+        self.calls = 0
+        self.reports_seen = 0
+
+    def submit(self, command: OrderCommand) -> None:
+        self.calls += 1
+        self._session.submit(command)
+
+    def cancel(self, order_id: str) -> None:
+        self.calls += 1
+        self._session.cancel(order_id)
+
+    def reports(self) -> Iterator[ExecutionReport]:
+        for report in self._session.reports():
+            self.reports_seen += 1
+            yield report
+
+
+@dataclass(frozen=True, slots=True)
+class _Submit:
+    """An order to submit now, with the orders that must fill before it is placed."""
+
+    order: Order
+    bar: Bar
+    after: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,13 +126,19 @@ def replay_day(
     should_submit: Callable[[Order, Bar, tuple[Fill, ...]], bool] | None = None,
     _ledger: LedgerStore | None = None,
     _positions: PositionManager | None = None,
+    _gateway: _CountingSession,
+    _feed: GatewayFeed,
+    _oms: OrderManager | None = None,
+    _reserved_margins: dict[str, OpeningMargin] | None = None,
+    _held_orders: dict[str, tuple[Order, Bar, tuple[date, int]]] | None = None,
+    _known_orders: dict[str, Order] | None = None,
+    _cancel_reasons: dict[str, str] | None = None,
     _session_admission: bool = False,
     _finalize: bool = False,
     _target: tuple[Sequence[tuple[str, float, set[str], Mapping[str, Bar]]], set[str]]
     | None = None,
     _next_open: bool = False,
-    _fill_bars: Sequence[Mapping[str, Bar | None]] | None = None,
-    _fill_policy: FillPolicy | None = None,
+    _bars: Sequence[Mapping[str, Bar]] | None = None,
 ) -> DayResult:
     """Replay index futures with scalar or per-contract fill economics."""
     if not isfinite(initial_capital) or initial_capital < 0:
@@ -114,6 +154,7 @@ def replay_day(
         symbols.update(symbol for _, _, _, bars in _target[0] for symbol in bars)
     if _positions is not None:
         symbols.update(position.symbol for position in _positions.get_all_positions())
+    symbols.update(order.symbol for order, _, _ in (_held_orders or {}).values())
     multipliers: dict[str, float] = {}
     fill_rates: dict[str, float] = {}
     configs: dict[str, ProductCommissionConfig] = {}
@@ -168,6 +209,12 @@ def replay_day(
         rate = margin_rates[symbol]
         if not isfinite(rate) or not 0 < rate <= 1:
             raise ValueError("invalid settlement margin rate")
+    for mapping in _bars or ():
+        for bar in mapping.values():
+            if bar.trading_date != trading_date or bar.timestamp > settlement_timestamp:
+                raise ValueError(
+                    "contract bars must belong to the trading day and precede settlement"
+                )
     previous = None
     for order, bar in events:
         if (
@@ -207,11 +254,13 @@ def replay_day(
     )
     positions = _positions if _positions is not None else PositionManager()
     accounting = FuturesFillAccounting(ledger=ledger, position_manager=positions)
-    oms = OrderManager()
-    policy = _fill_policy if _fill_policy is not None else default_fill_policy()
-    waiting: list[tuple[Order, Bar, Bar | None]] = []
-    waiting_keys: dict[str, tuple[date, int]] = {}
-    waiting_margins: dict[str, OpeningMargin] = {}
+    oms = _oms if _oms is not None else OrderManager()
+    held_orders = _held_orders if _held_orders is not None else {}
+    known_orders = _known_orders if _known_orders is not None else {}
+    cancel_reasons = _cancel_reasons if _cancel_reasons is not None else {}
+    published: set[str] = set()
+    waiting_margins = _reserved_margins if _reserved_margins is not None else {}
+    last_pushed: datetime | None = None
     admitted_record: OpeningMargin | None = None
     fills: list[Fill] = []
     snapshots: list[OrderSnapshot] = []
@@ -221,11 +270,19 @@ def replay_day(
 
     def margin_state(
         exclude: str | None = None,
+        pending_released: bool = False,
     ) -> tuple[list[Position], float, float, float, float]:
         held = positions.get_all_positions()
         long_hold = short_hold = 0.0
-        for candidate, _, _ in waiting:
-            if candidate.offset == "OPEN" and candidate.order_id != exclude:
+        for candidate, _, _ in held_orders.values():
+            # An order the owner asked to cancel keeps its reservation until the gateway confirms
+            # or it fills, so a later admission cannot spend it; the re-check that asked treats it
+            # as released while it decides about the other orders of the same pass.
+            if (
+                candidate.offset == "OPEN"
+                and candidate.order_id != exclude
+                and not (pending_released and candidate.order_id in cancel_reasons)
+            ):
                 value = waiting_margins[candidate.order_id].reserved_margin
                 if candidate.side == "BUY":
                     long_hold += value
@@ -240,181 +297,117 @@ def replay_day(
         if previous_bar is None or previous_bar.timestamp <= bar.timestamp:
             latest[bar.symbol] = bar
 
-    def execution_events() -> Iterator[tuple[str, Order, Bar, Bar | None]]:
-        """Yield submissions and fills in decision-time order."""
+    def forget(order_id: str) -> None:
+        held_orders.pop(order_id, None)
+        waiting_margins.pop(order_id, None)
+
+    def refresh_margins() -> None:
+        for order, decision_bar, _ in held_orders.values():
+            if order.offset == "OPEN" and order.order_id not in cancel_reasons:
+                price = latest.get(order.symbol, decision_bar).close
+                _, _, _, long_margin, short_margin = margin_state(
+                    order.order_id, pending_released=True
+                )
+                account = PhysicalAccount(
+                    balance=ledger.balance(),
+                    frozen_margin=max(long_margin, short_margin),
+                    frozen_cash=0.0,
+                )
+                waiting_margins[order.order_id] = opening_margin(
+                    order,
+                    decision_bar.close,
+                    price,
+                    multipliers[order.symbol],
+                    fill_rates[order.symbol],
+                    account,
+                )
+
+    def recheck(stamp: datetime) -> bool:
+        """Ask the gateway to cancel, in reverse decision order, a held opening order that the
+        account can no longer fund. The order stays open until the gateway confirms, so a fill
+        that happened before the cancellation took effect is still applied."""
+        refresh_margins()
+        cancelled = False
+        marked = sorted(
+            (
+                key
+                for key, (order, _, _) in held_orders.items()
+                if order.offset == "OPEN" and key not in cancel_reasons
+            ),
+            key=lambda key: held_orders[key][2],
+            reverse=True,
+        )
+        for order_id in marked:
+            order, decision_bar, decision = held_orders[order_id]
+            record = waiting_margins[order_id]
+            reason, _ = admit_opening(
+                order,
+                decision_bar.close,
+                latest.get(order.symbol, decision_bar).close,
+                exclude=order_id,
+                record=record,
+                pending_released=True,
+            )
+            if reason is not None:
+                _gateway.cancel(order_id)
+                cancel_reasons[order_id] = reason
+                refresh_margins()
+                cancelled = True
+                day, index = decision
+                actions.append(
+                    OrderAction(
+                        day,
+                        stamp,
+                        order_id,
+                        f"{day.isoformat()}#{index}",
+                        "cancel",
+                        reason,
+                        record.required_margin,
+                        record.available_margin,
+                    )
+                )
+        return cancelled
+
+    def execution_events() -> Iterator[str | _Submit]:
+        """Push each moment's bars, then yield its submissions in decision-time order."""
+        nonlocal last_pushed
         if _target is None:
-            for order, bar in events:
-                yield "submit", order, bar, bar
+            for _, grouped in groupby(events, key=lambda event: event[1].timestamp):
+                same_time = list(grouped)
+                for observed in {bar.symbol: bar for _, bar in same_time}.values():
+                    _feed.push(observed)
+                    observe(observed)
+                    last_pushed = observed.timestamp
+                yield "drain"
+                for order, bar in same_time:
+                    yield _Submit(order, bar)
             return
         opportunities, used_ids = _target
-        closed_at: dict[tuple[date, int], list[datetime]] = {}
 
-        def remove_waiting(entry: tuple[Order, Bar, Bar | None]) -> None:
-            waiting.remove(entry)
-            waiting_margins.pop(entry[0].order_id, None)
-
-        def refresh_margins() -> None:
-            for order, decision_bar, _ in waiting:
-                if order.offset == "OPEN":
-                    price = latest.get(order.symbol, decision_bar).close
-                    _, _, _, long_margin, short_margin = margin_state(order.order_id)
-                    account = PhysicalAccount(
-                        balance=ledger.balance(),
-                        frozen_margin=max(long_margin, short_margin),
-                        frozen_cash=0.0,
-                    )
-                    waiting_margins[order.order_id] = opening_margin(
-                        order,
-                        decision_bar.close,
-                        price,
-                        multipliers[order.symbol],
-                        fill_rates[order.symbol],
-                        account,
-                    )
-
-        def may_fill(entry: tuple[Order, Bar, Bar | None]) -> bool:
-            """A submitted opening leg fills only once the closing legs of its decision have
-            filled, and never at a bar earlier than theirs."""
-            order, _, fill_bar = entry
-            if fill_bar is None:
-                return False
-            if order.offset != "OPEN":
-                return True
-            key = waiting_keys[order.order_id]
-            return not any(
-                e[0].offset != "OPEN" and waiting_keys[e[0].order_id] == key for e in waiting
-            ) and all(stamp <= fill_bar.timestamp for stamp in closed_at.get(key, ()))
-
-        def drop_open_legs(key: tuple[date, int], reason: str) -> None:
-            """Cancel opening legs when a closing leg was not filled."""
-            for entry in [
-                e
-                for e in waiting
-                if e[0].offset == "OPEN" and waiting_keys.get(e[0].order_id) == key
-            ]:
-                remove_waiting(entry)
-                snapshots.append(oms.cancel(entry[0].order_id, reason))
-
-        def cancel_passed_openings(limit: datetime) -> None:
-            """A submitted opening leg whose bar has passed while a closing leg of its decision
-            had not filled is cancelled now, so nothing later sees it waiting."""
-            for entry in [
-                e
-                for e in waiting
-                if e[0].offset == "OPEN" and e[2] is not None and e[2].timestamp < limit
-            ]:
-                remove_waiting(entry)
-                snapshots.append(
-                    oms.cancel(entry[0].order_id, "a closing leg had not filled at its bar")
-                )
-
-        def recheck(stamp: datetime) -> None:
-            refresh_margins()
-            marked = [entry for entry in waiting if entry[0].offset == "OPEN"]
-            for entry in sorted(
-                marked, key=lambda item: waiting_keys[item[0].order_id], reverse=True
-            ):
-                order = entry[0]
-                record = waiting_margins[order.order_id]
-                reason, _ = admit_opening(
-                    order,
-                    entry[1].close,
-                    latest.get(order.symbol, entry[1]).close,
-                    exclude=order.order_id,
-                    record=record,
-                )
-                if reason is not None:
-                    remove_waiting(entry)
-                    refresh_margins()
-                    snapshots.append(oms.cancel(order.order_id, reason))
-                    day, index = waiting_keys[order.order_id]
-                    actions.append(
-                        OrderAction(
-                            day,
-                            stamp,
-                            order.order_id,
-                            f"{day.isoformat()}#{index}",
-                            "cancel",
-                            reason,
-                            record.required_margin,
-                            record.available_margin,
-                        )
-                    )
-
-        # A fill waits until its bar arrives: it is released at that bar's open, before the
-        # decision at that bar's close, and never before an earlier decision. Which legs may
-        # leave is judged from the bars that have arrived, never from a later one.
-        def release_until(
-            stamp: datetime | None, batch_bars: list[Bar] | None = None
-        ) -> Iterator[tuple[str, Order, Bar, Bar | None]]:
-            pending_bars = iter(sorted(batch_bars or (), key=lambda bar: bar.timestamp))
-            next_bar = next(pending_bars, None)
-            released_at: datetime | None = None
-            while True:
-                ready_fill = [
-                    entry
-                    for entry in waiting
-                    if entry[2] is not None
-                    and (stamp is None or entry[2].timestamp <= stamp)
-                    and may_fill(entry)
-                ]
-                next_stamp = min(
-                    (entry[2].timestamp for entry in ready_fill if entry[2]), default=None
-                )
-                if released_at is not None and (next_stamp is None or next_stamp > released_at):
-                    while next_bar is not None and next_bar.timestamp <= released_at:
-                        observe(next_bar)
-                        next_bar = next(pending_bars, None)
-                    recheck(released_at)
-                    released_at = None
-                    continue
-                if not ready_fill:
-                    break
-                first_fill = min(
-                    ready_fill,
-                    key=lambda entry: entry[2].timestamp if entry[2] else settlement_timestamp,
-                )
-                assert first_fill[2] is not None
-                cancel_passed_openings(first_fill[2].timestamp)
-                remove_waiting(first_fill)
-                observe(first_fill[2])
-                yield "fill", *first_fill
-                released_at = first_fill[2].timestamp
-                if first_fill[0].offset != "OPEN":
-                    key = waiting_keys[first_fill[0].order_id]
-                    if oms.snapshot(first_fill[0].order_id).status == "FILLED":
-                        closed_at.setdefault(key, []).append(first_fill[2].timestamp)
-                    else:
-                        drop_open_legs(key, "a closing leg was not filled")
-            # The same at the end of the release point: an opening leg gated at a bar the
-            # release point has passed does not fill later, because that fill would be stamped
-            # before a decision that did not see it.
-            for entry in [
-                e
-                for e in waiting
-                if e[0].offset == "OPEN"
-                and e[2] is not None
-                and (stamp is None or e[2].timestamp <= stamp)
-            ]:
-                remove_waiting(entry)
-                snapshots.append(
-                    oms.cancel(entry[0].order_id, "a closing leg had not filled at its bar")
-                )
-
-        indexed = enumerate(opportunities)
-        for _, grouped in groupby(
-            indexed, key=lambda row: next(iter(row[1][3].values())).timestamp
-        ):
-            batch = list(grouped)
-            batch_stamp = next(iter(batch[0][1][3].values())).timestamp
-            batch_bars = [
-                bar for _, (_, _, _, opportunity) in batch for bar in opportunity.values()
-            ]
-            yield from release_until(batch_stamp, batch_bars)
-            for observed in sorted(batch_bars, key=lambda bar: bar.timestamp):
+        decisions: dict[
+            datetime, list[tuple[int, tuple[str, float, set[str], Mapping[str, Bar]]]]
+        ] = {}
+        for row in enumerate(opportunities):
+            decisions.setdefault(next(iter(row[1][3].values())).timestamp, []).append(row)
+        arriving: dict[datetime, dict[str, Bar]] = {}
+        for mapping in _bars or ():
+            for bar in mapping.values():
+                arriving.setdefault(bar.timestamp, {})[bar.symbol] = bar
+        # Every bar of a moment is pushed once, before anything is decided at that moment.
+        for batch_stamp in sorted(decisions.keys() | arriving.keys()):
+            moment = arriving.get(batch_stamp, {})
+            for _, (_, _, _, opportunity) in decisions.get(batch_stamp, ()):
+                for bar in opportunity.values():
+                    if bar.timestamp == batch_stamp:
+                        moment[bar.symbol] = bar
+            for observed in moment.values():
+                _feed.push(observed)
                 observe(observed)
-            if _next_open:
-                recheck(batch_stamp)
+                last_pushed = observed.timestamp
+            yield "drain"
+            batch = decisions.get(batch_stamp)
+            if not batch:
+                continue
             timestamp = batch_stamp.time()
             if _session_admission and (
                 time(11, 25) <= timestamp <= time(11, 30)
@@ -425,7 +418,7 @@ def replay_day(
                     for index, (symbol, quantity, _, _) in batch
                 )
                 continue
-            waiting_symbols = {order.symbol for order, _, _ in waiting}
+            waiting_symbols = {order.symbol for order, _, _ in held_orders.values()}
             held, _, _, long_margin, short_margin = margin_state()
             balance = ledger.balance()
             capital = max(0.0, balance - max(long_margin, short_margin))
@@ -530,7 +523,7 @@ def replay_day(
                         positions=positions.get_all_positions(),
                         managed_symbols=managed,
                     )
-                    later = _fill_bars[opportunity_index] if _fill_bars else {}
+                    closing_ids: list[str] = []
                     request = next(
                         a for a in allocations if a.opportunity_index == opportunity_index
                     )
@@ -553,7 +546,6 @@ def replay_day(
                             offset=leg.offset,
                             quantity=leg.quantity,
                         )
-                        fill_bar = later.get(leg.symbol)
                         if leg.offset == "OPEN" and not closes_placed:
                             allocations.append(
                                 AllocationRequest(
@@ -565,17 +557,22 @@ def replay_day(
                                 )
                             )
                         else:
-                            yield "submit", candidate, current, fill_bar
+                            yield _Submit(candidate, current, tuple(closing_ids))
                             try:
                                 accepted = oms.snapshot(candidate.order_id).status == "ACCEPTED"
                             except KeyError:
                                 accepted = False
                             if accepted:
-                                waiting.append((candidate, current, fill_bar))
-                                waiting_keys[candidate.order_id] = (trading_date, opportunity_index)
+                                held_orders[candidate.order_id] = (
+                                    candidate,
+                                    current,
+                                    (trading_date, opportunity_index),
+                                )
                                 if candidate.offset == "OPEN":
                                     assert admitted_record is not None
                                     waiting_margins[candidate.order_id] = admitted_record
+                                else:
+                                    closing_ids.append(candidate.order_id)
                             elif leg.offset != "OPEN":
                                 closes_placed = False
                     continue
@@ -606,24 +603,15 @@ def replay_day(
                         quantity=leg.quantity,
                     )
                     previous_count = len(fills)
-                    yield "submit", candidate, current, current
+                    yield _Submit(candidate, current)
                     if len(fills) == previous_count:
                         break
                     attempt += 1
-        yield from release_until(None)
-        if _next_open:
-            recheck(settlement_timestamp)
-        for entry in waiting[:]:
-            if entry not in waiting:
-                continue
-            remove_waiting(entry)
-            snapshots.append(oms.cancel(entry[0].order_id, "unfilled at session end"))
-            if entry[0].offset != "OPEN":
-                # Its opening legs were waiting at the session's end too.
-                drop_open_legs(waiting_keys[entry[0].order_id], "unfilled at session end")
         if _finalize:
             last_bars = {
-                bar.symbol: bar for _, bar in events if bar.timestamp == settlement_timestamp
+                symbol: bar
+                for symbol, bar in latest.items()
+                if bar.timestamp == settlement_timestamp
             }
             for index, position in enumerate(positions.get_all_positions()):
                 if position.symbol not in last_bars:
@@ -632,8 +620,7 @@ def replay_day(
                 if order_id in used_ids:
                     raise ValueError("order id already used")
                 used_ids.add(order_id)
-                yield (
-                    "submit",
+                yield _Submit(
                     Order(
                         order_id=order_id,
                         timestamp=settlement_timestamp,
@@ -645,7 +632,6 @@ def replay_day(
                         intent_source="BACKTEST_FINALIZE",
                     ),
                     last_bars[position.symbol],
-                    last_bars[position.symbol],
                 )
 
     def admit_opening(
@@ -654,8 +640,11 @@ def replay_day(
         price: float,
         exclude: str | None = None,
         record: OpeningMargin | None = None,
+        pending_released: bool = False,
     ) -> tuple[str | None, OpeningMargin]:
-        held, long_hold, short_hold, long_margin, short_margin = margin_state(exclude)
+        held, long_hold, short_hold, long_margin, short_margin = margin_state(
+            exclude, pending_released=pending_released
+        )
         margin_checker = SimpleMarginChecker(
             margin_basis="cffex_index_larger_side",
             reserved_open_long_margin=long_hold,
@@ -696,49 +685,125 @@ def replay_day(
             return decision.reason or "Insufficient funds for opening fee", record
         return None, record
 
-    def apply(order: Order, simulated: list[Fill]) -> None:
-        if not simulated:
-            if order.intent_source == "BACKTEST_FINALIZE":
-                raise ValueError(f"forced close returned no fill for {order.symbol}")
-            reason = "unfilled at session end" if _next_open else "unfilled at day end"
-            snapshots.append(oms.cancel(order.order_id, reason))
-            return
-        for fill in simulated:
-            positions.validate_fill_batch([fill], target_leg=None)
-            oms.apply_fill(fill)
-            accounting.apply(
-                fill,
-                multiplier=multipliers[fill.symbol],
-                margin_rate=fill_rates[fill.symbol],
-                commission_config=configs[fill.symbol],
-            )
-            fills.append(fill)
-        snapshot = oms.snapshot(order.order_id)
-        if _target is not None and snapshot.status == "PARTIAL":
-            raise ValueError("partial target order cannot be safely replanned")
-        snapshots.append(snapshot)
+    def land(order: Order, fill: Fill) -> None:
+        positions.validate_fill_batch([fill], target_leg=order.target_leg)
+        oms.apply_fill(fill)
+        accounting.apply(
+            fill,
+            multiplier=multipliers[fill.symbol],
+            margin_rate=fill_rates[fill.symbol],
+            commission_config=configs[fill.symbol],
+        )
+        fills.append(fill)
 
-    for kind, order, bar, fill_bar in execution_events():
-        if kind == "fill":
-            apply(order, policy.simulate(order, bar, fill_bar))
-            continue
+    def drain() -> bool:
+        """Apply the gateway's reports in order. The order manager refuses a fill beyond the
+        remaining quantity and a fill for a cancelled order; the same fill twice changes nothing."""
+        landed = False
+        ended: list[str] = []
+        for report in _gateway.reports():
+            if report.kind is ExecutionReportKind.RECEIVED:
+                continue
+            order = known_orders.get(report.order_id)
+            if order is None:
+                raise ValueError(f"report for an unknown order: {report.order_id}")
+            if report.kind is ExecutionReportKind.PLACED:
+                oms.mark_placed(report.order_id, report.venue_clock)
+                continue
+            if report.kind is ExecutionReportKind.FILL:
+                if oms.has_fill(report.report_id):
+                    continue
+                if report.trading_day != trading_date:
+                    raise ValueError("fill trading date differs from the replayed day")
+                assert report.price is not None and report.quantity is not None
+                land(
+                    order,
+                    Fill(
+                        fill_id=report.report_id,
+                        order_id=report.order_id,
+                        timestamp=report.venue_clock,
+                        trading_date=report.trading_day,
+                        symbol=order.symbol,
+                        side=order.side,
+                        offset=order.offset,
+                        fill_price=report.price,
+                        fill_quantity=report.quantity,
+                        reference_bar_open=None,
+                    ),
+                )
+                landed = True
+            elif report.kind is ExecutionReportKind.CANCEL:
+                if oms.snapshot(report.order_id).status in ("ACCEPTED", "PARTIAL"):
+                    oms.cancel(report.order_id, cancel_reasons.get(report.order_id, report.reason))
+            else:
+                oms.reject(report.order_id, report.reason or "rejected")
+            if oms.snapshot(report.order_id).status in ("FILLED", "CANCELLED", "REJECTED"):
+                ended.append(report.order_id)
+        for order_id in dict.fromkeys(ended):
+            forget(order_id)
+            cancel_reasons.pop(order_id, None)
+            if order_id not in published:
+                published.add(order_id)
+                snapshots.append(oms.snapshot(order_id))
+        return landed
+
+    def submit(event: _Submit) -> None:
+        nonlocal admitted_record
+        order, bar = event.order, event.bar
         if should_submit is not None and not should_submit(
             order.model_copy(deep=True),
             bar.model_copy(deep=True),
             tuple(fill.model_copy(deep=True) for fill in fills),
         ):
-            continue
+            return
         oms.submit(order)
         if order.offset == "OPEN":
             reason, admitted_record = admit_opening(order, bar.close, bar.close)
             if reason is not None:
+                published.add(order.order_id)
                 snapshots.append(oms.reject(order.order_id, reason))
-                continue
+                return
         oms.accept(order.order_id)
-        if _next_open and order.intent_source != "BACKTEST_FINALIZE":
-            continue
-        # A forced close fills at its settlement bar under either timing.
-        apply(order, policy.simulate(order, bar, bar if _next_open else None))
+        forced = order.intent_source == "BACKTEST_FINALIZE"
+        known_orders[order.order_id] = order
+        _gateway.submit(
+            OrderCommand(
+                order_id=order.order_id,
+                symbol=order.symbol,
+                side=order.side,
+                offset=order.offset,
+                type=order.order_type,
+                quantity=order.quantity,
+                price=order.price,
+                timing="same_close" if forced or not _next_open else "next_open",
+                as_of=bar.timestamp,
+                after=event.after,
+            )
+        )
+        if drain() and recheck(bar.timestamp):
+            drain()
+        snapshot = oms.snapshot(order.order_id)
+        if forced and snapshot.status != "FILLED":
+            raise ValueError(f"forced close returned no fill for {order.symbol}")
+        if (
+            _target is not None
+            and snapshot.status != "FILLED"
+            and 0 < snapshot.filled_quantity < order.quantity
+        ):
+            raise ValueError("partial target order cannot be safely replanned")
+
+    for event in execution_events():
+        if isinstance(event, _Submit):
+            submit(event)
+        elif drain():
+            assert last_pushed is not None
+            if recheck(last_pushed):
+                drain()
+    if recheck(settlement_timestamp):
+        drain()
+    if _finalize:
+        _feed.close()
+        drain()
 
     settlement_pnl = settle_day(
         positions,
@@ -767,7 +832,11 @@ def replay_day(
 
 
 class TradingDayEngine:
-    """Preserve settled index-futures state between synchronous day replays."""
+    """Preserve settled index-futures state between synchronous day replays.
+
+    A day that fails leaves the carried state at the previous successful day, but its orders have
+    reached the gateway session: the next replay on this engine raises, and a new engine is needed.
+    """
 
     def __init__(
         self,
@@ -777,16 +846,31 @@ class TradingDayEngine:
         margin_rate: float | Mapping[str, float],
         commission_config: ProductCommissionConfig | Mapping[str, ProductCommissionConfig],
         session_admission: bool = False,
-        fill_policy: FillPolicy | None = None,
+        gateway: GatewaySession | None = None,
+        feed: GatewayFeed | None = None,
     ) -> None:
+        """Carry settled state between day replays. Without a session, the bar gateway `gw-bar`
+        is opened on a fresh feed."""
         self._session_admission = session_admission
-        self._fill_policy = fill_policy
+        self._feed = feed if feed is not None else GatewayFeed()
+        session = gateway
+        if session is None:
+            import joseph_trading_gw
+
+            session = joseph_trading_gw.open_session("gw-bar", feed=self._feed)
+        self._gateway = _CountingSession(session)
+        self._held_orders: dict[str, tuple[Order, Bar, tuple[date, int]]] = {}
+        self._known_orders: dict[str, Order] = {}
+        self._cancel_reasons: dict[str, str] = {}
+        self._failed = False
         self._initial_capital = initial_capital
         self._multiplier = multiplier
         self._margin_rate = margin_rate
         self._commission_config = commission_config
         self._ledger: LedgerStore | None = None
         self._positions = PositionManager()
+        self._oms = OrderManager()
+        self._reserved_margins: dict[str, OpeningMargin] = {}
         self._date: date | None = None
         self._settlement_timestamp: datetime | None = None
         self._order_ids: set[str] = set()
@@ -804,8 +888,8 @@ class TradingDayEngine:
         settlement_timestamp: datetime,
         margin_rates: Mapping[str, float] | None = None,
         finalize: bool = False,
-        fill_bars: Sequence[Mapping[str, Bar | None]] | None = None,
         next_open: bool = False,
+        contract_bars: Sequence[Mapping[str, Bar]] | None = None,
     ) -> DayResult:
         """Replay targets, including explicitly planned days with no opportunities.
 
@@ -879,26 +963,54 @@ class TradingDayEngine:
                 init_timestamp=events[0][1].timestamp if events else settlement_timestamp,
             )
         used_ids = set(self._order_ids)
-        result = replay_day(
-            trading_date=trading_date,
-            events=events,
-            initial_capital=self._initial_capital,
-            multiplier=self._multiplier,
-            margin_rate=self._margin_rate,
-            commission_config=self._commission_config,
-            settlement_price=settlement_price,
-            settlement_timestamp=settlement_timestamp,
-            margin_rates=margin_rates,
-            _ledger=ledger,
-            _positions=positions,
-            _session_admission=self._session_admission,
-            _finalize=finalize,
-            _target=(opportunities, used_ids),
-            _next_open=next_open,
-            _fill_bars=fill_bars,
-            _fill_policy=self._fill_policy,
-        )
+        oms = deepcopy(self._oms)
+        reserved_margins = self._reserved_margins.copy()
+        self._require_usable()
+        held_before, known_before = self._held_orders.copy(), self._known_orders.copy()
+        reasons_before = self._cancel_reasons.copy()
+        calls_before, reports_before = self._gateway.calls, self._gateway.reports_seen
+        pushed_before = self._feed.pushed
+        try:
+            result = replay_day(
+                trading_date=trading_date,
+                events=events,
+                initial_capital=self._initial_capital,
+                multiplier=self._multiplier,
+                margin_rate=self._margin_rate,
+                commission_config=self._commission_config,
+                settlement_price=settlement_price,
+                settlement_timestamp=settlement_timestamp,
+                margin_rates=margin_rates,
+                _ledger=ledger,
+                _positions=positions,
+                _gateway=self._gateway,
+                _feed=self._feed,
+                _oms=oms,
+                _reserved_margins=reserved_margins,
+                _held_orders=self._held_orders,
+                _known_orders=self._known_orders,
+                _cancel_reasons=self._cancel_reasons,
+                _session_admission=self._session_admission,
+                _finalize=finalize,
+                _target=(opportunities, used_ids),
+                _next_open=next_open,
+                _bars=contract_bars,
+            )
+        except BaseException:
+            # A day that asked something of the gateway, applied one of its reports, or pushed a
+            # bar while an order was held (the gateway may have filled it before failing) cannot
+            # be replayed on this session; bars alone leave nothing to diverge on.
+            reached_gateway = (
+                self._gateway.calls > calls_before
+                or self._gateway.reports_seen > reports_before
+                or (bool(held_before) and self._feed.pushed > pushed_before)
+            )
+            self._held_orders, self._known_orders = held_before, known_before
+            self._cancel_reasons = reasons_before
+            self._failed = self._failed or reached_gateway
+            raise
         self._ledger, self._positions = ledger, positions
+        self._oms, self._reserved_margins = oms, reserved_margins
         self._date, self._settlement_timestamp = trading_date, settlement_timestamp
         self._order_ids = used_ids
         return result
@@ -930,24 +1042,58 @@ class TradingDayEngine:
         positions.reset_daily_pnl()
         if ledger is None and events:
             ledger = LedgerStore(self._initial_capital, init_timestamp=events[0][1].timestamp)
-        result = replay_day(
-            trading_date=trading_date,
-            events=events,
-            initial_capital=self._initial_capital,
-            multiplier=self._multiplier,
-            margin_rate=self._margin_rate,
-            commission_config=self._commission_config,
-            settlement_price=settlement_price,
-            settlement_timestamp=settlement_timestamp,
-            margin_rates=margin_rates,
-            should_submit=should_submit,
-            _ledger=ledger,
-            _positions=positions,
-            _fill_policy=self._fill_policy,
-        )
+        oms = deepcopy(self._oms)
+        reserved_margins = self._reserved_margins.copy()
+        self._require_usable()
+        held_before, known_before = self._held_orders.copy(), self._known_orders.copy()
+        reasons_before = self._cancel_reasons.copy()
+        calls_before, reports_before = self._gateway.calls, self._gateway.reports_seen
+        pushed_before = self._feed.pushed
+        try:
+            result = replay_day(
+                trading_date=trading_date,
+                events=events,
+                initial_capital=self._initial_capital,
+                multiplier=self._multiplier,
+                margin_rate=self._margin_rate,
+                commission_config=self._commission_config,
+                settlement_price=settlement_price,
+                settlement_timestamp=settlement_timestamp,
+                margin_rates=margin_rates,
+                should_submit=should_submit,
+                _ledger=ledger,
+                _positions=positions,
+                _gateway=self._gateway,
+                _feed=self._feed,
+                _oms=oms,
+                _reserved_margins=reserved_margins,
+                _held_orders=self._held_orders,
+                _known_orders=self._known_orders,
+                _cancel_reasons=self._cancel_reasons,
+            )
+        except BaseException:
+            # A day that asked something of the gateway, applied one of its reports, or pushed a
+            # bar while an order was held (the gateway may have filled it before failing) cannot
+            # be replayed on this session; bars alone leave nothing to diverge on.
+            reached_gateway = (
+                self._gateway.calls > calls_before
+                or self._gateway.reports_seen > reports_before
+                or (bool(held_before) and self._feed.pushed > pushed_before)
+            )
+            self._held_orders, self._known_orders = held_before, known_before
+            self._cancel_reasons = reasons_before
+            self._failed = self._failed or reached_gateway
+            raise
         self._ledger = ledger
         self._positions = positions
+        self._oms, self._reserved_margins = oms, reserved_margins
         self._date = trading_date
         self._settlement_timestamp = settlement_timestamp
         self._order_ids.update(order.order_id for order, _ in events)
         return result
+
+    def _require_usable(self) -> None:
+        if self._failed:
+            raise ValueError(
+                "a failed day reached the gateway session; open a new engine to replay"
+            )
