@@ -63,6 +63,10 @@ class TargetBuilder(Protocol):
 
 @runtime_checkable
 class Strategy(Protocol):
+    """A precomputed target strategy. It may define `bind_account(capital, commission)`: the
+    batch calls it right after construction with the strategy's capital share and the account's
+    commission, so a strategy that sizes its own targets sizes against the account it runs on."""
+
     session_admission: bool
     decision_timing: str
 
@@ -334,6 +338,9 @@ def run_batch(
             strategy = registrations[entry.klass](**entry.params)
             if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
                 raise TypeError("strategy must not declare capital or commission")
+            bind = getattr(strategy, "bind_account", None)
+            if bind is not None:
+                bind(share, commission)
             weights = getattr(strategy, "target_kind", None) == "weights"
             allowed = ("same_close", "next_open") if weights else ("same_close",)
             if not isinstance(strategy, Strategy) or strategy.decision_timing not in allowed:
