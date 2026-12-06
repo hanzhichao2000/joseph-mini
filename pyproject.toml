@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "joseph-mini"
-version = "0.5.0"
+version = "0.5.1"
 description = "Minimal Joseph runtime host"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -12,8 +12,8 @@ license = {text = "Apache-2.0"}
 dependencies = [
     "pydantic-settings>=2.13.1",
     "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@535fa444667f0be5c154112b4a1f1b7fb1e5f25c",
-    "joseph-trading-gw @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@641cccd98e0b84e3580defbec2d5d44c43ca9714",
-    "joseph-trading-gw-bar @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@641cccd98e0b84e3580defbec2d5d44c43ca9714#subdirectory=plugins/bar",
+    "joseph-trading-gw @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@ad9e95eaea3c729a72840f8e03e08676c5ec148a",
+    "joseph-trading-gw-bar @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@ad9e95eaea3c729a72840f8e03e08676c5ec148a#subdirectory=plugins/bar",
     "PyYAML>=6",
     "pyarrow>=14",
     "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@f3fd16c7fb1bc301a37f276d7909de0dda58644a",
