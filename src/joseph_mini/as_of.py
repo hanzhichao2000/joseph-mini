@@ -1,0 +1,158 @@
+"""Weight decision declarations and host-built, read-only observation snapshots."""
+
+from bisect import bisect_left
+from collections.abc import Iterable, Mapping
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from types import MappingProxyType
+from typing import TypeVar
+
+_Key = TypeVar("_Key")
+
+
+class _WeightDeclarationError(ValueError):
+    """A diagnostic produced by the host's declaration validation."""
+
+
+class _MissingDecideError(TypeError):
+    """The strategy does not expose its decision method."""
+
+
+@dataclass(frozen=True, slots=True)
+class _WeightDecisionDeclaration:
+    clock: str
+    lookback_sessions: int
+
+    @classmethod
+    def from_strategy(cls, strategy: object) -> "_WeightDecisionDeclaration":
+        clock = getattr(strategy, "clock", None)
+        if not isinstance(clock, str) or not str.strip(clock):
+            raise _WeightDeclarationError("clock must be non-empty text")
+        lookback = getattr(strategy, "lookback_sessions", None)
+        if type(lookback) is not int or lookback < 0:
+            raise _WeightDeclarationError("lookback_sessions must be a non-negative integer")
+        if not callable(getattr(strategy, "decide", None)):
+            raise _MissingDecideError("decide must be callable")
+        return cls(str.__str__(clock), lookback)
+
+    def require_clock_demand(self, strategy_capabilities: AbstractSet[str]) -> None:
+        if self.clock not in strategy_capabilities:
+            raise _WeightDeclarationError(f"clock {self.clock!r} must be a strategy demand")
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class AsOfView:
+    """Visible rows from the current trading day and its declared lookback."""
+
+    as_of: datetime
+    _rows: Mapping[str, tuple[Mapping[str, object], ...]] = field(repr=False)
+
+    def __init__(
+        self,
+        events: Mapping[str, Iterable[Mapping[str, object]]],
+        *,
+        capabilities: AbstractSet[str],
+        dated_capabilities: AbstractSet[str],
+        as_of: datetime,
+        day: date,
+        calendar: tuple[date, ...],
+        lookback_sessions: int,
+    ) -> None:
+        """Snapshot schema rows with explicit trading days; calendar is in session order."""
+        cutoff = _instant(as_of)
+        if cutoff is None:
+            raise ValueError("as_of must be timezone-aware")
+        if type(lookback_sessions) is not int or lookback_sessions < 0:
+            raise ValueError("lookback_sessions must be a non-negative integer")
+        index = bisect_left(calendar, day)
+        if index == len(calendar) or calendar[index] != day:
+            raise ValueError("as-of trading day is not in the replay calendar")
+        sessions = frozenset(calendar[max(0, index - lookback_sessions) : index + 1])
+        rows: dict[str, tuple[Mapping[str, object], ...]] = {}
+        for capability in sorted(capabilities):
+            rows[capability] = tuple(
+                visible
+                for row in events.get(capability, ())
+                if _trading_day(row.get("day"), capability) in sessions
+                and (visible := _visible_row(row, cutoff, capability in dated_capabilities))
+                is not None
+            )
+        object.__setattr__(self, "as_of", as_of)
+        object.__setattr__(self, "_rows", MappingProxyType(rows))
+
+    def rows(self, capability: str) -> tuple[Mapping[str, object], ...]:
+        """Read visible rows for a capability in the strategy's own demands."""
+        if capability not in self._rows:
+            raise ValueError(f"strategy did not demand capability {capability!r}")
+        return self._rows[capability]
+
+
+def _trading_day(value: object, capability: str) -> date:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    raise ValueError(f"capability {capability!r} requires an explicit trading day")
+
+
+def _instant(value: object) -> datetime | None:
+    try:
+        stamp = datetime.fromisoformat(value) if isinstance(value, str) else value
+        if isinstance(stamp, datetime) and stamp.utcoffset() is not None:
+            return stamp.astimezone(UTC)
+    except (ValueError, OverflowError):
+        pass
+    return None
+
+
+def _visible_row(
+    row: Mapping[str, object], cutoff: datetime, requires_known_at: bool
+) -> Mapping[str, object] | None:
+    stamp = _instant(row.get("timestamp"))
+    if stamp is None or stamp > cutoff:
+        return None
+    if requires_known_at or "known_at" in row or "availability" in row:
+        known = _instant(row.get("known_at"))
+        if known is None or known > cutoff:
+            return None
+    availability = row.get("availability")
+    if availability is None:
+        return _freeze_mapping(row)
+    if not isinstance(availability, Mapping) or any(
+        key in availability for key in ("timestamp", "day", "known_at", "availability")
+    ):
+        return None
+    published = {
+        key: clock
+        for key, clock in availability.items()
+        if (known := _instant(clock)) is not None and known <= cutoff
+    }
+    visible = {
+        key: value for key, value in row.items() if key not in availability or key in published
+    }
+    visible["availability"] = published
+    return _freeze_mapping(visible)
+
+
+def _freeze_mapping(value: Mapping[_Key, object]) -> Mapping[str, object]:
+    snapshot: dict[str, object] = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or type(key) is not str:
+            raise ValueError("as-of row mappings require string keys")
+        snapshot[key] = _freeze(item)
+    return MappingProxyType(snapshot)
+
+
+def _freeze(value: object) -> object:
+    if type(value) in (type(None), bool, str, int, float, bytes, date, datetime, Decimal):
+        return value
+    if isinstance(value, Mapping):
+        return _freeze_mapping(value)
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(item) for item in value)
+    raise ValueError(f"unsupported as-of row value: {type(value).__name__}")

@@ -15,6 +15,8 @@ class WeightStub:
     timezone = "Asia/Shanghai"
     planning = "calendar"
     warmup_sessions = 1
+    clock = "example-bars"
+    lookback_sessions = 0
     session_admission = False
     decision_timing = "same_close"
 
@@ -28,6 +30,7 @@ class WeightStub:
         self.weights_by_day = weights_by_day or {}
         self.products = tuple(products)
         self.decisions: list[dict] = []
+        self._clock_calls: dict[datetime, int] = {}
 
     def plan(self, sessions, warmup_sessions):
         self.sessions = list(sessions)
@@ -59,25 +62,32 @@ class WeightStub:
             for product in self.products
         ]
 
-    def prepare(self, start, end, events):
-        plans = {}
-        for row in events["example-bars"]:
-            day = date.fromisoformat(row["day"])
-            stamp = datetime.fromisoformat(row["timestamp"]).astimezone(ZONE).replace(tzinfo=None)
-            weight = self.weights_by_day.get(day.isoformat(), self.weight)
-            plans.setdefault(day, []).append((stamp, row["subject"], weight))
-            index = sum(record["trading_date"] == day for record in self.decisions)
-            self.decisions.append(
-                {
-                    "decision_id": f"{day.isoformat()}#{index}",
-                    "trading_date": day,
-                    "timestamp": stamp,
-                    "symbol": row["subject"],
-                    "weight": weight,
-                    "inputs": {},
-                }
-            )
-        return plans
+    def decide(self, as_of, view):
+        signal_rows = [
+            row
+            for row in view.rows(self.clock)
+            if datetime.fromisoformat(row["timestamp"]) == as_of
+        ]
+        at_stamp = self._clock_calls.get(as_of, 0)
+        self._clock_calls[as_of] = at_stamp + 1
+        if at_stamp >= len(signal_rows):
+            return []
+        row = signal_rows[at_stamp]
+        day = date.fromisoformat(row["day"])
+        stamp = as_of.astimezone(ZONE).replace(tzinfo=None)
+        weight = self.weights_by_day.get(day.isoformat(), self.weight)
+        index = sum(record["trading_date"] == day for record in self.decisions)
+        self.decisions.append(
+            {
+                "decision_id": f"{day.isoformat()}#{index}",
+                "trading_date": day,
+                "timestamp": stamp,
+                "symbol": row["subject"],
+                "weight": weight,
+                "inputs": {},
+            }
+        )
+        return [(row["subject"], weight)]
 
 
 STRATEGIES = {"WeightStub": WeightStub}

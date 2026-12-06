@@ -1,11 +1,13 @@
 import json
+from contextlib import closing
+from dataclasses import replace
 from datetime import date, datetime, time
 from pathlib import Path
 
 import pytest
 import yaml
 
-from joseph_mini.batch import run_batch
+from joseph_mini.batch import BatchError, run_batch
 from joseph_mini.batch_config import load_config
 from joseph_mini.batch_results import read_results
 
@@ -61,6 +63,37 @@ def test_calendar_failures_name_the_gap_and_publish_nothing(tmp_path, fixture_co
         Exception, match=r"insufficient coverage for trading_calendar: \d+ missing cells on 2024-"
     ):
         run_batch(fixture_config, base_dir=tmp_path, output=output)
+    assert not output.exists()
+
+
+def test_batch_closes_calendar_decoder_when_planning_rejects_row(
+    tmp_path, fixture_config, monkeypatch
+):
+    from batch_fixture import FixtureProvider
+
+    original_iter_events = FixtureProvider.iter_events
+    opened = []
+    closed = []
+
+    def iter_events(revision, capability):
+        with closing(original_iter_events(revision, capability)) as events:
+            cell, stamp, row = next(events)
+            revision_id = revision.record.revision_id
+            opened.append(revision_id)
+            try:
+                yield cell, stamp, {**row, "trade_date": "invalid", "is_trading": True}
+                pytest.fail("planning should reject the invalid row before reading another")
+            finally:
+                closed.append(revision_id)
+
+    monkeypatch.setattr(FixtureProvider, "iter_events", staticmethod(iter_events))
+    output = tmp_path / "out"
+    with pytest.raises(BatchError, match="calendar planning failed for FixtureStrategy") as error:
+        run_batch(fixture_config, base_dir=tmp_path, output=output)
+
+    assert isinstance(error.value.__cause__, ValueError)
+    assert len(opened) == 1
+    assert closed == opened
     assert not output.exists()
 
 
@@ -134,6 +167,50 @@ def test_recorded_decisions_must_match_opportunities(tmp_path, fixture_config, m
     monkeypatch.setattr(Recording, "short", True)
     with pytest.raises(Exception, match="recorded decisions do not match opportunities"):
         run_batch(fixture_config, base_dir=tmp_path, output=tmp_path / "short")
+
+
+@pytest.mark.parametrize(
+    ("missing_final_bar", "expected_diagnostic"),
+    [(True, "missing final bar"), (False, "forced close returned no fill")],
+    ids=["missing-final-bar", "no-fill"],
+)
+def test_batch_does_not_publish_when_second_strategy_cannot_finalize(
+    tmp_path, fixture_config, monkeypatch, missing_final_bar, expected_diagnostic
+):
+    import batch_fixture
+
+    class TerminalFailure(batch_fixture.FixtureStrategy):
+        def prepare(self, start, end, events):
+            plans = super().prepare(start, end, events)
+            if self.quantity == 2:
+                last_day = max(plans)
+                final_plan = plans[last_day]
+
+                def cannot_finalize(positions):
+                    plan = final_plan(positions)
+                    *earlier, (symbol, quantity, universe, bars) = plan.opportunities
+                    assert any(p.symbol == symbol and p.direction == "LONG" for p in positions)
+                    if missing_final_bar:
+                        return replace(plan, opportunities=earlier)
+                    final_bar = bars[symbol]
+                    locked = final_bar.model_copy(update={"limit_down": final_bar.close})
+                    return replace(
+                        plan,
+                        opportunities=[*earlier, (symbol, quantity, universe, {symbol: locked})],
+                    )
+
+                plans[last_day] = cannot_finalize
+            return plans
+
+    monkeypatch.setattr(batch_fixture, "STRATEGIES", {"FixtureStrategy": TerminalFailure})
+    output = tmp_path / "out"
+    with pytest.raises(BatchError, match=r"replay failed for strategy-2$") as error:
+        run_batch(fixture_config, base_dir=tmp_path, output=output, date_source="cli")
+
+    cause = error.value.__cause__
+    assert isinstance(cause, ValueError)
+    assert expected_diagnostic in str(cause)
+    assert {path.name for path in output.glob("*")} <= {".batch-incomplete"}
 
 
 def test_a_batch_run_names_the_gateway_it_was_given(tmp_path, fixture_config):
@@ -264,6 +341,61 @@ def test_two_instances_are_bound_to_half_the_account_each(tmp_path, monkeypatch)
         ],
     )
     assert bound == [capital / 2, capital / 2]
+
+
+@pytest.mark.parametrize("entry_point", ["library", "cli"])
+def test_binding_failure_stops_the_batch_before_planning(
+    entry_point, tmp_path, fixture_config, monkeypatch, capsys
+):
+    import batch_fixture
+
+    from joseph_mini.batch_cli import main
+
+    bound = []
+    failure = RuntimeError("private binding detail")
+
+    class FailingBind(batch_fixture.FixtureStrategy):
+        def bind_account(self, share):
+            bound.append((self.quantity, share))
+            if self.quantity == 2:
+                raise failure
+
+        def demands(self, start, end):
+            pytest.fail("strategy demands must not run after a binding failure")
+
+        def prepare(self, start, end, events):
+            pytest.fail("strategy preparation must not run after a binding failure")
+
+    monkeypatch.setattr(batch_fixture, "STRATEGIES", {"FixtureStrategy": FailingBind})
+    provider_calls = tmp_path / "provider-calls"
+    monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_CALLS", str(provider_calls))
+    output = tmp_path / "out"
+
+    if entry_point == "library":
+        with pytest.raises(RuntimeError) as exc:
+            run_batch(fixture_config, base_dir=tmp_path, output=output)
+        assert exc.value is failure
+    else:
+        argv = [
+            "batch",
+            "--path-config",
+            str(tmp_path / "config.yaml"),
+            "--dir-output",
+            str(output),
+            "--start",
+            "2025-01-02",
+            "--end",
+            "2025-01-03",
+        ]
+        assert main(argv) == 1
+        captured = capsys.readouterr()
+        assert captured.err == "joseph batch: execution or output publication failed\n"
+        assert captured.out == ""
+
+    share = fixture_config.portfolio.accounts[0].initial_capital / 2
+    assert bound == [(1, share), (2, share)]
+    assert not provider_calls.exists()
+    assert not output.exists()
 
 
 def test_a_strategy_that_declares_capital_is_still_rejected(tmp_path, monkeypatch):

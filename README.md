@@ -110,3 +110,10 @@ allocations behind each fill. The `actions` trace table records risk cancellatio
 engine with fractional quantities; a weight strategy's `decision_timing` selects `same_close` or
 `next_open` as described under Gateway setting. Use `joseph-mini runtime-check` for the existing runtime
 diagnostic.
+
+Weight strategy `decide` calls follow the admitted clock's stable UTC order, including when
+explicit trading days overlap. Each view uses that decision's cutoff and declared session
+lookback. Contract prices and their arrival times are matched to the decision's explicit trading
+day. Target building and the engine still advance by trading day, so a later trading day's
+signal can be decided before the earlier day is built and settled. The day engine requires each
+day's execution to follow the preceding settlement; overlapping execution bars are not supported.

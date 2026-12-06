@@ -139,6 +139,7 @@ def replay_day(
     | None = None,
     _next_open: bool = False,
     _bars: Sequence[Mapping[str, Bar]] | None = None,
+    _economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
 ) -> DayResult:
     """Replay index futures with scalar or per-contract fill economics."""
     if not isfinite(initial_capital) or initial_capital < 0:
@@ -193,6 +194,13 @@ def replay_day(
         if not valid:
             raise ValueError("invalid economics")
         multipliers[symbol], fill_rates[symbol], configs[symbol] = m, r, config
+    final_multipliers = multipliers.copy()
+    if any(
+        not isfinite(value) or value <= 0
+        for updates in (_economic_updates or {}).values()
+        for value in updates.values()
+    ):
+        raise ValueError("invalid economics")
     if any(re.fullmatch(r"CFFEX\.(?:IF|IH|IC|IM)[0-9]{4}", symbol) is None for symbol in symbols):
         raise ValueError("unsupported symbol for CFFEX index margin")
     if isinstance(settlement_price, Mapping):
@@ -394,7 +402,9 @@ def replay_day(
             for bar in mapping.values():
                 arriving.setdefault(bar.timestamp, {})[bar.symbol] = bar
         # Every bar of a moment is pushed once, before anything is decided at that moment.
-        for batch_stamp in sorted(decisions.keys() | arriving.keys()):
+        updates = _economic_updates or {}
+        for batch_stamp in sorted(decisions.keys() | arriving.keys() | updates.keys()):
+            multipliers.update(updates.get(batch_stamp, {}))
             moment = arriving.get(batch_stamp, {})
             for _, (_, _, _, opportunity) in decisions.get(batch_stamp, ()):
                 for bar in opportunity.values():
@@ -799,6 +809,7 @@ def replay_day(
             assert last_pushed is not None
             if recheck(last_pushed):
                 drain()
+    multipliers.update(final_multipliers)
     if recheck(settlement_timestamp):
         drain()
     if _finalize:
@@ -890,6 +901,7 @@ class TradingDayEngine:
         finalize: bool = False,
         next_open: bool = False,
         contract_bars: Sequence[Mapping[str, Bar]] | None = None,
+        economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
     ) -> DayResult:
         """Replay targets, including explicitly planned days with no opportunities.
 
@@ -995,6 +1007,7 @@ class TradingDayEngine:
                 _target=(opportunities, used_ids),
                 _next_open=next_open,
                 _bars=contract_bars,
+                _economic_updates=economic_updates,
             )
         except BaseException:
             # A day that asked something of the gateway, applied one of its reports, or pushed a

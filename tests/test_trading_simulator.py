@@ -1,15 +1,56 @@
+import subprocess
+import sys
+import warnings
 from datetime import date, datetime
 
 import pytest
 from joseph_api.enums import Exchange
 
 from joseph_mini.trading.models import BarData, Order
-from joseph_mini.trading.simulator import (
-    ClosePriceFillSimulator,
-    FillSimulator,
-    NextBarOpenFillSimulator,
-    VWAPFillSimulator,
-)
+
+with warnings.catch_warnings():
+    warnings.filterwarnings("ignore", r"joseph_mini\.trading\.simulator\b", DeprecationWarning)
+    from joseph_mini.trading.simulator import (
+        ClosePriceFillSimulator,
+        FillSimulator,
+        NextBarOpenFillSimulator,
+        VWAPFillSimulator,
+    )
+
+
+def test_legacy_simulator_import_warns_at_the_call_site():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-Walways::DeprecationWarning",
+            "-c",
+            "from joseph_mini.trading.simulator import ClosePriceFillSimulator",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "<string>:1: DeprecationWarning: joseph_mini.trading.simulator" in result.stderr
+    assert "gateway" in result.stderr
+
+
+def test_runtime_imports_do_not_load_legacy_simulator():
+    subprocess.run(
+        [
+            sys.executable,
+            "-Werror:joseph_mini.trading.simulator:DeprecationWarning",
+            "-c",
+            (
+                "import sys\n"
+                "import joseph_mini.batch_cli\n"
+                "import joseph_mini.trading.day_engine\n"
+                "assert 'joseph_mini.trading.simulator' not in sys.modules\n"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
 
 
 def bar(**changes):

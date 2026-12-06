@@ -333,6 +333,39 @@ def test_v2_publishes_trace_and_run_metadata(tmp_path, instance):
     assert _project({"a": ["/x/y/z.txt"]}, None) == {"a": ["z.txt"]}
 
 
+def test_v2_reader_accepts_legacy_run_metadata_without_input_bounds(tmp_path, instance):
+    reserve_output(tmp_path)
+    write_results(tmp_path, START, END, [_trace_instance(instance)], date_source="cli")
+    legacy_run = {
+        "format_version": 1,
+        "start": START.isoformat(),
+        "end": END.isoformat(),
+        "date_source": "cli",
+        "configuration": {},
+        "strategies": [
+            {
+                "instance_id": "strategy-1",
+                "klass": "Example",
+                "identity": {"name": "Example"},
+                "sessions": [START.isoformat(), END.isoformat()],
+                "warmup_dates": [],
+                "planning": [],
+                "universe": {},
+            }
+        ],
+        "versions": {"python": "3.13.0", "joseph-mini": "0.6.1"},
+    }
+    (tmp_path / "run.json").write_text(json.dumps(legacy_run), encoding="utf-8")
+
+    result = read_results(tmp_path)
+
+    assert result.manifest["format_version"] == "v2"
+    assert result.run == legacy_run
+    published = result.instances["strategy-1"]
+    assert published.tables["daily"]["trading_date"].to_pylist() == [START, END]
+    assert published.tables["decisions"]["decision_id"].to_pylist() == [f"{START}#0"]
+
+
 def test_v2_reader_rejects_missing_run_file(tmp_path, instance):
     reserve_output(tmp_path / "out")
     write_results(tmp_path / "out", START, END, [instance], date_source="config")

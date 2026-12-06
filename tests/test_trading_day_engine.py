@@ -1475,6 +1475,29 @@ def test_terminal_finalize_closes_at_final_bar_despite_session_gate() -> None:
     assert result.capital == 10050
 
 
+def test_terminal_finalize_without_final_bar_rolls_back_day() -> None:
+    engine = TradingDayEngine(
+        initial_capital=10000,
+        multiplier=10,
+        margin_rate=0.1,
+        commission_config=ProductCommissionConfig(rate=0),
+        session_admission=True,
+    )
+    earlier = bar(100)
+    before = carried_state(engine)
+    with pytest.raises(ValueError) as error:
+        engine.replay_target_day(
+            trading_date=DAY,
+            opportunities=[(SYMBOL, 1, {SYMBOL}, {SYMBOL: earlier})],
+            settlement_price=earlier.close,
+            settlement_timestamp=datetime(2025, 1, 2, 15),
+            margin_rates={SYMBOL: 0.1},
+            finalize=True,
+        )
+    assert SYMBOL in str(error.value)
+    assert carried_state(engine) == before
+
+
 def test_terminal_finalize_no_fill_rolls_back_day() -> None:
     engine = TradingDayEngine(
         initial_capital=10000,

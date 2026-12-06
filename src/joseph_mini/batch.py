@@ -1,14 +1,18 @@
-"""Run configured precomputed targets through the settled-day engine."""
+"""Plan and replay configured strategies through the settled-day engine."""
 
 import json
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+import pickle
+from bisect import bisect_left
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import ExitStack, closing
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from heapq import merge
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
 
 import joseph_trading_gw
 from joseph_dal import (
@@ -17,9 +21,16 @@ from joseph_dal import (
     select_preflight,
 )
 from joseph_dal.preflight import GapError, PreflightResult
-from joseph_dal.streaming import Stream, open_stream
+from joseph_dal.streaming import ScopedRevision, Stream, open_stream
 from joseph_dal.verify import AdmittedRevision
 
+from joseph_mini.as_of import (
+    AsOfView,
+    _MissingDecideError,
+    _trading_day,
+    _WeightDecisionDeclaration,
+    _WeightDeclarationError,
+)
 from joseph_mini.batch_config import BatchConfig
 from joseph_mini.batch_results import BatchInstanceResult, reserve_output, write_results
 from joseph_mini.portfolio import EqualNotionalAllocation
@@ -30,9 +41,9 @@ from joseph_mini.trading.models import Bar, Position
 from joseph_mini.weights import (
     CONTRACT_BARS,
     CONTRACT_DAY,
+    WeightDecision,
     WeightReplay,
     WeightStrategyError,
-    WeightTarget,
 )
 
 CALENDAR = "trading_calendar"
@@ -50,6 +61,7 @@ class ReplayDay:
     multiplier: Mapping[str, float]
     settlement_timestamp: datetime
     bars: Sequence[Mapping[str, Bar]] = ()
+    economic_updates: Mapping[datetime, Mapping[str, float]] = field(default_factory=dict)
 
 
 @runtime_checkable
@@ -63,28 +75,88 @@ class TargetBuilder(Protocol):
 
 @runtime_checkable
 class Strategy(Protocol):
-    """A precomputed target strategy. One that sizes its own targets may define
-    `bind_account(share)`: the batch calls it right after validation, before planning or data
-    admission, with the strategy's capital share, so it sizes against the account it runs on. A
-    weight strategy is never bound, and neither the account nor the commission schedule is handed
-    to any strategy."""
+    """Common batch strategy inputs, for direct quantities or clock-driven weights.
+
+    Direct-quantity strategies may define `bind_account(share)`, called after replay manifest
+    loading and before session planning or provider admission. Weight strategies are never bound.
+    Neither the account nor the commission schedule is handed to a strategy.
+    """
 
     session_admission: bool
     decision_timing: str
 
     def demands(self, start: date, end: date) -> Iterable[CoverageCell]: ...
 
+
+class _DirectStrategy(Strategy, Protocol):
     def prepare(
         self, start: date, end: date, events: Mapping[str, Sequence[Any]]
     ) -> Mapping[date, Callable[[tuple[Position, ...]], ReplayDay]]: ...
 
 
+class _WeightStrategy(Strategy, TargetBuilder, Protocol):
+    products: tuple[str, ...]
+    timezone: str
+
+    def decide(self, as_of: datetime, view: AsOfView) -> Sequence[tuple[str, float]]: ...
+
+
+@dataclass
+class _PlannedStrategy:
+    klass: str
+    strategy: Strategy
+    declaration: _WeightDecisionDeclaration | None
+    strategy_cells: dict[str, set[CoverageCell]]
+    demands: dict[str, set[CoverageCell]]
+    planning: list[dict[str, Any]]
+
+
+@dataclass
+class _WeightInputs:
+    admitted: Mapping[str, PreflightResult]
+    strategy_cells: Mapping[str, set[CoverageCell]]
+    cells: Mapping[str, set[CoverageCell]]
+    contract_day: Sequence[Mapping[str, Any]]
+
+
+def _stamped_events(stream: Stream[AdmittedRevision, Any]) -> Iterable[tuple[datetime, Any]]:
+    while (stamp := stream.peek()) is not None:
+        yield stamp, stream.next()
+
+
+def _merged_events(
+    capability: str, result: PreflightResult, cells: set[CoverageCell] | None = None
+) -> Generator[tuple[datetime, Any], None, None]:
+    with ExitStack() as stack:
+        streams = []
+        for revision in sorted(result.revisions, key=lambda item: item.revision.record.revision_id):
+            if cells is not None:
+                scope = revision.scope & cells
+                if not scope:
+                    continue
+                revision = ScopedRevision(revision.revision, scope, revision.provider)
+            stream: Stream[AdmittedRevision, Any] = open_stream((revision,), capability)
+            streams.append(_stamped_events(stack.enter_context(closing(stream))))
+        # The stable merge uses revision ID order to break ties, like the former stable sort.
+        yield from merge(*streams, key=lambda item: item[0])
+
+
+def _payloads(
+    events: Generator[tuple[datetime, Any], None, None],
+) -> Generator[Any, None, None]:
+    with closing(events):
+        for _, event in events:
+            yield event
+
+
 def _decode(
     capability: str, provider: str, result: PreflightResult
-) -> tuple[list[Any], dict[str, Any]]:
-    # A verified gap can be older than an already cached revision. Each revision
-    # is ordered by DAL, and the small precomputed window is ordered as a whole here.
-    events: list[tuple[datetime, Any]] = []
+) -> tuple[Generator[Any, None, None], dict[str, Any]]:
+    """Return provenance and a lazy stream; consumers must close the stream."""
+    return _payloads(_merged_events(capability, result)), _provenance(capability, provider, result)
+
+
+def _provenance(capability: str, provider: str, result: PreflightResult) -> dict[str, Any]:
     revisions: list[dict[str, Any]] = []
     for row in sorted(
         result.manifest["revisions"],
@@ -99,15 +171,7 @@ def _decode(
                 "scope": row["scope"],
             }
         )
-    for revision in sorted(result.revisions, key=lambda item: item.revision.record.revision_id):
-        stream: Stream[AdmittedRevision, Any] = open_stream((revision,), capability)
-        try:
-            while (stamp := stream.peek()) is not None:
-                events.append((stamp, stream.next()))
-        finally:
-            stream.close()
-    events.sort(key=lambda item: item[0])
-    return [event for _, event in events], {
+    return {
         "capability": capability,
         "provider": provider,
         "revisions": revisions,
@@ -116,7 +180,7 @@ def _decode(
 
 def _replay(
     config: BatchConfig,
-    strategy: Strategy,
+    strategy: _DirectStrategy,
     events: Mapping[str, Sequence[Any]],
     initial_capital: float,
     commission: ProductCommissionConfig,
@@ -208,8 +272,8 @@ def _admit(
     cache: Path | None,
     manifests: Mapping[str, Mapping[str, Any]],
     revisions: tuple[Path, ...] = (),
-) -> tuple[list[Any], dict[str, Any]]:
-    """Resolve one capability demand through DAL preflight and decode its admitted events."""
+) -> tuple[str, PreflightResult]:
+    """Select and preflight revisions once for a capability's combined demand."""
     if capability not in config.dal.sources:
         raise BatchError(f"configure a source for {capability}")
     try:
@@ -233,11 +297,10 @@ def _admit(
         ) from exc
     except Exception as exc:
         raise BatchError(f"data access failed for {capability}") from exc
-    events, source = _decode(capability, provider_id, result)
-    return events, source
+    return provider_id, result
 
 
-def _calendar_days(events: Sequence[Any]) -> set[date]:
+def _calendar_days(events: Iterable[Any]) -> set[date]:
     days = set()
     for row in events:
         if not row.get("is_trading", True):
@@ -266,7 +329,7 @@ def _plan(
         CoverageCell(CALENDAR, first + timedelta(days=offset), None)
         for offset in range((end - first).days + 1)
     }
-    events, source = _admit(
+    provider, result = _admit(
         config,
         CALENDAR,
         cells,
@@ -276,7 +339,9 @@ def _plan(
         manifests=manifests,
         revisions=revisions,
     )
-    days = _calendar_days(events)
+    events, source = _decode(CALENDAR, provider, result)
+    with closing(events):
+        days = _calendar_days(events)
     sessions = sorted(day for day in days if start <= day <= end)
     warmup = sorted(day for day in days if day < start)[-count:] if count else []
     if not sessions:
@@ -320,6 +385,34 @@ def run_batch(
     ):
         raise BatchError("cache and output directories must be disjoint")
 
+    validated: list[tuple[str, Strategy, _WeightDecisionDeclaration | None]] = []
+    for entry in config.strategies:
+        if entry.klass not in registrations:
+            raise BatchError("unregistered strategy class")
+        try:
+            strategy = registrations[entry.klass](**entry.params)
+            if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
+                raise TypeError("strategy must not declare capital or commission")
+            weights = getattr(strategy, "target_kind", None) == "weights"
+            allowed = ("same_close", "next_open") if weights else ("same_close",)
+            if not isinstance(strategy, Strategy) or strategy.decision_timing not in allowed:
+                raise TypeError("invalid precomputed target strategy")
+            if not isinstance(strategy.session_admission, bool) or not callable(strategy.demands):
+                raise TypeError("invalid strategy inputs")
+            if not weights and not callable(getattr(strategy, "prepare", None)):
+                raise TypeError("invalid strategy preparation")
+        except Exception as exc:
+            raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
+        declaration = None
+        if weights:
+            try:
+                declaration = _WeightDecisionDeclaration.from_strategy(strategy)
+            except (_WeightDeclarationError, _MissingDecideError) as exc:
+                raise BatchError(str(exc)) from exc
+            except Exception as exc:
+                raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
+        validated.append((entry.klass, strategy, declaration))
+
     manifests: dict[str, Mapping[str, Any]] = {}
     for capability, path in config.dal.replay_manifests.items():
         try:
@@ -332,34 +425,15 @@ def run_batch(
     if output.exists() and (output.is_symlink() or any(output.iterdir())):
         raise BatchError("output directory must be new or empty")
 
-    validated: list[tuple[str, Strategy]] = []
-    for entry in config.strategies:
-        if entry.klass not in registrations:
-            raise BatchError("unregistered strategy class")
-        try:
-            strategy = registrations[entry.klass](**entry.params)
-            if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
-                raise TypeError("strategy must not declare capital or commission")
-            weights = getattr(strategy, "target_kind", None) == "weights"
-            allowed = ("same_close", "next_open") if weights else ("same_close",)
-            if not isinstance(strategy, Strategy) or strategy.decision_timing not in allowed:
-                raise TypeError("invalid precomputed target strategy")
-            if not isinstance(strategy.session_admission, bool) or not callable(strategy.prepare):
-                raise TypeError("invalid strategy preparation")
-        except Exception as exc:
-            raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
-        if not weights:
-            # A strategy that sizes its own targets is bound to its share before anything else.
-            # A weight strategy never is: its sizing stays under the injected allocation, and the
-            # account's commission schedule is the host's and is never handed to a strategy.
+    for _, strategy, declaration in validated:
+        if declaration is None:
             bind = getattr(strategy, "bind_account", None)
             if bind is not None:
                 bind(share)
-        validated.append((entry.klass, strategy))
 
-    instances: list[tuple[str, Strategy, dict[str, set[CoverageCell]], list[dict[str, Any]]]] = []
+    instances: list[_PlannedStrategy] = []
     with TemporaryDirectory(prefix="joseph-batch-") as temp:
-        for klass, strategy in validated:
+        for klass, strategy, declaration in validated:
             planning: list[dict[str, Any]] = []
             if getattr(strategy, "planning", "none") == "calendar":
                 try:
@@ -384,35 +458,41 @@ def run_batch(
                     if not isinstance(cell, CoverageCell) or cell.day is None:
                         raise ValueError("expected dated coverage cells")
                     demands.setdefault(cell.capability_id, set()).add(cell)
-                products = _weight_strategy(strategy, config)
-                if products is not None:
-                    history = tuple(getattr(strategy, "warmup_dates", ())) + tuple(
-                        getattr(strategy, "sessions", ())
-                    )
+                strategy_cells = {capability: set(cells) for capability, cells in demands.items()}
+                if declaration is not None:
+                    declaration.require_clock_demand(strategy_cells.keys())
+                    products = _weight_products(strategy, config)
+                    sessions = tuple(getattr(strategy, "sessions", ()))
+                    history = (*getattr(strategy, "warmup_dates", ()), *sessions)
                     for product in products:
-                        for cell in _framework_cells(
-                            history, getattr(strategy, "sessions", ()), product
-                        ):
+                        for cell in _framework_cells(history, sessions, product):
                             demands.setdefault(cell.capability_id, set()).add(cell)
+            except _WeightDeclarationError as exc:
+                raise BatchError(str(exc)) from exc
             except BatchError:
                 raise
             except Exception as exc:
                 raise BatchError(f"invalid strategy or parameters for {klass}") from exc
             if not demands or demands.keys() - config.dal.sources.keys():
                 raise BatchError(f"configure sources for each demand of {klass}")
-            instances.append((klass, strategy, demands, planning))
+            instances.append(
+                _PlannedStrategy(klass, strategy, declaration, strategy_cells, demands, planning)
+            )
 
         try:
             reserve_output(output)
         except (FileExistsError, ValueError) as exc:
             raise BatchError("output directory must be new or empty") from exc
         published: list[BatchInstanceResult] = []
-        for index, (klass, strategy, demands, planning) in enumerate(instances, start=1):
+        for index, instance in enumerate(instances, start=1):
+            klass, strategy = instance.klass, instance.strategy
+            declaration = instance.declaration
             instance_id = f"strategy-{index}"
             events: dict[str, Sequence[Any]] = {}
-            provenance: list[dict[str, Any]] = list(planning)
-            for demand_index, (capability, cells) in enumerate(sorted(demands.items())):
-                events[capability], source = _admit(
+            admitted_inputs: dict[str, PreflightResult] = {}
+            provenance = list(instance.planning)
+            for demand_index, (capability, cells) in enumerate(sorted(instance.demands.items())):
+                provider, admitted = _admit(
                     config,
                     capability,
                     cells,
@@ -422,20 +502,48 @@ def run_batch(
                     manifests=manifests,
                     revisions=tuple(base_dir / p for p in config.dal.revisions.get(capability, ())),
                 )
+                if declaration is None:
+                    decoded, source = _decode(capability, provider, admitted)
+                    with closing(decoded):
+                        events[capability] = list(decoded)
+                else:
+                    source = _provenance(capability, provider, admitted)
+                    admitted_inputs[capability] = admitted
+                    if capability == CONTRACT_DAY:
+                        with closing(stream := _merged_events(capability, admitted)):
+                            events[capability] = [row for _, row in stream]
                 provenance.append(source)
             extra: dict[str, Any] = {}
             try:
-                if getattr(strategy, "target_kind", None) == "weights":
+                if declaration is not None:
                     days, replay = _replay_weights(
-                        config, strategy, events, share, commission, provenance
+                        config,
+                        cast(_WeightStrategy, strategy),
+                        declaration,
+                        _WeightInputs(
+                            admitted_inputs,
+                            instance.strategy_cells,
+                            instance.demands,
+                            events.get(CONTRACT_DAY, ()),
+                        ),
+                        share,
+                        commission,
+                        provenance,
                     )
                     extra = {
                         "universe": replay.universe,
                         "allocation_context": replay.context,
                         "universe_gaps": replay.gaps,
+                        "input_bounds": {
+                            "bounded": True,
+                            "clock": declaration.clock,
+                            "lookback_sessions": declaration.lookback_sessions,
+                        },
                     }
                 else:
-                    days = _replay(config, strategy, events, share, commission)
+                    days = _replay(
+                        config, cast(_DirectStrategy, strategy), events, share, commission
+                    )
             except BatchError:
                 raise
             except Exception as exc:
@@ -448,7 +556,7 @@ def run_batch(
                     days,
                     provenance,
                     strategy.decision_timing,
-                    planning=planning,
+                    planning=instance.planning,
                     sessions=tuple(getattr(strategy, "sessions", ())),
                     warmup_dates=tuple(getattr(strategy, "warmup_dates", ())),
                     identity=describe() if callable(describe) else {},
@@ -468,10 +576,8 @@ def run_batch(
     )
 
 
-def _weight_strategy(strategy: Strategy, config: BatchConfig) -> tuple[str, ...] | None:
+def _weight_products(strategy: Strategy, config: BatchConfig) -> tuple[str, ...]:
     """Validate a weight strategy and return its products."""
-    if getattr(strategy, "target_kind", None) != "weights":
-        return None
     products = getattr(strategy, "products", None)
     timezone = getattr(strategy, "timezone", None)
     if (
@@ -486,7 +592,7 @@ def _weight_strategy(strategy: Strategy, config: BatchConfig) -> tuple[str, ...]
         raise BatchError("a weight strategy opts into calendar planning")
     if config.universe is None:
         raise BatchError("a weight strategy needs a universe rule in the configuration")
-    if not isinstance(strategy, TargetBuilder):
+    if not isinstance(strategy, TargetBuilder) or not callable(strategy.build_targets):
         raise BatchError("a weight strategy builds its targets through build_targets")
     return products
 
@@ -500,32 +606,149 @@ def _framework_cells(
     return cells
 
 
+def _window_days(day: date, calendar: tuple[date, ...], lookback: int) -> tuple[date, ...]:
+    index = bisect_left(calendar, day)
+    return calendar[max(0, index - lookback) : index + 1]
+
+
+def _cells_on(cells: set[CoverageCell], days: tuple[date, ...]) -> set[CoverageCell]:
+    sessions = frozenset(days)
+    return {cell for cell in cells if cell.day in sessions}
+
+
+def _weight_decisions(
+    strategy: _WeightStrategy,
+    declaration: _WeightDecisionDeclaration,
+    inputs: _WeightInputs,
+    day: date,
+    calendar: tuple[date, ...],
+    stamp: datetime,
+    cache: dict[date, dict[str, list[tuple[datetime, Any]]]],
+) -> WeightDecision:
+    window = _window_days(day, calendar, declaration.lookback_sessions)
+    if day not in cache:
+        cache.clear()
+        events: dict[str, list[tuple[datetime, Any]]] = {}
+        for capability, cells in inputs.strategy_cells.items():
+            with closing(
+                stream := _merged_events(
+                    capability, inputs.admitted[capability], _cells_on(cells, window)
+                )
+            ):
+                events[capability] = list(stream)
+        cache[day] = events
+    events = cache[day]
+
+    rows_by_capability: dict[str, dict[date, list[tuple[datetime, int, Mapping[str, object]]]]] = {}
+    for capability, rows in events.items():
+        by_day: dict[date, list[tuple[datetime, int, Mapping[str, object]]]] = {}
+        for ordinal, (arrival, row) in enumerate(rows):
+            if not isinstance(row, Mapping):
+                raise BatchError(f"capability {capability!r} requires named observation rows")
+            row_day = _trading_day(row.get("day"), capability)
+            by_day.setdefault(row_day, []).append((arrival, ordinal, row))
+        rows_by_capability[capability] = by_day
+
+    view = AsOfView(
+        {
+            capability: tuple(
+                observation
+                for arrived, _, observation in merge(
+                    *(by_day.get(session, ()) for session in window)
+                )
+                if arrived <= stamp
+            )
+            for capability, by_day in rows_by_capability.items()
+        },
+        capabilities=events.keys(),
+        dated_capabilities={CONTRACT_DAY},
+        as_of=stamp,
+        day=day,
+        calendar=calendar,
+        lookback_sessions=declaration.lookback_sessions,
+    )
+    try:
+        weights = tuple(strategy.decide(stamp, view))
+    except Exception as exc:
+        raise BatchError("weight strategy decision failed") from exc
+    return WeightDecision(stamp, weights)
+
+
+def _ordered_weight_days(
+    strategy: _WeightStrategy,
+    declaration: _WeightDecisionDeclaration,
+    inputs: _WeightInputs,
+    days: tuple[date, ...],
+    calendar: tuple[date, ...],
+) -> Generator[list[WeightDecision], None, None]:
+    """Consume the clock globally while delivering decisions to the settled-day engine."""
+    clock = declaration.clock
+    cells = inputs.strategy_cells[clock]
+    admitted = inputs.admitted[clock]
+    cache: dict[date, dict[str, list[tuple[datetime, Any]]]] = {}
+    with (
+        TemporaryDirectory(prefix="mini-weight-decisions-") as directory,
+        closing(stream := _merged_events(clock, admitted, _cells_on(cells, days))),
+    ):
+        for day in days:
+            # Count only this session; no future raw session is materialized or pre-scanned.
+            with closing(scoped := _merged_events(clock, admitted, _cells_on(cells, (day,)))):
+                remaining = sum(
+                    1 for _, row in scoped if _trading_day(row.get("day"), clock) == day
+                )
+            path = Path(directory) / day.isoformat()
+            decisions: list[WeightDecision] = []
+            if path.exists():
+                with path.open("rb") as pending:
+                    while True:
+                        try:
+                            decisions.append(pickle.load(pending))
+                        except EOFError:
+                            break
+                remaining -= len(decisions)
+                path.unlink()
+            while remaining:
+                try:
+                    stamp, row = next(stream)
+                except StopIteration as exc:
+                    raise BatchError(
+                        "clock stream changed between scoped and global reads"
+                    ) from exc
+                event_day = _trading_day(row.get("day"), clock)
+                decision = _weight_decisions(
+                    strategy, declaration, inputs, event_day, calendar, stamp, cache
+                )
+                if event_day == day:
+                    decisions.append(decision)
+                    remaining -= 1
+                else:
+                    with (Path(directory) / event_day.isoformat()).open("ab") as pending:
+                        pickle.dump(decision, pending)
+            yield decisions
+
+
 def _replay_weights(
     config: BatchConfig,
-    strategy: Strategy,
-    events: Mapping[str, Sequence[Any]],
+    strategy: _WeightStrategy,
+    declaration: _WeightDecisionDeclaration,
+    inputs: _WeightInputs,
     share: float,
     commission: ProductCommissionConfig,
     provenance: list[dict[str, Any]],
 ) -> tuple[tuple[tuple[date, DayResult], ...], WeightReplay]:
     """Replay a weight strategy: targets become engine days resolved as of each decision time."""
-    from datetime import date as _date
-
-    from joseph_dal.universe import Rule
-
-    from joseph_mini.portfolio import EqualNotionalAllocation
+    from joseph_dal.universe import RolloverState, Rule
 
     start, end = _window(config)
-    weight_strategy: Any = strategy
     if config.universe is None:
         raise BatchError("a weight strategy needs a universe rule in the configuration")
     rule = Rule(**config.universe.rule.model_dump())
-    products = weight_strategy.products
-    calendar = tuple(getattr(strategy, "warmup_dates", ())) + tuple(
-        getattr(strategy, "sessions", ())
-    )
-    if not calendar:
-        raise BatchError("a weight strategy needs planned sessions")
+    days = tuple(sorted(set(getattr(strategy, "sessions", ()))))
+    if not days or days[0] < start or days[-1] > end:
+        raise BatchError(
+            "a weight strategy needs planned replay days within the configured interval"
+        )
+    calendar = tuple(sorted({*getattr(strategy, "warmup_dates", ()), *days}))
     policy = EqualNotionalAllocation(config.portfolio.accounts[0].initial_capital)
     policy.share(len(config.strategies))
     identity = ",".join(
@@ -534,34 +757,14 @@ def _replay_weights(
         if entry.get("capability") == CONTRACT_DAY
         for revision in entry.get("revisions", ())
     )
-    from joseph_dal.universe import RolloverState
-
     state = tuple(
         RolloverState(product, contract, ())
         for product, contract in config.universe.initial.items()
     )
     replay = WeightReplay(
-        products, weight_strategy.timezone, rule, policy, share, identity, weight_strategy, state
+        strategy.products, strategy.timezone, rule, policy, share, identity, strategy, state
     )
-    replay.load(events, calendar)
-    try:
-        plans = weight_strategy.prepare(start, end, events)
-        targets = {
-            day: [
-                WeightTarget(*target) if not isinstance(target, WeightTarget) else target
-                for target in plans[day]
-            ]
-            for day in plans
-        }
-    except WeightStrategyError as exc:
-        raise BatchError(str(exc)) from exc
-    except Exception as exc:
-        raise BatchError(
-            "a weight strategy must yield ordered timestamp, product, weight targets"
-        ) from exc
-    days = sorted(targets)
-    if not days or days[0] < start or days[-1] > end:
-        raise BatchError("strategy must prepare replay days within the configured interval")
+    replay.load({CONTRACT_DAY: inputs.contract_day}, calendar)
     multiplier: dict[str, float] = {}
     margin_rates: dict[str, float] = {}
     feed = GatewayFeed()
@@ -574,28 +777,52 @@ def _replay_weights(
         gateway=joseph_trading_gw.open_session(config.gateway, feed=feed),
         feed=feed,
     )
-    results: list[tuple[_date, DayResult]] = []
+    results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()
     previous = replay.prior(days[0])
-    for day in days:
-        try:
-            plan, previous = replay.plan(day, targets[day], positions, previous)
-        except WeightStrategyError as exc:
-            raise BatchError(str(exc)) from exc
-        multiplier.update(plan.multiplier)
-        margin_rates.update(plan.margin_rates)
-        result = engine.replay_target_day(
-            trading_date=day,
-            opportunities=plan.opportunities,
-            contract_bars=plan.bars,
-            settlement_price=plan.settlement_price,
-            margin_rates=plan.margin_rates,
-            settlement_timestamp=plan.settlement_timestamp,
-            finalize=day == days[-1],
-            next_open=weight_strategy.decision_timing == "next_open",
-        )
-        results.append((day, result))
-        positions = result.positions
+    ordered = _ordered_weight_days(strategy, declaration, inputs, days, calendar)
+    try:
+        for day, decisions in zip(days, ordered, strict=True):
+            window = _window_days(day, calendar, declaration.lookback_sessions)
+            with closing(
+                stream := _merged_events(
+                    CONTRACT_BARS,
+                    inputs.admitted[CONTRACT_BARS],
+                    _cells_on(inputs.cells[CONTRACT_BARS], window),
+                )
+            ):
+                stamped = list(stream)
+            bar_arrivals = {
+                (
+                    WeightReplay._row_day(row),
+                    datetime.fromisoformat(row["timestamp"]),
+                    row["symbol"],
+                ): stamp
+                for stamp, row in stamped
+            }
+            bar_rows = replay.load_bars((row for _, row in stamped), bar_arrivals)
+            try:
+                replay.retain_bar_window(day, declaration.lookback_sessions, calendar, bar_rows)
+                plan, previous = replay.plan(day, decisions, positions, previous)
+            except WeightStrategyError as exc:
+                raise BatchError(str(exc)) from exc
+            multiplier.update(plan.multiplier)
+            margin_rates.update(plan.margin_rates)
+            result = engine.replay_target_day(
+                trading_date=day,
+                opportunities=plan.opportunities,
+                contract_bars=plan.bars,
+                economic_updates=plan.economic_updates,
+                settlement_price=plan.settlement_price,
+                margin_rates=plan.margin_rates,
+                settlement_timestamp=plan.settlement_timestamp,
+                finalize=day == days[-1],
+                next_open=strategy.decision_timing == "next_open",
+            )
+            results.append((day, result))
+            positions = result.positions
+    finally:
+        ordered.close()
     if hasattr(strategy, "decisions"):
         records = list(strategy.decisions)
         for day, _ in results:
