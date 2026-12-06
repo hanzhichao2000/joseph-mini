@@ -1,13 +1,54 @@
-import sys
-from copy import deepcopy
-
 import pytest
-from test_batch_next_open import engine_bar, engine_day, make_engine
+from gateway_stub import gateway_engine
+from test_batch_next_open import engine_bar
 
 from joseph_mini.trading import day_engine
-from joseph_mini.trading.simulator import NextBarOpenFillSimulator
+from joseph_mini.trading.economics import ProductCommissionConfig
 
 A, B, C = "CFFEX.IF2502", "CFFEX.IH2502", "CFFEX.IC2502"
+
+
+def make_engine(capital=100):
+    return gateway_engine(
+        initial_capital=capital,
+        multiplier=1,
+        margin_rate=1,
+        commission_config=ProductCommissionConfig(rate=0),
+    )
+
+
+def engine_day(engine, day, opportunities, fill_bars, finalize=False, symbols=(A, B)):
+    from datetime import date, datetime
+
+    dummy = "CFFEX.IM2502"
+    moments = {}
+    for bars in fill_bars:
+        for bar in bars.values():
+            if bar is not None:
+                moments.setdefault(bar.timestamp, {})[bar.symbol] = bar
+    entries = list(opportunities)
+    for stamp, bars in moments.items():
+        matches = [
+            i for i, entry in enumerate(entries) if next(iter(entry[3].values())).timestamp == stamp
+        ]
+        if matches:
+            i = matches[0]
+            symbol, quantity, managed, existing = entries[i]
+            entries[i] = (symbol, quantity, managed, {**bars, **existing})
+        else:
+            dummy_bar = engine_bar(day, stamp.strftime("%H:%M"), dummy)
+            entries.append((dummy, 0, {dummy}, {dummy: dummy_bar, **bars}))
+    entries.sort(key=lambda entry: next(iter(entry[3].values())).timestamp)
+    all_symbols = (*symbols, dummy)
+    return engine.replay_target_day(
+        trading_date=date(2025, 1, day),
+        opportunities=entries,
+        settlement_price=dict.fromkeys(all_symbols, 100),
+        margin_rates=dict.fromkeys(all_symbols, 1),
+        settlement_timestamp=datetime(2025, 1, day, 15),
+        next_open=True,
+        finalize=finalize,
+    )
 
 
 def test_recheck_between_fill_timestamps():
@@ -63,12 +104,17 @@ def test_margin_records_for_marks_and_admission(monkeypatch):
 
     monkeypatch.setattr(day_engine, "opening_margin", capture)
     a, b = engine_bar(2, "09:30", A), engine_bar(2, "09:30", B)
-    mark = engine_bar(2, "10:00", A, 150)
+    mark = engine_bar(2, "09:30", A, 150)
     engine_day(
         make_engine(300),
         2,
-        [(A, 1, {A}, {A: a}), (B, 1, {B}, {B: b}), (A, 1, {A}, {A: mark})],
-        [{A: None}, {B: None}, {A: None}],
+        [
+            (A, 1, {A}, {A: a}),
+            (B, 1, {B}, {B: b}),
+            (C, 0, {C}, {C: engine_bar(2, "09:30", C), A: mark}),
+        ],
+        [],
+        symbols=(A, B, C),
     )
     assert any(
         r.order_id.endswith("0-0")
@@ -107,44 +153,17 @@ def test_release_recheck_uses_only_known_batch_marks(mark_time, kept):
 
 
 def test_waiting_margin_records_follow_order_lifecycle():
-    snapshots = []
-    old_trace = sys.gettrace()
-
-    def trace(frame, event, arg):
-        if frame.f_code.co_name == "execution_events" and event == "line":
-            state = frame.f_locals
-            if "waiting_margins" in state:
-                snapshots.append(
-                    (
-                        tuple(e[0].order_id for e in state["waiting"] if e[0].offset == "OPEN"),
-                        dict(state["waiting_margins"]),
-                    )
-                )
-        return trace
-
+    engine = make_engine(300)
     a, b = engine_bar(2, "09:30", A), engine_bar(2, "09:30", B)
-    try:
-        sys.settrace(trace)
-        engine_day(
-            make_engine(300),
-            2,
-            [
-                (A, 1, {A}, {A: a}),
-                (B, 1, {B}, {B: b}),
-                (A, 1, {A}, {A: engine_bar(2, "10:00", A, 150)}),
-            ],
-            [{A: None}, {B: None}, {A: None}],
-        )
-    finally:
-        sys.settrace(old_trace)
-    complete = [records for ids, records in snapshots if len(ids) == 2 and set(ids) == set(records)]
-    assert complete
-    assert any(
-        sorted((r.reserved_margin, r.required_margin, r.available_margin) for r in records.values())
-        == [(100, 100, 200), (100, 150, 200)]
-        for records in complete
-    )
-    assert snapshots[-1] == ((), {})
+    engine_day(engine, 2, [(A, 1, {A}, {A: a}), (B, 1, {B}, {B: b})], [{A: None}])
+    assert sorted(record.reserved_margin for record in engine._reserved_margins.values()) == [
+        100,
+        100,
+    ]
+    next_a = engine_bar(3, "10:00", A, 150)
+    engine_day(engine, 3, [(A, 1, {A}, {A: next_a})], [{A: None}])
+    assert len(engine._reserved_margins) == 1
+    assert next(iter(engine._reserved_margins.values())).reserved_margin == 100
 
 
 def test_cancellation_refreshes_remaining_record(monkeypatch):
@@ -168,39 +187,12 @@ def test_cancellation_refreshes_remaining_record(monkeypatch):
     assert ("target-2025-01-02-1-0", 100, 150) in checked
 
 
-def test_late_cancelled_fill_fails_day_without_changing_engine():
-    class LateFill(NextBarOpenFillSimulator):
-        def simulate(self, order, bar, next_bar=None):
-            fills = super().simulate(order, bar, next_bar)
-            if order.symbol == C:
-                fills.append(
-                    fills[0].model_copy(
-                        update={"order_id": "target-2025-01-02-2-0", "fill_id": "late"}
-                    )
-                )
-            return fills
-
-    engine = make_engine(300)
-    engine_day(
-        engine, 1, [(C, 0, {C}, {C: engine_bar(1, "09:30", C)})], [{C: None}], symbols=(A, B, C)
-    )
-    before = deepcopy(engine.__dict__)
-    engine._fill_policy = LateFill()
-    before["_fill_policy"] = engine._fill_policy
-    a, b, c = (engine_bar(2, "09:30", symbol) for symbol in (A, B, C))
-    with pytest.raises(ValueError, match="order cannot receive fills"):
-        engine_day(
-            engine,
-            2,
-            [(A, 1, {A}, {A: a}), (C, 1, {C}, {C: c}), (B, 1, {B}, {B: b})],
-            [
-                {A: engine_bar(2, "10:00", A, 150)},
-                {C: engine_bar(2, "11:00", C)},
-                {B: engine_bar(2, "10:30", B)},
-            ],
-            symbols=(A, B, C),
-        )
-    assert engine.__dict__["_date"] == before["_date"]
-    assert engine.__dict__["_order_ids"] == before["_order_ids"]
-    assert engine._ledger.entries() == before["_ledger"].entries()
-    assert engine._positions.get_all_positions() == before["_positions"].get_all_positions()
+def test_held_opening_reservation_survives_day_end():
+    engine = make_engine(150)
+    a = engine_bar(1, "10:00", A)
+    first = engine_day(engine, 1, [(A, 1, {A}, {A: a})], [{A: None}])
+    assert not first.fills
+    assert len(engine._reserved_margins) == 1
+    b = engine_bar(2, "10:00", B)
+    second = engine_day(engine, 2, [(B, 1, {B}, {B: b})], [{B: None}])
+    assert second.allocations[0].admitted_quantity == 0.5

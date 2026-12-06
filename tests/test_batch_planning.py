@@ -134,3 +134,11 @@ def test_recorded_decisions_must_match_opportunities(tmp_path, fixture_config, m
     monkeypatch.setattr(Recording, "short", True)
     with pytest.raises(Exception, match="recorded decisions do not match opportunities"):
         run_batch(fixture_config, base_dir=tmp_path, output=tmp_path / "short")
+
+
+def test_a_batch_run_names_the_gateway_it_was_given(tmp_path, fixture_config):
+    explicit = fixture_config.model_copy(update={"gateway": "gw-bar"})
+    output = tmp_path / "out"
+    run_batch(explicit, base_dir=tmp_path, output=output, date_source="cli")
+    run = json.loads((output / "run.json").read_text())
+    assert run["configuration"]["gateway"] == "gw-bar"

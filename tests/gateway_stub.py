@@ -6,19 +6,19 @@ from joseph_mini.trading.day_engine import DayResult, TradingDayEngine, replay_d
 from joseph_mini.trading.gateway_feed import GatewayFeed
 
 
-def bar_session():
+def bar_session(**gateway_inputs):
     """A fresh session on the bar gateway and the feed its bars are pushed into."""
     feed = GatewayFeed()
-    return joseph_trading_gw.open_session("gw-bar", feed=feed), feed
+    return joseph_trading_gw.open_session("gw-bar", feed=feed, **gateway_inputs), feed
 
 
-def gateway_replay(**kwargs) -> DayResult:
+def gateway_replay(gateway_inputs=None, **kwargs) -> DayResult:
     """`replay_day` with a fresh bar gateway session and its feed."""
-    session, feed = bar_session()
+    session, feed = bar_session(**(gateway_inputs or {}))
     return replay_day(_gateway=session, _feed=feed, **kwargs)
 
 
-def gateway_engine(**kwargs) -> TradingDayEngine:
+def gateway_engine(gateway_inputs=None, **kwargs) -> TradingDayEngine:
     """`TradingDayEngine` with a fresh bar gateway session and its feed."""
-    session, feed = bar_session()
+    session, feed = bar_session(**(gateway_inputs or {}))
     return TradingDayEngine(gateway=session, feed=feed, **kwargs)

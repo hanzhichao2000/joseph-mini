@@ -110,6 +110,7 @@ def replay_day(
     _reserved_margins: dict[str, OpeningMargin] | None = None,
     _held_orders: dict[str, tuple[Order, Bar, tuple[date, int]]] | None = None,
     _known_orders: dict[str, Order] | None = None,
+    _cancel_reasons: dict[str, str] | None = None,
     _session_admission: bool = False,
     _finalize: bool = False,
     _target: tuple[Sequence[tuple[str, float, set[str], Mapping[str, Bar]]], set[str]]
@@ -227,6 +228,8 @@ def replay_day(
     oms = _oms if _oms is not None else OrderManager()
     held_orders = _held_orders if _held_orders is not None else {}
     known_orders = _known_orders if _known_orders is not None else {}
+    cancel_reasons = _cancel_reasons if _cancel_reasons is not None else {}
+    published: set[str] = set()
     waiting_margins = _reserved_margins if _reserved_margins is not None else {}
     last_pushed: datetime | None = None
     admitted_record: OpeningMargin | None = None
@@ -282,7 +285,8 @@ def replay_day(
 
     def recheck(stamp: datetime) -> bool:
         """Ask the gateway to cancel, in reverse decision order, a held opening order that the
-        account can no longer fund; its confirmation ends the order at the next drain."""
+        account can no longer fund. The order stays open until the gateway confirms, so a fill
+        that happened before the cancellation took effect is still applied."""
         refresh_margins()
         cancelled = False
         marked = sorted(
@@ -301,8 +305,8 @@ def replay_day(
                 record=record,
             )
             if reason is not None:
-                oms.cancel(order_id, reason)
                 _gateway.cancel(order_id)
+                cancel_reasons[order_id] = reason
                 forget(order_id)
                 refresh_margins()
                 cancelled = True
@@ -668,15 +672,18 @@ def replay_day(
                 )
                 landed = True
             elif report.kind is ExecutionReportKind.CANCEL:
-                if oms.snapshot(report.order_id).status != "CANCELLED":
-                    oms.cancel(report.order_id, report.reason)
+                if oms.snapshot(report.order_id).status in ("ACCEPTED", "PARTIAL"):
+                    oms.cancel(report.order_id, cancel_reasons.get(report.order_id, report.reason))
             else:
                 oms.reject(report.order_id, report.reason or "rejected")
             if oms.snapshot(report.order_id).status in ("FILLED", "CANCELLED", "REJECTED"):
                 ended.append(report.order_id)
         for order_id in dict.fromkeys(ended):
             forget(order_id)
-            snapshots.append(oms.snapshot(order_id))
+            cancel_reasons.pop(order_id, None)
+            if order_id not in published:
+                published.add(order_id)
+                snapshots.append(oms.snapshot(order_id))
         return landed
 
     def submit(event: _Submit) -> None:
@@ -692,6 +699,7 @@ def replay_day(
         if order.offset == "OPEN":
             reason, admitted_record = admit_opening(order, bar.close, bar.close)
             if reason is not None:
+                published.add(order.order_id)
                 snapshots.append(oms.reject(order.order_id, reason))
                 return
         oms.accept(order.order_id)
@@ -785,6 +793,7 @@ class TradingDayEngine:
         self._feed = feed
         self._held_orders: dict[str, tuple[Order, Bar, tuple[date, int]]] = {}
         self._known_orders: dict[str, Order] = {}
+        self._cancel_reasons: dict[str, str] = {}
         self._failed = False
         self._initial_capital = initial_capital
         self._multiplier = multiplier
@@ -889,6 +898,7 @@ class TradingDayEngine:
         reserved_margins = self._reserved_margins.copy()
         self._require_usable()
         held_before, known_before = self._held_orders.copy(), self._known_orders.copy()
+        reasons_before = self._cancel_reasons.copy()
         try:
             result = replay_day(
                 trading_date=trading_date,
@@ -908,6 +918,7 @@ class TradingDayEngine:
                 _reserved_margins=reserved_margins,
                 _held_orders=self._held_orders,
                 _known_orders=self._known_orders,
+                _cancel_reasons=self._cancel_reasons,
                 _session_admission=self._session_admission,
                 _finalize=finalize,
                 _target=(opportunities, used_ids),
@@ -916,6 +927,7 @@ class TradingDayEngine:
         except BaseException:
             reached_gateway = len(self._known_orders) > len(known_before)
             self._held_orders, self._known_orders = held_before, known_before
+            self._cancel_reasons = reasons_before
             self._failed = self._failed or reached_gateway
             raise
         self._ledger, self._positions = ledger, positions
@@ -955,6 +967,7 @@ class TradingDayEngine:
         reserved_margins = self._reserved_margins.copy()
         self._require_usable()
         held_before, known_before = self._held_orders.copy(), self._known_orders.copy()
+        reasons_before = self._cancel_reasons.copy()
         try:
             result = replay_day(
                 trading_date=trading_date,
@@ -975,10 +988,12 @@ class TradingDayEngine:
                 _reserved_margins=reserved_margins,
                 _held_orders=self._held_orders,
                 _known_orders=self._known_orders,
+                _cancel_reasons=self._cancel_reasons,
             )
         except BaseException:
             reached_gateway = len(self._known_orders) > len(known_before)
             self._held_orders, self._known_orders = held_before, known_before
+            self._cancel_reasons = reasons_before
             self._failed = self._failed or reached_gateway
             raise
         self._ledger = ledger
