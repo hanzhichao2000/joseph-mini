@@ -4,7 +4,7 @@ from bisect import bisect_left
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from itertools import groupby, islice
+from itertools import groupby
 from math import isclose
 from typing import TYPE_CHECKING, Any, NamedTuple
 from zoneinfo import ZoneInfo
@@ -204,35 +204,30 @@ class WeightReplay:
             return None
         return stamp if isinstance(stamp, datetime) and stamp.utcoffset() is not None else None
 
-    def _known_rows(
-        self, rows: Iterable[Mapping[str, Any]], as_of: datetime
-    ) -> list[Mapping[str, Any]]:
-        """Universe rows known as a whole; economics fields have their own cutoff."""
-        return [
-            row
-            for row in rows
-            if any(
-                (stamp := self._clock(value)) is not None and stamp <= as_of
-                for value in (
-                    row.get("known_at"),
-                    (row.get("availability") or {}).get(self.rule.metric),
-                )
-            )
-        ]
-
-    def prior(self, day: date) -> Resolution | None:
+    def prior(self, day: date, as_of: datetime) -> Resolution | None:
         """Resolve the trading day before `day` so the first decision has a current contract."""
         earlier = [value for value in self.calendar if value < day]
         span = self._contract_ranges.get(earlier[-1]) if earlier else None
         if span is None:
             return None
         rows = self._contract_rows[: span.stop]
-        cutoff = self._aware(self._cutoff(rows))
+        clocks = [
+            stamp
+            for row in rows
+            for value in (row.get("known_at"), *(row.get("availability") or {}).values())
+            if (stamp := self._clock(value)) is not None and stamp <= as_of
+        ]
+        if not clocks:
+            return None
+        cutoff = max(clocks)
         bundle = build_bundle(
             rows, self.calendar, self.state, cutoff=cutoff, identity=self.identity
         )
         return resolve(
-            UniverseDeclaration(products=list(self.products), rule=self.rule), bundle, cutoff=cutoff
+            UniverseDeclaration(products=list(self.products), rule=self.rule),
+            bundle,
+            cutoff=cutoff,
+            trading_day=earlier[-1],
         )
 
     def plan(
@@ -259,13 +254,15 @@ class WeightReplay:
             # Every decision time is its own cutoff: a row not known yet is no input, and a
             # field published later must not hide a value that is already known.
             bundle = build_bundle(
-                self._known_rows(islice(self._contract_rows, span.stop), as_of),
+                self._contract_rows[: span.stop],
                 self.calendar,
                 self.state,
                 cutoff=as_of,
                 identity=self.identity,
             )
-            resolution = resolve(declaration, bundle, cutoff=as_of, previous=resolution)
+            resolution = resolve(
+                declaration, bundle, cutoff=as_of, previous=resolution, trading_day=day
+            )
             context = _Context(self, day, resolution, as_of)
             stamp = self._local(as_of)
             # A resolved contract with no bar at the decision time cannot be priced; its
@@ -273,7 +270,7 @@ class WeightReplay:
             unpriced = {
                 index
                 for index, (product, _) in enumerate(weights)
-                if (resolved := effective(resolution, product, as_of)) is not None
+                if (resolved := effective(resolution, product, as_of, trading_day=day)) is not None
                 and not self._has_price(day, stamp, resolved, as_of)
             }
             priced = [weight for index, weight in enumerate(weights) if index not in unpriced]
@@ -283,7 +280,7 @@ class WeightReplay:
             for offset, (product, weight) in enumerate(weights):
                 index = consumed + offset
                 if offset in unpriced:
-                    resolved = effective(resolution, product, as_of)
+                    resolved = effective(resolution, product, as_of, trading_day=day)
                     self.gaps.append(
                         {
                             "trading_date": day,
@@ -295,7 +292,7 @@ class WeightReplay:
                 target = built.pop(0)
                 contract = getattr(target, "contract", None)
                 quantity = getattr(target, "quantity", None)
-                expected_contract = effective(resolution, product, as_of)
+                expected_contract = effective(resolution, product, as_of, trading_day=day)
                 if contract != expected_contract:
                     raise WeightStrategyError(
                         "a target's contract must be the one the host resolved"
@@ -452,7 +449,7 @@ class _Context:
 
     def main(self, product: str, as_of: datetime) -> str | None:
         self._require_cutoff(as_of)
-        return effective(self._resolution, product, self._as_of)
+        return effective(self._resolution, product, self._as_of, trading_day=self._day)
 
     def price(self, contract: str, as_of: datetime) -> float:
         self._require_cutoff(as_of)

@@ -11,7 +11,7 @@ requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
 dependencies = [
     "pydantic-settings>=2.13.1",
-    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@535fa444667f0be5c154112b4a1f1b7fb1e5f25c",
+    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@b1c9f40b0fc276af8464e156925e2355d3340f1b",
     "joseph-trading-gw @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@ad9e95eaea3c729a72840f8e03e08676c5ec148a",
     "joseph-trading-gw-bar @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@ad9e95eaea3c729a72840f8e03e08676c5ec148a#subdirectory=plugins/bar",
     "PyYAML>=6",

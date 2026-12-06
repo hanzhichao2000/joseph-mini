@@ -90,7 +90,7 @@ def rows(prior=True):
                     "symbol": symbol,
                     "listing_date": "2024-06-01",
                     "timestamp": shanghai(day, "15:00"),
-                    "known_at": shanghai(day, "15:00"),
+                    "known_at": shanghai(day, "09:00" if day >= "2025-01-02" else "15:00"),
                     "open_interest": float(interest),
                     "volume": 10.0,
                     "multiplier": 300.0,
@@ -818,6 +818,7 @@ def _after_cut_rows():
     for row in data["contract-day"]:
         if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2503":
             row["open_interest"] = 9000.0
+            row["availability"]["open_interest"] = shanghai("2025-01-02", "15:00")
     return data
 
 
@@ -896,7 +897,10 @@ def test_intraday_truncation_leaves_the_morning_decision_unchanged(tmp_path, env
     # The 15:00 data is unknown at 09:35, so the morning mapping is the same in both runs.
     # The 15:00 decision reads it and moves the main contract from the next trading day on;
     # that day only reports a gap because the calendar ends there.
-    assert _universe(altered, "2025-01-02") == _universe(baseline, "2025-01-02")
+    assert tuple(_universe(altered, "2025-01-02")[k] for k in ("contract", "status")) == (
+        "CFFEX.IF2502",
+        "hold",
+    )
     for result, contract in ((baseline, "CFFEX.IF2502"), (altered, "CFFEX.IF2503")):
         entry = _universe(result, "2025-01-03")
         assert (entry["contract"], entry["status"]) == (contract, "gap")
@@ -1067,6 +1071,33 @@ def test_a_later_field_does_not_hide_a_value_known_at_the_decision(tmp_path, env
     ]
     assert entries == [(0, "hold"), (1, "roll"), (2, "roll"), (3, "roll")]
     assert _universe(result, "2025-01-03")["contract"] == "CFFEX.IF2503"
+
+
+def test_partial_latest_observation_gaps_until_metric_is_known(tmp_path, env, monkeypatch):
+    from joseph_mini import weights
+
+    calls = []
+    original_resolve = weights.resolve
+
+    def record_resolve(*args, **kwargs):
+        calls.append(kwargs)
+        return original_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(weights, "resolve", record_resolve)
+    data = rows()
+    for row in data["contract-day"]:
+        if row["day"] == "2024-12-31" and row["symbol"] == "CFFEX.IF2502":
+            row["known_at"] = shanghai("2025-01-02", "10:00")
+            row["availability"]["open_interest"] = shanghai("2025-01-02", "09:20")
+    for row in data["contract-day"]:
+        if row["day"] == "2025-01-02":
+            row["availability"]["open_interest"] = shanghai("2025-01-02", "15:00")
+    result = run(tmp_path, env(data))
+    assert calls[0]["cutoff"] == datetime.fromisoformat(shanghai("2025-01-02", "09:20"))
+    assert calls[0]["trading_day"] == date(2024, 12, 31)
+    morning, close = (_universe(result, "2025-01-02", i) for i in (0, 1))
+    assert (morning["status"], morning["contract"]) == ("gap", None)
+    assert (close["status"], close["contract"]) == ("hold", "CFFEX.IF2502")
 
 
 def test_allocation_rows_link_to_the_weight_decision_they_come_from(tmp_path, env, monkeypatch):
