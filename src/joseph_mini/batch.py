@@ -779,7 +779,7 @@ def _replay_weights(
     )
     results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()
-    previous = replay.prior(days[0])
+    previous = None
     ordered = _ordered_weight_days(strategy, declaration, inputs, days, calendar)
     try:
         for day, decisions in zip(days, ordered, strict=True):
@@ -803,6 +803,10 @@ def _replay_weights(
             bar_rows = replay.load_bars((row for _, row in stamped), bar_arrivals)
             try:
                 replay.retain_bar_window(day, declaration.lookback_sessions, calendar, bar_rows)
+                if previous is None:
+                    first = next((d for d in decisions if d.weights), None)
+                    if first is not None:
+                        previous = replay.prior(day, first.as_of)
                 plan, previous = replay.plan(day, decisions, positions, previous)
             except WeightStrategyError as exc:
                 raise BatchError(str(exc)) from exc
