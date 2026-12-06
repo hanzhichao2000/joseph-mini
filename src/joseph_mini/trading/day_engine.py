@@ -42,6 +42,30 @@ class OrderAction:
 
 
 @dataclass(frozen=True, slots=True)
+class OpeningMargin:
+    order_id: str
+    reserved_margin: float
+    required_margin: float
+    available_margin: float
+
+
+def opening_margin(
+    order: Order,
+    decision_price: float,
+    check_price: float,
+    multiplier: float,
+    rate: float,
+    account: PhysicalAccount,
+) -> OpeningMargin:
+    return OpeningMargin(
+        order.order_id,
+        decision_price * order.quantity * multiplier * rate,
+        check_price * order.quantity * multiplier * rate,
+        account.available_cash,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class DayResult:
     orders: tuple[OrderSnapshot, ...]
     fills: tuple[Fill, ...]
@@ -268,12 +292,11 @@ def replay_day(
                 for entry in waiting
                 if entry[0].offset == "OPEN"
             ]
-            required = {entry[0].order_id: margin_value(entry[0], price) for entry, price in marked}
             for entry, price in sorted(
                 marked, key=lambda item: waiting_keys[item[0][0].order_id], reverse=True
             ):
                 order = entry[0]
-                reason, available = admit_opening(order, price, exclude=order.order_id)
+                reason, record = admit_opening(order, entry[1].close, price, exclude=order.order_id)
                 if reason is not None:
                     waiting.remove(entry)
                     snapshots.append(oms.cancel(order.order_id, reason))
@@ -286,8 +309,8 @@ def replay_day(
                             f"{day.isoformat()}#{index}",
                             "cancel",
                             reason,
-                            required[order.order_id],
-                            available,
+                            record.required_margin,
+                            record.available_margin,
                         )
                     )
 
@@ -295,6 +318,7 @@ def replay_day(
         # decision at that bar's close, and never before an earlier decision. Which legs may
         # leave is judged from the bars that have arrived, never from a later one.
         def release_until(stamp: datetime | None) -> Iterator[tuple[str, Order, Bar, Bar | None]]:
+            released_at: datetime | None = None
             while True:
                 ready_fill = [
                     entry
@@ -303,6 +327,13 @@ def replay_day(
                     and (stamp is None or entry[2].timestamp <= stamp)
                     and may_fill(entry)
                 ]
+                next_stamp = min(
+                    (entry[2].timestamp for entry in ready_fill if entry[2]), default=None
+                )
+                if released_at is not None and (next_stamp is None or next_stamp > released_at):
+                    recheck(released_at)
+                    released_at = None
+                    continue
                 if not ready_fill:
                     break
                 first_fill = min(
@@ -314,6 +345,7 @@ def replay_day(
                 waiting.remove(first_fill)
                 observe(first_fill[2])
                 yield "fill", *first_fill
+                released_at = first_fill[2].timestamp
                 if first_fill[0].offset != "OPEN":
                     key = waiting_keys[first_fill[0].order_id]
                     if oms.snapshot(first_fill[0].order_id).status == "FILLED":
@@ -578,8 +610,8 @@ def replay_day(
                 )
 
     def admit_opening(
-        order: Order, price: float, exclude: str | None = None
-    ) -> tuple[str | None, float]:
+        order: Order, decision_price: float, price: float, exclude: str | None = None
+    ) -> tuple[str | None, OpeningMargin]:
         held, long_hold, short_hold, long_margin, short_margin = margin_state(exclude)
         margin_checker = SimpleMarginChecker(
             margin_basis="cffex_index_larger_side",
@@ -590,6 +622,14 @@ def replay_day(
             balance=ledger.balance(),
             frozen_margin=max(long_margin, short_margin),
             frozen_cash=0.0,
+        )
+        record = opening_margin(
+            order,
+            decision_price,
+            price,
+            multipliers[order.symbol],
+            fill_rates[order.symbol],
+            account,
         )
         decision = margin_checker.check_margin(
             order.model_copy(update={"price": price}),
@@ -604,9 +644,13 @@ def replay_day(
         collateral_after = account.frozen_margin + decision.required_margin
         if not isfinite(fee) or not isfinite(collateral_after):
             raise ValueError("opening requires finite economics")
-        if not decision.approved or account.balance - fee < collateral_after:
-            return decision.reason or "Insufficient funds for opening fee", account.available_cash
-        return None, account.available_cash
+        if (
+            not decision.approved
+            or record.available_margin < decision.required_margin
+            or (account.balance - fee < collateral_after)
+        ):
+            return decision.reason or "Insufficient funds for opening fee", record
+        return None, record
 
     def apply(order: Order, simulated: list[Fill]) -> None:
         if not simulated:
@@ -642,7 +686,7 @@ def replay_day(
             continue
         oms.submit(order)
         if order.offset == "OPEN":
-            reason, _ = admit_opening(order, bar.close)
+            reason, _ = admit_opening(order, bar.close, bar.close)
             if reason is not None:
                 snapshots.append(oms.reject(order.order_id, reason))
                 continue
