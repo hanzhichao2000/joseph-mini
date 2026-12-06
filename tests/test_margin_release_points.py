@@ -1,3 +1,4 @@
+import sys
 from copy import deepcopy
 
 import pytest
@@ -79,6 +80,92 @@ def test_margin_records_for_marks_and_admission(monkeypatch):
         and (r.reserved_margin, r.required_margin, r.available_margin) == (100, 100, 200)
         for r in records
     )
+
+
+@pytest.mark.parametrize("mark_time,kept", [("11:00", True), (None, False), ("11:30", False)])
+def test_release_recheck_uses_only_known_batch_marks(mark_time, kept):
+    a = engine_bar(2, "09:35", A)
+    b = engine_bar(2, "09:35", B)
+    later = {C: engine_bar(2, "11:00" if mark_time != "11:30" else "11:30", C)}
+    if mark_time is not None:
+        later[A] = engine_bar(2, mark_time, A, 50)
+    result = engine_day(
+        make_engine(200),
+        2,
+        [(A, 1, {A}, {A: a}), (B, 1, {B}, {B: b}), (C, 0, {C}, later)],
+        [{A: None}, {B: engine_bar(2, "11:00", B, 150)}, {C: None}],
+        symbols=(A, B, C),
+    )
+    a_actions = [action for action in result.actions if action.order_id.endswith("0-0")]
+    if kept:
+        assert not a_actions
+    else:
+        assert len(a_actions) == 1
+        assert a_actions[0].timestamp == engine_bar(2, "11:00", B).timestamp
+        assert a_actions[0].required_margin == 100
+        assert a_actions[0].available_margin == 50
+
+
+def test_waiting_margin_records_follow_order_lifecycle():
+    snapshots = []
+    old_trace = sys.gettrace()
+
+    def trace(frame, event, arg):
+        if frame.f_code.co_name == "execution_events" and event == "line":
+            state = frame.f_locals
+            if "waiting_margins" in state:
+                snapshots.append(
+                    (
+                        tuple(e[0].order_id for e in state["waiting"] if e[0].offset == "OPEN"),
+                        dict(state["waiting_margins"]),
+                    )
+                )
+        return trace
+
+    a, b = engine_bar(2, "09:30", A), engine_bar(2, "09:30", B)
+    try:
+        sys.settrace(trace)
+        engine_day(
+            make_engine(300),
+            2,
+            [
+                (A, 1, {A}, {A: a}),
+                (B, 1, {B}, {B: b}),
+                (A, 1, {A}, {A: engine_bar(2, "10:00", A, 150)}),
+            ],
+            [{A: None}, {B: None}, {A: None}],
+        )
+    finally:
+        sys.settrace(old_trace)
+    complete = [records for ids, records in snapshots if len(ids) == 2 and set(ids) == set(records)]
+    assert complete
+    assert any(
+        sorted((r.reserved_margin, r.required_margin, r.available_margin) for r in records.values())
+        == [(100, 100, 200), (100, 150, 200)]
+        for records in complete
+    )
+    assert snapshots[-1] == ((), {})
+
+
+def test_cancellation_refreshes_remaining_record(monkeypatch):
+    checked = []
+    original = day_engine.SimpleMarginChecker.check_margin
+
+    def check(self, order, account, *args):
+        checked.append((order.order_id, order.price, account.available_cash))
+        return original(self, order, account, *args)
+
+    monkeypatch.setattr(day_engine.SimpleMarginChecker, "check_margin", check)
+    a, b, c = (engine_bar(2, "09:30", symbol) for symbol in (A, B, C))
+    result = engine_day(
+        make_engine(300),
+        2,
+        [(A, 1, {A}, {A: a}), (B, 1, {B}, {B: b}), (C, 1, {C}, {C: c})],
+        [{A: engine_bar(2, "10:00", A, 150)}, {B: None}, {C: None}],
+        symbols=(A, B, C),
+    )
+    assert [action.order_id for action in result.actions] == ["target-2025-01-02-2-0"]
+    assert ("target-2025-01-02-1-0", 100, 150) in checked
 
 
 def test_late_cancelled_fill_fails_day_without_changing_engine():

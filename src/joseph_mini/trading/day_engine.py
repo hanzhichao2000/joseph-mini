@@ -211,23 +211,22 @@ def replay_day(
     policy = _fill_policy if _fill_policy is not None else default_fill_policy()
     waiting: list[tuple[Order, Bar, Bar | None]] = []
     waiting_keys: dict[str, tuple[date, int]] = {}
+    waiting_margins: dict[str, OpeningMargin] = {}
+    admitted_record: OpeningMargin | None = None
     fills: list[Fill] = []
     snapshots: list[OrderSnapshot] = []
     allocations: list[AllocationRequest] = []
     actions: list[OrderAction] = []
     latest: dict[str, Bar] = {}
 
-    def margin_value(order: Order, price: float) -> float:
-        return price * order.quantity * multipliers[order.symbol] * fill_rates[order.symbol]
-
     def margin_state(
         exclude: str | None = None,
     ) -> tuple[list[Position], float, float, float, float]:
         held = positions.get_all_positions()
         long_hold = short_hold = 0.0
-        for candidate, decision_bar, _ in waiting:
+        for candidate, _, _ in waiting:
             if candidate.offset == "OPEN" and candidate.order_id != exclude:
-                value = margin_value(candidate, decision_bar.close)
+                value = waiting_margins[candidate.order_id].reserved_margin
                 if candidate.side == "BUY":
                     long_hold += value
                 else:
@@ -250,6 +249,29 @@ def replay_day(
         opportunities, used_ids = _target
         closed_at: dict[tuple[date, int], list[datetime]] = {}
 
+        def remove_waiting(entry: tuple[Order, Bar, Bar | None]) -> None:
+            waiting.remove(entry)
+            waiting_margins.pop(entry[0].order_id, None)
+
+        def refresh_margins() -> None:
+            for order, decision_bar, _ in waiting:
+                if order.offset == "OPEN":
+                    price = latest.get(order.symbol, decision_bar).close
+                    _, _, _, long_margin, short_margin = margin_state(order.order_id)
+                    account = PhysicalAccount(
+                        balance=ledger.balance(),
+                        frozen_margin=max(long_margin, short_margin),
+                        frozen_cash=0.0,
+                    )
+                    waiting_margins[order.order_id] = opening_margin(
+                        order,
+                        decision_bar.close,
+                        price,
+                        multipliers[order.symbol],
+                        fill_rates[order.symbol],
+                        account,
+                    )
+
         def may_fill(entry: tuple[Order, Bar, Bar | None]) -> bool:
             """A submitted opening leg fills only once the closing legs of its decision have
             filled, and never at a bar earlier than theirs."""
@@ -270,7 +292,7 @@ def replay_day(
                 for e in waiting
                 if e[0].offset == "OPEN" and waiting_keys.get(e[0].order_id) == key
             ]:
-                waiting.remove(entry)
+                remove_waiting(entry)
                 snapshots.append(oms.cancel(entry[0].order_id, reason))
 
         def cancel_passed_openings(limit: datetime) -> None:
@@ -281,24 +303,29 @@ def replay_day(
                 for e in waiting
                 if e[0].offset == "OPEN" and e[2] is not None and e[2].timestamp < limit
             ]:
-                waiting.remove(entry)
+                remove_waiting(entry)
                 snapshots.append(
                     oms.cancel(entry[0].order_id, "a closing leg had not filled at its bar")
                 )
 
         def recheck(stamp: datetime) -> None:
-            marked = [
-                (entry, latest.get(entry[0].symbol, entry[1]).close)
-                for entry in waiting
-                if entry[0].offset == "OPEN"
-            ]
-            for entry, price in sorted(
-                marked, key=lambda item: waiting_keys[item[0][0].order_id], reverse=True
+            refresh_margins()
+            marked = [entry for entry in waiting if entry[0].offset == "OPEN"]
+            for entry in sorted(
+                marked, key=lambda item: waiting_keys[item[0].order_id], reverse=True
             ):
                 order = entry[0]
-                reason, record = admit_opening(order, entry[1].close, price, exclude=order.order_id)
+                record = waiting_margins[order.order_id]
+                reason, _ = admit_opening(
+                    order,
+                    entry[1].close,
+                    latest.get(order.symbol, entry[1]).close,
+                    exclude=order.order_id,
+                    record=record,
+                )
                 if reason is not None:
-                    waiting.remove(entry)
+                    remove_waiting(entry)
+                    refresh_margins()
                     snapshots.append(oms.cancel(order.order_id, reason))
                     day, index = waiting_keys[order.order_id]
                     actions.append(
@@ -317,7 +344,11 @@ def replay_day(
         # A fill waits until its bar arrives: it is released at that bar's open, before the
         # decision at that bar's close, and never before an earlier decision. Which legs may
         # leave is judged from the bars that have arrived, never from a later one.
-        def release_until(stamp: datetime | None) -> Iterator[tuple[str, Order, Bar, Bar | None]]:
+        def release_until(
+            stamp: datetime | None, batch_bars: list[Bar] | None = None
+        ) -> Iterator[tuple[str, Order, Bar, Bar | None]]:
+            pending_bars = iter(sorted(batch_bars or (), key=lambda bar: bar.timestamp))
+            next_bar = next(pending_bars, None)
             released_at: datetime | None = None
             while True:
                 ready_fill = [
@@ -331,6 +362,9 @@ def replay_day(
                     (entry[2].timestamp for entry in ready_fill if entry[2]), default=None
                 )
                 if released_at is not None and (next_stamp is None or next_stamp > released_at):
+                    while next_bar is not None and next_bar.timestamp <= released_at:
+                        observe(next_bar)
+                        next_bar = next(pending_bars, None)
                     recheck(released_at)
                     released_at = None
                     continue
@@ -342,7 +376,7 @@ def replay_day(
                 )
                 assert first_fill[2] is not None
                 cancel_passed_openings(first_fill[2].timestamp)
-                waiting.remove(first_fill)
+                remove_waiting(first_fill)
                 observe(first_fill[2])
                 yield "fill", *first_fill
                 released_at = first_fill[2].timestamp
@@ -362,7 +396,7 @@ def replay_day(
                 and e[2] is not None
                 and (stamp is None or e[2].timestamp <= stamp)
             ]:
-                waiting.remove(entry)
+                remove_waiting(entry)
                 snapshots.append(
                     oms.cancel(entry[0].order_id, "a closing leg had not filled at its bar")
                 )
@@ -373,10 +407,12 @@ def replay_day(
         ):
             batch = list(grouped)
             batch_stamp = next(iter(batch[0][1][3].values())).timestamp
-            yield from release_until(batch_stamp)
-            for _, (_, _, _, opportunity) in batch:
-                for observed in opportunity.values():
-                    observe(observed)
+            batch_bars = [
+                bar for _, (_, _, _, opportunity) in batch for bar in opportunity.values()
+            ]
+            yield from release_until(batch_stamp, batch_bars)
+            for observed in sorted(batch_bars, key=lambda bar: bar.timestamp):
+                observe(observed)
             if _next_open:
                 recheck(batch_stamp)
             timestamp = batch_stamp.time()
@@ -537,6 +573,9 @@ def replay_day(
                             if accepted:
                                 waiting.append((candidate, current, fill_bar))
                                 waiting_keys[candidate.order_id] = (trading_date, opportunity_index)
+                                if candidate.offset == "OPEN":
+                                    assert admitted_record is not None
+                                    waiting_margins[candidate.order_id] = admitted_record
                             elif leg.offset != "OPEN":
                                 closes_placed = False
                     continue
@@ -574,10 +613,10 @@ def replay_day(
         yield from release_until(None)
         if _next_open:
             recheck(settlement_timestamp)
-        for entry in list(waiting):
+        for entry in waiting[:]:
             if entry not in waiting:
                 continue
-            waiting.remove(entry)
+            remove_waiting(entry)
             snapshots.append(oms.cancel(entry[0].order_id, "unfilled at session end"))
             if entry[0].offset != "OPEN":
                 # Its opening legs were waiting at the session's end too.
@@ -610,7 +649,11 @@ def replay_day(
                 )
 
     def admit_opening(
-        order: Order, decision_price: float, price: float, exclude: str | None = None
+        order: Order,
+        decision_price: float,
+        price: float,
+        exclude: str | None = None,
+        record: OpeningMargin | None = None,
     ) -> tuple[str | None, OpeningMargin]:
         held, long_hold, short_hold, long_margin, short_margin = margin_state(exclude)
         margin_checker = SimpleMarginChecker(
@@ -623,14 +666,15 @@ def replay_day(
             frozen_margin=max(long_margin, short_margin),
             frozen_cash=0.0,
         )
-        record = opening_margin(
-            order,
-            decision_price,
-            price,
-            multipliers[order.symbol],
-            fill_rates[order.symbol],
-            account,
-        )
+        if record is None:
+            record = opening_margin(
+                order,
+                decision_price,
+                price,
+                multipliers[order.symbol],
+                fill_rates[order.symbol],
+                account,
+            )
         decision = margin_checker.check_margin(
             order.model_copy(update={"price": price}),
             account,
@@ -686,7 +730,7 @@ def replay_day(
             continue
         oms.submit(order)
         if order.offset == "OPEN":
-            reason, _ = admit_opening(order, bar.close, bar.close)
+            reason, admitted_record = admit_opening(order, bar.close, bar.close)
             if reason is not None:
                 snapshots.append(oms.reject(order.order_id, reason))
                 continue
