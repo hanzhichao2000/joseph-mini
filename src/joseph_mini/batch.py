@@ -63,9 +63,11 @@ class TargetBuilder(Protocol):
 
 @runtime_checkable
 class Strategy(Protocol):
-    """A precomputed target strategy. It may define `bind_account(capital, commission)`: the
-    batch calls it right after construction with the strategy's capital share and the account's
-    commission, so a strategy that sizes its own targets sizes against the account it runs on."""
+    """A precomputed target strategy. One that sizes its own targets may define
+    `bind_account(share)`: the batch calls it right after validation, before planning or data
+    admission, with the strategy's capital share, so it sizes against the account it runs on. A
+    weight strategy is never bound, and neither the account nor the commission schedule is handed
+    to any strategy."""
 
     session_admission: bool
     decision_timing: str
@@ -338,9 +340,6 @@ def run_batch(
             strategy = registrations[entry.klass](**entry.params)
             if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
                 raise TypeError("strategy must not declare capital or commission")
-            bind = getattr(strategy, "bind_account", None)
-            if bind is not None:
-                bind(share, commission)
             weights = getattr(strategy, "target_kind", None) == "weights"
             allowed = ("same_close", "next_open") if weights else ("same_close",)
             if not isinstance(strategy, Strategy) or strategy.decision_timing not in allowed:
@@ -349,6 +348,13 @@ def run_batch(
                 raise TypeError("invalid strategy preparation")
         except Exception as exc:
             raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
+        if not weights:
+            # A strategy that sizes its own targets is bound to its share before anything else.
+            # A weight strategy never is: its sizing stays under the injected allocation, and the
+            # account's commission schedule is the host's and is never handed to a strategy.
+            bind = getattr(strategy, "bind_account", None)
+            if bind is not None:
+                bind(share)
         validated.append((entry.klass, strategy))
 
     instances: list[tuple[str, Strategy, dict[str, set[CoverageCell]], list[dict[str, Any]]]] = []

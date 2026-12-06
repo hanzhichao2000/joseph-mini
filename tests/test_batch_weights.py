@@ -415,3 +415,22 @@ def test_a_night_bar_keeps_the_trading_day_of_its_row(tmp_path, env):
         if r["trading_date"].isoformat() == "2025-01-03"
     ]
     assert decisions == ["2025-01-03#0", "2025-01-03#1", "2025-01-03#2"]
+
+
+def test_a_weight_strategy_is_never_bound_to_an_account(tmp_path, env, monkeypatch):
+    import weight_stub
+
+    bound = []
+
+    class BoundWeights(weight_stub.WeightStub):
+        def bind_account(self, share):
+            bound.append(share)
+
+    monkeypatch.setitem(weight_stub.STRATEGIES, "BoundWeights", BoundWeights)
+    config = env(rows())
+    data = yaml.safe_load(config.read_text())
+    data["strategies"][0]["klass"] = "BoundWeights"
+    config.write_text(yaml.safe_dump(data))
+    result = run(tmp_path, config)
+    assert bound == []
+    assert result.instances["strategy-1"].tables["allocations"].num_rows == 4
