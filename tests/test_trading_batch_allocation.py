@@ -1,8 +1,8 @@
 from datetime import date, datetime
 
 import pytest
+from gateway_stub import gateway_engine as TradingDayEngine
 
-from joseph_mini.trading.day_engine import TradingDayEngine
 from joseph_mini.trading.economics import ProductCommissionConfig
 from joseph_mini.trading.models import Bar
 

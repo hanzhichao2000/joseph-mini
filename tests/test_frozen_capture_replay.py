@@ -6,9 +6,16 @@ from io import BytesIO
 
 import pandas as pd
 import pytest
+from fixtures import frozen_replay
 from fixtures.frozen_capture import Capture, read_capture
 from fixtures.frozen_replay import replay_capture_days as replay_with_targets
 from fixtures.frozen_replay import select_bar
+from gateway_stub import gateway_engine
+
+
+@pytest.fixture(autouse=True)
+def gateway_for_frozen_replay(monkeypatch):
+    monkeypatch.setattr(frozen_replay, "TradingDayEngine", gateway_engine)
 
 
 def replay_capture_days(capture, **kwargs):

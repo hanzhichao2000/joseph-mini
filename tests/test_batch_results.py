@@ -3,6 +3,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 import pytest
+from gateway_stub import gateway_engine as TradingDayEngine
 
 from joseph_mini.batch_results import (
     BatchInstanceResult,
@@ -10,7 +11,6 @@ from joseph_mini.batch_results import (
     reserve_output,
     write_results,
 )
-from joseph_mini.trading.day_engine import TradingDayEngine
 from joseph_mini.trading.economics import ProductCommissionConfig
 from joseph_mini.trading.models import Bar
 
@@ -254,7 +254,10 @@ def test_orders_placement_clock_round_trip(tmp_path, instance):
     stamp = datetime.combine(day, time(10, 1))
     placed = replace(result.orders[0], placed_at=stamp)
     traced = _trace_instance(instance)
-    traced = replace(traced, days=((day, replace(result, orders=(placed,))), *instance.days[1:]))
+    rejected = traced.days[0][1].orders[-1]
+    traced = replace(
+        traced, days=((day, replace(result, orders=(placed, rejected))), *instance.days[1:])
+    )
     reserve_output(tmp_path)
     write_results(tmp_path, START, END, [traced], date_source="cli", configuration={})
     orders = read_results(tmp_path).instances["strategy-1"].tables["orders"]
@@ -307,6 +310,10 @@ def test_v2_publishes_trace_and_run_metadata(tmp_path, instance):
     rejected = next(row for row in orders if row["status"] == "REJECTED")
     assert rejected["decision_id"] == "2024-01-03#9" and rejected["kind"] == "decision"
     assert rejected["reason"] == "Insufficient funds for opening fee"
+    assert rejected["placed_at"] is None
+    assert next(row for row in orders if row["status"] == "FILLED")["placed_at"] == (
+        datetime.combine(START, time(10)).isoformat()
+    )
     assert {row["decision_id"] for row in tables["decisions"].to_pylist()} == {f"{START}#0"}
     assert tables["decisions"].to_pylist()[0]["payload"] == '{"reason": "breakout"}'
     assert all(
