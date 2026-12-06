@@ -142,3 +142,49 @@ def test_a_batch_run_names_the_gateway_it_was_given(tmp_path, fixture_config):
     run_batch(explicit, base_dir=tmp_path, output=output, date_source="cli")
     run = json.loads((output / "run.json").read_text())
     assert run["configuration"]["gateway"] == "gw-bar"
+
+
+def test_a_strategy_can_be_bound_to_its_account_before_it_prepares(tmp_path, monkeypatch):
+    import importlib
+
+    from joseph_mini.batch import run_batch
+    from joseph_mini.batch_config import load_config
+
+    fixture = Path(__file__).resolve().parents[1] / "examples" / "batch-fixture"
+    monkeypatch.syspath_prepend(str(fixture))
+    stub_dir = tmp_path / "stubs"
+    stub_dir.mkdir()
+    (stub_dir / "bind_stub.py").write_text(
+        "import batch_fixture\n\n"
+        "BOUND = []\n\n"
+        "class BoundStrategy(batch_fixture.FixtureStrategy):\n"
+        "    def bind_account(self, capital, commission):\n"
+        "        BOUND.append((capital, commission.rate))\n\n"
+        "    def prepare(self, start, end, events):\n"
+        "        assert BOUND, 'the batch binds the account before the strategy prepares'\n"
+        "        return super().prepare(start, end, events)\n\n"
+        "STRATEGIES = {'Bound': BoundStrategy}\n"
+    )
+    monkeypatch.syspath_prepend(str(stub_dir))
+    monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_DATA", str(fixture / "rows.json"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    credentials = tmp_path / "xdg" / "joseph" / ".env"
+    credentials.parent.mkdir(parents=True)
+    credentials.write_text("JOSEPH_FIXTURE_MARKER=local-sample\n")
+    credentials.chmod(0o600)
+    config = yaml.safe_load((fixture / "config.yaml").read_text())
+    config["plugins"] = ["bind_stub", "batch_fixture"]
+    config["strategies"][0]["klass"] = "Bound"
+    account = config["portfolio"]["accounts"][0]
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config))
+    run_batch(
+        load_config(path, start="2025-01-02", end="2025-01-03"),
+        base_dir=tmp_path,
+        output=tmp_path / "out",
+        date_source="cli",
+    )
+    bound = importlib.import_module("bind_stub").BOUND
+    assert bound == [
+        (account["initial_capital"] / len(config["strategies"]), account["commission"]["rate"])
+    ]

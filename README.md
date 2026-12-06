@@ -94,7 +94,10 @@ Each listed plugin module exports `STRATEGIES`, `DAL_PROVIDERS`, or both. Each
 mapping gives stable IDs and their classes. A package can expose these mappings
 from `__init__.py`. Importing only declares registrations. DAL handles provider
 activation when acquisition is needed. A strategy implements
-`joseph_mini.batch.Strategy`. It declares DAL coverage cells and prepares day
+`joseph_mini.batch.Strategy`. A strategy that sizes its own targets defines
+`bind_account(capital, commission)`: the batch calls it with the strategy's capital share and
+the account's commission before anything else, and the strategy sizes against them. A strategy
+declares neither capital nor commission itself; both live in `portfolio`. It declares DAL coverage cells and prepares day
 plans from validated data. A strategy with `planning = "calendar"` and an integer
 `warmup_sessions` has its sessions derived from an admitted `trading_calendar` before
 its data demands. Mini owns date ordering, day replay, finalization and result
