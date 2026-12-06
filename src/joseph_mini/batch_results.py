@@ -51,6 +51,8 @@ _SCHEMAS = {
             pa.field("fill_price", pa.float64(), nullable=False),
             pa.field("fill_quantity", pa.float64(), nullable=False),
             pa.field("fee", pa.float64(), nullable=False),
+            pa.field("submitted_at", pa.string()),
+            pa.field("filled_at", pa.string(), nullable=False),
         ]
     ),
     "positions": pa.schema(
@@ -89,6 +91,8 @@ _SCHEMAS = {
             pa.field("filled_quantity", pa.float64(), nullable=False),
             pa.field("average_fill_price", pa.float64()),
             pa.field("reason", pa.string()),
+            pa.field("submitted_at", pa.string()),
+            pa.field("filled_at", pa.string()),
         ]
     ),
     "decisions": pa.schema(
@@ -184,9 +188,10 @@ def _decision_id(order_id: str) -> str | None:
     return f"{match[1]}#{int(match[2])}" if match else None
 
 
-def _opportunity(order_id: str) -> int | None:
-    match = re.fullmatch(r"target-\d{4}-\d{2}-\d{2}-(\d+)-\d+", order_id)
-    return int(match[1]) if match else None
+def _submission(order_id: str) -> tuple[date, int] | None:
+    """The submission day and opportunity a decision order was placed for."""
+    match = re.fullmatch(r"target-(\d{4}-\d{2}-\d{2})-(\d+)-\d+", order_id)
+    return (date.fromisoformat(match[1]), int(match[2])) if match else None
 
 
 def _files(instance_id: str, trace: bool) -> dict[str, str]:
@@ -278,11 +283,15 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
                 "fill_count": len(result.fills),
             }
         )
+        submitted = {snapshot.order_id: snapshot.submitted_at for snapshot in result.orders}
         for fill in result.fills:
+            submitted_at = submitted.get(fill.order_id)
             rows["fills"].append(
                 {
                     "trading_date": day,
                     "timestamp": fill.timestamp.isoformat(),
+                    "submitted_at": submitted_at.isoformat() if submitted_at else None,
+                    "filled_at": fill.timestamp.isoformat(),
                     "fill_id": fill.fill_id,
                     "order_id": fill.order_id,
                     "symbol": fill.symbol,
@@ -306,10 +315,10 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
             )
         if trace:
             for snapshot in result.orders:
-                opportunity = _opportunity(snapshot.order_id)
+                submission = _submission(snapshot.order_id)
                 linked = (
-                    instance.allocation_context.get((day, opportunity), {})
-                    if opportunity is not None
+                    instance.allocation_context.get(submission, {})
+                    if submission is not None
                     else {}
                 )
                 decision_id = linked.get("decision_id") or _decision_id(snapshot.order_id)
@@ -333,6 +342,10 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
                         "status": snapshot.status,
                         "filled_quantity": snapshot.filled_quantity,
                         "average_fill_price": snapshot.average_fill_price,
+                        "submitted_at": (
+                            snapshot.submitted_at.isoformat() if snapshot.submitted_at else None
+                        ),
+                        "filled_at": snapshot.filled_at.isoformat() if snapshot.filled_at else None,
                         "reason": snapshot.reason,
                     }
                 )

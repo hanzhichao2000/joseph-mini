@@ -4,7 +4,7 @@ import pytest
 
 from joseph_mini.trading.models import Fill
 from joseph_mini.trading.position import PositionManager
-from joseph_mini.trading.target_execution import plan_target_execution
+from joseph_mini.trading.target_execution import plan_target_execution, plan_target_legs
 
 OLD = "CFFEX.IF2503"
 NEW = "CFFEX.IF2506"
@@ -260,3 +260,45 @@ def test_same_direction_delta_threshold(delta, expected, direction):
         ]
     else:
         assert not plan
+
+
+def test_all_legs_close_everything_before_the_open():
+    positions = PositionManager()
+    apply(positions, OLD, "BUY", "OPEN", 2)
+    apply(positions, NEW, "SELL", "OPEN", 1)
+    assert actions(
+        plan_target_legs(
+            symbol=NEW,
+            target_quantity=3,
+            managed_symbols={OLD, NEW},
+            positions=positions.get_all_positions(),
+        )
+    ) == [
+        (OLD, "SELL", "CLOSE", 2),
+        (NEW, "BUY", "CLOSE", 1),
+        (NEW, "BUY", "OPEN", 3),
+    ]
+
+
+def test_all_legs_reverse_in_two_steps_and_reduce_in_one():
+    positions = PositionManager()
+    apply(positions, OLD, "BUY", "OPEN", 3)
+    held = positions.get_all_positions()
+    assert actions(
+        plan_target_legs(symbol=OLD, target_quantity=-2, managed_symbols={OLD}, positions=held)
+    ) == [(OLD, "SELL", "CLOSE", 3), (OLD, "SELL", "OPEN", 2)]
+    assert actions(
+        plan_target_legs(symbol=OLD, target_quantity=1, managed_symbols={OLD}, positions=held)
+    ) == [(OLD, "SELL", "CLOSE", 2)]
+    assert not plan_target_legs(
+        symbol=OLD, target_quantity=3, managed_symbols={OLD}, positions=held
+    )
+    assert actions(
+        plan_target_legs(symbol=NEW, target_quantity=5, managed_symbols={OLD, NEW}, positions=held)
+    ) == [(OLD, "SELL", "CLOSE", 3), (NEW, "BUY", "OPEN", 5)]
+    # Planning leaves the caller's positions as they are.
+    assert actions(
+        plan_target_execution(
+            symbol=NEW, target_quantity=5, managed_symbols={OLD, NEW}, positions=held
+        )
+    ) == [(OLD, "SELL", "CLOSE", 3)]

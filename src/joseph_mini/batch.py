@@ -25,12 +25,13 @@ from joseph_mini.portfolio import EqualNotionalAllocation
 from joseph_mini.trading.day_engine import DayResult, TradingDayEngine
 from joseph_mini.trading.economics import ProductCommissionConfig
 from joseph_mini.trading.models import Bar, Position
+from joseph_mini.trading.simulator import ClosePriceFillSimulator, NextBarOpenFillSimulator
 from joseph_mini.weights import (
     CONTRACT_BARS,
     CONTRACT_DAY,
-    Target,
     WeightReplay,
     WeightStrategyError,
+    WeightTarget,
 )
 
 CALENDAR = "trading_calendar"
@@ -47,6 +48,16 @@ class ReplayDay:
     margin_rates: Mapping[str, float]
     multiplier: Mapping[str, float]
     settlement_timestamp: datetime
+    fill_bars: Sequence[Mapping[str, Bar | None]] = ()
+
+
+@runtime_checkable
+class TargetBuilder(Protocol):
+    """A strategy that turns a decision's weights into targets through the host's context."""
+
+    def build_targets(
+        self, as_of: datetime, weights: Sequence[tuple[str, float]], context: Any
+    ) -> Sequence[Any]: ...
 
 
 @runtime_checkable
@@ -116,6 +127,7 @@ def _replay(
         margin_rate=margin_rates,
         commission_config=commission,
         session_admission=strategy.session_admission,
+        fill_policy=ClosePriceFillSimulator(),
     )
     results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()
@@ -318,7 +330,9 @@ def run_batch(
             strategy = registrations[entry.klass](**entry.params)
             if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
                 raise TypeError("strategy must not declare capital or commission")
-            if not isinstance(strategy, Strategy) or strategy.decision_timing != "same_close":
+            weights = getattr(strategy, "target_kind", None) == "weights"
+            allowed = ("same_close", "next_open") if weights else ("same_close",)
+            if not isinstance(strategy, Strategy) or strategy.decision_timing not in allowed:
                 raise TypeError("invalid precomputed target strategy")
             if not isinstance(strategy.session_admission, bool) or not callable(strategy.prepare):
                 raise TypeError("invalid strategy preparation")
@@ -455,6 +469,8 @@ def _weight_strategy(strategy: Strategy, config: BatchConfig) -> tuple[str, ...]
         raise BatchError("a weight strategy opts into calendar planning")
     if config.universe is None:
         raise BatchError("a weight strategy needs a universe rule in the configuration")
+    if not isinstance(strategy, TargetBuilder):
+        raise BatchError("a weight strategy builds its targets through build_targets")
     return products
 
 
@@ -507,13 +523,15 @@ def _replay_weights(
         RolloverState(product, contract, ())
         for product, contract in config.universe.initial.items()
     )
-    replay = WeightReplay(products, weight_strategy.timezone, rule, policy, share, identity, state)
+    replay = WeightReplay(
+        products, weight_strategy.timezone, rule, policy, share, identity, weight_strategy, state
+    )
     replay.load(events, calendar)
     try:
         plans = weight_strategy.prepare(start, end, events)
         targets = {
             day: [
-                Target(*target) if not isinstance(target, Target) else target
+                WeightTarget(*target) if not isinstance(target, WeightTarget) else target
                 for target in plans[day]
             ]
             for day in plans
@@ -535,6 +553,11 @@ def _replay_weights(
         margin_rate=margin_rates,
         commission_config=commission,
         session_admission=strategy.session_admission,
+        fill_policy=(
+            NextBarOpenFillSimulator()
+            if weight_strategy.decision_timing == "next_open"
+            else ClosePriceFillSimulator()
+        ),
     )
     results: list[tuple[_date, DayResult]] = []
     positions: tuple[Position, ...] = ()
@@ -553,6 +576,8 @@ def _replay_weights(
             margin_rates=plan.margin_rates,
             settlement_timestamp=plan.settlement_timestamp,
             finalize=day == days[-1],
+            fill_bars=plan.fill_bars,
+            next_open=weight_strategy.decision_timing == "next_open",
         )
         results.append((day, result))
         positions = result.positions
