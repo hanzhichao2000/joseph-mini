@@ -149,6 +149,7 @@ class BatchInstanceResult:
     universe: list[dict[str, Any]] = field(default_factory=list)
     allocation_context: Mapping[tuple[date, int], dict[str, Any]] = field(default_factory=dict)
     universe_gaps: list[dict[str, Any]] = field(default_factory=list)
+    input_bounds: Mapping[str, Any] = field(default_factory=lambda: {"bounded": False})
 
 
 @dataclass(frozen=True)
@@ -451,6 +452,7 @@ def _run_document(
                 "warmup_dates": [day.isoformat() for day in instance.warmup_dates],
                 "planning": instance.planning,
                 "universe": instance.universe,
+                "input_bounds": instance.input_bounds,
             }
             for instance in instances
         ],

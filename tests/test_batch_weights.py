@@ -6,7 +6,7 @@ import pytest
 import yaml
 
 from joseph_mini.batch import BatchError, run_batch
-from joseph_mini.batch_config import load_config
+from joseph_mini.batch_config import RuleConfig, load_config
 from joseph_mini.batch_results import read_results
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,6 +82,9 @@ def rows(prior=True):
             contract_day.append(
                 {
                     "day": day,
+                    "availability": (
+                        {"multiplier": shanghai(day, "09:00")} if day >= "2025-01-02" else {}
+                    ),
                     "subject": "IF",
                     "product": "IF",
                     "symbol": symbol,
@@ -184,6 +187,545 @@ def run(tmp_path, config, output="out"):
     return read_results(tmp_path / output)
 
 
+@pytest.mark.parametrize(
+    ("declaration", "value"), [("clock", " "), ("lookback_sessions", True), ("decide", None)]
+)
+def test_invalid_weight_declaration_fails_before_provider_access(
+    tmp_path, env, monkeypatch, declaration, value
+):
+    from weight_stub import WeightStub
+
+    monkeypatch.setattr(WeightStub, "clock", "example-bars", raising=False)
+    monkeypatch.setattr(WeightStub, "lookback_sessions", 0, raising=False)
+    monkeypatch.setattr(WeightStub, "decide", lambda *_: (), raising=False)
+    monkeypatch.setattr(WeightStub, declaration, value)
+    calls = tmp_path / "provider-calls"
+    monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_CALLS", str(calls))
+    with pytest.raises(BatchError, match=declaration):
+        run(tmp_path, env(rows()))
+    assert not calls.exists()
+    assert not (tmp_path / "out").exists()
+
+
+def test_framework_demand_cannot_serve_as_the_strategy_clock(tmp_path, env, monkeypatch):
+    from weight_stub import WeightStub
+
+    monkeypatch.setattr(WeightStub, "clock", "contract-bars-5m", raising=False)
+    monkeypatch.setattr(WeightStub, "lookback_sessions", 0, raising=False)
+    monkeypatch.setattr(WeightStub, "decide", lambda *_: (), raising=False)
+    calls = tmp_path / "provider-calls"
+    monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_CALLS", str(calls))
+    with pytest.raises(BatchError, match=r"clock 'contract-bars-5m'.*strategy demand"):
+        run(tmp_path, env(rows()))
+    assert calls.read_text().splitlines() == ["construct", "authenticate", "source"]
+    assert not (tmp_path / "out").exists()
+
+
+def test_weight_decide_uses_admitted_clock_and_bounded_strategy_rows(tmp_path, env, monkeypatch):
+    import weight_stub
+    from joseph_dal.coverage import CoverageCell
+
+    first, second = date(2025, 1, 2), date(2025, 1, 3)
+    early = shanghai(first.isoformat(), "09:35")
+    late = shanghai(first.isoformat(), "15:00")
+    data = rows()
+    data["example-bars"] = [
+        dict(data["example-bars"][0], close=1.0),
+        dict(data["example-bars"][0], close=2.0, known_at=shanghai(first.isoformat(), "10:02")),
+        data["example-bars"][1],
+    ]
+    calls = []
+
+    class DecideOnly:
+        target_kind = "weights"
+        products = ("IF",)
+        timezone = "Asia/Shanghai"
+        planning = "calendar"
+        warmup_sessions = 1
+        clock = "example-bars"
+        lookback_sessions = 0
+        session_admission = False
+        decision_timing = "same_close"
+
+        build_targets = weight_stub.WeightStub.build_targets
+
+        def __init__(self, **_):
+            pass
+
+        def demands(self, start, end):
+            return [CoverageCell(self.clock, first, "IF")]
+
+        def decide(self, as_of, view):
+            assert as_of == view.as_of and as_of.utcoffset() is not None
+            with pytest.raises(ValueError, match="contract-bars-5m"):
+                view.rows("contract-bars-5m")
+            visible = view.rows(self.clock)
+            with pytest.raises(TypeError):
+                visible[0]["close"] = -1.0
+            calls.append((as_of.astimezone(UTC).isoformat(), [row["close"] for row in visible]))
+            return []
+
+    monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", DecideOnly)
+    result = run(tmp_path, env(data))
+    assert calls == [(early, [1.0]), (early, [1.0]), (late, [1.0, 2.0, 3000.0])]
+    tables = result.instances["strategy-1"].tables
+    assert tables["daily"]["trading_date"].to_pylist() == [first, second]
+
+
+def test_shared_clock_uses_dal_stamp_and_only_strategy_owned_cells(tmp_path, env, monkeypatch):
+    from batch_fixture import FixtureProvider
+    from joseph_dal.coverage import CoverageCell
+    from weight_stub import WeightStub
+
+    from joseph_mini.weights import CONTRACT_BARS
+
+    warmup, first = date(2024, 12, 31), date(2025, 1, 2)
+    morning = shanghai(first.isoformat(), "09:35")
+    earlier = shanghai(first.isoformat(), "09:37")
+    delayed = shanghai(first.isoformat(), "09:40")
+    data = rows()
+    example = data[CONTRACT_BARS][0]
+    data[CONTRACT_BARS].extend(
+        [
+            dict(example, day=warmup.isoformat(), timestamp=shanghai(warmup.isoformat(), "15:00")),
+            dict(example, timestamp=earlier),
+        ]
+    )
+    original_iter = FixtureProvider.iter_events
+
+    def iter_events(revision, capability):
+        events = [
+            (
+                cell,
+                datetime.fromisoformat(delayed)
+                if capability == CONTRACT_BARS and row["timestamp"] == morning
+                else stamp,
+                row,
+            )
+            for cell, stamp, row in original_iter(revision, capability)
+        ]
+        return iter(sorted(events, key=lambda event: event[1]))
+
+    def demands(self, start, end):
+        return [CoverageCell(self.clock, day, "IF") for day in (warmup, first)]
+
+    calls = []
+
+    def decide(self, as_of, view):
+        calls.append(
+            (as_of.isoformat(), [(row["day"], row["timestamp"]) for row in view.rows(self.clock)])
+        )
+        return ()
+
+    monkeypatch.setattr(FixtureProvider, "iter_events", staticmethod(iter_events))
+    monkeypatch.setattr(WeightStub, "clock", CONTRACT_BARS)
+    monkeypatch.setattr(WeightStub, "lookback_sessions", 1)
+    monkeypatch.setattr(WeightStub, "demands", demands)
+    monkeypatch.setattr(WeightStub, "decide", decide)
+    result = run(tmp_path, env(data))
+    warm = (warmup.isoformat(), shanghai(warmup.isoformat(), "15:00"))
+    before = [warm, (first.isoformat(), earlier)]
+    after = [*before, *((first.isoformat(), morning),) * 2]
+    close = shanghai(first.isoformat(), "15:00")
+    assert calls == [
+        (earlier, before),
+        (delayed, after),
+        (delayed, after),
+        (close, [*after, *((first.isoformat(), close),) * 2]),
+        (close, [*after, *((first.isoformat(), close),) * 2]),
+    ]
+    assert result.instances["strategy-1"].tables["daily"].num_rows == 2
+
+
+def test_clock_without_admitted_coverage_does_not_run_decide(tmp_path, env, monkeypatch):
+    from weight_stub import WeightStub
+
+    calls = []
+    monkeypatch.setattr(WeightStub, "decide", lambda *args: calls.append(args))
+    data = rows()
+    data["example-bars"] = data["example-bars"][:2]
+    with pytest.raises(BatchError, match=r"insufficient coverage for example-bars.*2025-01-03"):
+        run(tmp_path, env(data))
+    assert calls == []
+    assert not (tmp_path / "out" / "run.json").exists()
+
+
+def test_weight_inputs_decode_one_replay_day_at_a_time(tmp_path, env, monkeypatch):
+    from weight_stub import WeightStub
+
+    import joseph_mini.batch as batch_module
+
+    original_merge = batch_module._merged_events
+    reads = []
+
+    def merged_events(capability, result, cells=None):
+        for stamp, row in original_merge(capability, result, cells):
+            if capability in ("example-bars", "contract-bars-5m"):
+                reads.append(row["day"])
+            yield stamp, row
+
+    original_decide = WeightStub.decide
+    next_day_reads = []
+
+    def decide(self, as_of, view):
+        next_day_reads.append(reads.count("2025-01-03"))
+        return original_decide(self, as_of, view)
+
+    monkeypatch.setattr(batch_module, "_merged_events", merged_events)
+    monkeypatch.setattr(WeightStub, "decide", decide)
+    run(tmp_path, env(rows()))
+    assert next_day_reads[0] == 0
+
+
+@pytest.mark.parametrize("lookback", [0, 1])
+@pytest.mark.parametrize("overlapping_execution", [False, True])
+def test_interleaved_trading_days_decide_in_utc_order(
+    tmp_path, env, monkeypatch, lookback, overlapping_execution
+):
+    from zoneinfo import ZoneInfo
+
+    from weight_stub import WeightStub
+
+    data = rows()
+    first, second = "2025-01-02", "2025-01-03"
+    clocks = [
+        (second, first, "21:00"),
+        (first, first, "21:30"),
+        (second, first, "21:30"),
+        (first, first, "22:00"),
+        (second, second, "09:35"),
+    ]
+    signals = []
+    bars = []
+    for day, civil_day, clock in clocks:
+        stamp = shanghai(civil_day, clock)
+        signals.append(dict(data["example-bars"][0], day=day, timestamp=stamp))
+        if day == first or civil_day == second or overlapping_execution:
+            for symbol in ("CFFEX.IF2502", "CFFEX.IF2503"):
+                bars.append(
+                    dict(data["contract-bars-5m"][0], day=day, symbol=symbol, timestamp=stamp)
+                )
+    bars.extend(
+        row
+        for row in data["contract-bars-5m"]
+        if row["day"] == second and row["timestamp"] == shanghai(second, "15:00")
+    )
+    data["example-bars"] = signals
+    data["contract-bars-5m"] = bars
+    for row in data["contract-day"]:
+        if row["day"] == first:
+            row.update(timestamp=shanghai(first, "22:10"), known_at=shanghai(first, "22:10"))
+
+    calls = []
+    builds = []
+    original_build = WeightStub.build_targets
+
+    def decide(self, as_of, view):
+        visible = [(row["day"], row["timestamp"]) for row in view.rows(self.clock)]
+        self.weight = (len(calls) + 1) / 10
+        day = clocks[len(calls)][0]
+        calls.append((as_of, visible, self.weight))
+        index = sum(record["trading_date"].isoformat() == day for record in self.decisions)
+        self.decisions.append(
+            {
+                "decision_id": f"{day}#{index}",
+                "trading_date": date.fromisoformat(day),
+                "timestamp": as_of.astimezone(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None),
+                "symbol": "IF",
+                "weight": self.weight,
+                "inputs": {},
+            }
+        )
+        return [("IF", self.weight)]
+
+    def build(self, as_of, weights, context):
+        builds.append((as_of, tuple(weights)))
+        with pytest.raises(ValueError, match="decision cutoff"):
+            context.main("IF", as_of + timedelta(seconds=1))
+        return original_build(self, as_of, weights, context)
+
+    monkeypatch.setattr(WeightStub, "lookback_sessions", lookback)
+    monkeypatch.setattr(WeightStub, "decide", decide)
+    monkeypatch.setattr(WeightStub, "build_targets", build)
+    if overlapping_execution:
+        with pytest.raises(BatchError, match="replay failed") as failure:
+            run(tmp_path, env(data))
+        assert str(failure.value.__cause__) == "day must follow previous settlement"
+        return
+    result = run(tmp_path, env(data))
+    assert [stamp.isoformat() for stamp, _, _ in calls] == [
+        shanghai(civil_day, clock) for _, civil_day, clock in clocks
+    ]
+    assert [weight for _, _, weight in calls] == [0.1, 0.2, 0.3, 0.4, 0.5]
+    for index, (stamp, visible, _) in enumerate(calls):
+        day = clocks[index][0]
+        expected_days = {day} | ({first} if lookback and day == second else set())
+        assert visible == [
+            (seen_day, shanghai(civil_day, seen_clock))
+            for seen_day, civil_day, seen_clock in clocks
+            if seen_day in expected_days
+            and datetime.fromisoformat(shanghai(civil_day, seen_clock)) <= stamp
+        ]
+        assert all(datetime.fromisoformat(row_stamp) <= stamp for _, row_stamp in visible)
+    records = result.instances["strategy-1"].tables["decisions"].to_pylist()
+    assert {(str(row["trading_date"]), row["weight"]) for row in records} == {
+        (day, (index + 1) / 10) for index, (day, _, _) in enumerate(clocks)
+    }
+    assert {(stamp.isoformat(), weights[0][1]) for stamp, weights in builds} == {
+        (shanghai(civil_day, clock), (index + 1) / 10)
+        for index, (day, civil_day, clock) in enumerate(clocks)
+        if day == first or civil_day == second
+    }
+    allocations = result.instances["strategy-1"].tables["allocations"].to_pylist()
+    assert sum("no contract bar" in (row["reason"] or "") for row in allocations) == 2
+
+
+def test_weight_replay_retains_each_contract_day_row_once():
+    from joseph_dal.universe import Rule
+    from weight_stub import WeightStub
+
+    from joseph_mini.portfolio import EqualNotionalAllocation
+    from joseph_mini.weights import WeightReplay
+
+    strategy = WeightStub()
+    allocation = EqualNotionalAllocation(3_000_000)
+    replay = WeightReplay(
+        strategy.products,
+        strategy.timezone,
+        Rule(**RuleConfig(**RULE).model_dump()),
+        allocation,
+        allocation.share(1),
+        "fixture",
+        strategy,
+    )
+    data = rows()
+    replay.load(data, [date.fromisoformat(day) for day in trading_days()])
+
+    def row_references(value):
+        if isinstance(value, dict):
+            if {"product", "day", "symbol"} <= value.keys():
+                return 1
+            return sum(row_references(item) for item in value.values())
+        if isinstance(value, (list, tuple)):
+            return sum(row_references(item) for item in value)
+        return 0
+
+    assert row_references(vars(replay)) == len(data["contract-day"])
+
+
+@pytest.mark.parametrize("lookback", [0, 1])
+def test_contract_bar_price_and_arrival_are_scoped_to_explicit_day(lookback):
+    from joseph_dal.universe import Rule
+    from weight_stub import WeightStub
+
+    from joseph_mini.portfolio import EqualNotionalAllocation
+    from joseph_mini.weights import WeightReplay, WeightStrategyError, _Context
+
+    first, second = date(2025, 1, 2), date(2025, 1, 3)
+    stamp = datetime.fromisoformat(shanghai(first.isoformat(), "21:30"))
+    symbol = "CFFEX.IF2502"
+    row = {
+        "day": first.isoformat(),
+        "timestamp": stamp.isoformat(),
+        "symbol": symbol,
+        "open": 100.0,
+        "high": 100.0,
+        "low": 100.0,
+        "close": 100.0,
+        "volume": 1.0,
+    }
+    later = dict(row, day=second.isoformat(), open=200.0, high=200.0, low=200.0, close=200.0)
+    strategy = WeightStub()
+    allocation = EqualNotionalAllocation(3_000_000)
+    replay = WeightReplay(
+        strategy.products,
+        strategy.timezone,
+        Rule(**RuleConfig(**RULE).model_dump()),
+        allocation,
+        allocation.share(1),
+        "fixture",
+        strategy,
+    )
+    calendar = (first, second)
+    local_stamp = replay._local(stamp)
+
+    prior = replay.load_bars([row])
+    replay.retain_bar_window(first, lookback, calendar, prior)
+    replay.retain_bar_window(second, lookback, calendar, prior)
+    assert not replay._has_price(second, local_stamp, symbol, stamp)
+
+    replay = WeightReplay(
+        strategy.products,
+        strategy.timezone,
+        Rule(**RuleConfig(**RULE).model_dump()),
+        allocation,
+        allocation.share(1),
+        "fixture",
+        strategy,
+    )
+    delayed = stamp + timedelta(minutes=1)
+    indexed = replay.load_bars(
+        [row, later], {(first, stamp, symbol): stamp, (second, stamp, symbol): delayed}
+    )
+    replay.retain_bar_window(second, lookback, calendar, indexed)
+    assert not replay._has_price(second, local_stamp, symbol, stamp)
+    assert replay._has_price(second, local_stamp, symbol, delayed)
+    context = _Context(replay, second, None, stamp)
+    with pytest.raises(WeightStrategyError, match="missing contract bar"):
+        context.price(symbol, stamp)
+    replay._bar_arrivals[(second, local_stamp, symbol)] = stamp
+    assert context.price(symbol, stamp) == 200.0
+    if lookback:
+        assert replay._bar(first, local_stamp, symbol, stamp).close == 100.0
+    with pytest.raises(WeightStrategyError, match="duplicate contract bar"):
+        replay.load_bars([row, dict(row)])
+
+
+@pytest.mark.parametrize("lookback", [0, 1])
+def test_weight_replay_retains_bar_window_by_trading_session(tmp_path, env, monkeypatch, lookback):
+    from joseph_dal.coverage import CoverageCell
+    from weight_stub import WeightStub
+
+    from joseph_mini.weights import CONTRACT_BARS, WeightReplay
+
+    warmup = date(2024, 12, 31)
+    first, friday, monday = date(2025, 1, 2), date(2025, 1, 3), date(2025, 1, 6)
+    original_demands = WeightStub.demands
+
+    def demands(self, start, end):
+        return [*original_demands(self, start, end), CoverageCell(CONTRACT_BARS, warmup, "IF")]
+
+    monkeypatch.setattr(WeightStub, "demands", demands)
+    monkeypatch.setattr(WeightStub, "lookback_sessions", lookback, raising=False)
+    data = rows()
+    for day in ("2025-01-04", "2025-01-05", "2025-01-06"):
+        data["trading_calendar"].append(
+            {
+                "day": day,
+                "subject": None,
+                "timestamp": local(day, "00:00"),
+                "is_trading": day.endswith("06"),
+            }
+        )
+    for capability in (CONTRACT_BARS, "example-bars", "contract-day"):
+        for row in list(data[capability]):
+            if row["day"] == friday.isoformat():
+                monday_row = dict(row, day=monday.isoformat())
+                for clock in ("timestamp", "known_at"):
+                    if clock in row:
+                        monday_row[clock] = (
+                            datetime.fromisoformat(row[clock]) + (monday - friday)
+                        ).isoformat()
+                data[capability].append(monday_row)
+    late_close = shanghai(first.isoformat(), "21:10")
+    for row in data["contract-day"]:
+        if row["day"] == first.isoformat():
+            row.update(timestamp=late_close, known_at=late_close)
+    morning = data[CONTRACT_BARS][0]
+    data[CONTRACT_BARS].extend(
+        [
+            dict(morning, day=warmup.isoformat(), timestamp=shanghai(warmup.isoformat(), "15:00")),
+            dict(morning, day=friday.isoformat(), timestamp=shanghai(first.isoformat(), "21:05")),
+            dict(morning, timestamp=shanghai(first.isoformat(), "21:10")),
+        ]
+    )
+    original_plan = WeightReplay.plan
+    retained = {}
+    fed = {}
+
+    def plan(self, day, targets, positions, previous):
+        result = original_plan(self, day, targets, positions, previous)
+        retained[day] = {bar.trading_date for bar in self.bars.values()}
+        fed[day] = {bar.trading_date for at_time in result[0].bars for bar in at_time.values()}
+        if day == friday:
+            assert any(
+                bar.timestamp == datetime(2025, 1, 2, 21, 5)
+                for at_time in result[0].bars
+                for bar in at_time.values()
+            )
+        return result
+
+    monkeypatch.setattr(WeightReplay, "plan", plan)
+    run_batch(
+        load_config(env(data), start=first.isoformat(), end=monday.isoformat()),
+        base_dir=tmp_path / "work",
+        output=tmp_path / "out",
+        date_source="cli",
+    )
+    assert fed == {day: {day} for day in (first, friday, monday)}
+    assert retained == (
+        {first: {warmup, first}, friday: {first, friday}, monday: {friday, monday}}
+        if lookback
+        else {day: {day} for day in (first, friday, monday)}
+    )
+
+
+def test_weight_decide_cannot_change_host_contract_bars(tmp_path, env, monkeypatch):
+    from weight_stub import WeightStub
+
+    from joseph_mini.weights import CONTRACT_BARS
+
+    config = env(rows())
+    baseline = run(tmp_path, config, output="baseline").instances["strategy-1"].tables
+    original_decide = WeightStub.decide
+
+    def decide(self, as_of, view):
+        with pytest.raises(ValueError, match=CONTRACT_BARS):
+            view.rows(CONTRACT_BARS)
+        with pytest.raises(TypeError):
+            view.rows(self.clock)[-1]["close"] = 6000.0
+        return original_decide(self, as_of, view)
+
+    monkeypatch.setattr(WeightStub, "decide", decide)
+    actual = run(tmp_path, config).instances["strategy-1"].tables
+    assert actual["fills"]["fill_price"].to_pylist()[0] == 3000.0
+    for table in ("allocations", "orders", "fills"):
+        assert actual[table].equals(baseline[table])
+
+
+def test_run_metadata_distinguishes_weight_and_direct_inputs(tmp_path, env):
+    data = rows()
+    for day in ("2025-01-02", "2025-01-03"):
+        data["example-bars"].append(
+            {
+                "day": day,
+                "subject": "example",
+                "symbol": "CFFEX.IF2502",
+                "timestamp": shanghai(day, "15:00"),
+                "close": 3000.0,
+            }
+        )
+    config = env(data)
+    content = yaml.safe_load(config.read_text())
+    content["strategies"].append({"klass": "FixtureStrategy", "params": {"quantity": 1}})
+    config.write_text(yaml.safe_dump(content))
+    result = run(tmp_path, config)
+    assert [entry["input_bounds"] for entry in result.run["strategies"]] == [
+        {"bounded": True, "clock": "example-bars", "lookback_sessions": 0},
+        {"bounded": False},
+    ]
+
+
+def test_weight_cold_and_warm_cache_results_match(tmp_path, env):
+    config = env(rows())
+    published = {}
+    for output in ("cold", "warm"):
+        run_batch(
+            load_config(config, start="2025-01-02", end="2025-01-03"),
+            base_dir=tmp_path / "work",
+            output=tmp_path / output,
+            date_source="cli",
+        )
+        published[output] = read_results(tmp_path / output)
+    cold, warm = published.values()
+    assert (
+        cold.manifest["instances"][0]["provenance"] == warm.manifest["instances"][0]["provenance"]
+    )
+    assert cold.run["strategies"][0]["input_bounds"] == warm.run["strategies"][0]["input_bounds"]
+    for name, table in cold.instances["strategy-1"].tables.items():
+        assert table.equals(warm.instances["strategy-1"].tables[name]), name
+
+
 def test_weights_become_engine_days_sized_by_the_portfolio(tmp_path, env):
     result = run(tmp_path, env(rows()))
     assert result.manifest["format_version"] == "v2"
@@ -209,6 +751,44 @@ def test_weights_become_engine_days_sized_by_the_portfolio(tmp_path, env):
         ("2025-01-03", 1, "CFFEX.IF2502", "gap"),
     ]
     assert all(entry["rule"] == {"name": "oi", "version": "1"} for entry in universe)
+
+
+@pytest.mark.parametrize(
+    ("method", "key"), [("main", "IF"), ("price", "CFFEX.IF2502"), ("multiplier", "CFFEX.IF2502")]
+)
+@pytest.mark.parametrize("query", ["other_bar", "naive"])
+def test_target_context_rejects_a_different_cutoff(tmp_path, env, monkeypatch, method, key, query):
+    from weight_stub import WeightStub
+
+    original = WeightStub.build_targets
+
+    def build_targets(self, as_of, weights, context):
+        other = (
+            as_of.replace(hour=15, minute=0) if query == "other_bar" else as_of.replace(tzinfo=None)
+        )
+        getattr(context, method)(key, other)
+        return original(self, as_of, weights, context)
+
+    monkeypatch.setattr(WeightStub, "build_targets", build_targets)
+    with pytest.raises(BatchError, match=r"TargetContext.*decision cutoff"):
+        run(tmp_path, env(rows()))
+
+
+def test_target_context_accepts_the_same_instant_in_utc(tmp_path, env, monkeypatch):
+    from weight_stub import WeightStub
+
+    config = env(rows())
+    baseline = run(tmp_path, config, output="local").instances["strategy-1"].tables
+    original = WeightStub.build_targets
+
+    def build_targets(self, as_of, weights, context):
+        return original(self, as_of.astimezone(UTC), weights, context)
+
+    monkeypatch.setattr(WeightStub, "build_targets", build_targets)
+    actual = run(tmp_path, config, output="utc").instances["strategy-1"].tables
+    assert actual.keys() == baseline.keys()
+    for name, table in actual.items():
+        assert table.equals(baseline[name]), name
 
 
 def test_missing_initial_state_is_an_explicit_gap(tmp_path, env):
@@ -262,9 +842,48 @@ def _universe(result, day, index=0):
     return entries[0]
 
 
-def test_intraday_truncation_leaves_the_morning_decision_unchanged(tmp_path, env):
-    baseline = run(tmp_path, env(rows()), output="base")
-    altered = run(tmp_path, env(_after_cut_rows()), output="altered")
+def test_intraday_truncation_leaves_the_morning_decision_unchanged(tmp_path, env, monkeypatch):
+    from weight_stub import WeightStub
+
+    original_decide = WeightStub.decide
+
+    def decide(self, as_of, view):
+        self.weight = view.rows(self.clock)[-1]["close"] / 5000
+        return original_decide(self, as_of, view)
+
+    monkeypatch.setattr(WeightStub, "decide", decide)
+    morning_cutoff = datetime(2025, 1, 2, 9, 35)
+    source = rows()
+    revised = _after_cut_rows()
+    revised["example-bars"][1]["close"] = 1000.0
+    baseline = run(tmp_path, env(source), output="base")
+    altered = run(tmp_path, env(revised), output="altered")
+    # Remove only the suffix of the strategy's first-day input, not the mandatory
+    # closing bar or settlement inputs. Later execution is outside this comparison.
+    source["example-bars"].pop(1)
+    truncated = run(tmp_path, env(source), output="truncated")
+
+    def through_cutoff(result):
+        tables = result.instances["strategy-1"].tables
+        return {
+            name: [
+                row
+                for row in tables[name].to_pylist()
+                if row["trading_date"] == morning_cutoff.date()
+                and row[field] is not None
+                and datetime.fromisoformat(row[field]) <= morning_cutoff
+            ]
+            for name, field in (
+                ("decisions", "timestamp"),
+                ("orders", "submitted_at"),
+                ("fills", "filled_at"),
+                ("actions", "timestamp"),
+                ("ledger", "timestamp"),
+            )
+        }
+
+    assert through_cutoff(baseline) == through_cutoff(altered) == through_cutoff(truncated)
+    assert [r["weight"] for r in _decision_rows(altered, "2025-01-02#1")[0]] == [0.2]
     morning = "2025-01-02#0"  # the 09:35 decision
     for name, left, right in zip(
         ("decisions", "allocations", "orders", "fills"),
@@ -281,6 +900,135 @@ def test_intraday_truncation_leaves_the_morning_decision_unchanged(tmp_path, env
     for result, contract in ((baseline, "CFFEX.IF2502"), (altered, "CFFEX.IF2503")):
         entry = _universe(result, "2025-01-03")
         assert (entry["contract"], entry["status"]) == (contract, "gap")
+
+
+def test_target_context_uses_only_economics_published_by_the_decision(tmp_path, env, monkeypatch):
+    from weight_stub import WeightStub
+
+    original_decide = WeightStub.decide
+
+    def decide(self, as_of, view):
+        self.weight = 0.3 if as_of.hour == 7 else 0.6
+        return original_decide(self, as_of, view)
+
+    monkeypatch.setattr(WeightStub, "decide", decide)
+    early = rows()
+    late = rows()
+    for row in late["contract-day"]:
+        if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2502":
+            row.update(
+                multiplier=600.0, availability={"multiplier": shanghai("2025-01-02", "15:00")}
+            )
+    baseline = run(tmp_path, env(early), output="early")
+    actual = run(tmp_path, env(late), output="late")
+    assert _decision_rows(baseline, "2025-01-02#0")[1][0]["requested_quantity"] == 2.0
+    morning, close = (
+        _decision_rows(actual, decision_id)[1][0]["requested_quantity"]
+        for decision_id in ("2025-01-02#0", "2025-01-02#1")
+    )
+    assert morning == 2.0
+    assert close == 0.5
+
+
+def test_late_multiplier_does_not_change_morning_admission(tmp_path, env, monkeypatch):
+    from weight_stub import WeightStub
+
+    original_decide = WeightStub.decide
+
+    def decide(self, as_of, view):
+        self.weight = 0 if as_of.hour == 6 else 60
+        return original_decide(self, as_of, view)
+
+    monkeypatch.setattr(WeightStub, "decide", decide)
+    early = rows()
+    late = rows()
+    for data in (early, late):
+        for capability in ("example-bars", "contract-bars-5m"):
+            for row in data[capability]:
+                if row["timestamp"].endswith("07:00:00+00:00"):
+                    row["timestamp"] = row["timestamp"].replace("07:00:00", "06:55:00")
+    for row in late["contract-day"]:
+        if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2502":
+            row["multiplier"] = 600.0
+            row["availability"] = {"multiplier": shanghai("2025-01-02", "15:00")}
+
+    def limited_capital(config):
+        content = yaml.safe_load(config.read_text())
+        content["portfolio"]["accounts"][0]["initial_capital"] = 200_000
+        config.write_text(yaml.safe_dump(content))
+        return config
+
+    baseline = run(tmp_path, limited_capital(env(early, weight=60)), output="early")
+    actual = run(tmp_path, limited_capital(env(late, weight=60)), output="late")
+    morning = "2025-01-02#0"
+    assert (
+        _decision_rows(actual, morning)[1][0]["admitted_quantity"]
+        == _decision_rows(baseline, morning)[1][0]["admitted_quantity"]
+    )
+
+
+def test_unrelated_new_contract_needs_no_early_multiplier(tmp_path, env):
+    data = rows()
+    data["contract-day"] = [
+        row
+        for row in data["contract-day"]
+        if row["symbol"] != "CFFEX.IF2503" or row["day"] >= "2025-01-02"
+    ]
+    for row in data["contract-day"]:
+        if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2503":
+            row["availability"] = {"multiplier": shanghai("2025-01-02", "15:00")}
+    result = run(tmp_path, env(data))
+    assert _decision_rows(result, "2025-01-02#0")[1][0]["requested_quantity"] == 2.0
+
+
+def test_target_context_rejects_a_bar_not_known_at_the_decision(tmp_path, env):
+    data = rows()
+    for row in data["contract-bars-5m"]:
+        if (
+            row["day"] == "2025-01-02"
+            and row["symbol"] == "CFFEX.IF2502"
+            and row["timestamp"] == shanghai("2025-01-02", "09:35")
+        ):
+            row["known_at"] = shanghai("2025-01-02", "09:40")
+    result = run(tmp_path, env(data))
+    morning, close = (
+        _decision_rows(result, decision_id)[1][0]["requested_quantity"]
+        for decision_id in ("2025-01-02#0", "2025-01-02#1")
+    )
+    assert morning is None
+    assert close == 2.0
+
+
+def test_host_bar_waits_for_its_dal_arrival(tmp_path, env, monkeypatch):
+    from batch_fixture import FixtureProvider
+
+    from joseph_mini.weights import CONTRACT_BARS
+
+    original_iter = FixtureProvider.iter_events
+    morning = shanghai("2025-01-02", "09:35")
+    delayed = shanghai("2025-01-02", "09:40")
+
+    def iter_events(revision, capability):
+        events = [
+            (
+                cell,
+                datetime.fromisoformat(delayed)
+                if capability == CONTRACT_BARS and row["timestamp"] == morning
+                else stamp,
+                row,
+            )
+            for cell, stamp, row in original_iter(revision, capability)
+        ]
+        return iter(sorted(events, key=lambda event: event[1]))
+
+    monkeypatch.setattr(FixtureProvider, "iter_events", staticmethod(iter_events))
+    result = run(tmp_path, env(rows()))
+    morning, close = (
+        _decision_rows(result, decision_id)[1][0]["requested_quantity"]
+        for decision_id in ("2025-01-02#0", "2025-01-02#1")
+    )
+    assert morning is None
+    assert close == 2.0
 
 
 def test_a_later_field_does_not_hide_a_value_known_at_the_decision(tmp_path, env):
@@ -321,7 +1069,17 @@ def test_a_later_field_does_not_hide_a_value_known_at_the_decision(tmp_path, env
     assert _universe(result, "2025-01-03")["contract"] == "CFFEX.IF2503"
 
 
-def test_allocation_rows_link_to_the_weight_decision_they_come_from(tmp_path, env):
+def test_allocation_rows_link_to_the_weight_decision_they_come_from(tmp_path, env, monkeypatch):
+    from weight_stub import WeightStub
+
+    build_calls = []
+    original_build = WeightStub.build_targets
+
+    def build(self, as_of, weights, context):
+        build_calls.append((as_of, list(weights)))
+        return original_build(self, as_of, weights, context)
+
+    monkeypatch.setattr(WeightStub, "build_targets", build)
     data = rows()
     ih = "CFFEX.IH2502"
     for day in trading_days():
@@ -363,6 +1121,8 @@ def test_allocation_rows_link_to_the_weight_decision_they_come_from(tmp_path, en
             )
     # IF has no initial state, so its targets gap while IH's fill.
     result = run(tmp_path, env(data, initial={"IH": ih}, products=("IF", "IH")))
+    first_clock = datetime.fromisoformat(shanghai("2025-01-02", "09:35"))
+    assert build_calls[:2] == [(first_clock, [("IF", 0.6)]), (first_clock, [("IH", 0.6)])]
     tables = result.instances["strategy-1"].tables
     decisions = tables["decisions"].to_pylist()
     assert [(r["decision_id"], r["symbol"]) for r in decisions][:2] == [

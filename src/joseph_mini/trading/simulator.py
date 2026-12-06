@@ -1,15 +1,24 @@
 """Deprecated bar fill simulators.
 
-Unused by the engine since 0.5.0, which fills through a trading gateway; removed in a major
-release."""
+The engine has used a trading gateway since 0.5.0. Importing this compatibility module emits
+DeprecationWarning; removal is deferred to a future major release.
+"""
 
 from __future__ import annotations
 
+import warnings
 from typing import Protocol, runtime_checkable
 
 from joseph_api.enums import Exchange
 
 from joseph_mini.trading.models import Bar, BarData, Fill, Order
+
+warnings.warn(
+    "joseph_mini.trading.simulator is deprecated and will be removed in a future major release; "
+    "use a trading gateway for execution instead.",
+    DeprecationWarning,
+    stacklevel=2,
+)
 
 
 @runtime_checkable
