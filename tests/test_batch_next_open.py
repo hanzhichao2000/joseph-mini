@@ -792,3 +792,40 @@ def test_submission_is_identical_with_or_without_later_bar(tmp_path, env, next_o
     assert a[0]["filled_at"] == "2025-01-02T15:00:00"
     assert b[0]["filled_at"] == "2025-01-03T09:35:00"
     assert b[0]["placed_at"] == "2025-01-03T09:35:00"
+
+
+def test_a_held_order_fills_on_a_day_with_no_decision_for_it():
+    from datetime import date, datetime
+
+    old, new = "CFFEX.IF2502", "CFFEX.IH2502"
+    engine = make_engine(capital=1000)
+    engine_day(engine, 1, [(old, 1, {old}, {old: engine_bar(1, "10:00", old)})], [])
+    filled = engine.replay_target_day(
+        trading_date=date(2025, 1, 3),
+        opportunities=[],
+        settlement_price={old: 100, new: 100},
+        margin_rates={old: 1, new: 1},
+        settlement_timestamp=datetime(2025, 1, 3, 15),
+        next_open=True,
+        contract_bars=[{old: engine_bar(3, "09:30", old)}],
+    )
+    assert [(o.symbol, o.status, o.filled_at.isoformat()) for o in filled.orders] == [
+        (old, "FILLED", "2025-01-03T09:30:00")
+    ]
+    assert [(p.symbol, p.direction) for p in filled.positions] == [(old, "LONG")]
+
+
+@pytest.mark.parametrize("clock,day", [("15:30", 2), ("10:00", 1)])
+def test_a_contract_bar_beyond_the_day_is_refused(clock, day):
+    from datetime import date, datetime
+
+    old, new = "CFFEX.IF2502", "CFFEX.IH2502"
+    with pytest.raises(ValueError, match="precede settlement"):
+        make_engine().replay_target_day(
+            trading_date=date(2025, 1, 2),
+            opportunities=[],
+            settlement_price={old: 100, new: 100},
+            margin_rates={old: 1, new: 1},
+            settlement_timestamp=datetime(2025, 1, 2, 15),
+            contract_bars=[{old: engine_bar(day, clock, old)}],
+        )

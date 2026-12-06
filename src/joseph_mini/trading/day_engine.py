@@ -6,7 +6,7 @@ from datetime import date, datetime, time
 from itertools import groupby
 from math import fsum, isfinite, nextafter
 
-from joseph_api.execution import ExecutionReportKind, OrderCommand
+from joseph_api.execution import ExecutionReport, ExecutionReportKind, OrderCommand
 from joseph_trading_gw import GatewaySession
 
 from joseph_mini.trading.accounting import FuturesFillAccounting
@@ -42,6 +42,28 @@ class OrderAction:
     reason: str
     required_margin: float
     available_margin: float
+
+
+class _CountingSession:
+    """The gateway session with a count of what was asked of it and of what it reported."""
+
+    def __init__(self, session: GatewaySession) -> None:
+        self._session = session
+        self.calls = 0
+        self.reports_seen = 0
+
+    def submit(self, command: OrderCommand) -> None:
+        self.calls += 1
+        self._session.submit(command)
+
+    def cancel(self, order_id: str) -> None:
+        self.calls += 1
+        self._session.cancel(order_id)
+
+    def reports(self) -> Iterator[ExecutionReport]:
+        for report in self._session.reports():
+            self.reports_seen += 1
+            yield report
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,7 +126,7 @@ def replay_day(
     should_submit: Callable[[Order, Bar, tuple[Fill, ...]], bool] | None = None,
     _ledger: LedgerStore | None = None,
     _positions: PositionManager | None = None,
-    _gateway: GatewaySession,
+    _gateway: _CountingSession,
     _feed: GatewayFeed,
     _oms: OrderManager | None = None,
     _reserved_margins: dict[str, OpeningMargin] | None = None,
@@ -187,6 +209,12 @@ def replay_day(
         rate = margin_rates[symbol]
         if not isfinite(rate) or not 0 < rate <= 1:
             raise ValueError("invalid settlement margin rate")
+    for mapping in _bars or ():
+        for bar in mapping.values():
+            if bar.trading_date != trading_date or bar.timestamp > settlement_timestamp:
+                raise ValueError(
+                    "contract bars must belong to the trading day and precede settlement"
+                )
     previous = None
     for order, bar in events:
         if (
@@ -242,16 +270,18 @@ def replay_day(
 
     def margin_state(
         exclude: str | None = None,
+        pending_released: bool = False,
     ) -> tuple[list[Position], float, float, float, float]:
         held = positions.get_all_positions()
         long_hold = short_hold = 0.0
         for candidate, _, _ in held_orders.values():
-            # An order the owner asked to cancel frees its reservation at the request; it stays
-            # tracked until the gateway confirms, so a fill that raced the cancellation is applied.
+            # An order the owner asked to cancel keeps its reservation until the gateway confirms
+            # or it fills, so a later admission cannot spend it; the re-check that asked treats it
+            # as released while it decides about the other orders of the same pass.
             if (
                 candidate.offset == "OPEN"
                 and candidate.order_id != exclude
-                and candidate.order_id not in cancel_reasons
+                and not (pending_released and candidate.order_id in cancel_reasons)
             ):
                 value = waiting_margins[candidate.order_id].reserved_margin
                 if candidate.side == "BUY":
@@ -273,9 +303,11 @@ def replay_day(
 
     def refresh_margins() -> None:
         for order, decision_bar, _ in held_orders.values():
-            if order.offset == "OPEN":
+            if order.offset == "OPEN" and order.order_id not in cancel_reasons:
                 price = latest.get(order.symbol, decision_bar).close
-                _, _, _, long_margin, short_margin = margin_state(order.order_id)
+                _, _, _, long_margin, short_margin = margin_state(
+                    order.order_id, pending_released=True
+                )
                 account = PhysicalAccount(
                     balance=ledger.balance(),
                     frozen_margin=max(long_margin, short_margin),
@@ -608,7 +640,9 @@ def replay_day(
         exclude: str | None = None,
         record: OpeningMargin | None = None,
     ) -> tuple[str | None, OpeningMargin]:
-        held, long_hold, short_hold, long_margin, short_margin = margin_state(exclude)
+        held, long_hold, short_hold, long_margin, short_margin = margin_state(
+            exclude, pending_released=True
+        )
         margin_checker = SimpleMarginChecker(
             margin_basis="cffex_index_larger_side",
             reserved_open_long_margin=long_hold,
@@ -814,7 +848,7 @@ class TradingDayEngine:
         feed: GatewayFeed,
     ) -> None:
         self._session_admission = session_admission
-        self._gateway = gateway
+        self._gateway = _CountingSession(gateway)
         self._feed = feed
         self._held_orders: dict[str, tuple[Order, Bar, tuple[date, int]]] = {}
         self._known_orders: dict[str, Order] = {}
@@ -925,7 +959,7 @@ class TradingDayEngine:
         self._require_usable()
         held_before, known_before = self._held_orders.copy(), self._known_orders.copy()
         reasons_before = self._cancel_reasons.copy()
-        pushed_before = self._feed.pushed
+        calls_before, reports_before = self._gateway.calls, self._gateway.reports_seen
         try:
             result = replay_day(
                 trading_date=trading_date,
@@ -953,10 +987,10 @@ class TradingDayEngine:
                 _bars=contract_bars,
             )
         except BaseException:
-            # Bars alone leave nothing to diverge on a retry; a command, or a bar seen while an
-            # order was held (it may have filled), does.
-            reached_gateway = len(self._known_orders) > len(known_before) or (
-                bool(held_before) and self._feed.pushed > pushed_before
+            # A day that asked something of the gateway or applied one of its reports cannot be
+            # replayed on this session; bars alone leave nothing to diverge on.
+            reached_gateway = (
+                self._gateway.calls > calls_before or self._gateway.reports_seen > reports_before
             )
             self._held_orders, self._known_orders = held_before, known_before
             self._cancel_reasons = reasons_before
@@ -1000,7 +1034,7 @@ class TradingDayEngine:
         self._require_usable()
         held_before, known_before = self._held_orders.copy(), self._known_orders.copy()
         reasons_before = self._cancel_reasons.copy()
-        pushed_before = self._feed.pushed
+        calls_before, reports_before = self._gateway.calls, self._gateway.reports_seen
         try:
             result = replay_day(
                 trading_date=trading_date,
@@ -1024,10 +1058,10 @@ class TradingDayEngine:
                 _cancel_reasons=self._cancel_reasons,
             )
         except BaseException:
-            # Bars alone leave nothing to diverge on a retry; a command, or a bar seen while an
-            # order was held (it may have filled), does.
-            reached_gateway = len(self._known_orders) > len(known_before) or (
-                bool(held_before) and self._feed.pushed > pushed_before
+            # A day that asked something of the gateway or applied one of its reports cannot be
+            # replayed on this session; bars alone leave nothing to diverge on.
+            reached_gateway = (
+                self._gateway.calls > calls_before or self._gateway.reports_seen > reports_before
             )
             self._held_orders, self._known_orders = held_before, known_before
             self._cancel_reasons = reasons_before

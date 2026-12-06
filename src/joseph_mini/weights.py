@@ -282,9 +282,7 @@ class WeightReplay:
             margin_rates={name: float(row["margin_rate"]) for name, row in economics.items()},
             multiplier={name: float(row["multiplier"]) for name, row in economics.items()},
             settlement_timestamp=self._cutoff(day_rows),
-            bars=list(
-                _bars_of_the_day(self.bars_by_day.get(day, {}), held, opportunities).values()
-            ),
+            bars=list(_bars_of_the_day(self.bars_by_day.get(day, {})).values()),
         )
         return replay, resolution
 
@@ -339,18 +337,11 @@ class _Context:
         return self.replay.allocation
 
 
-def _bars_of_the_day(
-    day_bars: Mapping[str, Sequence[Bar]],
-    held: set[str],
-    opportunities: Sequence[tuple[str, float, set[str], Mapping[str, Bar]]],
-) -> dict[datetime, dict[str, Bar]]:
-    """Every bar of the day, by timestamp, for the contracts a decision can touch or an order can
-    wait on: the gateway fills a held order at the contract's next bar, not at the next decision."""
-    names = set(held)
-    for _, _, managed, _ in opportunities:
-        names |= managed
+def _bars_of_the_day(day_bars: Mapping[str, Sequence[Bar]]) -> dict[datetime, dict[str, Bar]]:
+    """Every bar of the day, by timestamp: the gateway fills a held order at its contract's next
+    bar, not at the next decision, and an order can wait on a contract no decision names today."""
     grouped: dict[datetime, dict[str, Bar]] = {}
-    for name in sorted(names):
-        for bar in day_bars.get(name, ()):
+    for name in sorted(day_bars):
+        for bar in day_bars[name]:
             grouped.setdefault(bar.timestamp, {})[name] = bar
     return grouped
