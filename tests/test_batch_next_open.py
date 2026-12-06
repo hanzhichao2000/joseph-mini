@@ -701,7 +701,7 @@ def test_last_bar_roll_cancels_both_legs():
     )
     assert [(o.symbol, o.status, o.reason) for o in result.orders] == [
         (old, "CANCELLED", "unfilled at session end"),
-        (new, "CANCELLED", "a closing leg was not filled"),
+        (new, "CANCELLED", "unfilled at session end"),
     ]
     assert [(p.symbol, p.quantity) for p in result.positions] == [(old, 1)]
 

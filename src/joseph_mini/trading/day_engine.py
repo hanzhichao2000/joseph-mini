@@ -488,7 +488,8 @@ def replay_day(
             waiting.remove(entry)
             snapshots.append(oms.cancel(entry[0].order_id, "unfilled at session end"))
             if entry[0].offset != "OPEN":
-                drop_open_legs(waiting_keys[entry[0].order_id], "a closing leg was not filled")
+                # Its opening legs were waiting at the session's end too.
+                drop_open_legs(waiting_keys[entry[0].order_id], "unfilled at session end")
         if _finalize:
             last_bars = {
                 bar.symbol: bar for _, bar in events if bar.timestamp == settlement_timestamp
