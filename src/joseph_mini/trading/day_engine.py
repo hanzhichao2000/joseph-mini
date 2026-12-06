@@ -346,6 +346,7 @@ def replay_day(
                 latest.get(order.symbol, decision_bar).close,
                 exclude=order_id,
                 record=record,
+                pending_released=True,
             )
             if reason is not None:
                 _gateway.cancel(order_id)
@@ -639,9 +640,10 @@ def replay_day(
         price: float,
         exclude: str | None = None,
         record: OpeningMargin | None = None,
+        pending_released: bool = False,
     ) -> tuple[str | None, OpeningMargin]:
         held, long_hold, short_hold, long_margin, short_margin = margin_state(
-            exclude, pending_released=True
+            exclude, pending_released=pending_released
         )
         margin_checker = SimpleMarginChecker(
             margin_basis="cffex_index_larger_side",
@@ -960,6 +962,7 @@ class TradingDayEngine:
         held_before, known_before = self._held_orders.copy(), self._known_orders.copy()
         reasons_before = self._cancel_reasons.copy()
         calls_before, reports_before = self._gateway.calls, self._gateway.reports_seen
+        pushed_before = self._feed.pushed
         try:
             result = replay_day(
                 trading_date=trading_date,
@@ -987,10 +990,13 @@ class TradingDayEngine:
                 _bars=contract_bars,
             )
         except BaseException:
-            # A day that asked something of the gateway or applied one of its reports cannot be
-            # replayed on this session; bars alone leave nothing to diverge on.
+            # A day that asked something of the gateway, applied one of its reports, or pushed a
+            # bar while an order was held (the gateway may have filled it before failing) cannot
+            # be replayed on this session; bars alone leave nothing to diverge on.
             reached_gateway = (
-                self._gateway.calls > calls_before or self._gateway.reports_seen > reports_before
+                self._gateway.calls > calls_before
+                or self._gateway.reports_seen > reports_before
+                or (bool(held_before) and self._feed.pushed > pushed_before)
             )
             self._held_orders, self._known_orders = held_before, known_before
             self._cancel_reasons = reasons_before
@@ -1035,6 +1041,7 @@ class TradingDayEngine:
         held_before, known_before = self._held_orders.copy(), self._known_orders.copy()
         reasons_before = self._cancel_reasons.copy()
         calls_before, reports_before = self._gateway.calls, self._gateway.reports_seen
+        pushed_before = self._feed.pushed
         try:
             result = replay_day(
                 trading_date=trading_date,
@@ -1058,10 +1065,13 @@ class TradingDayEngine:
                 _cancel_reasons=self._cancel_reasons,
             )
         except BaseException:
-            # A day that asked something of the gateway or applied one of its reports cannot be
-            # replayed on this session; bars alone leave nothing to diverge on.
+            # A day that asked something of the gateway, applied one of its reports, or pushed a
+            # bar while an order was held (the gateway may have filled it before failing) cannot
+            # be replayed on this session; bars alone leave nothing to diverge on.
             reached_gateway = (
-                self._gateway.calls > calls_before or self._gateway.reports_seen > reports_before
+                self._gateway.calls > calls_before
+                or self._gateway.reports_seen > reports_before
+                or (bool(held_before) and self._feed.pushed > pushed_before)
             )
             self._held_orders, self._known_orders = held_before, known_before
             self._cancel_reasons = reasons_before
