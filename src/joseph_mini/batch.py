@@ -2,7 +2,7 @@
 
 import json
 import pickle
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
@@ -11,7 +11,7 @@ from heapq import merge
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import ModuleType
+from types import MappingProxyType, ModuleType
 from typing import Any, Protocol, cast, runtime_checkable
 
 import joseph_trading_gw
@@ -26,7 +26,9 @@ from joseph_dal.verify import AdmittedRevision
 
 from joseph_mini.as_of import (
     AsOfView,
+    _instant,
     _MissingDecideError,
+    _ParsedRow,
     _trading_day,
     _WeightDecisionDeclaration,
     _WeightDeclarationError,
@@ -641,6 +643,124 @@ def _cells_on(cells: set[CoverageCell], days: tuple[date, ...]) -> set[CoverageC
     return {cell for cell in cells if cell.day in sessions}
 
 
+class _ParsedWindow:
+    def __init__(
+        self, events: Mapping[str, Sequence[tuple[datetime, Any]]], window: tuple[date, ...]
+    ) -> None:
+        self._rows: dict[str, list[_ParsedRow]] = {}
+        self._arrivals: dict[str, list[datetime]] = {}
+        self._frozen: dict[int, tuple[tuple[object, ...], Mapping[str, object]]] = {}
+        self._last_cutoff: datetime | None = None
+        self._dated: frozenset[str] | None = None
+        self._visible: dict[str, dict[int, Mapping[str, object]]] = {}
+        self._changes: dict[str, list[tuple[datetime, int]]] = {}
+        for capability, rows in events.items():
+            by_day: dict[date, list[tuple[datetime, int, _ParsedRow]]] = {}
+            for ordinal, (arrival, row) in enumerate(rows):
+                if not isinstance(row, Mapping):
+                    raise BatchError(f"capability {capability!r} requires named observation rows")
+                day = _trading_day(row.get("day"), capability)
+                availability = row.get("availability")
+                clocks = (
+                    tuple((key, _instant(value)) for key, value in availability.items())
+                    if isinstance(availability, Mapping)
+                    else ()
+                )
+                parsed = _ParsedRow(
+                    day,
+                    _instant(row.get("timestamp")),
+                    _instant(row.get("known_at")),
+                    clocks,
+                    arrival,
+                    ordinal,
+                    row,
+                )
+                by_day.setdefault(day, []).append((arrival, ordinal, parsed))
+            merged = list(merge(*(by_day.get(session, ()) for session in window)))
+            self._rows[capability] = [row for _, _, row in merged]
+            self._arrivals[capability] = [arrival for arrival, _, _ in merged]
+            self._changes[capability] = sorted(
+                (clock, index)
+                for index, record in enumerate(self._rows[capability])
+                for clock in (
+                    record.arrival,
+                    record.timestamp,
+                    record.known_at,
+                    *(c for _, c in record.availability),
+                )
+                if clock is not None
+            )
+
+    def parsed_at(self, stamp: datetime) -> dict[str, tuple[_ParsedRow, ...]]:
+        return {
+            capability: tuple(rows[: bisect_right(self._arrivals[capability], stamp)])
+            for capability, rows in self._rows.items()
+        }
+
+    def view_at(
+        self, stamp: datetime, *, dated_capabilities: set[str], verified_clock: str | None = None
+    ) -> AsOfView:
+        from joseph_mini import as_of
+
+        cutoff = _instant(stamp)
+        if cutoff is None:
+            raise ValueError("as_of must be timezone-aware")
+        dated = frozenset(dated_capabilities)
+        rebuild = self._last_cutoff is None or cutoff <= self._last_cutoff or dated != self._dated
+        if rebuild:
+            self._frozen.clear()
+            self._visible = {cap: {} for cap in self._rows}
+        for cap, records in self._rows.items():
+            indices: Iterable[int]
+            if rebuild:
+                indices = range(bisect_right(self._arrivals[cap], cutoff))
+            else:
+                assert self._last_cutoff is not None
+                changes = self._changes[cap]
+                start = bisect_right(changes, (self._last_cutoff, len(records)))
+                end = bisect_right(changes, (cutoff, len(records)))
+                indices = {
+                    index for _, index in changes[start:end] if records[index].arrival <= cutoff
+                }
+            for index in indices:
+                row = as_of._visible_parsed(records[index], cutoff, cap in dated, self._frozen)
+                if row is None:
+                    self._visible[cap].pop(index, None)
+                else:
+                    self._visible[cap][index] = row
+        self._last_cutoff = cutoff
+        self._dated = dated
+        result = object.__new__(AsOfView)
+        object.__setattr__(result, "as_of", stamp)
+        object.__setattr__(result, "verified_clock", verified_clock)
+        object.__setattr__(
+            result,
+            "_rows",
+            MappingProxyType(
+                {
+                    cap: tuple(rows[index] for index in sorted(rows))
+                    for cap, rows in sorted(self._visible.items())
+                }
+            ),
+        )
+        object.__setattr__(
+            result,
+            "_timestamps",
+            MappingProxyType(
+                {
+                    cap: tuple(self._rows[cap][index].timestamp for index in sorted(rows))
+                    for cap, rows in sorted(self._visible.items())
+                }
+            ),
+        )
+        return result
+
+    def rows_at(self, stamp: datetime) -> dict[str, tuple[Mapping[str, object], ...]]:
+        return {
+            cap: tuple(record.row for record in rows) for cap, rows in self.parsed_at(stamp).items()
+        }
+
+
 def _weight_decisions(
     strategy: _WeightStrategy,
     declaration: _WeightDecisionDeclaration,
@@ -648,7 +768,7 @@ def _weight_decisions(
     day: date,
     calendar: tuple[date, ...],
     stamp: datetime,
-    cache: dict[date, dict[str, list[tuple[datetime, Any]]]],
+    cache: dict[date, _ParsedWindow],
     verified_clock: str | None = None,
 ) -> WeightDecision:
     window = _window_days(day, calendar, declaration.lookback_sessions)
@@ -662,37 +782,9 @@ def _weight_decisions(
                 )
             ):
                 events[capability] = list(stream)
-        cache[day] = events
-    events = cache[day]
-
-    rows_by_capability: dict[str, dict[date, list[tuple[datetime, int, Mapping[str, object]]]]] = {}
-    for capability, rows in events.items():
-        by_day: dict[date, list[tuple[datetime, int, Mapping[str, object]]]] = {}
-        for ordinal, (arrival, row) in enumerate(rows):
-            if not isinstance(row, Mapping):
-                raise BatchError(f"capability {capability!r} requires named observation rows")
-            row_day = _trading_day(row.get("day"), capability)
-            by_day.setdefault(row_day, []).append((arrival, ordinal, row))
-        rows_by_capability[capability] = by_day
-
-    view = AsOfView(
-        {
-            capability: tuple(
-                observation
-                for arrived, _, observation in merge(
-                    *(by_day.get(session, ()) for session in window)
-                )
-                if arrived <= stamp
-            )
-            for capability, by_day in rows_by_capability.items()
-        },
-        capabilities=events.keys(),
-        dated_capabilities={CONTRACT_DAY},
-        as_of=stamp,
-        day=day,
-        calendar=calendar,
-        lookback_sessions=declaration.lookback_sessions,
-        verified_clock=verified_clock,
+        cache[day] = _ParsedWindow(events, window)
+    view = cache[day].view_at(
+        stamp, dated_capabilities={CONTRACT_DAY}, verified_clock=verified_clock
     )
     try:
         weights = tuple(strategy.decide(stamp, view))
@@ -727,7 +819,7 @@ def _ordered_weight_days(
                 del request, grid
         except (TypeError, ValueError) as exc:
             raise BatchError(f"incremental clock admission failed: {exc}") from exc
-    cache: dict[date, dict[str, list[tuple[datetime, Any]]]] = {}
+    cache: dict[date, _ParsedWindow] = {}
     with (
         TemporaryDirectory(prefix="mini-weight-decisions-") as directory,
         closing(stream := _merged_events(clock, admitted, _cells_on(cells, days))),
@@ -823,14 +915,18 @@ def _replay_weights(
     positions: tuple[Position, ...] = ()
     previous = None
     ordered = _ordered_weight_days(strategy, declaration, inputs, days, calendar)
+    previous_window: set[date] = set()
+    replay._incremental_bars = True
     try:
         for day, decisions in zip(days, ordered, strict=True):
             window = _window_days(day, calendar, declaration.lookback_sessions)
+            new_window = tuple(session for session in window if session not in previous_window)
+            previous_window = set(window)
             with closing(
                 stream := _merged_events(
                     CONTRACT_BARS,
                     inputs.admitted[CONTRACT_BARS],
-                    _cells_on(inputs.cells[CONTRACT_BARS], window),
+                    _cells_on(inputs.cells[CONTRACT_BARS], new_window),
                 )
             ):
                 stamped = list(stream)

@@ -120,6 +120,62 @@ def test_session_window_uses_trading_day_not_timestamp_date(lookback, expected):
     assert [row["label"] for row in view.rows("signal")] == expected
 
 
+def test_rows_after_filters_by_timestamp():
+    events = {
+        "signal": [
+            _row("newer", "2026-01-12T10:00+08:00"),
+            _row("equal one"),
+            _row("late older", "2026-01-12T09:50+08:00", known_at="2026-01-12T10:00+08:00"),
+            _row("equal two"),
+            _row("newest", "2026-01-12T10:05+08:00"),
+        ]
+    }
+    after = datetime.fromisoformat(MORNING)
+    assert _view(events).rows_after("signal", after) == ()
+    view = _view(events, as_of=AFTERNOON)
+    assert [row["label"] for row in view.rows_after("signal", after)] == ["newer", "newest"]
+    with pytest.raises(ValueError, match="framework"):
+        view.rows_after("framework", after)
+
+
+@pytest.mark.parametrize("parsed", [False, True])
+def test_rows_after_does_not_parse_row_timestamps(monkeypatch, parsed):
+    import joseph_mini.as_of as module
+
+    events = {"signal": [_row("later", "2026-01-12T10:00+08:00"), _row("equal")]}
+    if parsed:
+        record_rows = tuple(
+            module._ParsedRow(
+                MONDAY,
+                module._instant(row["timestamp"]),
+                None,
+                (),
+                module._instant(row["timestamp"]),
+                index,
+                row,
+            )
+            for index, row in enumerate(events["signal"])
+        )
+        view = AsOfView._from_parsed(
+            {"signal": record_rows},
+            dated_capabilities=set(),
+            as_of=datetime.fromisoformat(AFTERNOON),
+        )
+    else:
+        view = _view(events, as_of=AFTERNOON)
+    original = module._instant
+    values = []
+
+    def count(value):
+        values.append(value)
+        return original(value)
+
+    monkeypatch.setattr(module, "_instant", count)
+    after = datetime.fromisoformat(MORNING)
+    assert [row["label"] for row in view.rows_after("signal", after)] == ["later"]
+    assert values == [after]
+
+
 def test_view_is_independent_of_host_window_and_deeply_read_only():
     nested = {"bands": [{"value": 4.0}]}
     events = {"signal": [_row("nested", extra=nested)]}

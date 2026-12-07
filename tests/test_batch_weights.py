@@ -38,6 +38,34 @@ def shanghai(day, clock):
     )
 
 
+def test_bundles_equal_full_rebuild_at_every_boundary():
+    from joseph_dal.universe import Rule, build_bundle
+
+    from joseph_mini.portfolio import EqualNotionalAllocation
+    from joseph_mini.weights import CONTRACT_DAY, WeightReplay
+
+    data = rows()["contract-day"]
+    calendar = tuple(date.fromisoformat(day) for day in trading_days())
+    replay = WeightReplay(
+        ("IF",),
+        "Asia/Shanghai",
+        Rule(**RuleConfig(**RULE).model_dump()),
+        EqualNotionalAllocation(1.0),
+        1.0,
+        "fixture",
+        None,
+    )
+    replay.load({CONTRACT_DAY: data}, calendar)
+    for day in calendar:
+        span = replay._contract_ranges[day]
+        for cutoff in replay._contract_clocks:
+            actual = replay._bundle_at(day, cutoff)
+            expected = build_bundle(
+                replay._contract_rows[: span.stop], calendar, (), cutoff=cutoff, identity="fixture"
+            )
+            assert actual == expected
+
+
 def trading_days(first="2024-12-10", last="2025-01-03"):
     day = date.fromisoformat(first)
     while day <= date.fromisoformat(last):
@@ -513,6 +541,96 @@ def test_weight_replay_retains_each_contract_day_row_once():
     assert row_references(vars(replay)) == len(data["contract-day"])
 
 
+def test_load_bars_retains_window_rows():
+    from joseph_dal.universe import RolloverState, Rule
+    from weight_stub import WeightStub
+
+    from joseph_mini.portfolio import EqualNotionalAllocation
+    from joseph_mini.weights import CONTRACT_DAY, WeightDecision, WeightReplay
+
+    strategy = WeightStub()
+    allocation = EqualNotionalAllocation(3_000_000)
+    contract_rows = [
+        dict(row, open_interest=1000.0 if row["symbol"] == "CFFEX.IF2503" else 2000.0)
+        for row in globals()["rows"]()[CONTRACT_DAY]
+    ]
+    calendar = tuple(date.fromisoformat(day) for day in trading_days())
+
+    def make_replay():
+        replay = WeightReplay(
+            strategy.products,
+            strategy.timezone,
+            Rule(**RuleConfig(**RULE).model_dump()),
+            allocation,
+            allocation.share(1),
+            "fixture",
+            strategy,
+            state=(RolloverState("IF", "CFFEX.IF2502", ()),),
+        )
+        replay.load({CONTRACT_DAY: contract_rows}, calendar)
+        return replay
+
+    days = tuple(date(2025, 1, day) for day in (2, 3, 4))
+    symbol = "CFFEX.IF2502"
+    stamps = [datetime.fromisoformat(shanghai(day.isoformat(), "15:00")) for day in days]
+    rows = [
+        {
+            "day": day.isoformat(),
+            "timestamp": stamp.isoformat(),
+            "symbol": symbol,
+            "open": 100.0 + index,
+            "high": 100.0 + index,
+            "low": 100.0 + index,
+            "close": 100.0 + index,
+            "volume": 1.0,
+        }
+        for index, (day, stamp) in enumerate(zip(days, stamps, strict=True))
+    ]
+    arrivals = {(day, stamp, symbol): stamp for day, stamp in zip(days, stamps, strict=True)}
+    replay = make_replay()
+    initial = replay.load_bars(rows[:2], arrivals)
+    replay.retain_bar_window(days[1], 1, days, initial)
+    row_index, arrival_index = replay._bar_rows, replay._bar_arrivals
+    retained_key = (days[1], replay._local(stamps[1]), symbol)
+    retained = replay._bar_rows[retained_key]
+    retained_bar = replay.bars[retained_key]
+    retained_input = initial[days[1]][0]
+    indexed = replay.load_bars([dict(rows[1]), rows[2]], arrivals)
+    assert indexed[days[1]][0] is retained_input
+    replay.retain_bar_window(days[2], 1, days, indexed)
+    baseline = make_replay()
+    rebuilt = baseline.load_bars(rows[1:], arrivals)
+    baseline.retain_bar_window(days[2], 1, days, rebuilt)
+    assert replay._bar_rows is row_index and replay._bar_arrivals is arrival_index
+    assert replay._bar_rows[retained_key] is retained
+    assert replay.bars[retained_key] is retained_bar
+    assert set(replay._bar_rows) == set(replay._bar_arrivals) == set(replay.bars)
+    assert {key[0] for key in replay._bar_rows} == set(days[1:])
+    assert replay._bar_rows == baseline._bar_rows
+    assert replay._bar_arrivals == baseline._bar_arrivals
+    assert replay.bars == baseline.bars
+    decision = WeightDecision(stamps[1], (("IF", 0.5),))
+    actual_plan, _ = replay.plan(days[1], [decision], (), replay.prior(days[1], stamps[1]))
+    baseline_plan, _ = baseline.plan(days[1], [decision], (), baseline.prior(days[1], stamps[1]))
+    assert actual_plan.opportunities == baseline_plan.opportunities
+    assert actual_plan.opportunities, (replay.gaps, replay.universe)
+    for day, stamp in zip(days[1:], stamps[1:], strict=True):
+        assert replay._bar(day, replay._local(stamp), symbol, stamp) == baseline._bar(
+            day, baseline._local(stamp), symbol, stamp
+        )
+    changed = dict(rows[1], close=150.0, high=150.0)
+    updated = replay.load_bars([changed, rows[2]], arrivals)
+    assert updated[days[1]][0] is not retained_input
+    replay.retain_bar_window(days[2], 1, days, updated)
+    assert replay.bars[retained_key].close == 150.0
+    assert replay.bars[retained_key] is not retained_bar
+    new_stamp = stamps[1] + timedelta(minutes=5)
+    added = dict(changed, timestamp=new_stamp.isoformat())
+    updated = replay.load_bars([changed, added, rows[2]], arrivals)
+    replay.retain_bar_window(days[2], 1, days, updated)
+    assert (days[1], replay._local(new_stamp), symbol) in replay.bars
+
+
 @pytest.mark.parametrize("lookback", [0, 1])
 def test_contract_bar_price_and_arrival_are_scoped_to_explicit_day(lookback):
     from joseph_dal.universe import Rule
@@ -658,6 +776,64 @@ def test_weight_replay_retains_bar_window_by_trading_session(tmp_path, env, monk
         if lookback
         else {day: {day} for day in (first, friday, monday)}
     )
+
+
+def test_pricing_index_work_is_bounded_by_new_sessions(tmp_path, env, monkeypatch):
+    from weight_stub import WeightStub
+
+    from joseph_mini.weights import CONTRACT_BARS, WeightReplay
+
+    monkeypatch.setattr(WeightStub, "lookback_sessions", 1, raising=False)
+    data = rows()
+    counts = []
+    original = WeightReplay._partition_bars
+
+    def partition(self, rows):
+        items = list(rows)
+        counts.append(len(items))
+        return original(self, items)
+
+    monkeypatch.setattr(WeightReplay, "_partition_bars", partition)
+    run(tmp_path, env(data))
+    new_rows = sum(row["day"] == "2025-01-03" for row in data[CONTRACT_BARS])
+    assert len(counts) == 3
+    assert counts[-1] <= new_rows
+
+
+def test_economic_field_reuses_resolution_for_session(monkeypatch):
+    from joseph_dal.universe import Rule
+    from weight_stub import WeightStub
+
+    from joseph_mini.portfolio import EqualNotionalAllocation
+    from joseph_mini.weights import WeightReplay
+
+    strategy = WeightStub()
+    allocation = EqualNotionalAllocation(3_000_000)
+    replay = WeightReplay(
+        strategy.products,
+        strategy.timezone,
+        Rule(**RuleConfig(**RULE).model_dump()),
+        allocation,
+        allocation.share(1),
+        "fixture",
+        strategy,
+    )
+    calendar = tuple(date.fromisoformat(day) for day in trading_days())
+    replay.load({"contract-day": rows()["contract-day"]}, calendar)
+    count = 0
+    original = replay._field_clock
+
+    def clock(row, name):
+        nonlocal count
+        count += 1
+        return original(row, name)
+
+    monkeypatch.setattr(replay, "_field_clock", clock)
+    cutoff = datetime.fromisoformat(shanghai("2025-01-03", "15:00"))
+    first = replay._economic_field(calendar[-1], "CFFEX.IF2502", "multiplier", cutoff)
+    initial_count = count
+    assert replay._economic_field(calendar[-1], "CFFEX.IF2502", "multiplier", cutoff) == first
+    assert count == initial_count
 
 
 def test_weight_decide_cannot_change_host_contract_bars(tmp_path, env, monkeypatch):
