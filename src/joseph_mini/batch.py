@@ -11,7 +11,7 @@ from heapq import merge
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import ModuleType
+from types import MappingProxyType, ModuleType
 from typing import Any, Protocol, cast, runtime_checkable
 
 import joseph_trading_gw
@@ -651,6 +651,9 @@ class _ParsedWindow:
         self._arrivals: dict[str, list[datetime]] = {}
         self._frozen: dict[int, tuple[tuple[object, ...], Mapping[str, object]]] = {}
         self._last_cutoff: datetime | None = None
+        self._dated: frozenset[str] | None = None
+        self._visible: dict[str, dict[int, Mapping[str, object]]] = {}
+        self._changes: dict[str, list[tuple[datetime, int]]] = {}
         for capability, rows in events.items():
             by_day: dict[date, list[tuple[datetime, int, _ParsedRow]]] = {}
             for ordinal, (arrival, row) in enumerate(rows):
@@ -676,6 +679,17 @@ class _ParsedWindow:
             merged = list(merge(*(by_day.get(session, ()) for session in window)))
             self._rows[capability] = [row for _, _, row in merged]
             self._arrivals[capability] = [arrival for arrival, _, _ in merged]
+            self._changes[capability] = sorted(
+                (clock, index)
+                for index, record in enumerate(self._rows[capability])
+                for clock in (
+                    record.arrival,
+                    record.timestamp,
+                    record.known_at,
+                    *(c for _, c in record.availability),
+                )
+                if clock is not None
+            )
 
     def parsed_at(self, stamp: datetime) -> dict[str, tuple[_ParsedRow, ...]]:
         return {
@@ -686,16 +700,50 @@ class _ParsedWindow:
     def view_at(
         self, stamp: datetime, *, dated_capabilities: set[str], verified_clock: str | None = None
     ) -> AsOfView:
-        if self._last_cutoff is not None and stamp <= self._last_cutoff:
+        from joseph_mini import as_of
+
+        cutoff = _instant(stamp)
+        if cutoff is None:
+            raise ValueError("as_of must be timezone-aware")
+        dated = frozenset(dated_capabilities)
+        rebuild = self._last_cutoff is None or cutoff <= self._last_cutoff or dated != self._dated
+        if rebuild:
             self._frozen.clear()
-        self._last_cutoff = stamp
-        return AsOfView._from_parsed(
-            self.parsed_at(stamp),
-            dated_capabilities=dated_capabilities,
-            as_of=stamp,
-            verified_clock=verified_clock,
-            frozen=self._frozen,
+            self._visible = {cap: {} for cap in self._rows}
+        for cap, records in self._rows.items():
+            indices: Iterable[int]
+            if rebuild:
+                indices = range(bisect_right(self._arrivals[cap], cutoff))
+            else:
+                assert self._last_cutoff is not None
+                changes = self._changes[cap]
+                start = bisect_right(changes, (self._last_cutoff, len(records)))
+                end = bisect_right(changes, (cutoff, len(records)))
+                indices = {
+                    index for _, index in changes[start:end] if records[index].arrival <= cutoff
+                }
+            for index in indices:
+                row = as_of._visible_parsed(records[index], cutoff, cap in dated, self._frozen)
+                if row is None:
+                    self._visible[cap].pop(index, None)
+                else:
+                    self._visible[cap][index] = row
+        self._last_cutoff = cutoff
+        self._dated = dated
+        result = object.__new__(AsOfView)
+        object.__setattr__(result, "as_of", stamp)
+        object.__setattr__(result, "verified_clock", verified_clock)
+        object.__setattr__(
+            result,
+            "_rows",
+            MappingProxyType(
+                {
+                    cap: tuple(rows[index] for index in sorted(rows))
+                    for cap, rows in sorted(self._visible.items())
+                }
+            ),
         )
+        return result
 
     def rows_at(self, stamp: datetime) -> dict[str, tuple[Mapping[str, object], ...]]:
         return {

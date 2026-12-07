@@ -100,6 +100,43 @@ def test_non_next_session_rebuild(monkeypatch):
     assert views[0].rows("contract-day")[0] is not views[1].rows("contract-day")[0]
 
 
+def test_incremental_cutoff_visits_only_changed_rows(monkeypatch):
+    from joseph_mini import as_of
+
+    events = fixture_events()
+    for index in range(30):
+        events["signal"].insert(
+            0,
+            (
+                CUTS[0],
+                {
+                    "day": CALENDAR[0].isoformat(),
+                    "timestamp": CUTS[0].isoformat(),
+                    "label": str(index),
+                },
+            ),
+        )
+    calls = []
+    original = as_of._visible_parsed
+
+    def counted(*args):
+        calls.append(args[0])
+        return original(*args)
+
+    monkeypatch.setattr(as_of, "_visible_parsed", counted)
+    window = _ParsedWindow(events, CALENDAR[:2])
+    first = view(window, CUTS[0])
+    calls.clear()
+    second = view(window, CUTS[1])
+    assert len(calls) <= 2
+    assert len(first.rows("signal")) == 31
+    assert len(second.rows("signal")) == 33
+    calls.clear()
+    third = view(window, CUTS[-1])
+    assert len(calls) <= 1
+    assert third.rows("contract-day")[0]["settlement"] == 2
+
+
 def test_snapshot_is_isolated_from_source_mutation():
     events = fixture_events()
     events["signal"][0][1]["nested"] = {"value": [1]}
