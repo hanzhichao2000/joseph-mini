@@ -75,6 +75,7 @@ class WeightReplay:
     )
     bars_by_day: dict[date, dict[str, list[Bar]]] = field(default_factory=dict, init=False)
     _bar_inputs: dict[date, list[_BarInput]] = field(default_factory=dict, init=False)
+    _incremental_bars: bool = field(default=False, init=False, repr=False)
     _bar_snapshots: dict[date, list[tuple[tuple[date, datetime, str], dict[str, Any]]]] = field(
         default_factory=dict, init=False
     )
@@ -84,6 +85,9 @@ class WeightReplay:
     _bundle_builder: BundleBuilder | None = field(default=None, init=False, repr=False)
     _bundle_rows: int = field(default=0, init=False)
     _contract_indices: dict[str, list[tuple[date, int]]] = field(default_factory=dict, init=False)
+    _economic_index: dict[tuple[date, str, str], tuple[list[datetime], list[Any]]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     universe: list[dict[str, Any]] = field(default_factory=list, init=False)
     context: dict[tuple[date, int], dict[str, Any]] = field(default_factory=dict, init=False)
     target_counts: dict[date, int] = field(default_factory=dict, init=False)
@@ -113,6 +117,7 @@ class WeightReplay:
         self._contract_rows.clear()
         self._contract_ranges.clear()
         self._contract_indices.clear()
+        self._economic_index.clear()
         clocks = set()
         for day, day_rows in groupby(ordered_rows, key=self._row_day):
             start = len(self._contract_rows)
@@ -140,9 +145,9 @@ class WeightReplay:
         }
         by_day = self._partition_bars(rows)
         keys = set(self._bar_rows)
-        for key in self._bar_arrivals.keys() - keys:
+        for key in () if self._incremental_bars else self._bar_arrivals.keys() - keys:
             del self._bar_arrivals[key]
-        for key in keys:
+        for key in normalized.keys() if self._incremental_bars else keys:
             if key in normalized:
                 if self._bar_arrivals.get(key) != normalized[key]:
                     self._bar_arrivals[key] = normalized[key]
@@ -161,17 +166,21 @@ class WeightReplay:
                 raise WeightStrategyError("duplicate contract bar")
             seen.add(key)
             grouped.setdefault(day, []).append((key, row))
-        for session in self._bar_inputs.keys() - grouped.keys():
+        for session in () if self._incremental_bars else self._bar_inputs.keys() - grouped.keys():
             del self._bar_inputs[session]
             del self._bar_snapshots[session]
             for bars in self.bars_by_day.pop(session, {}).values():
                 for bar in bars:
                     self.bars.pop((session, bar.timestamp, bar.symbol), None)
-        for key in self._bar_rows.keys() - seen:
+        for key in () if self._incremental_bars else self._bar_rows.keys() - seen:
             del self._bar_rows[key]
         for session, session_rows in grouped.items():
             if self._bar_snapshots.get(session) == session_rows:
                 continue
+            for old_key, _ in self._bar_snapshots.get(session, ()):
+                if old_key not in seen:
+                    self._bar_rows.pop(old_key, None)
+                    self._bar_arrivals.pop(old_key, None)
             for day_bars in self.bars_by_day.pop(session, {}).values():
                 for item in day_bars:
                     self.bars.pop((session, item.timestamp, item.symbol), None)
@@ -475,21 +484,43 @@ class WeightReplay:
         return {name: self._bar(day, timestamp, name) for name in sorted(managed)}
 
     def _economic_field(self, day: date, contract: str, name: str, as_of: datetime) -> Any:
-        candidates = []
-        for row_day, index in self._contract_indices.get(contract, ()):
-            if row_day > day:
-                break
-            row = self._contract_rows[index]
-            if name not in row:
-                continue
-            published = self._field_clock(row, name)
-            if published is not None and published <= as_of:
-                candidates.append((published, row[name]))
-        if not candidates:
+        key = (day, contract, name)
+        if key not in self._economic_index:
+            previous = max(
+                (
+                    d
+                    for d, symbol, field_name in self._economic_index
+                    if symbol == contract and field_name == name and d < day
+                ),
+                default=None,
+            )
+            if previous is None:
+                clocks: list[datetime] = []
+                values: list[Any] = []
+            else:
+                old_clocks, old_values = self._economic_index[(previous, contract, name)]
+                clocks, values = old_clocks.copy(), old_values.copy()
+            indices = self._contract_indices.get(contract, ())
+            start = bisect_right(indices, (previous, len(self._contract_rows))) if previous else 0
+            end = bisect_right(indices, (day, len(self._contract_rows)))
+            for row_day, index in indices[start:end]:
+                row = self._contract_rows[index]
+                if name not in row:
+                    continue
+                published = self._field_clock(row, name)
+                if published is not None:
+                    position = bisect_left(clocks, published)
+                    if position == len(clocks) or clocks[position] != published:
+                        clocks.insert(position, published)
+                        values.insert(position, row[name])
+            self._economic_index[key] = (clocks, values)
+        clocks, values = self._economic_index[key]
+        index = bisect_right(clocks, as_of) - 1
+        if index < 0:
             raise WeightStrategyError(
                 f"missing {name} for {contract} at cutoff {as_of.isoformat()}"
             )
-        return max(candidates, key=lambda candidate: candidate[0])[1]
+        return values[index]
 
     def _field_clock(self, row: Mapping[str, Any], name: str) -> datetime | None:
         availability = row.get("availability") or {}

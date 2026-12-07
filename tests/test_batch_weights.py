@@ -778,6 +778,64 @@ def test_weight_replay_retains_bar_window_by_trading_session(tmp_path, env, monk
     )
 
 
+def test_pricing_index_work_is_bounded_by_new_sessions(tmp_path, env, monkeypatch):
+    from weight_stub import WeightStub
+
+    from joseph_mini.weights import CONTRACT_BARS, WeightReplay
+
+    monkeypatch.setattr(WeightStub, "lookback_sessions", 1, raising=False)
+    data = rows()
+    counts = []
+    original = WeightReplay._partition_bars
+
+    def partition(self, rows):
+        items = list(rows)
+        counts.append(len(items))
+        return original(self, items)
+
+    monkeypatch.setattr(WeightReplay, "_partition_bars", partition)
+    run(tmp_path, env(data))
+    new_rows = sum(row["day"] == "2025-01-03" for row in data[CONTRACT_BARS])
+    assert len(counts) == 3
+    assert counts[-1] <= new_rows
+
+
+def test_economic_field_reuses_resolution_for_session(monkeypatch):
+    from joseph_dal.universe import Rule
+    from weight_stub import WeightStub
+
+    from joseph_mini.portfolio import EqualNotionalAllocation
+    from joseph_mini.weights import WeightReplay
+
+    strategy = WeightStub()
+    allocation = EqualNotionalAllocation(3_000_000)
+    replay = WeightReplay(
+        strategy.products,
+        strategy.timezone,
+        Rule(**RuleConfig(**RULE).model_dump()),
+        allocation,
+        allocation.share(1),
+        "fixture",
+        strategy,
+    )
+    calendar = tuple(date.fromisoformat(day) for day in trading_days())
+    replay.load({"contract-day": rows()["contract-day"]}, calendar)
+    count = 0
+    original = replay._field_clock
+
+    def clock(row, name):
+        nonlocal count
+        count += 1
+        return original(row, name)
+
+    monkeypatch.setattr(replay, "_field_clock", clock)
+    cutoff = datetime.fromisoformat(shanghai("2025-01-03", "15:00"))
+    first = replay._economic_field(calendar[-1], "CFFEX.IF2502", "multiplier", cutoff)
+    initial_count = count
+    assert replay._economic_field(calendar[-1], "CFFEX.IF2502", "multiplier", cutoff) == first
+    assert count == initial_count
+
+
 def test_weight_decide_cannot_change_host_contract_bars(tmp_path, env, monkeypatch):
     from weight_stub import WeightStub
 

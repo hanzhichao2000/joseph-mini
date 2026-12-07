@@ -905,14 +905,18 @@ def _replay_weights(
     positions: tuple[Position, ...] = ()
     previous = None
     ordered = _ordered_weight_days(strategy, declaration, inputs, days, calendar)
+    previous_window: set[date] = set()
+    replay._incremental_bars = True
     try:
         for day, decisions in zip(days, ordered, strict=True):
             window = _window_days(day, calendar, declaration.lookback_sessions)
+            new_window = tuple(session for session in window if session not in previous_window)
+            previous_window = set(window)
             with closing(
                 stream := _merged_events(
                     CONTRACT_BARS,
                     inputs.admitted[CONTRACT_BARS],
-                    _cells_on(inputs.cells[CONTRACT_BARS], window),
+                    _cells_on(inputs.cells[CONTRACT_BARS], new_window),
                 )
             ):
                 stamped = list(stream)
