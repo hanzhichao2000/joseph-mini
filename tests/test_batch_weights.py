@@ -985,6 +985,54 @@ def test_unrelated_new_contract_needs_no_early_multiplier(tmp_path, env):
     assert _decision_rows(result, "2025-01-02#0")[1][0]["requested_quantity"] == 2.0
 
 
+@pytest.mark.parametrize(
+    ("price", "known_at"),
+    [(3100.0, "15:12"), (3100.0, None), (0.0, "15:00")],
+)
+def test_required_settlement_reports_gap_at_close(tmp_path, env, price, known_at):
+    data = rows()
+    for row in data["contract-day"]:
+        if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2502":
+            row["settle"] = price
+            row["availability"]["settle"] = shanghai(row["day"], known_at) if known_at else None
+    with pytest.raises(BatchError, match="settlement gap on 2025-01-02.*CFFEX.IF2502"):
+        run(tmp_path, env(data))
+
+
+def test_irrelevant_contract_with_unknown_settlement_is_not_required(tmp_path, env):
+    data = rows()
+    for row in data["contract-day"]:
+        if row["symbol"] == "CFFEX.IF2503":
+            row["settle"] = None
+            row["availability"]["settle"] = None
+    result = run(tmp_path, env(data))
+    assert result.instances["strategy-1"].summary["fill_count"] > 0
+
+
+def test_required_margin_must_be_known_at_settlement(tmp_path, env):
+    data = rows()
+    for row in data["contract-day"]:
+        if row["symbol"] == "CFFEX.IF2502":
+            row.setdefault("availability", {})["margin_rate"] = (
+                shanghai(row["day"], "18:00") if row["day"] == "2025-01-02" else None
+            )
+    with pytest.raises(BatchError, match="missing margin_rate for CFFEX.IF2502.*15:00"):
+        run(tmp_path, env(data))
+
+    for row in data["contract-day"]:
+        if row["day"] == "2025-01-02":
+            row["timestamp"] = shanghai(row["day"], "18:00")
+            row.setdefault("availability", {})["settle"] = row["timestamp"]
+    with pytest.raises(BatchError, match="missing margin_rate for CFFEX.IF2502.*09:35"):
+        run(tmp_path, env(data), output="without-intraday-rate")
+
+    for row in data["contract-day"]:
+        if row["day"] < "2025-01-02" and row["symbol"] == "CFFEX.IF2502":
+            row["availability"]["margin_rate"] = row["timestamp"]
+    result = run(tmp_path, env(data), output="after-observation")
+    assert result.instances["strategy-1"].summary["fill_count"] > 0
+
+
 def test_target_context_rejects_a_bar_not_known_at_the_decision(tmp_path, env):
     data = rows()
     for row in data["contract-bars-5m"]:

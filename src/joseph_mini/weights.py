@@ -1,11 +1,11 @@
 """Weight strategies: framework data, as-of universe resolution and portfolio sizing."""
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from itertools import groupby
-from math import isclose
+from math import isclose, isfinite
 from typing import TYPE_CHECKING, Any, NamedTuple
 from zoneinfo import ZoneInfo
 
@@ -74,6 +74,8 @@ class WeightReplay:
     bars_by_day: dict[date, dict[str, list[Bar]]] = field(default_factory=dict, init=False)
     _contract_rows: list[dict[str, Any]] = field(default_factory=list, init=False)
     _contract_ranges: dict[date, range] = field(default_factory=dict, init=False)
+    _contract_clocks: tuple[datetime, ...] = field(default=(), init=False)
+    _contract_indices: dict[str, list[tuple[date, int]]] = field(default_factory=dict, init=False)
     universe: list[dict[str, Any]] = field(default_factory=list, init=False)
     context: dict[tuple[date, int], dict[str, Any]] = field(default_factory=dict, init=False)
     target_counts: dict[date, int] = field(default_factory=dict, init=False)
@@ -100,10 +102,21 @@ class WeightReplay:
         ordered_rows = sorted(events.get(CONTRACT_DAY, ()), key=self._row_day)
         self._contract_rows.clear()
         self._contract_ranges.clear()
+        self._contract_indices.clear()
+        clocks = set()
         for day, day_rows in groupby(ordered_rows, key=self._row_day):
             start = len(self._contract_rows)
-            self._contract_rows.extend(dict(row) for row in day_rows)
+            for event in day_rows:
+                row = dict(event)
+                self._contract_indices.setdefault(row["symbol"], []).append(
+                    (day, len(self._contract_rows))
+                )
+                self._contract_rows.append(row)
+                for value in (row.get("known_at"), *(row.get("availability") or {}).values()):
+                    if (stamp := self._clock(value)) is not None:
+                        clocks.add(stamp)
             self._contract_ranges[day] = range(start, len(self._contract_rows))
+        self._contract_clocks = tuple(sorted(clocks))
         return bar_rows
 
     def load_bars(
@@ -247,19 +260,21 @@ class WeightReplay:
         held = {position.symbol for position in positions}
         opportunities: list[tuple[str, float, set[str], dict[str, Bar]]] = []
         consumed = 0
+        contract_rows = self._contract_rows[: span.stop]
+        bundle = None
+        previous_boundary = -1
         for weight_decision in decisions:
             as_of, weights = weight_decision.as_of, weight_decision.weights
             if not weights:
                 continue
-            # Every decision time is its own cutoff: a row not known yet is no input, and a
-            # field published later must not hide a value that is already known.
-            bundle = build_bundle(
-                self._contract_rows[: span.stop],
-                self.calendar,
-                self.state,
-                cutoff=as_of,
-                identity=self.identity,
-            )
+            # The available fields can change only at their publication clocks.
+            # The resolver still takes the current cutoff for every decision.
+            boundary = bisect_right(self._contract_clocks, as_of)
+            if bundle is None or boundary != previous_boundary:
+                bundle = build_bundle(
+                    contract_rows, self.calendar, self.state, cutoff=as_of, identity=self.identity
+                )
+                previous_boundary = boundary
             resolution = resolve(
                 declaration, bundle, cutoff=as_of, previous=resolution, trading_day=day
             )
@@ -350,7 +365,8 @@ class WeightReplay:
             consumed += len(weights)
         from joseph_mini.batch import ReplayDay
 
-        economics = {row["symbol"]: row for row in self._day_rows(day)}
+        day_rows = tuple(self._day_rows(day))
+        economics = {row["symbol"]: row for row in day_rows}
         stamps = {self._local(decision.as_of) for decision in decisions}
         stamps.update(
             bar.timestamp for bars in self.bars_by_day.get(day, {}).values() for bar in bars
@@ -366,14 +382,28 @@ class WeightReplay:
         for name in held | {opportunity[0] for opportunity in opportunities}:
             if name not in economics:
                 raise WeightStrategyError(f"missing contract-day row for {name} on {day}")
+        settlement_timestamp = self._cutoff(day_rows)
+        settlement_cutoff = self._aware(settlement_timestamp)
+        settlement_prices = self._settlement_prices(day_rows, required, day, settlement_cutoff)
+        fill_cutoff = self._aware(min(stamps, default=settlement_timestamp))
         replay = ReplayDay(
             opportunities=opportunities,
-            settlement_price={name: float(row["settle"]) for name, row in economics.items()},
-            margin_rates={name: float(row["margin_rate"]) for name, row in economics.items()},
-            multiplier={name: float(row["multiplier"]) for name, row in economics.items()},
-            settlement_timestamp=self._cutoff(self._day_rows(day)),
+            settlement_price=settlement_prices,
+            margin_rates={
+                name: float(self._economic_field(day, name, "margin_rate", settlement_cutoff))
+                for name in required
+            },
+            multiplier={
+                name: float(self._economic_field(day, name, "multiplier", settlement_cutoff))
+                for name in required
+            },
+            settlement_timestamp=settlement_timestamp,
             bars=list(_bars_of_the_day(self.bars_by_day.get(day, {})).values()),
             economic_updates=economic_updates,
+            fill_margin_rates={
+                name: float(self._economic_field(day, name, "margin_rate", fill_cutoff))
+                for name in required
+            },
         )
         return replay, resolution
 
@@ -393,18 +423,55 @@ class WeightReplay:
 
     def _economic_field(self, day: date, contract: str, name: str, as_of: datetime) -> Any:
         candidates = []
-        for row in self._contract_rows:
-            if self._row_day(row) > day or row["symbol"] != contract or name not in row:
+        for row_day, index in self._contract_indices.get(contract, ()):
+            if row_day > day:
+                break
+            row = self._contract_rows[index]
+            if name not in row:
                 continue
-            availability = row.get("availability") or {}
-            published = self._clock(
-                availability.get(name, row.get("known_at", row.get("timestamp")))
-            )
+            published = self._field_clock(row, name)
             if published is not None and published <= as_of:
                 candidates.append((published, row[name]))
         if not candidates:
-            raise WeightStrategyError(f"missing {name} for {contract} at the decision cutoff")
+            raise WeightStrategyError(
+                f"missing {name} for {contract} at cutoff {as_of.isoformat()}"
+            )
         return max(candidates, key=lambda candidate: candidate[0])[1]
+
+    def _field_clock(self, row: Mapping[str, Any], name: str) -> datetime | None:
+        availability = row.get("availability") or {}
+        return self._clock(availability.get(name, row.get("known_at", row.get("timestamp"))))
+
+    def _settlement_prices(
+        self,
+        day_rows: Iterable[Mapping[str, Any]],
+        required: set[str],
+        day: date,
+        cutoff: datetime,
+    ) -> dict[str, float]:
+        visible: dict[str, tuple[datetime, float]] = {}
+        for row in day_rows:
+            published = self._field_clock(row, "settle")
+            if published is None or published > cutoff:
+                continue
+            raw_price = row.get("settle")
+            if raw_price is None or isinstance(raw_price, bool):
+                continue
+            try:
+                price = float(raw_price)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not isfinite(price) or price <= 0:
+                continue
+            symbol = row["symbol"]
+            if symbol not in visible or published >= visible[symbol][0]:
+                visible[symbol] = (published, price)
+        if missing := required - visible.keys():
+            contracts = ", ".join(sorted(missing))
+            raise WeightStrategyError(
+                f"settlement gap on {day} at {cutoff.isoformat()}: missing visible price for {contracts}"
+            )
+        return {symbol: price for symbol, (_, price) in visible.items()}
 
     def _has_price(self, day: date, timestamp: datetime, symbol: str, as_of: datetime) -> bool:
         try:

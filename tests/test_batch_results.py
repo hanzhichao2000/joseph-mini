@@ -333,6 +333,29 @@ def test_v2_publishes_trace_and_run_metadata(tmp_path, instance):
     assert _project({"a": ["/x/y/z.txt"]}, None) == {"a": ["z.txt"]}
 
 
+def test_run_metadata_records_optional_installed_distributions(tmp_path, instance, monkeypatch):
+    from importlib.metadata import PackageNotFoundError
+
+    from joseph_mini import batch_results
+
+    installed = {"joseph-alpha": "1.2.3", "joseph-trading-gw": "4.5.6"}
+
+    def package_version(name):
+        if name in installed:
+            return installed[name]
+        raise PackageNotFoundError(name)
+
+    monkeypatch.setattr(batch_results, "version", package_version)
+    reserve_output(tmp_path)
+    write_results(tmp_path, START, END, [_trace_instance(instance)], date_source="cli")
+
+    versions = read_results(tmp_path).run["versions"]
+    assert {name: versions[name] for name in (*installed, "joseph-trading-gw-bar")} == {
+        **installed,
+        "joseph-trading-gw-bar": None,
+    }
+
+
 def test_v2_reader_accepts_legacy_run_metadata_without_input_bounds(tmp_path, instance):
     reserve_output(tmp_path)
     write_results(tmp_path, START, END, [_trace_instance(instance)], date_source="cli")

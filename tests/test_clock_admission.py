@@ -1,0 +1,89 @@
+from datetime import date, datetime
+from pathlib import Path
+
+import pytest
+from joseph_dal import CoverageCell, Window, publish_revision
+from joseph_dal.preflight import PreflightResult
+from joseph_dal.streaming import ScopedRevision
+from joseph_dal.verify import admit_receipt_file
+
+from joseph_mini._clock_admission import _admit_incremental_clock
+
+
+@pytest.fixture
+def clock_data(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples/batch-fixture"))
+    from batch_fixture import FixtureProvider, _Rows
+
+    days = (date(2025, 1, 2), date(2025, 1, 3))
+    cells = [CoverageCell("index-bars-5m", day, "IF") for day in days]
+    rows = [
+        {
+            "day": str(day),
+            "subject": "IF",
+            "timestamp": f"{day}T09:00:00+00:00",
+            "known_at": f"{day}T09:00:00+00:00",
+            "close": 1.0,
+        }
+        for day in days
+    ]
+    publish_revision(
+        _Rows(rows),
+        cells[0].capability_id,
+        Window(start=days[0], end=days[-1]),
+        tmp_path / "revision",
+        receipt_name="receipt.json",
+    )
+    revision = admit_receipt_file(tmp_path / "revision", "receipt.json")
+
+    class Provider:
+        mutate = staticmethod(lambda row: [row])
+
+        @staticmethod
+        def iter_events(revision, capability):
+            for cell, stamp, row in FixtureProvider.iter_events(revision, capability):
+                for result in Provider.mutate(dict(row)):
+                    yield cell, stamp, result
+
+    admitted = PreflightResult((ScopedRevision(revision, frozenset(cells), Provider),), [], {})
+    grid = {cell: {datetime.fromisoformat(row["timestamp"])} for cell, row in zip(cells, rows)}
+    return admitted, grid, Provider, revision
+
+
+def test_admits_complete_grid_and_binds_real_revision(clock_data):
+    admitted, grid, _, revision = clock_data
+    evidence = _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
+    assert evidence.revisions[0][1:3] == (
+        revision.record.revision_id,
+        revision.record.content_digest,
+    )
+    assert evidence.revisions[0][3] == frozenset(grid)
+    assert len(evidence.grid) == 2
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda row: [row, row],
+        lambda row: [],
+        lambda row: [dict(row, known_at="2030-01-01T00:00:00Z")],
+        lambda row: [dict(row, known_at=None)],
+        lambda row: [dict(row, close=None)],
+        lambda row: [dict(row, availability={"close": "2030-01-01T00:00:00Z"})],
+        lambda row: [dict(row, timestamp="2025-01-01T00:00:00Z")],
+        lambda row: [dict(row, subject="other")],
+        lambda row: [dict(row, day="2025-01-01")],
+    ],
+)
+def test_rejects_invalid_or_incomplete_rows(clock_data, mutation):
+    admitted, grid, provider, _ = clock_data
+    provider.mutate = staticmethod(mutation)
+    with pytest.raises(ValueError):
+        _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
+
+
+def test_rejects_overlapping_revision_coordinates(clock_data):
+    admitted, grid, _, _ = clock_data
+    overlapping = PreflightResult(admitted.revisions * 2, [], {})
+    with pytest.raises(ValueError, match="duplicate"):
+        _admit_incremental_clock("index-bars-5m", overlapping, grid, {"close"})

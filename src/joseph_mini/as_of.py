@@ -47,6 +47,7 @@ class AsOfView:
     """Visible rows from the current trading day and its declared lookback."""
 
     as_of: datetime
+    verified_clock: str | None
     _rows: Mapping[str, tuple[Mapping[str, object], ...]] = field(repr=False)
 
     def __init__(
@@ -59,6 +60,7 @@ class AsOfView:
         day: date,
         calendar: tuple[date, ...],
         lookback_sessions: int,
+        verified_clock: str | None = None,
     ) -> None:
         """Snapshot schema rows with explicit trading days; calendar is in session order."""
         cutoff = _instant(as_of)
@@ -80,6 +82,7 @@ class AsOfView:
                 is not None
             )
         object.__setattr__(self, "as_of", as_of)
+        object.__setattr__(self, "verified_clock", verified_clock)
         object.__setattr__(self, "_rows", MappingProxyType(rows))
 
     def rows(self, capability: str) -> tuple[Mapping[str, object], ...]:

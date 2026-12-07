@@ -25,7 +25,15 @@ _MANIFEST = "manifest.json"
 _RUN = "run.json"
 _TABLES = ("daily", "fills", "positions", "ledger")
 _TRACE_TABLES = ("orders", "decisions", "allocations", "actions")
-_PACKAGES = ("joseph-mini", "joseph-dal", "joseph-api", "pyarrow")
+_PACKAGES = (
+    "joseph-mini",
+    "joseph-dal",
+    "joseph-api",
+    "joseph-alpha",
+    "joseph-trading-gw",
+    "joseph-trading-gw-bar",
+    "pyarrow",
+)
 _SECRET_KEY = re.compile(r"TOKEN|KEY|SECRET|PASSWORD")
 _ABSOLUTE_PATH = re.compile(r"""(?<![\w/])/[^\s"'<>|,;\][{}()]+""")
 _SCHEMAS = {
