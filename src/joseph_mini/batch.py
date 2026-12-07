@@ -2,7 +2,7 @@
 
 import json
 import pickle
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
@@ -26,6 +26,7 @@ from joseph_dal.verify import AdmittedRevision
 
 from joseph_mini.as_of import (
     AsOfView,
+    _instant,
     _MissingDecideError,
     _trading_day,
     _WeightDecisionDeclaration,
@@ -641,6 +642,58 @@ def _cells_on(cells: set[CoverageCell], days: tuple[date, ...]) -> set[CoverageC
     return {cell for cell in cells if cell.day in sessions}
 
 
+@dataclass(frozen=True, slots=True)
+class _ParsedRow:
+    day: date
+    timestamp: datetime | None
+    known_at: datetime | None
+    availability: tuple[tuple[object, datetime | None], ...]
+    arrival: datetime
+    ordinal: int
+    row: Mapping[str, object]
+
+
+class _ParsedWindow:
+    def __init__(
+        self, events: Mapping[str, Sequence[tuple[datetime, Any]]], window: tuple[date, ...]
+    ) -> None:
+        self._rows: dict[str, list[_ParsedRow]] = {}
+        self._arrivals: dict[str, list[datetime]] = {}
+        for capability, rows in events.items():
+            by_day: dict[date, list[tuple[datetime, int, _ParsedRow]]] = {}
+            for ordinal, (arrival, row) in enumerate(rows):
+                if not isinstance(row, Mapping):
+                    raise BatchError(f"capability {capability!r} requires named observation rows")
+                day = _trading_day(row.get("day"), capability)
+                availability = row.get("availability")
+                clocks = (
+                    tuple((key, _instant(value)) for key, value in availability.items())
+                    if isinstance(availability, Mapping)
+                    else ()
+                )
+                parsed = _ParsedRow(
+                    day,
+                    _instant(row.get("timestamp")),
+                    _instant(row.get("known_at")),
+                    clocks,
+                    arrival,
+                    ordinal,
+                    row,
+                )
+                by_day.setdefault(day, []).append((arrival, ordinal, parsed))
+            merged = list(merge(*(by_day.get(session, ()) for session in window)))
+            self._rows[capability] = [row for _, _, row in merged]
+            self._arrivals[capability] = [arrival for arrival, _, _ in merged]
+
+    def rows_at(self, stamp: datetime) -> dict[str, tuple[Mapping[str, object], ...]]:
+        return {
+            capability: tuple(
+                row.row for row in rows[: bisect_right(self._arrivals[capability], stamp)]
+            )
+            for capability, rows in self._rows.items()
+        }
+
+
 def _weight_decisions(
     strategy: _WeightStrategy,
     declaration: _WeightDecisionDeclaration,
@@ -648,7 +701,7 @@ def _weight_decisions(
     day: date,
     calendar: tuple[date, ...],
     stamp: datetime,
-    cache: dict[date, dict[str, list[tuple[datetime, Any]]]],
+    cache: dict[date, _ParsedWindow],
     verified_clock: str | None = None,
 ) -> WeightDecision:
     window = _window_days(day, calendar, declaration.lookback_sessions)
@@ -662,31 +715,12 @@ def _weight_decisions(
                 )
             ):
                 events[capability] = list(stream)
-        cache[day] = events
-    events = cache[day]
-
-    rows_by_capability: dict[str, dict[date, list[tuple[datetime, int, Mapping[str, object]]]]] = {}
-    for capability, rows in events.items():
-        by_day: dict[date, list[tuple[datetime, int, Mapping[str, object]]]] = {}
-        for ordinal, (arrival, row) in enumerate(rows):
-            if not isinstance(row, Mapping):
-                raise BatchError(f"capability {capability!r} requires named observation rows")
-            row_day = _trading_day(row.get("day"), capability)
-            by_day.setdefault(row_day, []).append((arrival, ordinal, row))
-        rows_by_capability[capability] = by_day
+        cache[day] = _ParsedWindow(events, window)
+    visible_events = cache[day].rows_at(stamp)
 
     view = AsOfView(
-        {
-            capability: tuple(
-                observation
-                for arrived, _, observation in merge(
-                    *(by_day.get(session, ()) for session in window)
-                )
-                if arrived <= stamp
-            )
-            for capability, by_day in rows_by_capability.items()
-        },
-        capabilities=events.keys(),
+        visible_events,
+        capabilities=visible_events.keys(),
         dated_capabilities={CONTRACT_DAY},
         as_of=stamp,
         day=day,
@@ -727,7 +761,7 @@ def _ordered_weight_days(
                 del request, grid
         except (TypeError, ValueError) as exc:
             raise BatchError(f"incremental clock admission failed: {exc}") from exc
-    cache: dict[date, dict[str, list[tuple[datetime, Any]]]] = {}
+    cache: dict[date, _ParsedWindow] = {}
     with (
         TemporaryDirectory(prefix="mini-weight-decisions-") as directory,
         closing(stream := _merged_events(clock, admitted, _cells_on(cells, days))),
