@@ -66,6 +66,19 @@ def test_calendar_failures_name_the_gap_and_publish_nothing(tmp_path, fixture_co
     assert not output.exists()
 
 
+def test_calendar_accepts_shorter_complete_prefix_with_enough_sessions(
+    tmp_path, fixture_config, monkeypatch
+):
+    from batch_fixture import FixtureStrategy
+
+    monkeypatch.setattr(FixtureStrategy, "warmup_sessions", 10)
+    output = tmp_path / "out"
+    run_batch(fixture_config, base_dir=tmp_path, output=output)
+    run = json.loads((output / "run.json").read_text())
+    assert len(run["strategies"][0]["warmup_dates"]) == 10
+    assert run["strategies"][0]["sessions"] == ["2025-01-02", "2025-01-03"]
+
+
 def test_batch_closes_calendar_decoder_when_planning_rejects_row(
     tmp_path, fixture_config, monkeypatch
 ):

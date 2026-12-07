@@ -57,6 +57,9 @@ fetches coverage for the preferred provider before considering a lower priority.
 Only unsupported demands or insufficient coverage allow fallback. Operational
 and data errors fail the run.
 
+Calendar planning accepts a shorter leading history when the available calendar
+is contiguous and supplies every requested warm-up session.
+
 ## Gateway setting
 
 The `gateway` setting names an installed gateway plugin; it defaults to `gw-bar`, the bar gateway
@@ -111,6 +114,10 @@ engine with fractional quantities; a weight strategy's `decision_timing` selects
 `next_open` as described under Gateway setting. Use `joseph-mini runtime-check` for the existing runtime
 diagnostic.
 
+Run metadata records installed distribution versions for Alpha and both trading gateway
+packages alongside Mini and its other recorded dependencies. A missing distribution is recorded
+as `null`; the recorded configuration identifies the gateway selected for the run.
+
 Weight strategy `decide` calls follow the admitted clock's stable UTC order, including when
 explicit trading days overlap. Each view uses that decision's cutoff and declared session
 lookback. Contract prices and their arrival times are matched to the decision's explicit trading
@@ -119,3 +126,8 @@ known observation without the ranking metric excludes that contract until the me
 this can produce a universe gap. Target building and the engine still advance by trading day, so a later trading day's
 signal can be decided before the earlier day is built and settled. The day engine requires each
 day's execution to follow the preceding settlement; overlapping execution bars are not supported.
+Weight replay uses the latest positive settlement published for that contract and trading day
+by the engine's settlement cutoff. If a required price is unavailable at that cutoff, replay
+reports a settlement gap. Settlement also requires the contract multiplier and margin rate
+visible at that cutoff. Intraday margin uses the rate already visible at the first replay
+event of the session. Contracts the engine does not use need no settlement inputs.

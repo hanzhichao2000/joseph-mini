@@ -62,6 +62,7 @@ class ReplayDay:
     settlement_timestamp: datetime
     bars: Sequence[Mapping[str, Bar]] = ()
     economic_updates: Mapping[datetime, Mapping[str, float]] = field(default_factory=dict)
+    fill_margin_rates: Mapping[str, float] = field(default_factory=dict)
 
 
 @runtime_checkable
@@ -329,16 +330,38 @@ def _plan(
         CoverageCell(CALENDAR, first + timedelta(days=offset), None)
         for offset in range((end - first).days + 1)
     }
-    provider, result = _admit(
-        config,
-        CALENDAR,
-        cells,
-        providers,
-        work_dir=work_dir,
-        cache=cache,
-        manifests=manifests,
-        revisions=revisions,
-    )
+
+    def admit_calendar(requested: set[CoverageCell]) -> tuple[str, PreflightResult]:
+        return _admit(
+            config,
+            CALENDAR,
+            requested,
+            providers,
+            work_dir=work_dir,
+            cache=cache,
+            manifests=manifests,
+            revisions=revisions,
+        )
+
+    missing_prefix = None
+    try:
+        provider, result = admit_calendar(cells)
+    except BatchError as error:
+        gap = error.__cause__
+        # The requested prefix is an estimate. Older missing dates can be dropped
+        # only at the edge, and the admitted suffix must still supply every warm-up session.
+        if not count or not isinstance(gap, GapError) or not gap.gaps:
+            raise
+        suffix = cells - gap.gaps
+        suffix_days = sorted(cell.day for cell in suffix if cell.day is not None)
+        if (
+            not suffix_days
+            or suffix_days[0] > start
+            or ((end - suffix_days[0]).days + 1 != len(suffix_days))
+        ):
+            raise
+        missing_prefix = error
+        provider, result = admit_calendar(suffix)
     events, source = _decode(CALENDAR, provider, result)
     with closing(events):
         days = _calendar_days(events)
@@ -347,6 +370,8 @@ def _plan(
     if not sessions:
         raise BatchError(f"calendar has no sessions between {start} and {end}")
     if len(warmup) < count:
+        if missing_prefix is not None:
+            raise missing_prefix
         earliest = min(days).isoformat() if days else "none"
         raise BatchError(
             f"calendar supplies {len(warmup)} of {count} warm-up sessions before {start} "
@@ -624,6 +649,7 @@ def _weight_decisions(
     calendar: tuple[date, ...],
     stamp: datetime,
     cache: dict[date, dict[str, list[tuple[datetime, Any]]]],
+    verified_clock: str | None = None,
 ) -> WeightDecision:
     window = _window_days(day, calendar, declaration.lookback_sessions)
     if day not in cache:
@@ -666,6 +692,7 @@ def _weight_decisions(
         day=day,
         calendar=calendar,
         lookback_sessions=declaration.lookback_sessions,
+        verified_clock=verified_clock,
     )
     try:
         weights = tuple(strategy.decide(stamp, view))
@@ -685,6 +712,21 @@ def _ordered_weight_days(
     clock = declaration.clock
     cells = inputs.strategy_cells[clock]
     admitted = inputs.admitted[clock]
+    verified_clock = None
+    clock_request = getattr(strategy, "incremental_clock_request", None)
+    if clock_request is not None:
+        from joseph_mini._clock_admission import _admit_incremental_clock
+
+        try:
+            request = clock_request()
+            if request is not None:
+                grid, fields = request
+                if set(grid) != cells:
+                    raise ValueError("incremental clock grid must cover all declared clock cells")
+                verified_clock = _admit_incremental_clock(clock, admitted, grid, fields).capability
+                del request, grid
+        except (TypeError, ValueError) as exc:
+            raise BatchError(f"incremental clock admission failed: {exc}") from exc
     cache: dict[date, dict[str, list[tuple[datetime, Any]]]] = {}
     with (
         TemporaryDirectory(prefix="mini-weight-decisions-") as directory,
@@ -716,7 +758,7 @@ def _ordered_weight_days(
                     ) from exc
                 event_day = _trading_day(row.get("day"), clock)
                 decision = _weight_decisions(
-                    strategy, declaration, inputs, event_day, calendar, stamp, cache
+                    strategy, declaration, inputs, event_day, calendar, stamp, cache, verified_clock
                 )
                 if event_day == day:
                     decisions.append(decision)
@@ -811,7 +853,7 @@ def _replay_weights(
             except WeightStrategyError as exc:
                 raise BatchError(str(exc)) from exc
             multiplier.update(plan.multiplier)
-            margin_rates.update(plan.margin_rates)
+            margin_rates.update(plan.fill_margin_rates)
             result = engine.replay_target_day(
                 trading_date=day,
                 opportunities=plan.opportunities,
