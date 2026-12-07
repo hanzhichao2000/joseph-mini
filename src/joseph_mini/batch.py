@@ -743,6 +743,16 @@ class _ParsedWindow:
                 }
             ),
         )
+        object.__setattr__(
+            result,
+            "_timestamps",
+            MappingProxyType(
+                {
+                    cap: tuple(self._rows[cap][index].timestamp for index in sorted(rows))
+                    for cap, rows in sorted(self._visible.items())
+                }
+            ),
+        )
         return result
 
     def rows_at(self, stamp: datetime) -> dict[str, tuple[Mapping[str, object], ...]]:

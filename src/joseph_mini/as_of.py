@@ -60,6 +60,7 @@ class AsOfView:
     as_of: datetime
     verified_clock: str | None
     _rows: Mapping[str, tuple[Mapping[str, object], ...]] = field(repr=False)
+    _timestamps: Mapping[str, tuple[datetime | None, ...]] = field(repr=False)
 
     def __init__(
         self,
@@ -95,6 +96,16 @@ class AsOfView:
         object.__setattr__(self, "as_of", as_of)
         object.__setattr__(self, "verified_clock", verified_clock)
         object.__setattr__(self, "_rows", MappingProxyType(rows))
+        object.__setattr__(
+            self,
+            "_timestamps",
+            MappingProxyType(
+                {
+                    key: tuple(_instant(row.get("timestamp")) for row in value)
+                    for key, value in rows.items()
+                }
+            ),
+        )
 
     @classmethod
     def _from_parsed(
@@ -110,17 +121,22 @@ class AsOfView:
         if cutoff is None:
             raise ValueError("as_of must be timezone-aware")
         rows = {}
+        timestamps = {}
         for capability, records in sorted(events.items()):
             visible = []
+            stamps = []
             for record in records:
                 row = _visible_parsed(record, cutoff, capability in dated_capabilities, frozen)
                 if row is not None:
                     visible.append(row)
+                    stamps.append(record.timestamp)
             rows[capability] = tuple(visible)
+            timestamps[capability] = tuple(stamps)
         view = object.__new__(cls)
         object.__setattr__(view, "as_of", as_of)
         object.__setattr__(view, "verified_clock", verified_clock)
         object.__setattr__(view, "_rows", MappingProxyType(rows))
+        object.__setattr__(view, "_timestamps", MappingProxyType(timestamps))
         return view
 
     def rows(self, capability: str) -> tuple[Mapping[str, object], ...]:
@@ -135,8 +151,8 @@ class AsOfView:
             raise ValueError("after must be timezone-aware")
         return tuple(
             row
-            for row in self.rows(capability)
-            if (stamp := _instant(row.get("timestamp"))) is not None and stamp > cutoff
+            for row, stamp in zip(self.rows(capability), self._timestamps[capability], strict=True)
+            if stamp is not None and stamp > cutoff
         )
 
 

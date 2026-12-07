@@ -138,6 +138,44 @@ def test_rows_after_filters_by_timestamp():
         view.rows_after("framework", after)
 
 
+@pytest.mark.parametrize("parsed", [False, True])
+def test_rows_after_does_not_parse_row_timestamps(monkeypatch, parsed):
+    import joseph_mini.as_of as module
+
+    events = {"signal": [_row("later", "2026-01-12T10:00+08:00"), _row("equal")]}
+    if parsed:
+        record_rows = tuple(
+            module._ParsedRow(
+                MONDAY,
+                module._instant(row["timestamp"]),
+                None,
+                (),
+                module._instant(row["timestamp"]),
+                index,
+                row,
+            )
+            for index, row in enumerate(events["signal"])
+        )
+        view = AsOfView._from_parsed(
+            {"signal": record_rows},
+            dated_capabilities=set(),
+            as_of=datetime.fromisoformat(AFTERNOON),
+        )
+    else:
+        view = _view(events, as_of=AFTERNOON)
+    original = module._instant
+    values = []
+
+    def count(value):
+        values.append(value)
+        return original(value)
+
+    monkeypatch.setattr(module, "_instant", count)
+    after = datetime.fromisoformat(MORNING)
+    assert [row["label"] for row in view.rows_after("signal", after)] == ["later"]
+    assert values == [after]
+
+
 def test_view_is_independent_of_host_window_and_deeply_read_only():
     nested = {"bands": [{"value": 4.0}]}
     events = {"signal": [_row("nested", extra=nested)]}
