@@ -5,6 +5,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from itertools import groupby
 from math import isclose, isfinite
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -30,6 +31,17 @@ from joseph_mini.trading.models import Bar, Position
 
 CONTRACT_BARS = "contract-bars-5m"
 CONTRACT_DAY = "contract-day"
+
+
+_SNAPSHOT_SCALARS = (type(None), bool, int, float, str, bytes, date, datetime, Decimal)
+
+
+def _snapshot_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    memo: dict[int, Any] = {}
+    return {
+        key: value if type(value) in _SNAPSHOT_SCALARS else deepcopy(value, memo)
+        for key, value in row.items()
+    }
 
 
 class WeightStrategyError(ValueError):
@@ -184,7 +196,7 @@ class WeightReplay:
             for day_bars in self.bars_by_day.pop(session, {}).values():
                 for item in day_bars:
                     self.bars.pop((session, item.timestamp, item.symbol), None)
-            self._bar_snapshots[session] = [(key, deepcopy(dict(row))) for key, row in session_rows]
+            self._bar_snapshots[session] = [(key, _snapshot_row(row)) for key, row in session_rows]
             self._bar_inputs[session] = [
                 _BarInput(
                     key[1],
