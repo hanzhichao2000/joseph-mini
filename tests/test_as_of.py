@@ -120,6 +120,24 @@ def test_session_window_uses_trading_day_not_timestamp_date(lookback, expected):
     assert [row["label"] for row in view.rows("signal")] == expected
 
 
+def test_rows_after_filters_by_timestamp():
+    events = {
+        "signal": [
+            _row("newer", "2026-01-12T10:00+08:00"),
+            _row("equal one"),
+            _row("late older", "2026-01-12T09:50+08:00", known_at="2026-01-12T10:00+08:00"),
+            _row("equal two"),
+            _row("newest", "2026-01-12T10:05+08:00"),
+        ]
+    }
+    after = datetime.fromisoformat(MORNING)
+    assert _view(events).rows_after("signal", after) == ()
+    view = _view(events, as_of=AFTERNOON)
+    assert [row["label"] for row in view.rows_after("signal", after)] == ["newer", "newest"]
+    with pytest.raises(ValueError, match="framework"):
+        view.rows_after("framework", after)
+
+
 def test_view_is_independent_of_host_window_and_deeply_read_only():
     nested = {"bands": [{"value": 4.0}]}
     events = {"signal": [_row("nested", extra=nested)]}

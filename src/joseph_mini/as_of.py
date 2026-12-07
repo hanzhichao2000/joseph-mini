@@ -129,6 +129,16 @@ class AsOfView:
             raise ValueError(f"strategy did not demand capability {capability!r}")
         return self._rows[capability]
 
+    def rows_after(self, capability: str, after: datetime) -> tuple[Mapping[str, object], ...]:
+        cutoff = _instant(after)
+        if cutoff is None:
+            raise ValueError("after must be timezone-aware")
+        return tuple(
+            row
+            for row in self.rows(capability)
+            if (stamp := _instant(row.get("timestamp"))) is not None and stamp > cutoff
+        )
+
 
 def _trading_day(value: object, capability: str) -> date:
     if isinstance(value, date) and not isinstance(value, datetime):
