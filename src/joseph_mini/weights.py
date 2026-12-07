@@ -2,6 +2,7 @@
 
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from itertools import groupby
@@ -73,6 +74,10 @@ class WeightReplay:
         default_factory=dict, init=False
     )
     bars_by_day: dict[date, dict[str, list[Bar]]] = field(default_factory=dict, init=False)
+    _bar_inputs: dict[date, list[_BarInput]] = field(default_factory=dict, init=False)
+    _bar_snapshots: dict[date, list[tuple[tuple[date, datetime, str], dict[str, Any]]]] = field(
+        default_factory=dict, init=False
+    )
     _contract_rows: list[dict[str, Any]] = field(default_factory=list, init=False)
     _contract_ranges: dict[date, range] = field(default_factory=dict, init=False)
     _contract_clocks: tuple[datetime, ...] = field(default=(), init=False)
@@ -129,31 +134,63 @@ class WeightReplay:
         rows: Iterable[Mapping[str, Any]],
         arrivals: Mapping[tuple[date, datetime, str], datetime] | None = None,
     ) -> dict[date, list[_BarInput]]:
-        self._bar_rows.clear()
-        self._bar_arrivals = {
+        normalized = {
             (day, self._local(stamp), symbol): arrival
             for (day, stamp, symbol), arrival in (arrivals or {}).items()
         }
-        return self._partition_bars(rows)
+        by_day = self._partition_bars(rows)
+        keys = set(self._bar_rows)
+        for key in self._bar_arrivals.keys() - keys:
+            del self._bar_arrivals[key]
+        for key in keys:
+            if key in normalized:
+                if self._bar_arrivals.get(key) != normalized[key]:
+                    self._bar_arrivals[key] = normalized[key]
+            else:
+                self._bar_arrivals.pop(key, None)
+        return by_day
 
     def _partition_bars(self, rows: Iterable[Mapping[str, Any]]) -> dict[date, list[_BarInput]]:
         # Timestamp order does not imply trading-day order when night sessions overlap.
-        by_day: dict[date, list[_BarInput]] = {}
+        grouped: dict[date, list[tuple[tuple[date, datetime, str], Mapping[str, Any]]]] = {}
         seen: set[tuple[date, datetime, str]] = set()
         for row in rows:
             day = self._row_day(row)
-            stamp, symbol = self._local(row["timestamp"]), row["symbol"]
-            key = (day, stamp, symbol)
+            key = (day, self._local(row["timestamp"]), row["symbol"])
             if key in seen:
                 raise WeightStrategyError("duplicate contract bar")
             seen.add(key)
-            self._bar_rows[key] = row
-            by_day.setdefault(day, []).append(
+            grouped.setdefault(day, []).append((key, row))
+        for session in self._bar_inputs.keys() - grouped.keys():
+            del self._bar_inputs[session]
+            del self._bar_snapshots[session]
+            for bars in self.bars_by_day.pop(session, {}).values():
+                for bar in bars:
+                    self.bars.pop((session, bar.timestamp, bar.symbol), None)
+        for key in self._bar_rows.keys() - seen:
+            del self._bar_rows[key]
+        for session, session_rows in grouped.items():
+            if self._bar_snapshots.get(session) == session_rows:
+                continue
+            for day_bars in self.bars_by_day.pop(session, {}).values():
+                for item in day_bars:
+                    self.bars.pop((session, item.timestamp, item.symbol), None)
+            self._bar_snapshots[session] = [(key, deepcopy(dict(row))) for key, row in session_rows]
+            self._bar_inputs[session] = [
                 _BarInput(
-                    stamp, symbol, row["open"], row["high"], row["low"], row["close"], row["volume"]
+                    key[1],
+                    key[2],
+                    row["open"],
+                    row["high"],
+                    row["low"],
+                    row["close"],
+                    row["volume"],
                 )
-            )
-        return by_day
+                for key, row in session_rows
+            ]
+            for key, row in session_rows:
+                self._bar_rows[key] = row
+        return dict(self._bar_inputs)
 
     def retain_bar_window(
         self,
@@ -164,6 +201,13 @@ class WeightReplay:
     ) -> None:
         index = bisect_left(calendar, day)
         window = (*calendar[max(0, index - lookback) : index], day)
+        for expired in self._bar_inputs.keys() - set(window):
+            del self._bar_inputs[expired]
+            del self._bar_snapshots[expired]
+        for key in list(self._bar_rows):
+            if key[0] not in window:
+                del self._bar_rows[key]
+                self._bar_arrivals.pop(key, None)
         for expired in self.bars_by_day.keys() - set(window):
             for symbol, bars in self.bars_by_day.pop(expired).items():
                 for bar in bars:
