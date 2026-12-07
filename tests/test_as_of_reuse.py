@@ -6,8 +6,6 @@ from as_of_reference import AsOfView as ReferenceView
 from as_of_reference import grouped_window
 from test_batch_weights import rows as weight_rows
 
-from joseph_mini.as_of import AsOfView
-
 
 def test_reference_matches_itself():
     events = fixture_events()
@@ -68,9 +66,7 @@ def test_view_equals_reference_per_cutoff(events, calendar, day, cutoffs):
             "calendar": calendar,
             "lookback_sessions": 2,
         }
-        actual = AsOfView._from_parsed(
-            index.parsed_at(cutoff), dated_capabilities=kwargs["dated_capabilities"], as_of=cutoff
-        )
+        actual = index.view_at(cutoff, dated_capabilities=kwargs["dated_capabilities"])
         expected = ReferenceView(grouped_window(events, window, cutoff), **kwargs)
         assert all(actual.rows(capability) == expected.rows(capability) for capability in events)
 

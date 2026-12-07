@@ -649,6 +649,8 @@ class _ParsedWindow:
     ) -> None:
         self._rows: dict[str, list[_ParsedRow]] = {}
         self._arrivals: dict[str, list[datetime]] = {}
+        self._frozen: dict[int, tuple[tuple[object, ...], Mapping[str, object]]] = {}
+        self._last_cutoff: datetime | None = None
         for capability, rows in events.items():
             by_day: dict[date, list[tuple[datetime, int, _ParsedRow]]] = {}
             for ordinal, (arrival, row) in enumerate(rows):
@@ -681,6 +683,20 @@ class _ParsedWindow:
             for capability, rows in self._rows.items()
         }
 
+    def view_at(
+        self, stamp: datetime, *, dated_capabilities: set[str], verified_clock: str | None = None
+    ) -> AsOfView:
+        if self._last_cutoff is not None and stamp <= self._last_cutoff:
+            self._frozen.clear()
+        self._last_cutoff = stamp
+        return AsOfView._from_parsed(
+            self.parsed_at(stamp),
+            dated_capabilities=dated_capabilities,
+            as_of=stamp,
+            verified_clock=verified_clock,
+            frozen=self._frozen,
+        )
+
     def rows_at(self, stamp: datetime) -> dict[str, tuple[Mapping[str, object], ...]]:
         return {
             cap: tuple(record.row for record in rows) for cap, rows in self.parsed_at(stamp).items()
@@ -709,11 +725,8 @@ def _weight_decisions(
             ):
                 events[capability] = list(stream)
         cache[day] = _ParsedWindow(events, window)
-    view = AsOfView._from_parsed(
-        cache[day].parsed_at(stamp),
-        dated_capabilities={CONTRACT_DAY},
-        as_of=stamp,
-        verified_clock=verified_clock,
+    view = cache[day].view_at(
+        stamp, dated_capabilities={CONTRACT_DAY}, verified_clock=verified_clock
     )
     try:
         weights = tuple(strategy.decide(stamp, view))

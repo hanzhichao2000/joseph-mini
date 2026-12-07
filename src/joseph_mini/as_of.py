@@ -104,6 +104,7 @@ class AsOfView:
         dated_capabilities: AbstractSet[str],
         as_of: datetime,
         verified_clock: str | None = None,
+        frozen: dict[int, tuple[tuple[object, ...], Mapping[str, object]]] | None = None,
     ) -> "AsOfView":
         cutoff = _instant(as_of)
         if cutoff is None:
@@ -112,7 +113,7 @@ class AsOfView:
         for capability, records in sorted(events.items()):
             visible = []
             for record in records:
-                row = _visible_parsed(record, cutoff, capability in dated_capabilities)
+                row = _visible_parsed(record, cutoff, capability in dated_capabilities, frozen)
                 if row is not None:
                     visible.append(row)
             rows[capability] = tuple(visible)
@@ -180,7 +181,10 @@ def _visible_row(
 
 
 def _visible_parsed(
-    record: _ParsedRow, cutoff: datetime, requires_known_at: bool
+    record: _ParsedRow,
+    cutoff: datetime,
+    requires_known_at: bool,
+    frozen: dict[int, tuple[tuple[object, ...], Mapping[str, object]]] | None,
 ) -> Mapping[str, object] | None:
     row = record.row
     if record.timestamp is None or record.timestamp > cutoff:
@@ -191,21 +195,32 @@ def _visible_parsed(
         return None
     availability = row.get("availability")
     if availability is None:
-        return _freeze_mapping(row)
-    if not isinstance(availability, Mapping) or any(
+        published = None
+        keys: tuple[object, ...] = ()
+    elif not isinstance(availability, Mapping) or any(
         key in availability for key in ("timestamp", "day", "known_at", "availability")
     ):
         return None
-    published = {
-        key: availability[key]
-        for key, clock in record.availability
-        if clock is not None and clock <= cutoff
-    }
-    visible = {
-        key: value for key, value in row.items() if key not in availability or key in published
-    }
-    visible["availability"] = published
-    return _freeze_mapping(visible)
+    else:
+        keys = tuple(
+            key for key, clock in record.availability if clock is not None and clock <= cutoff
+        )
+        published = {key: availability[key] for key in keys}
+    cached = frozen.get(id(record)) if frozen is not None else None
+    if cached is not None and cached[0] == keys:
+        return cached[1]
+    if published is None:
+        result = _freeze_mapping(row)
+    else:
+        assert isinstance(availability, Mapping)
+        visible = {
+            key: value for key, value in row.items() if key not in availability or key in published
+        }
+        visible["availability"] = published
+        result = _freeze_mapping(visible)
+    if frozen is not None:
+        frozen[id(record)] = (keys, result)
+    return result
 
 
 def _freeze_mapping(value: Mapping[_Key, object]) -> Mapping[str, object]:
