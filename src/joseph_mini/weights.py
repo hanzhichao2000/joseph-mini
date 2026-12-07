@@ -10,11 +10,12 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from zoneinfo import ZoneInfo
 
 from joseph_dal.universe import (
+    Bundle,
+    BundleBuilder,
     Resolution,
     RolloverState,
     Rule,
     UniverseDeclaration,
-    build_bundle,
     effective,
     resolve,
 )
@@ -75,6 +76,8 @@ class WeightReplay:
     _contract_rows: list[dict[str, Any]] = field(default_factory=list, init=False)
     _contract_ranges: dict[date, range] = field(default_factory=dict, init=False)
     _contract_clocks: tuple[datetime, ...] = field(default=(), init=False)
+    _bundle_builder: BundleBuilder | None = field(default=None, init=False, repr=False)
+    _bundle_rows: int = field(default=0, init=False)
     _contract_indices: dict[str, list[tuple[date, int]]] = field(default_factory=dict, init=False)
     universe: list[dict[str, Any]] = field(default_factory=list, init=False)
     context: dict[tuple[date, int], dict[str, Any]] = field(default_factory=dict, init=False)
@@ -98,6 +101,8 @@ class WeightReplay:
     ) -> dict[date, list[_BarInput]]:
         """Index contract-day rows and snapshot host bar inputs for replay."""
         self.calendar = tuple(calendar)
+        self._bundle_builder = BundleBuilder(self.calendar, self.state)
+        self._bundle_rows = 0
         bar_rows = self.load_bars(events.get(CONTRACT_BARS, ()), bar_arrivals)
         ordered_rows = sorted(events.get(CONTRACT_DAY, ()), key=self._row_day)
         self._contract_rows.clear()
@@ -217,6 +222,15 @@ class WeightReplay:
             return None
         return stamp if isinstance(stamp, datetime) and stamp.utcoffset() is not None else None
 
+    def _bundle_at(self, day: date, cutoff: datetime) -> Bundle:
+        stop = self._contract_ranges[day].stop
+        if self._bundle_builder is None or stop < self._bundle_rows:
+            self._bundle_builder = BundleBuilder(self.calendar, self.state)
+            self._bundle_rows = 0
+        self._bundle_builder.add_rows(self._contract_rows[self._bundle_rows : stop])
+        self._bundle_rows = stop
+        return self._bundle_builder.bundle(cutoff=cutoff, identity=self.identity)
+
     def prior(self, day: date, as_of: datetime) -> Resolution | None:
         """Resolve the trading day before `day` so the first decision has a current contract."""
         earlier = [value for value in self.calendar if value < day]
@@ -233,9 +247,7 @@ class WeightReplay:
         if not clocks:
             return None
         cutoff = max(clocks)
-        bundle = build_bundle(
-            rows, self.calendar, self.state, cutoff=cutoff, identity=self.identity
-        )
+        bundle = self._bundle_at(earlier[-1], cutoff)
         return resolve(
             UniverseDeclaration(products=list(self.products), rule=self.rule),
             bundle,
@@ -260,7 +272,6 @@ class WeightReplay:
         held = {position.symbol for position in positions}
         opportunities: list[tuple[str, float, set[str], dict[str, Bar]]] = []
         consumed = 0
-        contract_rows = self._contract_rows[: span.stop]
         bundle = None
         previous_boundary = -1
         for weight_decision in decisions:
@@ -271,9 +282,7 @@ class WeightReplay:
             # The resolver still takes the current cutoff for every decision.
             boundary = bisect_right(self._contract_clocks, as_of)
             if bundle is None or boundary != previous_boundary:
-                bundle = build_bundle(
-                    contract_rows, self.calendar, self.state, cutoff=as_of, identity=self.identity
-                )
+                bundle = self._bundle_at(day, as_of)
                 previous_boundary = boundary
             resolution = resolve(
                 declaration, bundle, cutoff=as_of, previous=resolution, trading_day=day

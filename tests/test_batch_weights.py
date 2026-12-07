@@ -38,6 +38,34 @@ def shanghai(day, clock):
     )
 
 
+def test_bundles_equal_full_rebuild_at_every_boundary():
+    from joseph_dal.universe import Rule, build_bundle
+
+    from joseph_mini.portfolio import EqualNotionalAllocation
+    from joseph_mini.weights import CONTRACT_DAY, WeightReplay
+
+    data = rows()["contract-day"]
+    calendar = tuple(date.fromisoformat(day) for day in trading_days())
+    replay = WeightReplay(
+        ("IF",),
+        "Asia/Shanghai",
+        Rule(**RuleConfig(**RULE).model_dump()),
+        EqualNotionalAllocation(1.0),
+        1.0,
+        "fixture",
+        None,
+    )
+    replay.load({CONTRACT_DAY: data}, calendar)
+    for day in calendar:
+        span = replay._contract_ranges[day]
+        for cutoff in replay._contract_clocks:
+            actual = replay._bundle_at(day, cutoff)
+            expected = build_bundle(
+                replay._contract_rows[: span.stop], calendar, (), cutoff=cutoff, identity="fixture"
+            )
+            assert actual == expected
+
+
 def trading_days(first="2024-12-10", last="2025-01-03"):
     day = date.fromisoformat(first)
     while day <= date.fromisoformat(last):
