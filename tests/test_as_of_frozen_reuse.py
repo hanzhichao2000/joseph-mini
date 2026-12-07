@@ -41,6 +41,17 @@ def exercise_day_transitions(monkeypatch, days):
     from joseph_mini.as_of import _WeightDecisionDeclaration
 
     events = fixture_events()
+    events["signal"].append(
+        (
+            CUTS[0],
+            {
+                "day": CALENDAR[2].isoformat(),
+                "timestamp": CUTS[0].isoformat(),
+                "label": "later session",
+            },
+        )
+    )
+    events["signal"].sort(key=lambda event: event[0])
     cells = {cap: {CoverageCell(cap, day, "X") for day in CALENDAR} for cap in events}
     inputs = batch._WeightInputs({cap: None for cap in events}, cells, cells, ())
     monkeypatch.setattr(
@@ -75,6 +86,11 @@ def exercise_day_transitions(monkeypatch, days):
 
 def test_interleaved_trading_days_rebuild(monkeypatch):
     views = exercise_day_transitions(monkeypatch, (CALENDAR[1], CALENDAR[2], CALENDAR[1]))
+    assert [[row["label"] for row in view.rows("signal")] for view in views] == [
+        ["current"],
+        ["current", "later session", "same clock"],
+        ["current", "interleaved", "same clock"],
+    ]
     assert views[0].rows("signal")[0] == views[2].rows("signal")[0]
     assert views[0].rows("signal")[0] is not views[2].rows("signal")[0]
 
