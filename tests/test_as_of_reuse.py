@@ -68,6 +68,42 @@ def test_view_equals_reference_per_cutoff(events, calendar, day, cutoffs):
             "calendar": calendar,
             "lookback_sessions": 2,
         }
-        actual = AsOfView(index.rows_at(cutoff), **kwargs)
+        actual = AsOfView._from_parsed(
+            index.parsed_at(cutoff), dated_capabilities=kwargs["dated_capabilities"], as_of=cutoff
+        )
         expected = ReferenceView(grouped_window(events, window, cutoff), **kwargs)
         assert all(actual.rows(capability) == expected.rows(capability) for capability in events)
+
+
+def test_parsed_view_does_not_parse_row_clocks_at_cutoff(monkeypatch):
+    from joseph_mini import as_of
+    from joseph_mini.batch import _ParsedWindow
+
+    events = fixture_events()
+    window = _ParsedWindow(events, CALENDAR[:2])
+    original = as_of._instant
+    parsed_strings = []
+
+    def count(value):
+        if isinstance(value, str):
+            parsed_strings.append(value)
+        return original(value)
+
+    monkeypatch.setattr(as_of, "_instant", count)
+    for cutoff in CUTS:
+        view = as_of.AsOfView._from_parsed(
+            window.parsed_at(cutoff),
+            dated_capabilities={"contract-day"},
+            as_of=cutoff,
+        )
+        expected = ReferenceView(
+            grouped_window(events, CALENDAR[:2], cutoff),
+            capabilities=events.keys(),
+            dated_capabilities={"contract-day"},
+            as_of=cutoff,
+            day=CALENDAR[1],
+            calendar=CALENDAR,
+            lookback_sessions=1,
+        )
+        assert all(view.rows(cap) == expected.rows(cap) for cap in events)
+    assert parsed_strings == []

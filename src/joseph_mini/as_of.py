@@ -42,6 +42,17 @@ class _WeightDecisionDeclaration:
             raise _WeightDeclarationError(f"clock {self.clock!r} must be a strategy demand")
 
 
+@dataclass(frozen=True, slots=True)
+class _ParsedRow:
+    day: date
+    timestamp: datetime | None
+    known_at: datetime | None
+    availability: tuple[tuple[object, datetime | None], ...]
+    arrival: datetime
+    ordinal: int
+    row: Mapping[str, object]
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class AsOfView:
     """Visible rows from the current trading day and its declared lookback."""
@@ -84,6 +95,32 @@ class AsOfView:
         object.__setattr__(self, "as_of", as_of)
         object.__setattr__(self, "verified_clock", verified_clock)
         object.__setattr__(self, "_rows", MappingProxyType(rows))
+
+    @classmethod
+    def _from_parsed(
+        cls,
+        events: Mapping[str, Iterable[_ParsedRow]],
+        *,
+        dated_capabilities: AbstractSet[str],
+        as_of: datetime,
+        verified_clock: str | None = None,
+    ) -> "AsOfView":
+        cutoff = _instant(as_of)
+        if cutoff is None:
+            raise ValueError("as_of must be timezone-aware")
+        rows = {}
+        for capability, records in sorted(events.items()):
+            visible = []
+            for record in records:
+                row = _visible_parsed(record, cutoff, capability in dated_capabilities)
+                if row is not None:
+                    visible.append(row)
+            rows[capability] = tuple(visible)
+        view = object.__new__(cls)
+        object.__setattr__(view, "as_of", as_of)
+        object.__setattr__(view, "verified_clock", verified_clock)
+        object.__setattr__(view, "_rows", MappingProxyType(rows))
+        return view
 
     def rows(self, capability: str) -> tuple[Mapping[str, object], ...]:
         """Read visible rows for a capability in the strategy's own demands."""
@@ -134,6 +171,35 @@ def _visible_row(
         key: clock
         for key, clock in availability.items()
         if (known := _instant(clock)) is not None and known <= cutoff
+    }
+    visible = {
+        key: value for key, value in row.items() if key not in availability or key in published
+    }
+    visible["availability"] = published
+    return _freeze_mapping(visible)
+
+
+def _visible_parsed(
+    record: _ParsedRow, cutoff: datetime, requires_known_at: bool
+) -> Mapping[str, object] | None:
+    row = record.row
+    if record.timestamp is None or record.timestamp > cutoff:
+        return None
+    if (requires_known_at or "known_at" in row or "availability" in row) and (
+        record.known_at is None or record.known_at > cutoff
+    ):
+        return None
+    availability = row.get("availability")
+    if availability is None:
+        return _freeze_mapping(row)
+    if not isinstance(availability, Mapping) or any(
+        key in availability for key in ("timestamp", "day", "known_at", "availability")
+    ):
+        return None
+    published = {
+        key: availability[key]
+        for key, clock in record.availability
+        if clock is not None and clock <= cutoff
     }
     visible = {
         key: value for key, value in row.items() if key not in availability or key in published

@@ -28,6 +28,7 @@ from joseph_mini.as_of import (
     AsOfView,
     _instant,
     _MissingDecideError,
+    _ParsedRow,
     _trading_day,
     _WeightDecisionDeclaration,
     _WeightDeclarationError,
@@ -642,17 +643,6 @@ def _cells_on(cells: set[CoverageCell], days: tuple[date, ...]) -> set[CoverageC
     return {cell for cell in cells if cell.day in sessions}
 
 
-@dataclass(frozen=True, slots=True)
-class _ParsedRow:
-    day: date
-    timestamp: datetime | None
-    known_at: datetime | None
-    availability: tuple[tuple[object, datetime | None], ...]
-    arrival: datetime
-    ordinal: int
-    row: Mapping[str, object]
-
-
 class _ParsedWindow:
     def __init__(
         self, events: Mapping[str, Sequence[tuple[datetime, Any]]], window: tuple[date, ...]
@@ -685,12 +675,15 @@ class _ParsedWindow:
             self._rows[capability] = [row for _, _, row in merged]
             self._arrivals[capability] = [arrival for arrival, _, _ in merged]
 
+    def parsed_at(self, stamp: datetime) -> dict[str, tuple[_ParsedRow, ...]]:
+        return {
+            capability: tuple(rows[: bisect_right(self._arrivals[capability], stamp)])
+            for capability, rows in self._rows.items()
+        }
+
     def rows_at(self, stamp: datetime) -> dict[str, tuple[Mapping[str, object], ...]]:
         return {
-            capability: tuple(
-                row.row for row in rows[: bisect_right(self._arrivals[capability], stamp)]
-            )
-            for capability, rows in self._rows.items()
+            cap: tuple(record.row for record in rows) for cap, rows in self.parsed_at(stamp).items()
         }
 
 
@@ -716,16 +709,10 @@ def _weight_decisions(
             ):
                 events[capability] = list(stream)
         cache[day] = _ParsedWindow(events, window)
-    visible_events = cache[day].rows_at(stamp)
-
-    view = AsOfView(
-        visible_events,
-        capabilities=visible_events.keys(),
+    view = AsOfView._from_parsed(
+        cache[day].parsed_at(stamp),
         dated_capabilities={CONTRACT_DAY},
         as_of=stamp,
-        day=day,
-        calendar=calendar,
-        lookback_sessions=declaration.lookback_sessions,
         verified_clock=verified_clock,
     )
     try:
