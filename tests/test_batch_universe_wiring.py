@@ -7,6 +7,8 @@ from joseph_dal import CapabilityDeclaration
 from joseph_dal.coverage import CatalogCompleteness, Coverage, CoverageCell
 from test_batch_weights import env_builder, rows, run
 
+from joseph_mini.batch import BatchError
+
 
 def test_fixed_primary_runs_without_universe_plugin(tmp_path, monkeypatch):
     build = env_builder(tmp_path, monkeypatch)
@@ -228,6 +230,48 @@ def test_null_day_without_clock_events_still_exits_holdings(tmp_path, monkeypatc
     ]
 
 
+@pytest.mark.parametrize("listed", [False, True])
+def test_clockless_flat_session(tmp_path, monkeypatch, listed):
+    from weight_stub import WeightStub
+
+    build = env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    first = date(2025, 1, 2)
+    prior = "2024-12-31"
+    data = _selector_data_with_null_on(None if listed else prior)
+    data["example-bars"] = [row for row in data["example-bars"] if row["day"] != first.isoformat()]
+    monkeypatch.setattr(
+        WeightStub,
+        "demands",
+        lambda self, start, end: [CoverageCell("example-bars", date(2025, 1, 3), "IF")],
+    )
+    if listed:
+        # The prior session's evidence arrives before the first execution
+        # bar at 09:35 local, but after midnight on the replay date.
+        known = "2025-01-02T00:30:00+00:00"
+        for row in data["contract-catalog"]:
+            if row["day"] == prior:
+                row["timestamp"] = row["known_at"] = known
+                row["field_known_at"] = dict.fromkeys(row["field_known_at"], known)
+        for row in data["contract-observation"]:
+            if row["day"] == prior:
+                row["timestamp"] = row["open_interest"]["known_at"] = known
+    else:
+        data["contract-bars-5m"] = [
+            row for row in data["contract-bars-5m"] if row["day"] != first.isoformat()
+        ]
+
+    result = run(tmp_path, _selector_config(build, data))
+    assert result.instances["strategy-1"].tables["daily"]["trading_date"].to_pylist() == [
+        first,
+        date(2025, 1, 3),
+    ]
+    if not listed:
+        entry = result.run["strategies"][0]["universe"][0]
+        assert entry["day"] == first.isoformat()
+        assert entry["status"] == "null"
+
+
 def _selector_data_with_null_on(second_day):
     data = rows()
     data["contract-catalog"] = []
@@ -327,7 +371,7 @@ def _activate_selector_fixture(monkeypatch):
 
     def acquire(self, cells, *, target_dir):
         roots = original_acquire(self, cells, target_dir=target_dir)
-        if roots:
+        if roots or next(iter(cells)).capability_id != "contract-catalog":
             return roots
         from joseph_dal import Window
 
@@ -359,11 +403,27 @@ def _selector_config(build, data):
     return config_path
 
 
-def test_null_universe_exits_existing_position(tmp_path, monkeypatch):
+@pytest.mark.parametrize("missing", [None, "bar", "settlement"])
+def test_null_universe_exits_existing_position(tmp_path, monkeypatch, missing):
     build = env_builder(tmp_path, monkeypatch)
     _activate_selector_fixture(monkeypatch)
     data = _selector_data_with_null_on("2025-01-02")
+    if missing == "bar":
+        data["contract-bars-5m"] = [
+            row
+            for row in data["contract-bars-5m"]
+            if (row["day"], row["symbol"]) != ("2025-01-03", "CFFEX.IF2502")
+        ]
+    elif missing == "settlement":
+        for row in data["contract-day"]:
+            if (row["day"], row["symbol"]) == ("2025-01-03", "CFFEX.IF2502"):
+                row["settle"] = None
     config_path = _selector_config(build, data)
+    if missing:
+        diagnosis = "missing contract-bars-5m" if missing == "bar" else "settlement gap"
+        with pytest.raises(BatchError, match=rf"{diagnosis}.*CFFEX.IF2502"):
+            run(tmp_path, config_path)
+        return
 
     from weight_stub import WeightStub
 
@@ -496,7 +556,7 @@ def test_null_instance_does_not_consume_opening_share(tmp_path, monkeypatch, wei
                 },
             }
         )
-    for capability in ("example-bars", "contract-day", "contract-bars-5m"):
+    for capability in ("example-bars", "contract-day"):
         additions = []
         for row in data[capability]:
             if row["subject"] != "IF":
@@ -535,6 +595,93 @@ def test_null_instance_does_not_consume_opening_share(tmp_path, monkeypatch, wei
     else:
         assert fills[0]["fill_quantity"] == pytest.approx(3.333, abs=0.001)
     assert result.instances["strategy-2"].tables["fills"].num_rows == 0
+
+
+@pytest.mark.parametrize(
+    ("missing", "diagnosis"),
+    [
+        (None, None),
+        ("market", r"missing contract-bars-5m for CFFEX.IM2502 on 2025-01-03"),
+        ("catalog", r"insufficient coverage for contract-catalog.*2024-12-31"),
+        ("selector", r"invalid or unregistered Universe selector 'CFFEX.IM\*9'"),
+    ],
+)
+def test_prelisting_market_admission(tmp_path, monkeypatch, missing, diagnosis):
+    import batch_fixture
+
+    build = env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    data = _selector_data_with_null_on(None)
+    for row in data["contract-observation"]:
+        row.update(volume=row["open_interest"], close=row["open_interest"])
+    for capability in (
+        "example-bars",
+        "contract-day",
+        "contract-bars-5m",
+        "contract-catalog",
+        "contract-observation",
+        "execution-costs",
+    ):
+        for row in list(data[capability]):
+            if "IF" not in row["symbol"]:
+                continue
+            if capability == "contract-bars-5m" and (
+                row["day"] == "2025-01-02" or (missing == "market" and "IF2502" in row["symbol"])
+            ):
+                continue
+            if (
+                capability == "contract-catalog"
+                and missing == "catalog"
+                and row["day"] == "2024-12-31"
+            ):
+                continue
+            clone = dict(row)
+            for key in ("subject", "symbol", "product"):
+                if clone.get(key) is not None:
+                    clone[key] = clone[key].replace("IF", "IM")
+            if capability == "contract-catalog":
+                clone["listing_date"] = "2025-01-02"
+            data[capability].append(clone)
+
+    requested_bars = set()
+    acquire = batch_fixture.FixtureProvider.acquire
+
+    def track_bars(self, cells, *, target_dir):
+        requested_bars.update(cell for cell in cells if cell.capability_id == "contract-bars-5m")
+        return acquire(self, cells, target_dir=target_dir)
+
+    monkeypatch.setattr(batch_fixture.FixtureProvider, "acquire", track_bars)
+    config_path = _selector_config(build, data)
+    config = yaml.safe_load(config_path.read_text())
+    config["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF*1"
+    config["strategies"].append(
+        {
+            "klass": "WeightStub",
+            "params": {
+                "products": ["IM"],
+                "primary_instrument": "CFFEX.IM*9" if missing == "selector" else "CFFEX.IM*1",
+            },
+        }
+    )
+    config_path.write_text(yaml.safe_dump(config))
+    prelisting = date(2025, 1, 2)
+    if diagnosis:
+        with pytest.raises(BatchError, match=diagnosis):
+            run(tmp_path, config_path)
+    else:
+        result = run(tmp_path, config_path)
+        first, second = (result.instances[f"strategy-{i}"].tables for i in (1, 2))
+        assert first["fills"]["trading_date"].to_pylist()[0] == prelisting
+        assert first["allocations"]["share"].to_pylist()[0] == 3_000_000
+        assert prelisting not in second["orders"]["trading_date"].to_pylist()
+        assert prelisting not in second["allocations"]["trading_date"].to_pylist()
+        assert set(second["allocations"]["trading_date"].to_pylist()) == {date(2025, 1, 3)}
+        entries = result.run["strategies"][1]["universe"]
+        assert entries[0]["status"] == "null"
+        assert entries[0]["day"] == prelisting.isoformat()
+        assert {entry["contract"] for entry in entries[1:]} == {"CFFEX.IM2502"}
+        assert CoverageCell("contract-bars-5m", date(2025, 1, 3), "IM") in requested_bars
+    assert CoverageCell("contract-bars-5m", prelisting, "IM") not in requested_bars
 
 
 @pytest.mark.parametrize("first_weight", [0.0, 0.6])
