@@ -303,7 +303,7 @@ def _admit(
             + (f" on {dates}" if dates else "")
         ) from exc
     except Exception as exc:
-        raise BatchError(f"data access failed for {capability}") from exc
+        raise BatchError(f"data access failed for {capability}: {exc}") from exc
     return provider_id, result
 
 
