@@ -49,9 +49,44 @@ class WeightStrategyError(ValueError):
 
 
 @dataclass(frozen=True)
+class DailySnapshot:
+    day: date
+    previous_day: date
+    selector: str
+    cutoff: datetime
+    contract: str | None
+    reason: str | None = None
+    receipt: Any = None
+
+
+@dataclass(frozen=True)
 class WeightDecision:
     as_of: datetime
     weights: tuple[tuple[str, float], ...]
+
+
+def _universe_evidence(
+    snapshot: DailySnapshot | None, legacy_rule: Rule | None
+) -> tuple[dict[str, str] | None, dict[str, Any] | None]:
+    if snapshot is not None:
+        receipt = snapshot.receipt
+        if receipt is None:
+            return None, None
+        return {"name": receipt.rule, "version": receipt.plugin_version}, {
+            "plugin": receipt.plugin,
+            "rule": receipt.rule,
+            "selector": receipt.selector,
+            "instance": receipt.instance,
+            "filters": dict(receipt.filters),
+            "input_identities": list(receipt.input_identities),
+            "day": receipt.day.isoformat(),
+            "previous_day": receipt.previous_day.isoformat(),
+            "cutoff": receipt.cutoff.isoformat(),
+            "plugin_version": receipt.plugin_version,
+        }
+    if legacy_rule is None:
+        return None, None
+    return {"name": legacy_rule.name, "version": legacy_rule.version}, None
 
 
 class _BarInput(NamedTuple):
@@ -66,15 +101,16 @@ class _BarInput(NamedTuple):
 
 @dataclass
 class WeightReplay:
-    """Turns a weight strategy's targets into engine days, resolving as of each decision time."""
+    """Turns a weight strategy's targets into engine days."""
 
     products: tuple[str, ...]
     timezone: str
-    rule: Rule
+    rule: Rule | None
     allocation: Allocation
     share: float
     identity: str
     builder: "TargetBuilder"
+    instance: str | None = None
     state: tuple[RolloverState, ...] = ()
     calendar: tuple[date, ...] = ()
     zone: ZoneInfo = field(init=False)
@@ -104,6 +140,9 @@ class WeightReplay:
     context: dict[tuple[date, int], dict[str, Any]] = field(default_factory=dict, init=False)
     target_counts: dict[date, int] = field(default_factory=dict, init=False)
     gaps: list[dict[str, Any]] = field(default_factory=list, init=False)
+    opportunity_sizing: dict[tuple[date, int], tuple[str, float, float, float]] = field(
+        default_factory=dict, init=False
+    )
     _sizing_inputs: dict[str, tuple[str, float, float, float]] = field(
         default_factory=dict, init=False
     )
@@ -113,6 +152,55 @@ class WeightReplay:
             self.zone = ZoneInfo(self.timezone)
         except Exception as exc:
             raise WeightStrategyError("invalid strategy timezone") from exc
+
+    _daily_snapshots: dict[date, DailySnapshot] = field(default_factory=dict, init=False)
+
+    def prepare_snapshot(
+        self,
+        day: date,
+        previous_day: date,
+        cutoff: datetime,
+        selector: str,
+        plugin: Any,
+        admitted_inputs: Mapping[str, Any],
+        config: Mapping[str, Any],
+    ) -> DailySnapshot:
+        if day in self._daily_snapshots:
+            snapshot = self._daily_snapshots[day]
+            if snapshot.selector != selector or snapshot.previous_day != previous_day:
+                raise WeightStrategyError("daily snapshot identity changed")
+            return snapshot
+        if previous_day >= day or cutoff.utcoffset() is None or not selector:
+            raise WeightStrategyError("invalid daily snapshot inputs")
+        if selector.endswith(("%1", "@1", "$1", "*1")):
+            from joseph_dal.universe_filter import DataError, NormalNull, Resolved
+
+            if plugin is None:
+                raise WeightStrategyError("selector requires an activated Universe plugin")
+            inputs = dict(admitted_inputs, cutoff=cutoff)
+            result = plugin.resolve(
+                day, previous_day, inputs, selector, self.instance or self.identity, dict(config)
+            )
+            if isinstance(result, DataError):
+                raise WeightStrategyError(
+                    f"Universe data error on {day} for {self.identity} {selector}: {result.cause}"
+                )
+            if isinstance(result, Resolved):
+                snapshot = DailySnapshot(
+                    day, previous_day, selector, cutoff, result.contract, receipt=result.receipt
+                )
+            elif isinstance(result, NormalNull):
+                snapshot = DailySnapshot(
+                    day, previous_day, selector, cutoff, None, result.reason, result.receipt
+                )
+            else:
+                raise WeightStrategyError("invalid Universe plugin result")
+        elif any(marker in selector for marker in ("%", "@", "$", "*")):
+            raise WeightStrategyError("invalid Universe selector")
+        else:
+            snapshot = DailySnapshot(day, previous_day, selector, cutoff, selector)
+        self._daily_snapshots[day] = snapshot
+        return snapshot
 
     def load(
         self,
@@ -313,6 +401,8 @@ class WeightReplay:
             return None
         cutoff = max(clocks)
         bundle = self._bundle_at(earlier[-1], cutoff)
+        if self.rule is None:
+            raise WeightStrategyError("prior resolution requires a legacy rule")
         return resolve(
             UniverseDeclaration(products=list(self.products), rule=self.rule),
             bundle,
@@ -326,40 +416,88 @@ class WeightReplay:
         decisions: Sequence[WeightDecision],
         positions: tuple[Position, ...],
         previous: Resolution | None,
+        *,
+        unfinished_contracts: Iterable[str] = (),
     ) -> tuple["ReplayDay", Resolution | None]:
-        """Build the engine's day, resolving the main contract for each nonempty decision."""
+        """Build the engine's day using a prepared snapshot when one is available."""
         self.target_counts[day] = sum(len(decision.weights) for decision in decisions)
         span = self._contract_ranges.get(day)
         if span is None:
             raise WeightStrategyError(f"missing contract-day rows for {day}")
-        declaration = UniverseDeclaration(products=list(self.products), rule=self.rule)
         resolution = previous
         held = {position.symbol for position in positions}
         opportunities: list[tuple[str, float, set[str], dict[str, Bar]]] = []
         consumed = 0
         bundle = None
         previous_boundary = -1
+        snapshot = self._daily_snapshots.get(day)
+        declaration = None
+        if snapshot is None and decisions:
+            if self.rule is None:
+                raise WeightStrategyError("legacy resolution requires a rule")
+            declaration = UniverseDeclaration(products=list(self.products), rule=self.rule)
+        if snapshot is not None and snapshot.contract is None:
+            known = (
+                {snapshot.selector}
+                if not any(marker in snapshot.selector for marker in ("%", "@", "$", "*"))
+                else {
+                    item.contract
+                    for item in self._daily_snapshots.values()
+                    if item.selector == snapshot.selector and item.contract is not None
+                }
+            )
+            rule, receipt = _universe_evidence(snapshot, self.rule)
+            self.universe.append(
+                {
+                    "day": day.isoformat(),
+                    "index": consumed,
+                    "product": snapshot.selector,
+                    "decision_id": None,
+                    "version": None,
+                    "status": "null",
+                    "contract": None,
+                    "gaps": [],
+                    "rule": rule,
+                    "receipt": receipt,
+                }
+            )
+            earliest = self._local(snapshot.cutoff)
+            for symbol in sorted(held & known):
+                stamp = min(
+                    (
+                        bar.timestamp
+                        for bar in self.bars_by_day.get(day, {}).get(symbol, ())
+                        if bar.timestamp >= earliest
+                    ),
+                    default=earliest,
+                )
+                opportunities.append(
+                    (symbol, 0.0, {symbol}, self._opportunity(day, stamp, {symbol}))
+                )
+            decisions = ()
         for weight_decision in decisions:
             as_of, weights = weight_decision.as_of, weight_decision.weights
+            stamp = self._local(as_of)
+            if snapshot is not None and (as_of.utcoffset() is None or as_of < snapshot.cutoff):
+                raise WeightStrategyError("decision precedes daily snapshot cutoff")
             if not weights:
                 continue
-            # The available fields can change only at their publication clocks.
-            # The resolver still takes the current cutoff for every decision.
-            boundary = bisect_right(self._contract_clocks, as_of)
-            if bundle is None or boundary != previous_boundary:
-                bundle = self._bundle_at(day, as_of)
-                previous_boundary = boundary
-            resolution = resolve(
-                declaration, bundle, cutoff=as_of, previous=resolution, trading_day=day
-            )
-            context = _Context(self, day, resolution, as_of)
-            stamp = self._local(as_of)
+            if snapshot is None:
+                boundary = bisect_right(self._contract_clocks, as_of)
+                if bundle is None or boundary != previous_boundary:
+                    bundle = self._bundle_at(day, as_of)
+                    previous_boundary = boundary
+                assert declaration is not None
+                resolution = resolve(
+                    declaration, bundle, cutoff=as_of, previous=resolution, trading_day=day
+                )
+            context = _Context(self, day, resolution, as_of, snapshot)
             # A resolved contract with no bar at the decision time cannot be priced; its
             # weight stays visible as a gap instead of reaching the builder.
             unpriced = {
                 index
                 for index, (product, _) in enumerate(weights)
-                if (resolved := effective(resolution, product, as_of, trading_day=day)) is not None
+                if (resolved := context.main(product, as_of)) is not None
                 and not self._has_price(day, stamp, resolved, as_of)
             }
             priced = [weight for index, weight in enumerate(weights) if index not in unpriced]
@@ -369,7 +507,7 @@ class WeightReplay:
             for offset, (product, weight) in enumerate(weights):
                 index = consumed + offset
                 if offset in unpriced:
-                    resolved = effective(resolution, product, as_of, trading_day=day)
+                    resolved = context.main(product, as_of)
                     self.gaps.append(
                         {
                             "trading_date": day,
@@ -381,7 +519,7 @@ class WeightReplay:
                 target = built.pop(0)
                 contract = getattr(target, "contract", None)
                 quantity = getattr(target, "quantity", None)
-                expected_contract = effective(resolution, product, as_of, trading_day=day)
+                expected_contract = context.main(product, as_of)
                 if contract != expected_contract:
                     raise WeightStrategyError(
                         "a target's contract must be the one the host resolved"
@@ -398,23 +536,30 @@ class WeightReplay:
                             context.multiplier(contract, as_of),
                         )
                         self._sizing_inputs[product] = sizing
-                    expected = self.share * weight / (sizing[2] * sizing[3])
+                    episode_share = self.allocation.episode_share(product, self.instance)
+                    expected = episode_share * weight / (sizing[2] * sizing[3])
                     if not isclose(quantity, expected):
                         raise WeightStrategyError(
                             "a target's quantity must come from the injected allocation"
                         )
-                decision = next(d for d in resolution.decisions if d.product == product)
+                decision = (
+                    next(d for d in resolution.decisions if d.product == product)
+                    if snapshot is None and resolution is not None
+                    else None
+                )
+                rule, receipt = _universe_evidence(snapshot, self.rule)
                 self.universe.append(
                     {
                         "day": day.isoformat(),
                         "index": index,
                         "product": product,
-                        "decision_id": decision.decision_id,
-                        "version": decision.version,
-                        "status": decision.status,
+                        "decision_id": decision.decision_id if decision else None,
+                        "version": decision.version if decision else None,
+                        "status": decision.status if decision else "resolved",
                         "contract": contract,
-                        "gaps": [gap.reason for gap in decision.gaps],
-                        "rule": {"name": self.rule.name, "version": self.rule.version},
+                        "gaps": [gap.reason for gap in decision.gaps] if decision else [],
+                        "rule": rule,
+                        "receipt": receipt,
                     }
                 )
                 if contract is None or quantity is None:
@@ -427,12 +572,27 @@ class WeightReplay:
                         }
                     )
                     continue
+                episode_share = self.allocation.episode_share(product, self.instance)
+                self.opportunity_sizing[(day, len(opportunities))] = (
+                    product,
+                    weight,
+                    context.price(contract, as_of),
+                    context.multiplier(contract, as_of),
+                )
                 self.context[(day, len(opportunities))] = {
-                    "share": self.share,
-                    "notional": self.share * abs(weight),
+                    "share": episode_share,
+                    "notional": episode_share * abs(weight),
                     "decision_id": f"{day.isoformat()}#{index}",
                 }
-                managed = {contract} | (held & self._product_symbols(product, resolution))
+                if snapshot is not None:
+                    known = {
+                        item.contract
+                        for item in self._daily_snapshots.values()
+                        if item.selector == snapshot.selector and item.contract is not None
+                    }
+                else:
+                    known = self._product_symbols(product, resolution) if resolution else set()
+                managed = {contract} | (held & known)
                 opportunities.append(
                     (contract, quantity, managed, self._opportunity(day, stamp, managed))
                 )
@@ -445,7 +605,11 @@ class WeightReplay:
         stamps.update(
             bar.timestamp for bars in self.bars_by_day.get(day, {}).values() for bar in bars
         )
-        required = held | {name for _, _, managed, _ in opportunities for name in managed}
+        required = (
+            held
+            | set(unfinished_contracts)
+            | {name for _, _, managed, _ in opportunities for name in managed}
+        )
         economic_updates = {
             stamp: {
                 name: float(self._economic_field(day, name, "multiplier", self._aware(stamp)))
@@ -593,14 +757,40 @@ class WeightReplay:
             ) from exc
 
 
+class _InstanceAllocation:
+    def __init__(self, replay: WeightReplay) -> None:
+        self._replay = replay
+
+    def share(self, instance_count: int) -> float:
+        return self._replay.allocation.share(instance_count)
+
+    def target(
+        self,
+        product: str,
+        contract: str,
+        weight: float,
+        price: float,
+        multiplier: float,
+    ) -> float:
+        return self._replay.allocation.target(
+            product, contract, weight, price, multiplier, instance=self._replay.instance
+        )
+
+    def episode_share(self, product: str, instance: str | None = None) -> float:
+        return self._replay.allocation.episode_share(
+            product, instance if instance is not None else self._replay.instance
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class _Context:
     """Target builder inputs bound to the host's decision cutoff."""
 
     _replay: WeightReplay
     _day: date
-    _resolution: Resolution
+    _resolution: Resolution | None
     _as_of: datetime
+    _snapshot: DailySnapshot | None = None
 
     def _require_cutoff(self, as_of: datetime) -> None:
         if (
@@ -612,6 +802,20 @@ class _Context:
 
     def main(self, product: str, as_of: datetime) -> str | None:
         self._require_cutoff(as_of)
+        if self._snapshot is not None:
+            selector = self._snapshot.selector
+            instrument = selector.rsplit(".", 1)[-1]
+            suffix = instrument.removeprefix(product.rsplit(".", 1)[-1])
+            if product != selector and not (
+                product in self._replay.products
+                and suffix != instrument
+                and suffix
+                and (suffix[0].isdigit() or suffix[0] in "%@$*")
+            ):
+                return None
+            return self._snapshot.contract
+        if self._resolution is None:
+            return None
         return effective(self._resolution, product, self._as_of, trading_day=self._day)
 
     def price(self, contract: str, as_of: datetime) -> float:
@@ -625,8 +829,8 @@ class _Context:
         return float(self._replay._economic_field(self._day, contract, "multiplier", self._as_of))
 
     @property
-    def allocation(self) -> Allocation:
-        return self._replay.allocation
+    def allocation(self) -> _InstanceAllocation:
+        return _InstanceAllocation(self._replay)
 
 
 def _bars_of_the_day(day_bars: Mapping[str, Sequence[Bar]]) -> dict[datetime, dict[str, Bar]]:

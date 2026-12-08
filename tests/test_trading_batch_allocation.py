@@ -1,10 +1,59 @@
 from datetime import date, datetime
 
 import pytest
+from cost_stub import Costs
 from gateway_stub import gateway_engine as TradingDayEngine
 
-from joseph_mini.trading.economics import ProductCommissionConfig
 from joseph_mini.trading.models import Bar
+
+
+def test_other_product_position_keeps_instance_share_locked() -> None:
+    from joseph_mini.portfolio import EqualNotionalAllocation
+
+    day = date(2025, 1, 2)
+    first, second = "CFFEX.IC2503", "CFFEX.IF2503"
+
+    def bar(symbol: str, hour: int) -> Bar:
+        return Bar(
+            timestamp=datetime(2025, 1, 2, hour),
+            open_time=datetime(2025, 1, 2, hour - 1),
+            trading_date=day,
+            symbol=symbol,
+            open=100,
+            high=100,
+            low=100,
+            close=100,
+            volume=100,
+        )
+
+    policy = EqualNotionalAllocation(1000)
+    policy.share(2)
+
+    def resize(index, symbol, quantity, active, pending):
+        if index == 1:
+            policy.share(1)
+        if not active and not pending and "instance" in policy._episode_shares:
+            policy.release("instance")
+        return policy.target(symbol[6:-4], symbol, 1, 100, 10, instance="instance")
+
+    engine = TradingDayEngine(
+        initial_capital=1000, multiplier=10, margin_rate=0.1, cost_inputs=Costs(rate=0)
+    )
+    result = engine.replay_target_day(
+        trading_date=day,
+        opportunities=[
+            (first, 1, {first}, {first: bar(first, 10)}),
+            (second, 1, {second}, {second: bar(second, 11)}),
+        ],
+        settlement_price={first: 100, second: 100},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={first: 0.1, second: 0.1},
+        resize_target=resize,
+    )
+    assert {fill.symbol: fill.fill_quantity for fill in result.fills} == {
+        first: 0.5,
+        second: 0.5,
+    }
 
 
 def test_same_slice_allocates_in_product_order_with_opening_fee() -> None:
@@ -29,7 +78,7 @@ def test_same_slice_allocates_in_product_order_with_opening_fee() -> None:
         initial_capital=150,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0.0001),
+        cost_inputs=Costs(rate=0.0001),
     )
     result = engine.replay_target_day(
         trading_date=day,
@@ -43,7 +92,7 @@ def test_same_slice_allocates_in_product_order_with_opening_fee() -> None:
     )
     quantities = {fill.symbol: fill.fill_quantity for fill in result.fills}
     assert quantities[first] == pytest.approx(1)
-    assert quantities[second] == pytest.approx(49.9 / 100.1)
+    assert quantities[second] == pytest.approx(0.4985)
 
 
 def test_batch_does_not_spend_same_slice_close_proceeds() -> None:
@@ -67,7 +116,7 @@ def test_batch_does_not_spend_same_slice_close_proceeds() -> None:
         initial_capital=100.1,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0.0001),
+        cost_inputs=Costs(rate=0.0001),
     )
     result = engine.replay_target_day(
         trading_date=day,
@@ -84,7 +133,7 @@ def test_batch_does_not_spend_same_slice_close_proceeds() -> None:
     new_fills = [fill for fill in result.fills if fill.symbol == new]
     assert len(new_fills) == 1
     assert new_fills[0].timestamp == datetime(2025, 1, 2, 12)
-    assert new_fills[0].fill_quantity == pytest.approx(99.9 / 100.1)
+    assert new_fills[0].fill_quantity == pytest.approx(0.998)
 
 
 def test_opposite_side_batch_uses_larger_side_margin() -> None:
@@ -108,7 +157,7 @@ def test_opposite_side_batch_uses_larger_side_margin() -> None:
         initial_capital=100.2,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0.0001),
+        cost_inputs=Costs(rate=0.0001),
     )
     result = engine.replay_target_day(
         trading_date=day,
@@ -144,7 +193,7 @@ def test_close_before_hedge_open_is_rechecked_against_actual_positions() -> None
         initial_capital=100,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     ).replay_target_day(
         trading_date=day,
         opportunities=[
@@ -181,7 +230,7 @@ def test_close_fee_is_accounted_for_before_actual_hedge_open() -> None:
         initial_capital=120,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0.01),
+        cost_inputs=Costs(rate=0.01),
     ).replay_target_day(
         trading_date=day,
         opportunities=[
@@ -216,7 +265,7 @@ def test_overflowing_finite_allocation_fails_closed() -> None:
             initial_capital=1e300,
             multiplier=1e200,
             margin_rate=0.1,
-            commission_config=ProductCommissionConfig(rate=0),
+            cost_inputs=Costs(rate=0),
         ).replay_target_day(
             trading_date=day,
             symbol=symbol,
@@ -250,7 +299,7 @@ def test_full_margin_roll_waits_for_next_batch() -> None:
         initial_capital=100,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     ).replay_target_day(
         trading_date=day,
         opportunities=[
@@ -291,7 +340,7 @@ def test_unfilled_open_reservation_is_not_reallocated_within_batch() -> None:
         initial_capital=100,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     ).replay_target_day(
         trading_date=day,
         opportunities=[
@@ -325,7 +374,7 @@ def test_margin_budget_defaults_to_account_balance() -> None:
         initial_capital=20_000_000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     ).replay_target_day(
         trading_date=day,
         symbol=symbol,
@@ -339,10 +388,8 @@ def test_margin_budget_defaults_to_account_balance() -> None:
     assert result.fills[0].fill_quantity == pytest.approx(150_000)
 
 
-@pytest.mark.parametrize(
-    "config", [ProductCommissionConfig(rate=0.01), ProductCommissionConfig(fixed_per_lot=10)]
-)
-def test_allocation_reserves_configured_opening_commission(config: ProductCommissionConfig) -> None:
+@pytest.mark.parametrize("config", [Costs(rate=0.01), Costs(fixed_per_lot=10)])
+def test_allocation_reserves_configured_opening_commission(config: Costs) -> None:
     day = date(2025, 1, 2)
     symbol = "CFFEX.IF2503"
     bar = Bar(
@@ -357,7 +404,7 @@ def test_allocation_reserves_configured_opening_commission(config: ProductCommis
         volume=100,
     )
     result = TradingDayEngine(
-        initial_capital=100, multiplier=10, margin_rate=0.1, commission_config=config
+        initial_capital=100, multiplier=10, margin_rate=0.1, cost_inputs=config
     ).replay_target_day(
         trading_date=day,
         symbol=symbol,

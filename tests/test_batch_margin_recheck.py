@@ -2,6 +2,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -142,14 +143,24 @@ def test_day_end_recheck_before_session_end(monkeypatch):
 
 def test_batch_publishes_margin_cancellation(tmp_path, monkeypatch):
     import weight_stub
-    from test_batch_next_open import NextOpenStub, with_ih
-    from test_batch_weights import env_builder, rows, run, shanghai
+    from test_batch_next_open import NextOpenStub
+    from test_batch_universe_wiring import (
+        _activate_selector_fixture,
+        _selector_config,
+        _selector_data_with_null_on,
+    )
+    from test_batch_weights import env_builder, run, shanghai
 
     monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", NextOpenStub)
-    data = with_ih(rows())
+    build = env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    data = _selector_data_with_null_on(None)
+    for row in data["contract-observation"]:
+        if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2503":
+            row["open_interest"]["value"] = 9000
     for row in data["contract-day"]:
         if row["day"] in ("2025-01-02", "2025-01-03"):
-            row["margin_rate"] = 0.5
+            row["margin_rate"] = 0.95 if row["symbol"] == "CFFEX.IF2503" else 0.5
     stamp = shanghai("2025-01-03", "11:00")
     data["example-bars"].append(
         {"day": "2025-01-03", "subject": "IF", "symbol": "IF", "timestamp": stamp, "close": 3000.0}
@@ -160,29 +171,32 @@ def test_batch_publishes_margin_cancellation(tmp_path, monkeypatch):
             "subject": "IF",
             "symbol": A,
             "timestamp": stamp,
-            "open": 7500.0,
-            "high": 7500.0,
-            "low": 3000.0,
-            "close": 3000.0,
+            "open": 100.0,
+            "high": 3000.0,
+            "low": 100.0,
+            "close": 100.0,
             "volume": 100.0,
         }
     )
-    config = env_builder(tmp_path, monkeypatch)(
-        data,
-        initial={"IF": A, "IH": B},
-        products=("IF", "IH"),
-        weights_by_day={"2025-01-03": 0.9},
-    )
-    tables = run(tmp_path, config).instances["strategy-1"].tables
+    config_path = _selector_config(build, data)
+    config = yaml.safe_load(config_path.read_text())
+    config["portfolio"]["accounts"][0]["initial_capital"] = 100_000
+    config_path.write_text(yaml.safe_dump(config))
+    tables = run(tmp_path, config_path).instances["strategy-1"].tables
     actions = tables["actions"].to_pylist()
     assert len(actions) == 1
     action = actions[0]
     order = next(
         row for row in tables["orders"].to_pylist() if row["order_id"] == action["order_id"]
     )
-    assert order["symbol"] == B and order["status"] == "CANCELLED"
+    assert order["symbol"] == "CFFEX.IF2503" and order["status"] == "CANCELLED"
     assert order["reason"] == action["reason"]
+    assert action["action"] == "cancel"
+    assert action["timestamp"] == "2025-01-03T11:00:00"
     assert action["reason"] == (
-        "Insufficient margin: required 450000.00, available 74415.00, shortfall 375585.00"
+        "Insufficient margin: required 57000.00, available 41993.80, shortfall 15006.20"
     )
-    assert (action["required_margin"], action["available_margin"]) == (450000.0, 74415.0)
+    assert (action["required_margin"], action["available_margin"]) == (57000.0, 41993.8)
+    closing = next(row for row in tables["orders"].to_pylist() if row["offset"] == "CLOSE")
+    assert closing["symbol"] == A and closing["status"] == "FILLED"
+    assert closing["average_fill_price"] == 100.0

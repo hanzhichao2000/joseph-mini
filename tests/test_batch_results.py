@@ -3,6 +3,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 import pytest
+from cost_stub import Costs
 from gateway_stub import gateway_engine as TradingDayEngine
 
 from joseph_mini.batch_results import (
@@ -11,7 +12,6 @@ from joseph_mini.batch_results import (
     reserve_output,
     write_results,
 )
-from joseph_mini.trading.economics import ProductCommissionConfig
 from joseph_mini.trading.models import Bar
 
 START, END = date(2024, 1, 3), date(2024, 1, 4)
@@ -24,7 +24,7 @@ def instance():
         initial_capital=10_000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(fixed_per_lot=2),
+        cost_inputs=Costs(rate=0, fixed_per_lot=2),
     )
     results = []
     for day in (START, END):
@@ -55,6 +55,16 @@ def instance():
         [{"capability": "bars", "provider": "fixture", "revisions": []}],
         "same_close",
     )
+
+
+def test_runtime_artifacts_contain_only_the_redacted_view(tmp_path, instance):
+    reserve_output(tmp_path)
+    redacted = {"JOSEPH_SAMPLE_SECRET": "***"}
+    write_results(tmp_path, START, END, [instance], runtime_config=redacted)
+    result = read_results(tmp_path)
+    assert result.manifest["runtime"] == redacted
+    assert result.run is None or result.run["runtime"] == redacted
+    assert "secret-canary" not in json.dumps(result.manifest)
 
 
 def test_round_trip_keeps_settlement_and_counts_cumulative_ledger_once(tmp_path, instance):
@@ -90,7 +100,7 @@ def test_flat_no_signal_days_keep_daily_equity(tmp_path):
         initial_capital=10_000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(fixed_per_lot=2),
+        cost_inputs=Costs(rate=0, fixed_per_lot=2),
     )
     timestamp = datetime.combine(END, time(10))
     bar = Bar(

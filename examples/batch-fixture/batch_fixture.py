@@ -39,6 +39,7 @@ class FixtureProvider:
             "contract-bars-5m",
             "contract-day",
             "trading_calendar",
+            "execution-costs",
         )
     )
 
@@ -58,14 +59,18 @@ class FixtureProvider:
 
     @staticmethod
     def coverage(revision):
-        with revision.open_verified("rows.json") as stream:
+        with revision.open_verified(
+            "coverage.json" if revision.record.capability_id == "execution-costs" else "rows.json"
+        ) as stream:
             rows = json.load(stream)
         capability = revision.record.capability_id
         return Coverage("fixture", "1", frozenset(_cell(capability, row) for row in rows), True)
 
     @staticmethod
     def iter_events(revision, capability):
-        with revision.open_verified("rows.json") as stream:
+        with revision.open_verified(
+            "coverage.json" if revision.record.capability_id == "execution-costs" else "rows.json"
+        ) as stream:
             rows = json.load(stream)
         for row in rows:
             yield _cell(capability, row), datetime.fromisoformat(row["timestamp"]), row
@@ -82,6 +87,23 @@ class FixtureProvider:
         if not rows:
             return ()
         rows.sort(key=lambda row: (datetime.fromisoformat(row["timestamp"]), row["subject"]))
+        if capability == "execution-costs":
+            destinations = []
+            for day in sorted({row["day"] for row in rows}):
+                batch = _Rows(
+                    [row for row in rows if row["day"] == day],
+                    ("day", "subject", "timestamp"),
+                )
+                destination = target_dir / f"{capability}-{day}-{batch.digest}"
+                publish_revision(
+                    batch,
+                    capability,
+                    Window(start=date.fromisoformat(day), end=date.fromisoformat(day)),
+                    destination,
+                    receipt_name="receipt.json",
+                )
+                destinations.append(destination)
+            return tuple(destinations)
         covered_days = [_cell(capability, row).day for row in rows]
         window = Window(start=min(covered_days), end=max(covered_days))
         batch = _Rows(rows)
@@ -91,14 +113,29 @@ class FixtureProvider:
 
 
 class _Rows:
-    def __init__(self, rows):
-        self.data = json.dumps(rows, sort_keys=True).encode()
+    def __init__(self, rows, strip_fields=()):
+        self.coverage_data = json.dumps(rows, sort_keys=True).encode() if strip_fields else None
+        content = [
+            {key: value for key, value in row.items() if key not in strip_fields}
+            for row in rows
+        ]
+        self.data = json.dumps(content, sort_keys=True).encode()
         self.digest = hashlib.sha256(self.data).hexdigest()
 
     def export(self, capability, window, out_dir):
-        (out_dir / "rows.json").write_bytes(self.data)
-        files = (RevisionFile(path="rows.json", size=len(self.data), digest=self.digest),)
-        digest = RevisionRecord.compute_content_digest(capability, "1", "fixture", files)
+        data_file = "execution-costs.json" if self.coverage_data is not None else "rows.json"
+        (out_dir / data_file).write_bytes(self.data)
+        files = [RevisionFile(path=data_file, size=len(self.data), digest=self.digest)]
+        if self.coverage_data is not None:
+            (out_dir / "coverage.json").write_bytes(self.coverage_data)
+            files.append(
+                RevisionFile(
+                    path="coverage.json",
+                    size=len(self.coverage_data),
+                    digest=hashlib.sha256(self.coverage_data).hexdigest(),
+                )
+            )
+        digest = RevisionRecord.compute_content_digest(capability, "1", "fixture", tuple(files))
         return RevisionRecord(
             revision_id=digest,
             capability_id=capability,
@@ -106,7 +143,7 @@ class _Rows:
             source="fixture",
             content_digest=digest,
             window=RevisionWindow(start=window.start, end=window.end),
-            files=files,
+            files=tuple(files),
         )
 
 

@@ -3,7 +3,6 @@ portfolio:
   accounts:
     - initial_capital: 200000
       kind: virtual
-      commission: {rate: 0.0001, fixed_per_lot: 0}
   allocation: equal_notional
 strategies:
   - klass: FixtureStrategy
@@ -14,4 +13,5 @@ dal:
   cache_dir: cache
   sources:
     example-bars: [fixture]
+    execution-costs: [fixture]
     trading_calendar: [fixture]

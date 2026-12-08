@@ -11,16 +11,19 @@ requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
 dependencies = [
     "pydantic-settings>=2.13.1",
-    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@4ef4043c42e3fb131343b40e36ff106741ddbe6a",
-    "joseph-trading-gw @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@ad9e95eaea3c729a72840f8e03e08676c5ec148a",
-    "joseph-trading-gw-bar @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@ad9e95eaea3c729a72840f8e03e08676c5ec148a#subdirectory=plugins/bar",
+    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@4e70486b5f8ccef2ba6af12910073039d76df125",
+    "joseph-trading-gw @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@f6a2340e1eff466afef2e5c8ff8d65266a34cf9a",
+    "joseph-trading-gw-bar @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@f6a2340e1eff466afef2e5c8ff8d65266a34cf9a#subdirectory=plugins/bar",
     "PyYAML>=6",
     "pyarrow>=14",
-    "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@f3fd16c7fb1bc301a37f276d7909de0dda58644a",
+    "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@a3e7c0a211e6edda1000b33282c20ce90742422f",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.17.6", "mypy>=2.4.1", "pre-commit>=3", "pandas>=2", "types-PyYAML>=6"]
+dev = [
+    "pytest>=8", "ruff>=0.17.6", "mypy>=2.4.1", "pre-commit>=3", "pandas>=2", "types-PyYAML>=6",
+    "joseph-dal-universe-futures @ git+https://github.com/hanzhichao2000/joseph-dal.git@4e70486b5f8ccef2ba6af12910073039d76df125#subdirectory=providers/universe-futures",
+]
 ux = ["rich>=14.3.3"]
 
 [project.scripts]

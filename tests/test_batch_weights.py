@@ -16,6 +16,7 @@ CAPABILITIES = (
     "example-bars",
     "contract-bars-5m",
     "contract-day",
+    "execution-costs",
 )
 RULE = {"name": "oi", "version": "1", "metric": "open_interest"}
 
@@ -127,6 +128,25 @@ def rows(prior=True):
                     "maturity_date": "2025-02-21",
                 }
             )
+    execution_costs = [
+        {
+            "day": day,
+            "subject": None,
+            "timestamp": shanghai(
+                (date.fromisoformat(day) - timedelta(days=1)).isoformat(), "15:00"
+            ),
+            "symbol": symbol,
+            "trading_date": day,
+            "known_at": shanghai(
+                (date.fromisoformat(day) - timedelta(days=1)).isoformat(), "15:00"
+            ),
+            "rate": 0.0001,
+            "fixed_per_lot": 0,
+            "multiplier": 300.0,
+        }
+        for day in trading_days(last="2025-01-06")
+        for symbol in ("CFFEX.IF2502", "CFFEX.IF2503", "CFFEX.IH2502")
+    ]
     return {
         "trading_calendar": calendar,
         "example-bars": [
@@ -142,6 +162,7 @@ def rows(prior=True):
         ],
         "contract-bars-5m": bars,
         "contract-day": contract_day,
+        "execution-costs": execution_costs,
     }
 
 
@@ -153,7 +174,7 @@ def env_builder(tmp_path, monkeypatch):
         data,
         *,
         sources=None,
-        universe=RULE,
+        universe=None,
         initial=None,
         weight=0.6,
         products=("IF",),
@@ -170,7 +191,7 @@ def env_builder(tmp_path, monkeypatch):
         config = {
             "plugins": ["weight_stub", "batch_fixture"],
             "portfolio": {
-                "accounts": [{"initial_capital": 3_000_000, "commission": {"rate": 0.0001}}],
+                "accounts": [{"initial_capital": 3_000_000}],
                 "allocation": "equal_notional",
             },
             "strategies": [
@@ -180,6 +201,7 @@ def env_builder(tmp_path, monkeypatch):
                         "weight": weight,
                         "products": list(products),
                         "weights_by_day": weights_by_day,
+                        "primary_instrument": "CFFEX.IF2502",
                     },
                 }
             ],
@@ -213,6 +235,38 @@ def run(tmp_path, config, output="out"):
         date_source="cli",
     )
     return read_results(tmp_path / output)
+
+
+def test_batch_artifacts_use_frozen_redacted_runtime(tmp_path, env, monkeypatch, capsys):
+    from joseph_api.env import Declaration
+
+    from joseph_mini.runtime import bootstrap_context
+
+    canary = "runtime-secret-canary-287"
+    monkeypatch.setenv("JOSEPH_SAMPLE_SECRET", canary)
+    monkeypatch.setenv("JOSEPH_PROGRESS", "off")
+    context = bootstrap_context(
+        declarations=[Declaration(owner="sample", name="JOSEPH_SAMPLE_SECRET", sensitive=True)],
+        reservations=[("sample", "JOSEPH_SAMPLE_")],
+    )
+    monkeypatch.setenv("JOSEPH_SAMPLE_SECRET", "changed")
+    config = load_config(env(rows()), start="2025-01-02", end="2025-01-03")
+    output = tmp_path / "runtime-out"
+    run_batch(
+        config,
+        base_dir=tmp_path / "runtime-work",
+        output=output,
+        date_source="cli",
+        runtime=context,
+    )
+    result = read_results(output)
+    assert context.values["JOSEPH_SAMPLE_SECRET"] == canary
+    assert result.manifest["runtime"]["JOSEPH_SAMPLE_SECRET"] == "***"
+    assert result.run["runtime"]["JOSEPH_SAMPLE_SECRET"] == "***"
+    captured = capsys.readouterr()
+    assert canary not in captured.out + captured.err
+    assert canary not in (output / "run.json").read_text()
+    assert canary not in (output / "manifest.json").read_text()
 
 
 @pytest.mark.parametrize(
@@ -249,6 +303,51 @@ def test_framework_demand_cannot_serve_as_the_strategy_clock(tmp_path, env, monk
     assert not (tmp_path / "out").exists()
 
 
+def test_selector_primary_rejects_duplicate_product_before_data_access(tmp_path, env):
+    config_path = env(rows())
+    config = yaml.safe_load(config_path.read_text())
+    config["strategies"][0]["params"].update(primary_instrument="CFFEX.IF*1", product="IF")
+    config_path.write_text(yaml.safe_dump(config))
+
+    with pytest.raises(ValueError, match="product.*primary_instrument"):
+        load_config(config_path, start="2025-01-02", end="2025-01-03")
+    assert not (tmp_path / "out" / "run.json").exists()
+
+
+def test_batch_decides_all_instances_by_trading_day(tmp_path, env, monkeypatch):
+    from weight_stub import WeightStub
+
+    calls = []
+    original = WeightStub.decide
+
+    def decide(self, as_of, view):
+        result = original(self, as_of, view)
+        if result:
+            calls.append((self.weight, self.decisions[-1]["trading_date"]))
+        return result
+
+    monkeypatch.setattr(WeightStub, "decide", decide)
+    config_path = env(rows())
+    config = yaml.safe_load(config_path.read_text())
+    other = {**config["strategies"][0], "params": {**config["strategies"][0]["params"]}}
+    other["params"]["weight"] = 0.4
+    config["strategies"].append(other)
+    config_path.write_text(yaml.safe_dump(config))
+
+    run(tmp_path, config_path)
+
+    assert calls == [
+        (0.6, date(2025, 1, 2)),
+        (0.6, date(2025, 1, 2)),
+        (0.4, date(2025, 1, 2)),
+        (0.4, date(2025, 1, 2)),
+        (0.6, date(2025, 1, 3)),
+        (0.6, date(2025, 1, 3)),
+        (0.4, date(2025, 1, 3)),
+        (0.4, date(2025, 1, 3)),
+    ]
+
+
 def test_weight_decide_uses_admitted_clock_and_bounded_strategy_rows(tmp_path, env, monkeypatch):
     import weight_stub
     from joseph_dal.coverage import CoverageCell
@@ -274,6 +373,7 @@ def test_weight_decide_uses_admitted_clock_and_bounded_strategy_rows(tmp_path, e
         lookback_sessions = 0
         session_admission = False
         decision_timing = "same_close"
+        primary_instrument = "CFFEX.IF2502"
 
         build_targets = weight_stub.WeightStub.build_targets
 
@@ -407,7 +507,7 @@ def test_weight_inputs_decode_one_replay_day_at_a_time(tmp_path, env, monkeypatc
 
 @pytest.mark.parametrize("lookback", [0, 1])
 @pytest.mark.parametrize("overlapping_execution", [False, True])
-def test_interleaved_trading_days_decide_in_utc_order(
+def test_interleaved_trading_days_decide_in_trading_day_order(
     tmp_path, env, monkeypatch, lookback, overlapping_execution
 ):
     from zoneinfo import ZoneInfo
@@ -444,6 +544,7 @@ def test_interleaved_trading_days_decide_in_utc_order(
         if row["day"] == first:
             row.update(timestamp=shanghai(first, "22:10"), known_at=shanghai(first, "22:10"))
 
+    ordered_clocks = sorted(clocks, key=lambda item: (item[0], item[1], item[2]))
     calls = []
     builds = []
     original_build = WeightStub.build_targets
@@ -451,7 +552,7 @@ def test_interleaved_trading_days_decide_in_utc_order(
     def decide(self, as_of, view):
         visible = [(row["day"], row["timestamp"]) for row in view.rows(self.clock)]
         self.weight = (len(calls) + 1) / 10
-        day = clocks[len(calls)][0]
+        day = ordered_clocks[len(calls)][0]
         calls.append((as_of, visible, self.weight))
         index = sum(record["trading_date"].isoformat() == day for record in self.decisions)
         self.decisions.append(
@@ -482,11 +583,11 @@ def test_interleaved_trading_days_decide_in_utc_order(
         return
     result = run(tmp_path, env(data))
     assert [stamp.isoformat() for stamp, _, _ in calls] == [
-        shanghai(civil_day, clock) for _, civil_day, clock in clocks
+        shanghai(civil_day, clock) for _, civil_day, clock in ordered_clocks
     ]
     assert [weight for _, _, weight in calls] == [0.1, 0.2, 0.3, 0.4, 0.5]
     for index, (stamp, visible, _) in enumerate(calls):
-        day = clocks[index][0]
+        day = ordered_clocks[index][0]
         expected_days = {day} | ({first} if lookback and day == second else set())
         assert visible == [
             (seen_day, shanghai(civil_day, seen_clock))
@@ -497,11 +598,11 @@ def test_interleaved_trading_days_decide_in_utc_order(
         assert all(datetime.fromisoformat(row_stamp) <= stamp for _, row_stamp in visible)
     records = result.instances["strategy-1"].tables["decisions"].to_pylist()
     assert {(str(row["trading_date"]), row["weight"]) for row in records} == {
-        (day, (index + 1) / 10) for index, (day, _, _) in enumerate(clocks)
+        (day, (index + 1) / 10) for index, (day, _, _) in enumerate(ordered_clocks)
     }
     assert {(stamp.isoformat(), weights[0][1]) for stamp, weights in builds} == {
         (shanghai(civil_day, clock), (index + 1) / 10)
-        for index, (day, civil_day, clock) in enumerate(clocks)
+        for index, (day, civil_day, clock) in enumerate(ordered_clocks)
         if day == first or civil_day == second
     }
     allocations = result.instances["strategy-1"].tables["allocations"].to_pylist()
@@ -751,8 +852,8 @@ def test_weight_replay_retains_bar_window_by_trading_session(tmp_path, env, monk
     retained = {}
     fed = {}
 
-    def plan(self, day, targets, positions, previous):
-        result = original_plan(self, day, targets, positions, previous)
+    def plan(self, day, targets, positions, previous, **kwargs):
+        result = original_plan(self, day, targets, positions, previous, **kwargs)
         retained[day] = {bar.trading_date for bar in self.bars.values()}
         fed[day] = {bar.trading_date for at_time in result[0].bars for bar in at_time.values()}
         if day == friday:
@@ -921,12 +1022,12 @@ def test_weights_become_engine_days_sized_by_the_portfolio(tmp_path, env):
     assert result.instances["strategy-1"].summary["fill_count"] == 2
     universe = result.run["strategies"][0]["universe"]
     assert [(e["day"], e["index"], e["contract"], e["status"]) for e in universe] == [
-        ("2025-01-02", 0, "CFFEX.IF2502", "hold"),
-        ("2025-01-02", 1, "CFFEX.IF2502", "hold"),
-        ("2025-01-03", 0, "CFFEX.IF2502", "gap"),
-        ("2025-01-03", 1, "CFFEX.IF2502", "gap"),
+        ("2025-01-02", 0, "CFFEX.IF2502", "resolved"),
+        ("2025-01-02", 1, "CFFEX.IF2502", "resolved"),
+        ("2025-01-03", 0, "CFFEX.IF2502", "resolved"),
+        ("2025-01-03", 1, "CFFEX.IF2502", "resolved"),
     ]
-    assert all(entry["rule"] == {"name": "oi", "version": "1"} for entry in universe)
+    assert all(entry["rule"] is None and entry["receipt"] is None for entry in universe)
 
 
 @pytest.mark.parametrize(
@@ -967,22 +1068,21 @@ def test_target_context_accepts_the_same_instant_in_utc(tmp_path, env, monkeypat
         assert table.equals(baseline[name]), name
 
 
-def test_missing_initial_state_is_an_explicit_gap(tmp_path, env):
+def test_fixed_contract_does_not_require_legacy_initial_state(tmp_path, env):
     result = run(tmp_path, env(rows(), initial={}))
     tables = result.instances["strategy-1"].tables
-    assert tables["orders"].num_rows == 0
-    assert all("universe gap" in row["reason"] for row in tables["allocations"].to_pylist())
-    assert [entry["status"] for entry in result.run["strategies"][0]["universe"]] == ["gap"] * 4
+    assert tables["fills"].num_rows > 0
+    assert [entry["status"] for entry in result.run["strategies"][0]["universe"]] == [
+        "resolved"
+    ] * 4
     assert [row["weight"] for row in tables["decisions"].to_pylist()] == [0.6] * 4
 
 
-def test_framework_demands_need_sources_and_a_rule(tmp_path, env):
+def test_framework_demands_need_sources(tmp_path, env):
     data = rows()
     sources = {c: ["fixture"] for c in CAPABILITIES if c != "contract-day"}
     with pytest.raises(BatchError, match="configure sources for each demand"):
         run(tmp_path, env(data, sources=sources))
-    with pytest.raises(BatchError, match="needs a universe rule"):
-        run(tmp_path, env(data, universe=None))
 
 
 def _after_cut_rows():
@@ -1070,16 +1170,14 @@ def test_intraday_truncation_leaves_the_morning_decision_unchanged(tmp_path, env
     ):
         assert left, f"{name}: the morning decision produced no rows"
         assert left == right, name
-    # The 15:00 data is unknown at 09:35, so the morning mapping is the same in both runs.
-    # The 15:00 decision reads it and moves the main contract from the next trading day on;
-    # that day only reports a gap because the calendar ends there.
+    # A fixed real contract bypasses later observations and remains frozen for every decision.
     assert tuple(_universe(altered, "2025-01-02")[k] for k in ("contract", "status")) == (
         "CFFEX.IF2502",
-        "hold",
+        "resolved",
     )
-    for result, contract in ((baseline, "CFFEX.IF2502"), (altered, "CFFEX.IF2503")):
+    for result in (baseline, altered):
         entry = _universe(result, "2025-01-03")
-        assert (entry["contract"], entry["status"]) == (contract, "gap")
+        assert (entry["contract"], entry["status"]) == ("CFFEX.IF2502", "resolved")
 
 
 def test_target_context_uses_only_economics_published_by_the_decision(tmp_path, env, monkeypatch):
@@ -1259,7 +1357,7 @@ def test_host_bar_waits_for_its_dal_arrival(tmp_path, env, monkeypatch):
     assert close == 2.0
 
 
-def test_a_later_field_does_not_hide_a_value_known_at_the_decision(tmp_path, env):
+def test_fixed_snapshot_ignores_later_contract_fields(tmp_path, env):
     data = _after_cut_rows()
     # IF2503's open interest is known at 14:40 and its settlement only at 14:55; the
     # decision at 14:55 would pull that later field into a bundle shared by the day.
@@ -1293,21 +1391,11 @@ def test_a_later_field_does_not_hide_a_value_known_at_the_decision(tmp_path, env
         for e in result.run["strategies"][0]["universe"]
         if e["day"] == "2025-01-02"
     ]
-    assert entries == [(0, "hold"), (1, "roll"), (2, "roll"), (3, "roll")]
-    assert _universe(result, "2025-01-03")["contract"] == "CFFEX.IF2503"
+    assert entries == [(0, "resolved"), (1, "resolved"), (2, "resolved"), (3, "resolved")]
+    assert _universe(result, "2025-01-03")["contract"] == "CFFEX.IF2502"
 
 
-def test_partial_latest_observation_gaps_until_metric_is_known(tmp_path, env, monkeypatch):
-    from joseph_mini import weights
-
-    calls = []
-    original_resolve = weights.resolve
-
-    def record_resolve(*args, **kwargs):
-        calls.append(kwargs)
-        return original_resolve(*args, **kwargs)
-
-    monkeypatch.setattr(weights, "resolve", record_resolve)
+def test_fixed_snapshot_ignores_partial_later_observation(tmp_path, env):
     data = rows()
     for row in data["contract-day"]:
         if row["day"] == "2024-12-31" and row["symbol"] == "CFFEX.IF2502":
@@ -1317,11 +1405,9 @@ def test_partial_latest_observation_gaps_until_metric_is_known(tmp_path, env, mo
         if row["day"] == "2025-01-02":
             row["availability"]["open_interest"] = shanghai("2025-01-02", "15:00")
     result = run(tmp_path, env(data))
-    assert calls[0]["cutoff"] == datetime.fromisoformat(shanghai("2025-01-02", "09:20"))
-    assert calls[0]["trading_day"] == date(2024, 12, 31)
     morning, close = (_universe(result, "2025-01-02", i) for i in (0, 1))
-    assert (morning["status"], morning["contract"]) == ("gap", None)
-    assert (close["status"], close["contract"]) == ("hold", "CFFEX.IF2502")
+    assert (morning["status"], morning["contract"]) == ("resolved", "CFFEX.IF2502")
+    assert (close["status"], close["contract"]) == ("resolved", "CFFEX.IF2502")
 
 
 def test_allocation_rows_link_to_the_weight_decision_they_come_from(tmp_path, env, monkeypatch):
@@ -1374,8 +1460,8 @@ def test_allocation_rows_link_to_the_weight_decision_they_come_from(tmp_path, en
                     "volume": 100.0,
                 }
             )
-    # IF has no initial state, so its targets gap while IH's fill.
-    result = run(tmp_path, env(data, initial={"IH": ih}, products=("IF", "IH")))
+    # The fixed primary maps IF; IH remains unmapped and must retain its own decision IDs.
+    result = run(tmp_path, env(data, products=("IF", "IH")))
     first_clock = datetime.fromisoformat(shanghai("2025-01-02", "09:35"))
     assert build_calls[:2] == [(first_clock, [("IF", 0.6)]), (first_clock, [("IH", 0.6)])]
     tables = result.instances["strategy-1"].tables
@@ -1386,20 +1472,20 @@ def test_allocation_rows_link_to_the_weight_decision_they_come_from(tmp_path, en
     ]
     allocations = tables["allocations"].to_pylist()
     assert [r["decision_id"] for r in allocations if r["requested_quantity"] is None] == [
-        "2025-01-02#0",
-        "2025-01-02#2",
-        "2025-01-03#0",
-        "2025-01-03#2",
+        "2025-01-02#1",
+        "2025-01-02#3",
+        "2025-01-03#1",
+        "2025-01-03#3",
     ]
     filled = [r for r in allocations if r["requested_quantity"] is not None]
     assert [(r["decision_id"], r["requested_quantity"]) for r in filled] == [
-        ("2025-01-02#1", 2.0),
-        ("2025-01-02#3", 2.0),
-        ("2025-01-03#1", 2.0),
-        ("2025-01-03#3", 2.0),
+        ("2025-01-02#0", 2.0),
+        ("2025-01-02#2", 2.0),
+        ("2025-01-03#0", 2.0),
+        ("2025-01-03#2", 2.0),
     ]
     orders = [r for r in tables["orders"].to_pylist() if r["kind"] == "decision"]
-    assert [(r["decision_id"], r["symbol"]) for r in orders] == [("2025-01-02#1", ih)]
+    assert [(r["decision_id"], r["symbol"]) for r in orders] == [("2025-01-02#0", "CFFEX.IF2502")]
 
 
 def test_a_night_bar_keeps_the_trading_day_of_its_row(tmp_path, env):

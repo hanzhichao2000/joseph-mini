@@ -2,11 +2,11 @@ from datetime import date, datetime
 
 import joseph_trading_gw
 import pytest
+from cost_stub import Costs, SymbolCosts
 from gateway_stub import gateway_engine as TradingDayEngine
 from gateway_stub import gateway_replay as replay_day
 
 from joseph_mini.trading import day_engine
-from joseph_mini.trading.economics import ProductCommissionConfig
 from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.models import Bar, Fill, Order
 
@@ -57,7 +57,7 @@ def test_intraday_targets_multiple_products_and_roll() -> None:
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     result = engine.replay_target_day(
         trading_date=DAY,
@@ -96,7 +96,7 @@ def test_intraday_missing_bar_rolls_back_fills_and_date() -> None:
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     other = "CFFEX.IH2503"
     kwargs = {
@@ -124,7 +124,7 @@ def test_empty_bars_with_unmet_target_fails_explicitly() -> None:
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     with pytest.raises(ValueError, match="missing bar"):
         engine.replay_target_day(
@@ -144,7 +144,7 @@ def test_flat_zero_target_without_bars_is_rejected_without_committing_day() -> N
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     kwargs = {
         "trading_date": DAY,
@@ -167,12 +167,14 @@ def test_partial_target_fill_fails_closed_and_rolls_back() -> None:
         "initial_capital": 10000,
         "multiplier": 10,
         "margin_rate": 0.1,
-        "commission_config": ProductCommissionConfig(fixed_per_lot=2),
+        "cost_inputs": Costs(fixed_per_lot=2),
     }
     feed = GatewayFeed()
     limited = day_engine.TradingDayEngine(
         **economics,
-        gateway=joseph_trading_gw.open_session("gw-bar", feed=feed, participation=0.1),
+        gateway=joseph_trading_gw.open_session(
+            "gw-bar", feed=feed, participation=0.1, cost_inputs=economics["cost_inputs"]
+        ),
         feed=feed,
     )
     engine = TradingDayEngine(**economics)
@@ -200,7 +202,7 @@ def test_target_settlement_failure_after_fill_rolls_back_day() -> None:
         initial_capital=150,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(fixed_per_lot=2),
+        cost_inputs=Costs(fixed_per_lot=2),
     )
     kwargs = {
         "trading_date": DAY,
@@ -221,7 +223,7 @@ def test_target_settlement_failure_after_fill_rolls_back_day() -> None:
         initial_capital=150,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(fixed_per_lot=2),
+        cost_inputs=Costs(fixed_per_lot=2),
     )
     result = fresh.replay_target_day(**kwargs, margin_rates={SYMBOL: 0.1})
     assert len(result.orders) == len(result.fills) == 1
@@ -235,7 +237,7 @@ def test_target_reversal_replans_after_close() -> None:
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     engine.replay_day(
         trading_date=DAY,
@@ -268,7 +270,7 @@ def test_target_roll_uses_old_bar_and_stops_on_unfilled_close(blocked: bool) -> 
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     engine.replay_day(
         trading_date=DAY,
@@ -328,7 +330,7 @@ def test_target_rejected_open_does_not_retry_forever(monkeypatch: pytest.MonkeyP
         initial_capital=50,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     result = engine.replay_target_day(
         trading_date=DAY,
@@ -349,7 +351,7 @@ def test_target_insufficient_capital_admits_fractional_open() -> None:
         initial_capital=50,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     result = engine.replay_target_day(
         trading_date=DAY,
@@ -373,7 +375,7 @@ def test_replay_open_reserves_commission_before_admission(capital: float, status
         initial_capital=capital,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0.01),
+        cost_inputs=Costs(rate=0.01),
         settlement_price=100,
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1},
@@ -389,7 +391,7 @@ def test_target_open_still_allocates_after_reserving_commission() -> None:
         initial_capital=100,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0.01),
+        cost_inputs=Costs(rate=0.01),
     )
     result = engine.replay_target_day(
         trading_date=DAY,
@@ -403,7 +405,11 @@ def test_target_open_still_allocates_after_reserving_commission() -> None:
     )
     assert result.orders[0].status == "FILLED"
     assert result.fills[0].fill_quantity == pytest.approx(10 / 11)
-    assert result.capital == pytest.approx(1000 / 11)
+    assert result.fills[0].fee == 9.09
+    assert [
+        entry.amount for entry in engine._ledger.entries() if entry.entry_type.value == "COMMISSION"
+    ] == [-9.09]
+    assert result.capital == pytest.approx(90.91)
     assert result.account_margin == pytest.approx(1000 / 11)
 
 
@@ -418,7 +424,7 @@ def test_replay_books_fills_and_settlement() -> None:
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0.01),
+        cost_inputs=Costs(rate=0.01),
         settlement_price=125,
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1},
@@ -437,7 +443,7 @@ def test_rejects_limit_order_and_wrong_trading_day() -> None:
         "initial_capital": 10000,
         "multiplier": 10,
         "margin_rate": 0.1,
-        "commission_config": ProductCommissionConfig(rate=0),
+        "cost_inputs": Costs(rate=0),
         "settlement_price": 100,
         "settlement_timestamp": datetime(2025, 1, 2, 15),
         "margin_rates": {SYMBOL: 0.1},
@@ -463,7 +469,7 @@ def test_rejects_unmatched_symbol_and_invalid_close() -> None:
         "initial_capital": 10000,
         "multiplier": 10,
         "margin_rate": 0.1,
-        "commission_config": ProductCommissionConfig(rate=0),
+        "cost_inputs": Costs(rate=0),
         "settlement_price": 100,
         "settlement_timestamp": datetime(2025, 1, 2, 15),
         "margin_rates": {SYMBOL: 0.1},
@@ -486,7 +492,7 @@ def test_unfilled_limit_up_order_is_cancelled() -> None:
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
         settlement_price=100,
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1},
@@ -502,7 +508,7 @@ def test_two_days_carry_positions_and_ledger() -> None:
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     first = engine.replay_day(
         trading_date=DAY,
@@ -536,7 +542,7 @@ def test_no_event_day_settles_carried_position_and_can_close_next_day() -> None:
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     first = engine.replay_day(
         trading_date=DAY,
@@ -588,7 +594,7 @@ def test_failed_day_does_not_change_carried_state() -> None:
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     first = engine.replay_day(
         trading_date=DAY,
@@ -624,7 +630,7 @@ def test_failed_day_does_not_change_carried_state() -> None:
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     fresh.replay_day(
         trading_date=DAY,
@@ -649,7 +655,7 @@ def test_rejects_replayed_day_and_changed_symbol() -> None:
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     kwargs = {
         "trading_date": DAY,
@@ -683,7 +689,7 @@ def test_rejects_order_id_reused_on_later_day() -> None:
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     engine.replay_day(
         trading_date=DAY,
@@ -712,7 +718,7 @@ def test_settlement_margin_revalues_hedged_legs_across_days() -> None:
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     first = engine.replay_day(
         trading_date=DAY,
@@ -748,7 +754,7 @@ def test_rejects_missing_or_invalid_settlement_rate_without_committing_day(rates
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     kwargs = {
         "trading_date": DAY,
@@ -773,7 +779,7 @@ def test_rejects_unqualified_symbol_even_when_no_fill() -> None:
             initial_capital=10000,
             multiplier=10,
             margin_rate=0.1,
-            commission_config=ProductCommissionConfig(rate=0),
+            cost_inputs=Costs(rate=0),
             settlement_price=100,
             settlement_timestamp=datetime(2025, 1, 2, 15),
             margin_rates={symbol: 0.1},
@@ -786,7 +792,7 @@ def test_multi_contract_settlement_uses_account_larger_side_across_days() -> Non
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     short = order("short", "SELL", "OPEN", 11).model_copy(update={"symbol": other})
     short_bar = bar(200, 11).model_copy(update={"symbol": other})
@@ -840,7 +846,7 @@ def test_multi_contract_rejects_scalar_settlement_price() -> None:
             initial_capital=10000,
             multiplier=10,
             margin_rate=0.1,
-            commission_config=ProductCommissionConfig(rate=0),
+            cost_inputs=Costs(rate=0),
             settlement_price=100,
             settlement_timestamp=datetime(2025, 1, 2, 15),
             margin_rates={SYMBOL: 0.1, other: 0.2},
@@ -854,7 +860,7 @@ def test_insufficient_open_is_rejected_without_fill_or_accounting() -> None:
         initial_capital=50,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
         settlement_price=100,
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1},
@@ -877,7 +883,7 @@ def test_larger_side_admission_uses_held_margin_and_books_fees_only_on_fill() ->
         initial_capital=110,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(fixed_per_lot=5),
+        cost_inputs=Costs(fixed_per_lot=5),
         settlement_price=100,
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1},
@@ -896,7 +902,7 @@ def test_open_uses_current_physical_bar_close_not_settlement_price() -> None:
         initial_capital=110,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
         settlement_price=100,
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1},
@@ -914,7 +920,7 @@ def test_settlement_can_still_detect_a_deficit_after_admission() -> None:
             initial_capital=100,
             multiplier=10,
             margin_rate=0.1,
-            commission_config=ProductCommissionConfig(rate=0),
+            cost_inputs=Costs(rate=0),
             settlement_price=100,
             settlement_timestamp=datetime(2025, 1, 2, 15),
             margin_rates={SYMBOL: 0.2},
@@ -928,7 +934,7 @@ def test_admission_reserves_fixed_opening_fee() -> None:
         initial_capital=100,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(fixed_per_lot=5),
+        cost_inputs=Costs(fixed_per_lot=5),
         settlement_price=100,
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.09},
@@ -949,7 +955,7 @@ def test_cancelled_open_does_not_reserve_budget_for_next_order() -> None:
         initial_capital=100,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
         settlement_price=100,
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1},
@@ -970,7 +976,7 @@ def test_close_realized_pnl_and_commission_change_later_admission_cash() -> None
         initial_capital=210,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(fixed_per_lot=10),
+        cost_inputs=Costs(fixed_per_lot=10),
         settlement_price=100,
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1},
@@ -995,7 +1001,7 @@ def test_hedge_on_another_contract_uses_account_larger_side() -> None:
         initial_capital=200,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
         settlement_price={SYMBOL: 100, other: 200},
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1, other: 0.1},
@@ -1015,7 +1021,7 @@ def test_hedge_with_zero_incremental_margin_still_requires_fee() -> None:
         initial_capital=105,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(fixed_per_lot=5),
+        cost_inputs=Costs(fixed_per_lot=5),
         settlement_price=100,
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.09},
@@ -1033,7 +1039,7 @@ def test_zero_admission_margin_rate_fails_closed() -> None:
             initial_capital=100,
             multiplier=10,
             margin_rate=0,
-            commission_config=ProductCommissionConfig(rate=0),
+            cost_inputs=Costs(rate=0),
             settlement_price=100,
             settlement_timestamp=datetime(2025, 1, 2, 15),
             margin_rates={SYMBOL: 0.1},
@@ -1050,7 +1056,7 @@ def test_admission_does_not_include_unrealized_pnl_in_cash() -> None:
         initial_capital=200,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
         settlement_price=110,
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1},
@@ -1067,7 +1073,7 @@ def test_open_admission_uses_fill_margin_rate_not_settlement_rate() -> None:
         initial_capital=150,
         multiplier=10,
         margin_rate=0.2,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
         settlement_price=100,
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1},
@@ -1087,7 +1093,7 @@ def test_rejected_open_does_not_consume_cash_for_later_order() -> None:
         initial_capital=100,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
         settlement_price=100,
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1},
@@ -1103,7 +1109,7 @@ def test_admission_uses_position_margin_not_gross_market_value() -> None:
         initial_capital=200,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     engine.replay_day(
         trading_date=DAY,
@@ -1140,7 +1146,7 @@ def test_rejected_open_does_not_prevent_subsequent_close() -> None:
         initial_capital=100,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
         settlement_price=100,
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1},
@@ -1157,7 +1163,7 @@ def test_new_open_admission_equality_is_allowed() -> None:
         initial_capital=100,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
         settlement_price=100,
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1},
@@ -1181,7 +1187,7 @@ def test_admission_uses_per_contract_multiplier() -> None:
         initial_capital=250,
         multiplier={SYMBOL: 10, other: 20},
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
         settlement_price={SYMBOL: 100, other: 100},
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1, other: 0.1},
@@ -1199,7 +1205,7 @@ def test_invalid_open_is_not_silently_accepted_when_no_fill() -> None:
             initial_capital=100,
             multiplier=10,
             margin_rate=0,
-            commission_config=ProductCommissionConfig(rate=0),
+            cost_inputs=Costs(rate=0),
             settlement_price=100,
             settlement_timestamp=datetime(2025, 1, 2, 15),
             margin_rates={SYMBOL: 0.1},
@@ -1218,7 +1224,7 @@ def test_negative_ledger_balance_rejects_open_without_hiding_deficit() -> None:
             initial_capital=100,
             multiplier=10,
             margin_rate=0.1,
-            commission_config=ProductCommissionConfig(rate=0),
+            cost_inputs=Costs(rate=0),
             settlement_price=1,
             settlement_timestamp=datetime(2025, 1, 2, 15),
             margin_rates={SYMBOL: 0.1},
@@ -1235,7 +1241,7 @@ def test_non_open_close_does_not_require_margin_approval() -> None:
         initial_capital=105,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(fixed_per_lot=5),
+        cost_inputs=Costs(fixed_per_lot=5),
         settlement_price=100,
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1},
@@ -1255,7 +1261,7 @@ def test_filled_open_debits_its_own_fee_before_next_admission() -> None:
         initial_capital=200,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(fixed_per_lot=1),
+        cost_inputs=Costs(fixed_per_lot=1),
         settlement_price=100,
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1},
@@ -1273,7 +1279,7 @@ def test_rejection_keeps_original_market_order_unmodified() -> None:
         initial_capital=50,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
         settlement_price=100,
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1},
@@ -1288,7 +1294,7 @@ def test_day_engine_records_rejected_order_id_across_days() -> None:
         initial_capital=50,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     first = engine.replay_day(
         trading_date=DAY,
@@ -1319,10 +1325,12 @@ def test_per_contract_economics_fills_and_carried_settlement() -> None:
         initial_capital=10000,
         multiplier={SYMBOL: 10, other: 20},
         margin_rate={SYMBOL: 0.1, other: 0.2},
-        commission_config={
-            SYMBOL: ProductCommissionConfig(rate=0.01),
-            other: ProductCommissionConfig(fixed_per_lot=3),
-        },
+        cost_inputs=SymbolCosts(
+            {
+                SYMBOL: Costs(rate=0.01, multiplier=10),
+                other: Costs(fixed_per_lot=3, multiplier=20),
+            }
+        ),
     )
     first = engine.replay_day(
         trading_date=DAY,
@@ -1337,6 +1345,7 @@ def test_per_contract_economics_fills_and_carried_settlement() -> None:
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1, other: 0.2},
     )
+    assert [fill.fee for fill in first.fills] == [10, 3]
     assert first.capital == 10287
     assert first.settlement_pnl == 300
     assert first.account_margin == 760
@@ -1351,19 +1360,21 @@ def test_per_contract_economics_fills_and_carried_settlement() -> None:
     assert second.account_margin == 360
 
 
-@pytest.mark.parametrize("field", ["multiplier", "margin_rate", "commission_config"])
+@pytest.mark.parametrize("field", ["multiplier", "margin_rate", "cost_inputs"])
 def test_missing_contract_economics_rejected_without_committing(field: str) -> None:
     other = "CFFEX.IH2503"
     economics = {
         "multiplier": {SYMBOL: 10, other: 20},
         "margin_rate": {SYMBOL: 0.1, other: 0.2},
-        "commission_config": {
-            SYMBOL: ProductCommissionConfig(rate=0),
-            other: ProductCommissionConfig(rate=0),
-        },
     }
-    economics[field] = {SYMBOL: economics[field][SYMBOL]}
+    costs = {SYMBOL: Costs(rate=0), other: Costs(rate=0, multiplier=20)}
+    if field == "cost_inputs":
+        del costs[other]
+    else:
+        del economics[field][other]
+    economics["cost_inputs"] = SymbolCosts(costs)
     engine = TradingDayEngine(initial_capital=10000, **economics)
+    before = carried_state(engine)
     with pytest.raises(ValueError):
         engine.replay_day(
             trading_date=DAY,
@@ -1378,6 +1389,7 @@ def test_missing_contract_economics_rejected_without_committing(field: str) -> N
             settlement_timestamp=datetime(2025, 1, 2, 15),
             margin_rates={SYMBOL: 0.1, other: 0.2},
         )
+    assert carried_state(engine) == before
 
 
 @pytest.mark.parametrize("blocked", [False, True])
@@ -1386,7 +1398,7 @@ def test_decide_open_after_observing_close_fill(blocked: bool) -> None:
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
     )
     close_bar = bar(110, 11).model_copy(update={"limit_down": 110 if blocked else None})
     seen = []
@@ -1421,7 +1433,7 @@ def test_session_admission_rejects_open_and_close_before_order_creation() -> Non
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
         session_admission=True,
     )
 
@@ -1452,7 +1464,7 @@ def test_terminal_finalize_closes_at_final_bar_despite_session_gate() -> None:
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
         session_admission=True,
     )
     final_bar = bar(105, 15)
@@ -1480,7 +1492,7 @@ def test_terminal_finalize_without_final_bar_rolls_back_day() -> None:
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
         session_admission=True,
     )
     earlier = bar(100)
@@ -1503,7 +1515,7 @@ def test_terminal_finalize_no_fill_rolls_back_day() -> None:
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
         session_admission=True,
     )
     limited = bar(105, 15).model_copy(update={"limit_down": 105})
@@ -1528,7 +1540,7 @@ def test_terminal_finalize_no_fill_rolls_back_day() -> None:
         initial_capital=10000,
         multiplier=10,
         margin_rate=0.1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(rate=0),
         session_admission=True,
     )
     result = fresh.replay_target_day(**kwargs, opportunities=opportunities)

@@ -5,20 +5,36 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 from itertools import groupby
 from math import fsum, isfinite, nextafter
+from typing import Any, Protocol
 
 from joseph_api.execution import ExecutionReport, ExecutionReportKind, OrderCommand
 from joseph_trading_gw import GatewaySession
 
 from joseph_mini.trading.accounting import FuturesFillAccounting
-from joseph_mini.trading.economics import ProductCommissionConfig, account_collateral_margin
+from joseph_mini.trading.economics import account_collateral_margin
 from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.hard_risk import SimpleMarginChecker
-from joseph_mini.trading.ledger import LedgerEntry, LedgerStore
+from joseph_mini.trading.ledger import EntryType, LedgerEntry, LedgerStore
 from joseph_mini.trading.models import Bar, Fill, Order, PhysicalAccount, Position
 from joseph_mini.trading.oms import OrderManager, OrderSnapshot
 from joseph_mini.trading.position import PositionManager
 from joseph_mini.trading.settlement import settle_day
 from joseph_mini.trading.target_execution import plan_target_execution, plan_target_legs
+
+
+class CostRecord(Protocol):
+    @property
+    def rate(self) -> float: ...
+
+    @property
+    def fixed_per_lot(self) -> float: ...
+
+    @property
+    def multiplier(self) -> float: ...
+
+
+class CostInputs(Protocol):
+    def cost(self, symbol: str, trading_day: date, at: datetime) -> CostRecord: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +75,17 @@ class _CountingSession:
     def cancel(self, order_id: str) -> None:
         self.calls += 1
         self._session.cancel(order_id)
+
+    def estimate_opening_fee(
+        self, *, symbol: str, trading_day: date, at: datetime, price: float, quantity: float
+    ) -> float | None:
+        estimator = getattr(self._session, "estimate_opening_fee", None)
+        if estimator is None:
+            return None
+        result = estimator(
+            symbol=symbol, trading_day=trading_day, at=at, price=price, quantity=quantity
+        )
+        return float(result) if result is not None else None
 
     def reports(self) -> Iterator[ExecutionReport]:
         for report in self._session.reports():
@@ -119,7 +146,7 @@ def replay_day(
     initial_capital: float,
     multiplier: float | Mapping[str, float],
     margin_rate: float | Mapping[str, float],
-    commission_config: ProductCommissionConfig | Mapping[str, ProductCommissionConfig],
+    cost_inputs: CostInputs,
     settlement_price: float | Mapping[str, float],
     settlement_timestamp: datetime,
     margin_rates: Mapping[str, float] | None = None,
@@ -140,6 +167,7 @@ def replay_day(
     _next_open: bool = False,
     _bars: Sequence[Mapping[str, Bar]] | None = None,
     _economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
+    _resize_target: Callable[[int, str, float, bool, bool], float] | None = None,
 ) -> DayResult:
     """Replay index futures with scalar or per-contract fill economics."""
     if not isfinite(initial_capital) or initial_capital < 0:
@@ -158,42 +186,19 @@ def replay_day(
     symbols.update(order.symbol for order, _, _ in (_held_orders or {}).values())
     multipliers: dict[str, float] = {}
     fill_rates: dict[str, float] = {}
-    configs: dict[str, ProductCommissionConfig] = {}
     for symbol in symbols:
         try:
             m = multiplier[symbol] if isinstance(multiplier, Mapping) else multiplier
             r = margin_rate[symbol] if isinstance(margin_rate, Mapping) else margin_rate
-            config = (
-                commission_config[symbol]
-                if isinstance(commission_config, Mapping)
-                else commission_config
-            )
         except KeyError as exc:
             raise ValueError("missing per-contract economics") from exc
-        if not isinstance(config, ProductCommissionConfig):
-            raise TypeError("invalid commission config")
-        fees = (
-            config.rate,
-            config.fixed_per_lot,
-            config.close_today_penalty,
-            config.close_rate,
-            config.close_today_rate,
-            config.close_fixed_per_lot,
-            config.close_today_fixed_per_lot,
-        )
         try:
-            valid = (
-                isfinite(m)
-                and m > 0
-                and isfinite(r)
-                and 0 <= r <= 1
-                and all(x is None or (isfinite(x) and x >= 0) for x in fees)
-            )
+            valid = isfinite(m) and m > 0 and isfinite(r) and 0 <= r <= 1
         except TypeError as exc:
             raise ValueError("invalid economics") from exc
         if not valid:
             raise ValueError("invalid economics")
-        multipliers[symbol], fill_rates[symbol], configs[symbol] = m, r, config
+        multipliers[symbol], fill_rates[symbol] = m, r
     final_multipliers = multipliers.copy()
     if any(
         not isfinite(value) or value <= 0
@@ -299,6 +304,26 @@ def replay_day(
         long_margin = fsum((fsum(p.margin for p in held if p.direction == "LONG"), long_hold))
         short_margin = fsum((fsum(p.margin for p in held if p.direction == "SHORT"), short_hold))
         return held, long_hold, short_hold, long_margin, short_margin
+
+    def estimate_fee(config: Any, at: datetime, price: float, quantity: float) -> float:
+        raw = price * quantity * config.multiplier * config.rate + quantity * config.fixed_per_lot
+        estimator = getattr(_gateway, "estimate_opening_fee", None)
+        value = (
+            estimator(
+                symbol=config.symbol,
+                trading_day=config.trading_date,
+                at=at,
+                price=price,
+                quantity=quantity,
+            )
+            if estimator is not None
+            else raw
+        )
+        if value is None:
+            value = raw
+        if not isfinite(value) or value < 0:
+            raise ValueError("fee estimate requires finite non-negative economics")
+        return float(value)
 
     def observe(bar: Bar) -> None:
         previous_bar = latest.get(bar.symbol)
@@ -439,6 +464,13 @@ def replay_day(
             for index, (symbol, quantity, managed, opportunity) in sorted(
                 batch, key=lambda row: (row[1][0][6:-4], row[1][0])
             ):
+                if _resize_target is not None:
+                    active = bool(held)
+                    pending = bool(waiting_symbols) or any(
+                        oms.snapshot(order_id).status not in {"FILLED", "CANCELLED", "REJECTED"}
+                        for order_id in known_orders
+                    )
+                    quantity = _resize_target(index, symbol, quantity, active, pending)
                 requested = quantity
                 if symbol in seen or any(managed & other for other in admitted_scopes):
                     raise ValueError("overlapping targets in allocation batch")
@@ -456,10 +488,9 @@ def replay_day(
                     p.quantity for p in held if p.symbol == symbol and p.direction == direction
                 )
                 unit_margin = opportunity[symbol].close * multipliers[symbol] * fill_rates[symbol]
-                config = configs[symbol]
-                unit_fee = (
-                    opportunity[symbol].close * multipliers[symbol] * config.rate
-                    + config.fixed_per_lot
+                config = cost_inputs.cost(symbol, trading_date, opportunity[symbol].timestamp)
+                unit_fee = estimate_fee(
+                    config, opportunity[symbol].timestamp, opportunity[symbol].close, 1
                 )
                 if not all(
                     isfinite(value) for value in (unit_margin, unit_fee, unit_margin + unit_fee)
@@ -479,6 +510,16 @@ def replay_day(
                         else (capital + offset) / (unit_margin + unit_fee)
                     )
                     opening = min(opening, (margin + offset) / unit_margin)
+                    if opening > 0:
+                        opening_fee = estimate_fee(
+                            config,
+                            opportunity[symbol].timestamp,
+                            opportunity[symbol].close,
+                            opening,
+                        )
+                        opening = min(
+                            opening, max(0.0, (capital + offset - opening_fee) / unit_margin)
+                        )
                     if balance < max(same, opposite):
                         opening = 0.0
                     target = min(abs(quantity), covered + opening)
@@ -489,7 +530,9 @@ def replay_day(
                         debit = max(0.0, new * unit_margin - offset)
                         gross = opportunity[symbol].close * new * multipliers[symbol]
                         gross_margin = gross * fill_rates[symbol]
-                        fee = gross * config.rate + new * config.fixed_per_lot
+                        fee = estimate_fee(
+                            config, opportunity[symbol].timestamp, opportunity[symbol].close, new
+                        )
                         side_after = fsum((same, gross_margin))
                         collateral_after = max(side_after, opposite)
                         if (
@@ -502,11 +545,12 @@ def replay_day(
                     else:
                         raise ValueError("allocation cannot safely represent finite economics")
                     new = max(0.0, target - covered)
+                    fee = estimate_fee(
+                        config, opportunity[symbol].timestamp, opportunity[symbol].close, new
+                    )
                     debit = max(0.0, new * unit_margin - offset)
-                    balance -= (
-                        opportunity[symbol].close * new * multipliers[symbol]
-                    ) * config.rate + new * config.fixed_per_lot
-                    capital = max(0.0, capital - debit - new * unit_fee)
+                    balance -= fee
+                    capital = max(0.0, capital - debit - fee)
                     margin = max(0.0, margin - debit)
                     if quantity > 0:
                         long_margin = fsum((long_margin, new * unit_margin))
@@ -681,9 +725,8 @@ def replay_day(
             fill_rates[order.symbol],
             held,
         )
-        config = configs[order.symbol]
-        gross = price * order.quantity * multipliers[order.symbol]
-        fee = gross * config.rate + order.quantity * config.fixed_per_lot
+        config = cost_inputs.cost(order.symbol, trading_date, order.timestamp)
+        fee = estimate_fee(config, order.timestamp, price, order.quantity)
         collateral_after = account.frozen_margin + decision.required_margin
         if not isfinite(fee) or not isfinite(collateral_after):
             raise ValueError("opening requires finite economics")
@@ -702,7 +745,6 @@ def replay_day(
             fill,
             multiplier=multipliers[fill.symbol],
             margin_rate=fill_rates[fill.symbol],
-            commission_config=configs[fill.symbol],
         )
         fills.append(fill)
 
@@ -721,26 +763,29 @@ def replay_day(
                 oms.mark_placed(report.order_id, report.venue_clock)
                 continue
             if report.kind is ExecutionReportKind.FILL:
-                if oms.has_fill(report.report_id):
-                    continue
                 if report.trading_day != trading_date:
                     raise ValueError("fill trading date differs from the replayed day")
                 assert report.price is not None and report.quantity is not None
-                land(
-                    order,
-                    Fill(
-                        fill_id=report.report_id,
-                        order_id=report.order_id,
-                        timestamp=report.venue_clock,
-                        trading_date=report.trading_day,
-                        symbol=order.symbol,
-                        side=order.side,
-                        offset=order.offset,
-                        fill_price=report.price,
-                        fill_quantity=report.quantity,
-                        reference_bar_open=None,
-                    ),
+                fee = getattr(report, "fee", None)
+                if fee is None:
+                    raise ValueError("fill fee is required")
+                fill = Fill(
+                    fill_id=report.report_id,
+                    order_id=report.order_id,
+                    timestamp=report.venue_clock,
+                    trading_date=report.trading_day,
+                    symbol=order.symbol,
+                    side=order.side,
+                    offset=order.offset,
+                    fill_price=report.price,
+                    fill_quantity=report.quantity,
+                    fee=fee,
+                    reference_bar_open=None,
                 )
+                if oms.has_fill(report.report_id):
+                    oms.apply_fill(fill)
+                    continue
+                land(order, fill)
                 landed = True
             elif report.kind is ExecutionReportKind.CANCEL:
                 if oms.snapshot(report.order_id).status in ("ACCEPTED", "PARTIAL"):
@@ -855,7 +900,7 @@ class TradingDayEngine:
         initial_capital: float,
         multiplier: float | Mapping[str, float],
         margin_rate: float | Mapping[str, float],
-        commission_config: ProductCommissionConfig | Mapping[str, ProductCommissionConfig],
+        cost_inputs: CostInputs,
         session_admission: bool = False,
         gateway: GatewaySession | None = None,
         feed: GatewayFeed | None = None,
@@ -868,7 +913,9 @@ class TradingDayEngine:
         if session is None:
             import joseph_trading_gw
 
-            session = joseph_trading_gw.open_session("gw-bar", feed=self._feed)
+            session = joseph_trading_gw.open_session(
+                "gw-bar", feed=self._feed, cost_inputs=cost_inputs
+            )
         self._gateway = _CountingSession(session)
         self._held_orders: dict[str, tuple[Order, Bar, tuple[date, int]]] = {}
         self._known_orders: dict[str, Order] = {}
@@ -877,7 +924,7 @@ class TradingDayEngine:
         self._initial_capital = initial_capital
         self._multiplier = multiplier
         self._margin_rate = margin_rate
-        self._commission_config = commission_config
+        self._cost_inputs = cost_inputs
         self._ledger: LedgerStore | None = None
         self._positions = PositionManager()
         self._oms = OrderManager()
@@ -885,6 +932,14 @@ class TradingDayEngine:
         self._date: date | None = None
         self._settlement_timestamp: datetime | None = None
         self._order_ids: set[str] = set()
+
+    @property
+    def unfinished_contracts(self) -> frozenset[str]:
+        return frozenset(
+            order.symbol
+            for order_id, order in self._known_orders.items()
+            if self._oms.snapshot(order_id).status not in {"FILLED", "CANCELLED", "REJECTED"}
+        ) | frozenset(order.symbol for order, _, _ in self._held_orders.values())
 
     def replay_target_day(
         self,
@@ -902,6 +957,9 @@ class TradingDayEngine:
         next_open: bool = False,
         contract_bars: Sequence[Mapping[str, Bar]] | None = None,
         economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
+        portfolio_transfer: float = 0.0,
+        funding_timestamp: datetime | None = None,
+        resize_target: Callable[[int, str, float, bool, bool], float] | None = None,
     ) -> DayResult:
         """Replay targets, including explicitly planned days with no opportunities.
 
@@ -966,14 +1024,40 @@ class TradingDayEngine:
                     raise ValueError("day must follow previous settlement")
             except TypeError as exc:
                 raise ValueError("incompatible timestamps") from exc
-        ledger = deepcopy(self._ledger) if self._ledger is not None else None
+        if not isfinite(portfolio_transfer):
+            raise ValueError("invalid portfolio transfer")
+        day_start = min((bar.timestamp for _, bar in events), default=settlement_timestamp)
+        funding_at = funding_timestamp if funding_timestamp is not None else day_start
+        if self._ledger is None or portfolio_transfer:
+            pending = self.unfinished_contracts if self._held_orders else set()
+            if pending:
+                pending_start = min(
+                    (
+                        bar.timestamp
+                        for group in contract_bars or ()
+                        for bar in group.values()
+                        if bar.symbol in pending
+                    ),
+                    default=day_start,
+                )
+                day_start = min(day_start, pending_start)
+            if funding_at > min(day_start, settlement_timestamp) or (
+                self._settlement_timestamp is not None and funding_at <= self._settlement_timestamp
+            ):
+                raise ValueError("session funding must precede trading and follow prior settlement")
         positions = deepcopy(self._positions)
         positions.reset_daily_pnl()
-        if ledger is None:
-            ledger = LedgerStore(
-                self._initial_capital,
-                init_timestamp=events[0][1].timestamp if events else settlement_timestamp,
-            )
+        if self._ledger is None:
+            opening_capital = self._initial_capital + portfolio_transfer
+            if opening_capital < 0:
+                raise ValueError("portfolio transfer exceeds initial capital")
+            ledger = LedgerStore(opening_capital, init_timestamp=funding_at)
+        else:
+            ledger = deepcopy(self._ledger)
+            if portfolio_transfer:
+                ledger.append(
+                    EntryType.PORTFOLIO_TRANSFER, portfolio_transfer, timestamp=funding_at
+                )
         used_ids = set(self._order_ids)
         oms = deepcopy(self._oms)
         reserved_margins = self._reserved_margins.copy()
@@ -989,7 +1073,7 @@ class TradingDayEngine:
                 initial_capital=self._initial_capital,
                 multiplier=self._multiplier,
                 margin_rate=self._margin_rate,
-                commission_config=self._commission_config,
+                cost_inputs=self._cost_inputs,
                 settlement_price=settlement_price,
                 settlement_timestamp=settlement_timestamp,
                 margin_rates=margin_rates,
@@ -1008,6 +1092,7 @@ class TradingDayEngine:
                 _next_open=next_open,
                 _bars=contract_bars,
                 _economic_updates=economic_updates,
+                _resize_target=resize_target,
             )
         except BaseException:
             # A day that asked something of the gateway, applied one of its reports, or pushed a
@@ -1069,7 +1154,7 @@ class TradingDayEngine:
                 initial_capital=self._initial_capital,
                 multiplier=self._multiplier,
                 margin_rate=self._margin_rate,
-                commission_config=self._commission_config,
+                cost_inputs=self._cost_inputs,
                 settlement_price=settlement_price,
                 settlement_timestamp=settlement_timestamp,
                 margin_rates=margin_rates,

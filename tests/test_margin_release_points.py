@@ -1,9 +1,9 @@
 import pytest
+from cost_stub import Costs
 from gateway_stub import gateway_engine
 from test_batch_next_open import engine_bar
 
 from joseph_mini.trading import day_engine
-from joseph_mini.trading.economics import ProductCommissionConfig
 
 A, B, C = "CFFEX.IF2502", "CFFEX.IH2502", "CFFEX.IC2502"
 
@@ -13,7 +13,7 @@ def make_engine(capital=100):
         initial_capital=capital,
         multiplier=1,
         margin_rate=1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(),
     )
 
 

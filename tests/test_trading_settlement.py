@@ -3,7 +3,7 @@ from datetime import date, datetime
 import pytest
 
 from joseph_mini.trading.accounting import FuturesFillAccounting
-from joseph_mini.trading.economics import ProductCommissionConfig, account_collateral_margin
+from joseph_mini.trading.economics import account_collateral_margin
 from joseph_mini.trading.ledger import EntryType, LedgerStore
 from joseph_mini.trading.models import Fill
 from joseph_mini.trading.position import PositionManager
@@ -22,6 +22,7 @@ def fill(name: str, side: str, offset: str, price: float, day: int) -> Fill:
             "offset": offset,
             "fill_price": price,
             "fill_quantity": 1,
+            "fee": 0,
         }
     )
 
@@ -33,10 +34,7 @@ def test_cross_day_settlement_and_close(side: str, close_side: str, expected: in
     ledger = LedgerStore(10000)
     manager = PositionManager()
     accounting = FuturesFillAccounting(ledger=ledger, position_manager=manager)
-    fees = ProductCommissionConfig(rate=0)
-    accounting.apply(
-        fill("open", side, "OPEN", 100, 2), multiplier=10, margin_rate=0.1, commission_config=fees
-    )
+    accounting.apply(fill("open", side, "OPEN", 100, 2), multiplier=10, margin_rate=0.1)
     position = manager.get_all_positions()[0]
     position.update_pnl(105, 10)
     pnl = settle_day(
@@ -52,7 +50,6 @@ def test_cross_day_settlement_and_close(side: str, close_side: str, expected: in
         fill("close", close_side, "CLOSE_YESTERDAY", 115, 3),
         multiplier=10,
         margin_rate=0.1,
-        commission_config=fees,
     )
     assert result.realized_pnl == expected / 2
     assert result.capital == 10000 + expected * 1.5
