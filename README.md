@@ -126,6 +126,14 @@ known observation without the ranking metric excludes that contract until the me
 this can produce a universe gap. Target building and the engine still advance by trading day, so a later trading day's
 signal can be decided before the earlier day is built and settled. The day engine requires each
 day's execution to follow the preceding settlement; overlapping execution bars are not supported.
+
+For a weight strategy using a Universe selector, Mini resolves the daily selection before
+requesting framework five-minute contract bars. A verified null selection leaves a flat
+strategy out of that session's allocation and requires no framework bars. Carried positions
+and unfinished orders still require their execution and settlement data. Strategy-declared
+inputs remain subject to preflight. Missing catalog evidence or sessions without bars for a
+selected contract produce a batch error.
+
 Weight replay uses the latest positive settlement published for that contract and trading day
 by the engine's settlement cutoff. If a required price is unavailable at that cutoff, replay
 reports a settlement gap. Settlement also requires the contract multiplier and margin rate

@@ -6,7 +6,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, closing
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from heapq import merge
 from importlib import import_module
 from itertools import chain
@@ -45,6 +45,7 @@ from joseph_mini.trading.models import Bar, Position
 from joseph_mini.weights import (
     CONTRACT_BARS,
     CONTRACT_DAY,
+    DailySnapshot,
     WeightDecision,
     WeightReplay,
     WeightStrategyError,
@@ -114,6 +115,7 @@ class _PlannedStrategy:
     strategy_cells: dict[str, set[CoverageCell]]
     demands: dict[str, set[CoverageCell]]
     planning: list[dict[str, Any]]
+    uses_selector: bool
 
 
 @dataclass
@@ -316,8 +318,27 @@ def _admit_cached(
     cache_dir: Path | None,
     manifests: Mapping[str, Mapping[str, Any]],
     revisions: tuple[Path, ...] = (),
+    allow_manifest_subset: bool = False,
 ) -> tuple[str, PreflightResult]:
-    key = (capability, frozenset(cells))
+    requested = frozenset(cells)
+    manifest = manifests.get(capability)
+    if allow_manifest_subset and manifest is not None:
+        # DAL validates a replay manifest against its exact demand. Keep that
+        # validation and let the caller read only its requested cells.
+        try:
+            manifest_cells = frozenset(
+                CoverageCell(row["capability_id"], date.fromisoformat(row["day"]), row["symbol"])
+                for row in manifest["demand"]
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise BatchError(f"invalid DAL replay manifest for {capability}") from exc
+        if missing := requested - manifest_cells:
+            raise BatchError(
+                f"insufficient coverage for {capability} in replay manifest: "
+                f"{len(missing)} missing cells"
+            )
+        requested = manifest_cells
+    key = (capability, requested)
     if key not in cache:
         cache[key] = _admit(
             config,
@@ -613,13 +634,21 @@ def run_batch(
                         raise ValueError("expected dated coverage cells")
                     demands.setdefault(cell.capability_id, set()).add(cell)
                 strategy_cells = {capability: set(cells) for capability, cells in demands.items()}
+                primary = getattr(strategy, "primary_instrument", None)
+                uses_selector = (
+                    declaration is not None
+                    and isinstance(primary, str)
+                    and any(marker in primary for marker in "%@$*")
+                )
                 if declaration is not None:
                     declaration.require_clock_demand(strategy_cells.keys())
                     products = _weight_products(strategy, config)
                     sessions = tuple(getattr(strategy, "sessions", ()))
                     history = (*getattr(strategy, "warmup_dates", ()), *sessions)
                     for product in products:
-                        for cell in _framework_cells(history, sessions, product):
+                        for cell in _framework_cells(
+                            history, () if uses_selector else sessions, product
+                        ):
                             demands.setdefault(cell.capability_id, set()).add(cell)
             except _WeightDeclarationError as exc:
                 raise BatchError(str(exc)) from exc
@@ -630,7 +659,9 @@ def run_batch(
             if not demands or demands.keys() - config.dal.sources.keys():
                 raise BatchError(f"configure sources for each demand of {klass}")
             instances.append(
-                _PlannedStrategy(klass, strategy, declaration, strategy_cells, demands, planning)
+                _PlannedStrategy(
+                    klass, strategy, declaration, strategy_cells, demands, planning, uses_selector
+                )
             )
 
         weight_sessions = {
@@ -669,6 +700,7 @@ def run_batch(
                     cache_dir=cache,
                     manifests=manifests,
                     revisions=tuple(base_dir / p for p in config.dal.revisions.get(capability, ())),
+                    allow_manifest_subset=instance.uses_selector and capability == CONTRACT_BARS,
                 )
                 if declaration is None:
                     decoded, source = _decode(capability, provider, admitted)
@@ -720,6 +752,7 @@ def run_batch(
                         base_dir,
                         admission_cache,
                         weight_capital,
+                        uses_selector=instance.uses_selector,
                     )
                     pending_weights.append((len(published), worker, strategy))
                     days = ()
@@ -1082,6 +1115,8 @@ def _replay_weights(
     base_dir: Path,
     admission_cache: dict[tuple[str, frozenset[CoverageCell]], tuple[str, PreflightResult]],
     weight_capital: float,
+    *,
+    uses_selector: bool,
 ) -> Generator[
     date | datetime | SessionCapital | None,
     datetime | tuple[int, float] | None,
@@ -1130,7 +1165,7 @@ def _replay_weights(
     positions: tuple[Position, ...] = ()
     previous = None
 
-    def before_day(day: date, cutoff: datetime) -> None:
+    def before_day(day: date, cutoff: datetime) -> DailySnapshot:
         primary = getattr(strategy, "primary_instrument", None)
         if not isinstance(primary, str) or not primary:
             raise BatchError("a primary_instrument is required")
@@ -1141,11 +1176,16 @@ def _replay_weights(
         plugin = None
         admitted_inputs: dict[str, Any] = {}
         options: dict[str, Any] = {}
-        if any(marker in primary for marker in "%@$*"):
+        if uses_selector:
             from joseph_dal.universe_filter import require_filter
 
             try:
                 plugin = require_filter(universe_plugins, primary)
+            except ValueError as exc:
+                raise BatchError(
+                    f"invalid or unregistered Universe selector {primary!r} for {instance_id}"
+                ) from exc
+            try:
                 name = next(key for key, value in universe_plugins.items() if value is plugin)
                 options = config.universe.filters.get(name, {}) if config.universe else {}
                 catalog_demand = plugin.expand([primary], [previous_day], options)
@@ -1184,10 +1224,52 @@ def _replay_weights(
             except BatchError:
                 raise
             except Exception as exc:
-                raise BatchError(f"Universe admission failed for {instance_id} on {day}") from exc
-        replay.prepare_snapshot(
-            day, previous_day, cutoff, primary, plugin, admitted_inputs, options
-        )
+                raise BatchError(
+                    f"Universe catalog or observation admission failed for "
+                    f"{instance_id} on {day} ({primary})"
+                ) from exc
+        try:
+            return replay.prepare_snapshot(
+                day, previous_day, cutoff, primary, plugin, admitted_inputs, options
+            )
+        except WeightStrategyError as exc:
+            raise BatchError(str(exc)) from exc
+
+    def execution_bars(
+        day: date, contracts: set[str], stamped: list[tuple[datetime, Any]], *, market_loaded: bool
+    ) -> None:
+        # DAL coverage is by product/day. Check the actual contracts in the
+        # decoded rows as well, since a sibling can cover the same cell.
+        cells = {CoverageCell(CONTRACT_BARS, day, product) for product in strategy.products}
+        missing_cells = cells - inputs.cells.get(CONTRACT_BARS, set())
+        if missing_cells and not market_loaded:
+            names = ", ".join(sorted(contracts))
+            try:
+                provider, admitted = _admit_cached(
+                    config,
+                    CONTRACT_BARS,
+                    missing_cells,
+                    providers,
+                    admission_cache,
+                    work_dir=work_dir / day.isoformat() / "execution-bars",
+                    cache_dir=cache,
+                    manifests=manifests,
+                    revisions=tuple(
+                        base_dir / p for p in config.dal.revisions.get(CONTRACT_BARS, ())
+                    ),
+                    allow_manifest_subset=True,
+                )
+            except BatchError as exc:
+                raise BatchError(f"{exc} for {names} on {day}") from exc
+            source = _provenance(CONTRACT_BARS, provider, admitted)
+            if CONTRACT_BARS not in manifests or source not in provenance:
+                provenance.append(source)
+            with closing(stream := _merged_events(CONTRACT_BARS, admitted, missing_cells)):
+                stamped.extend(stream)
+        present = {row["symbol"] for _, row in stamped if WeightReplay._row_day(row) == day}
+        if missing := contracts - present:
+            names = ", ".join(sorted(missing))
+            raise BatchError(f"missing {CONTRACT_BARS} for {names} on {day}")
 
     ordered = _ordered_weight_days(strategy, declaration, inputs, days, calendar)
     previous_window: set[date] = set()
@@ -1200,14 +1282,39 @@ def _replay_weights(
             window = _window_days(day, calendar, declaration.lookback_sessions)
             new_window = tuple(session for session in window if session not in previous_window)
             previous_window = set(window)
-            with closing(
-                stream := _merged_events(
-                    CONTRACT_BARS,
-                    inputs.admitted[CONTRACT_BARS],
-                    _cells_on(inputs.cells[CONTRACT_BARS], new_window),
+            stamped: list[tuple[datetime, Any]] = []
+            admitted_bars = inputs.admitted.get(CONTRACT_BARS)
+            if admitted_bars is not None:
+                with closing(
+                    stream := _merged_events(
+                        CONTRACT_BARS,
+                        admitted_bars,
+                        _cells_on(inputs.cells[CONTRACT_BARS], new_window),
+                    )
+                ):
+                    stamped = list(stream)
+            unfinished = engine.unfinished_contracts
+            carried = {position.symbol for position in positions} | set(unfinished)
+            market_loaded = uses_selector and cutoff is None and bool(carried)
+            if uses_selector and cutoff is None:
+                if market_loaded:
+                    execution_bars(day, carried, stamped, market_loaded=False)
+                cutoff = min(
+                    (stamp for stamp, row in stamped if WeightReplay._row_day(row) == day),
+                    default=None,
                 )
-            ):
-                stamped = list(stream)
+            session_cutoff = yield cutoff
+            assert session_cutoff is None or isinstance(session_cutoff, datetime)
+            snapshot = None
+            if session_cutoff is not None:
+                snapshot = before_day(day, session_cutoff)
+            elif uses_selector:
+                # A clockless session still needs a point-in-time snapshot.
+                snapshot = before_day(day, datetime.combine(day, time.min, replay.zone))
+            if uses_selector and snapshot is not None:
+                required = carried | ({snapshot.contract} if snapshot.contract else set())
+                if required:
+                    execution_bars(day, required, stamped, market_loaded=market_loaded)
             bar_arrivals = {
                 (
                     WeightReplay._row_day(row),
@@ -1217,22 +1324,7 @@ def _replay_weights(
                 for stamp, row in stamped
             }
             bar_rows = replay.load_bars((row for _, row in stamped), bar_arrivals)
-            primary = getattr(strategy, "primary_instrument", None)
-            if cutoff is None and isinstance(primary, str) and any(m in primary for m in "%@$*"):
-                cutoff = next(
-                    (stamp for stamp, row in stamped if WeightReplay._row_day(row) == day), None
-                )
-                if cutoff is None:
-                    raise BatchError(
-                        f"no admitted timestamp for the daily Universe snapshot on {day}"
-                    )
-            session_cutoff = yield cutoff
-            assert session_cutoff is None or isinstance(session_cutoff, datetime)
-            if session_cutoff is not None:
-                before_day(day, session_cutoff)
-            snapshot = replay._daily_snapshots.get(day)
             eligible = snapshot is None or snapshot.contract is not None
-            unfinished = engine.unfinished_contracts
             allocation = yield SessionCapital(
                 eligible, results[-1][1].capital if results else 0.0, bool(positions or unfinished)
             )
