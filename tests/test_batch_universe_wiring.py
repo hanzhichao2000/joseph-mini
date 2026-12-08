@@ -230,6 +230,48 @@ def test_null_day_without_clock_events_still_exits_holdings(tmp_path, monkeypatc
     ]
 
 
+@pytest.mark.parametrize("listed", [False, True])
+def test_clockless_flat_session(tmp_path, monkeypatch, listed):
+    from weight_stub import WeightStub
+
+    build = env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    first = date(2025, 1, 2)
+    prior = "2024-12-31"
+    data = _selector_data_with_null_on(None if listed else prior)
+    data["example-bars"] = [row for row in data["example-bars"] if row["day"] != first.isoformat()]
+    monkeypatch.setattr(
+        WeightStub,
+        "demands",
+        lambda self, start, end: [CoverageCell("example-bars", date(2025, 1, 3), "IF")],
+    )
+    if listed:
+        # The prior session's evidence arrives before the first execution
+        # bar at 09:35 local, but after midnight on the replay date.
+        known = "2025-01-02T00:30:00+00:00"
+        for row in data["contract-catalog"]:
+            if row["day"] == prior:
+                row["timestamp"] = row["known_at"] = known
+                row["field_known_at"] = dict.fromkeys(row["field_known_at"], known)
+        for row in data["contract-observation"]:
+            if row["day"] == prior:
+                row["timestamp"] = row["open_interest"]["known_at"] = known
+    else:
+        data["contract-bars-5m"] = [
+            row for row in data["contract-bars-5m"] if row["day"] != first.isoformat()
+        ]
+
+    result = run(tmp_path, _selector_config(build, data))
+    assert result.instances["strategy-1"].tables["daily"]["trading_date"].to_pylist() == [
+        first,
+        date(2025, 1, 3),
+    ]
+    if not listed:
+        entry = result.run["strategies"][0]["universe"][0]
+        assert entry["day"] == first.isoformat()
+        assert entry["status"] == "null"
+
+
 def _selector_data_with_null_on(second_day):
     data = rows()
     data["contract-catalog"] = []

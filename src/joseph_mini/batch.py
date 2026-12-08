@@ -1260,7 +1260,8 @@ def _replay_weights(
                     allow_manifest_subset=True,
                 )
             except BatchError as exc:
-                raise BatchError(f"{exc} for {names} on {day}") from exc
+                subject = f" for {names}" if names else ""
+                raise BatchError(f"{exc}{subject} on {day}") from exc
             source = _provenance(CONTRACT_BARS, provider, admitted)
             if CONTRACT_BARS not in manifests or source not in provenance:
                 provenance.append(source)
@@ -1309,12 +1310,34 @@ def _replay_weights(
             if session_cutoff is not None:
                 snapshot = before_day(day, session_cutoff)
             elif uses_selector:
-                # A clockless session still needs a point-in-time snapshot.
-                snapshot = before_day(day, datetime.combine(day, time.min, replay.zone))
+                # A flat, clockless session can establish a null without bars.
+                # If the evidence cannot establish a snapshot at midnight, use
+                # the first available bar as the cutoff, as on carried days.
+                sources_before_snapshot = len(provenance)
+                try:
+                    snapshot = before_day(day, datetime.combine(day, time.min, replay.zone))
+                except BatchError as early_error:
+                    del provenance[sources_before_snapshot:]
+                    try:
+                        execution_bars(day, set(), stamped, market_loaded=False)
+                    except BatchError as market_error:
+                        raise early_error from market_error
+                    session_cutoff = min(
+                        (stamp for stamp, row in stamped if WeightReplay._row_day(row) == day),
+                        default=None,
+                    )
+                    if session_cutoff is None:
+                        raise
+                    market_loaded = True
+                    snapshot = before_day(day, session_cutoff)
             if uses_selector and snapshot is not None:
                 required = carried | ({snapshot.contract} if snapshot.contract else set())
                 if required:
                     execution_bars(day, required, stamped, market_loaded=market_loaded)
+                    if session_cutoff is None:
+                        session_cutoff = min(
+                            stamp for stamp, row in stamped if WeightReplay._row_day(row) == day
+                        )
             bar_arrivals = {
                 (
                     WeightReplay._row_day(row),
