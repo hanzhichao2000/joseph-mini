@@ -5,10 +5,10 @@ of a cancellation."""
 from datetime import date, datetime
 
 import pytest
+from cost_stub import ZeroCosts
 from joseph_api.execution import ExecutionReport, ExecutionReportKind
 
 from joseph_mini.trading.day_engine import TradingDayEngine, replay_day
-from joseph_mini.trading.economics import ProductCommissionConfig
 from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.models import Bar, Order
 
@@ -51,6 +51,7 @@ def fill(order_id, quantity, clock, report_id=None):
         price=100.0,
         quantity=quantity,
         trading_day=DAY,
+        fee=0,
     )
 
 
@@ -108,7 +109,7 @@ def replay_immediately(session, quantity=2):
         initial_capital=1000,
         multiplier=1,
         margin_rate=1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=ZeroCosts(),
         settlement_price={SYMBOL: 100},
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 1},
@@ -142,7 +143,7 @@ def held_order_engine(session):
         initial_capital=100,
         multiplier=1,
         margin_rate=1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=ZeroCosts(),
         gateway=session,
         feed=GatewayFeed(),
     )
@@ -202,7 +203,7 @@ def test_an_engine_without_a_session_uses_the_bar_gateway():
         initial_capital=1000,
         multiplier=1,
         margin_rate=1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=ZeroCosts(),
     )
     result = engine.replay_target_day(
         trading_date=DAY,

@@ -1,9 +1,11 @@
 import logging
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal
 
 from joseph_api.env import Declaration, Registry, config_path, read_shared_file
@@ -13,7 +15,7 @@ from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, Settings
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="JOSEPH_MINI_", extra="forbid")
+    model_config = SettingsConfigDict(env_prefix="JOSEPH_MINI_", extra="forbid", frozen=True)
 
     mode: Literal["normal", "paper"] = Field(default="normal")
     access_key: SecretStr | None = None
@@ -30,23 +32,50 @@ class Settings(BaseSettings):
         return (init_settings,)
 
 
-def bootstrap(
+@dataclass(frozen=True, slots=True)
+class RuntimeContext:
+    settings: Settings
+    values: Mapping[str, str] = field(repr=False)
+    _redacted: Mapping[str, str] = field(repr=False)
+    progress: str
+
+    def redacted_config(self) -> dict[str, str]:
+        return dict(self._redacted)
+
+
+def bootstrap_context(
     controlled: bool = False,
     *,
     declarations: tuple[Declaration, ...] | list[Declaration] = (),
     reservations: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (),
-) -> tuple[Settings, dict[str, str], str]:
+) -> RuntimeContext:
     registry = Registry()
     registry.register(Declaration(owner="mini", name="JOSEPH_MINI_MODE"))
     registry.register(Declaration(owner="mini", name="JOSEPH_MINI_ACCESS_KEY", sensitive=True))
     registry.register(Declaration.shared(owner="host", name="JOSEPH_PROGRESS"))
     for owner, prefix in reservations:
         registry.reserve(owner, prefix)
+    registered: dict[str, Declaration] = {}
     for declaration in declarations:
+        previous = registered.get(declaration.name)
+        if previous is not None:
+            if previous != declaration:
+                raise ValueError(f"Conflicting declaration for {declaration.name}")
+            continue
+        registered[declaration.name] = declaration
         registry.register(declaration)
     registry.finalize()
     path = config_path(os.environ.get("XDG_CONFIG_HOME"), Path.home())
     file = read_shared_file(path, controlled=controlled)
+    for declaration in declarations:
+        if (
+            declaration.required
+            and declaration.name not in (file or {})
+            and declaration.name not in os.environ
+        ):
+            raise ValueError(
+                f"Missing required variable for {declaration.owner}: {declaration.name}"
+            )
     values, diagnostics = registry.resolve_sources(file, os.environ, controlled=controlled)
     for diagnostic in diagnostics:
         logging.getLogger("joseph_mini").warning("configuration: %s", " ".join(diagnostic))
@@ -57,7 +86,22 @@ def bootstrap(
             if key.startswith("JOSEPH_MINI_")
         }
     )
-    return settings, registry.redacted(values), values.get("JOSEPH_PROGRESS", "")
+    return RuntimeContext(
+        settings=settings,
+        values=MappingProxyType(values),
+        _redacted=MappingProxyType(registry.redacted(values)),
+        progress=values.get("JOSEPH_PROGRESS", ""),
+    )
+
+
+def bootstrap(
+    controlled: bool = False,
+    *,
+    declarations: tuple[Declaration, ...] | list[Declaration] = (),
+    reservations: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (),
+) -> tuple[Settings, dict[str, str], str]:
+    context = bootstrap_context(controlled, declarations=declarations, reservations=reservations)
+    return context.settings, context.redacted_config(), context.progress
 
 
 @contextmanager

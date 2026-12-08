@@ -203,6 +203,7 @@ class _Manifest(BaseModel):
     instances: list[_ManifestInstance] = Field(min_length=1)
     date_source: str | None = None
     run: str | None = None
+    runtime: dict[str, str] | None = None
 
 
 def _decision_id(order_id: str) -> str | None:
@@ -439,6 +440,7 @@ def _run_document(
     configuration: Any,
     instances: Sequence[BatchInstanceResult],
     base_dir: Path | None,
+    runtime_config: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     dumped = (
         configuration.model_dump(mode="json")
@@ -451,6 +453,7 @@ def _run_document(
         "end": end.isoformat(),
         "date_source": date_source,
         "configuration": _project(dumped, base_dir),
+        "runtime": runtime_config,
         "strategies": [
             {
                 "instance_id": instance.instance_id,
@@ -477,6 +480,7 @@ def write_results(
     date_source: str | None = None,
     configuration: Any = None,
     base_dir: Path | None = None,
+    runtime_config: dict[str, str] | None = None,
 ) -> None:
     """Write instance files, the run metadata for v2, then atomically publish the manifest."""
     reservation = path / _INCOMPLETE
@@ -493,6 +497,7 @@ def write_results(
         end=end,
         date_source=date_source if trace else None,
         run=_RUN if trace else None,
+        runtime=runtime_config,
         instances=[
             _ManifestInstance.model_validate(
                 {
@@ -531,7 +536,9 @@ def write_results(
     if date_source is not None:
         _write_json(
             path / _RUN,
-            _run_document(start, end, date_source, configuration, instances, base_dir),
+            _run_document(
+                start, end, date_source, configuration, instances, base_dir, runtime_config
+            ),
         )
     temporary_manifest = path / ".manifest.json.tmp"
     _write_json(temporary_manifest, manifest.model_dump(mode="json"))

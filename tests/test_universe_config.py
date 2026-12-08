@@ -1,0 +1,121 @@
+import json
+
+import pytest
+from pydantic import ValidationError
+
+from joseph_mini.batch_config import ConfigError, load_config
+
+
+@pytest.fixture
+def config():
+    return {
+        "plugins": ["example"],
+        "start": "2025-01-02",
+        "end": "2025-01-03",
+        "portfolio": {
+            "accounts": [{"initial_capital": 1}],
+            "allocation": "equal_notional",
+        },
+        "strategies": [{"klass": "Example", "params": {"primary_instrument": "CFFEX.IF*1"}}],
+        "dal": {"sources": {"bars": ["example"]}},
+    }
+
+
+def load(tmp_path, data):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(data))
+    return load_config(path)
+
+
+def test_legacy_account_commission_is_rejected_with_execution_cost_guidance(tmp_path, config):
+    config["portfolio"]["accounts"][0]["commission"] = {}
+    config["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF2502"
+    with pytest.raises(ConfigError, match="(?i)commission.*execution-costs"):
+        load(tmp_path, config)
+
+
+def test_dx_universe_filters_are_preserved(tmp_path, config):
+    config["universe"] = {
+        "plugins": ["futures"],
+        "filters": {
+            "futures": {
+                "min_volume": 0,
+                "min_open_interest": 0,
+                "min_days_before_expiry": 0,
+            }
+        },
+    }
+    universe = load(tmp_path, config).universe
+    assert universe is not None
+    assert universe.plugins == ["futures"]
+    assert universe.filters == {
+        "futures": {
+            "min_volume": 0,
+            "min_open_interest": 0,
+            "min_days_before_expiry": 0,
+        }
+    }
+
+
+def test_selector_requires_explicit_activation(tmp_path, config):
+    with pytest.raises((ValidationError, ConfigError), match="(?i)universe.*plugin"):
+        load(tmp_path, config)
+
+
+def test_fixed_contract_needs_no_universe_plugin(tmp_path, config):
+    config["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF2502"
+    assert load(tmp_path, config).universe is None
+
+
+@pytest.mark.parametrize("legacy", ["product", "rule", "initial"])
+def test_reject_legacy_universe_declarations(tmp_path, config, legacy):
+    config["universe"] = {"plugins": ["futures"]}
+    if legacy == "product":
+        config["strategies"][0]["params"]["product"] = "IF"
+    else:
+        config["universe"][legacy] = {}
+    with pytest.raises((ValidationError, ConfigError)):
+        load(tmp_path, config)
+
+
+def test_reject_filters_for_inactive_plugin(tmp_path, config):
+    config["universe"] = {"plugins": ["futures"], "filters": {"other": {}}}
+    with pytest.raises((ValidationError, ConfigError)):
+        load(tmp_path, config)
+
+
+def test_reject_duplicate_universe_plugins(tmp_path, config):
+    config["universe"] = {"plugins": ["futures", "futures"]}
+    with pytest.raises((ValidationError, ConfigError)):
+        load(tmp_path, config)
+
+
+@pytest.mark.parametrize(
+    "suffix,text",
+    [
+        ("json", '{"plugins": [], "plugins": []}'),
+        ("yaml", "plugins: []\nplugins: []\n"),
+    ],
+)
+def test_reject_duplicate_mapping_keys(tmp_path, suffix, text):
+    path = tmp_path / f"config.{suffix}"
+    path.write_text(text)
+    with pytest.raises(ValueError, match="(?i)duplicate"):
+        load_config(path)
+
+
+def test_reject_legacy_product_even_for_fixed_contract(tmp_path, config):
+    config["strategies"][0]["params"] = {"primary_instrument": "CFFEX.IF2502", "product": "IF"}
+    with pytest.raises((ValidationError, ConfigError)):
+        load(tmp_path, config)
+
+
+def test_unspecified_filters_remain_absent(tmp_path, config):
+    config["universe"] = {"plugins": ["futures"]}
+    assert load(tmp_path, config).universe.filters == {}
+
+
+def test_reject_invalid_filter_threshold(tmp_path, config):
+    config["universe"] = {"plugins": ["futures"], "filters": {"futures": {"min_volume": -1}}}
+    with pytest.raises((ValidationError, ConfigError)):
+        load(tmp_path, config)

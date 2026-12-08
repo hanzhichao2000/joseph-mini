@@ -485,7 +485,7 @@ def test_recorded_same_slice_allocates_in_product_order_with_fee_budget(tmp_path
         (first, "BUY", "OPEN", pd.Timestamp(f"{day} 10:00")),
         (second, "BUY", "OPEN", pd.Timestamp(f"{day} 10:00")),
     ]
-    assert [fill.fill_quantity for fill in result.fills] == pytest.approx([0.075, 74.9925 / 1000.1])
-    assert result.capital == pytest.approx(150 - 0.1 * (0.075 + 74.9925 / 1000.1))
+    assert [fill.fill_quantity for fill in result.fills] == pytest.approx([0.075, 0.07498])
+    assert result.capital == pytest.approx(150 - 2 * 0.01)
     assert result.account_margin == pytest.approx(result.capital)
     assert result.capital >= result.account_margin

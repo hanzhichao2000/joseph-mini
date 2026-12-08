@@ -3,6 +3,8 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
+import yaml
+from cost_stub import Costs
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -151,24 +153,29 @@ def with_ih(data):
     return data
 
 
-def test_two_products_at_one_timestamp_fill_before_the_later_decision(tmp_path, env, next_open):
+def test_two_instances_at_one_timestamp_fill_before_the_later_decision(tmp_path, env, next_open):
     data = with_ih(rows())
-    result = run(
-        tmp_path,
-        env(data, initial={"IF": "CFFEX.IF2502", "IH": "CFFEX.IH2502"}, products=("IF", "IH")),
-    )
-    tables = result.instances["strategy-1"].tables
-    sized = [r for r in tables["allocations"].to_pylist() if r["requested_quantity"] is not None]
-    # Two products at each of the two timestamps of the two days, all sized and admitted.
-    assert len(sized) == 8
-    assert {(r["requested_quantity"], r["admitted_quantity"]) for r in sized} == {(2.0, 2.0)}
-    fills = tables["fills"].to_pylist()
-    decision_fills = [r for r in fills if r["order_id"].startswith("target-")]
-    # Both morning orders fill at the afternoon bar's open; the afternoon decisions find the
-    # positions already at target and order nothing.
-    assert sorted(r["timestamp"][11:19] for r in decision_fills) == ["15:00:00", "15:00:00"]
-    orders = [r for r in tables["orders"].to_pylist() if r["kind"] == "decision"]
-    assert len(orders) == 2 and all(r["status"] == "FILLED" for r in orders)
+    config_path = env(data)
+    config = yaml.safe_load(config_path.read_text())
+    other = deepcopy(config["strategies"][0])
+    other["params"].update(products=["IH"], primary_instrument="CFFEX.IH2502")
+    config["strategies"].append(other)
+    config_path.write_text(yaml.safe_dump(config))
+    result = run(tmp_path, config_path)
+    for instance_id in ("strategy-1", "strategy-2"):
+        tables = result.instances[instance_id].tables
+        sized = [
+            r for r in tables["allocations"].to_pylist() if r["requested_quantity"] is not None
+        ]
+        assert len(sized) == 4
+        assert {(r["requested_quantity"], r["admitted_quantity"]) for r in sized} == {(1.0, 1.0)}
+        fills = tables["fills"].to_pylist()
+        decision_fills = [r for r in fills if r["order_id"].startswith("target-")]
+        # Each morning order fills at the afternoon bar's open; afternoon decisions find the
+        # positions already at target and order nothing.
+        assert [r["timestamp"][11:19] for r in decision_fills] == ["15:00:00"]
+        orders = [r for r in tables["orders"].to_pylist() if r["kind"] == "decision"]
+        assert len(orders) == 1 and orders[0]["status"] == "FILLED"
 
 
 class WrongQuantityStub(NextOpenStub):
@@ -290,12 +297,11 @@ def test_a_fill_whose_bar_is_later_waits_for_the_earlier_decision(tmp_path, env,
     )
     tables = result.instances["strategy-1"].tables
     orders = [r for r in tables["orders"].to_pylist() if r["kind"] == "decision"]
-    # IH's morning order fills at 10:00 and is recorded first; IF's waits for its 10:30 bar.
-    assert [r["order_id"] for r in orders] == ["target-2025-01-02-1-0", "target-2025-01-02-0-0"]
-    assert [r["filled_at"][11:19] for r in orders] == ["10:00:00", "10:30:00"]
-    # The 10:00 decision on IH finds its position already at target and orders nothing;
-    # the one on IF has no IF bar to price and stays visible as a gap.
-    assert len(orders) == 2
+    # IF's morning order waits for its 10:30 bar; IH is not mapped by this IF-only instance.
+    assert [r["order_id"] for r in orders] == ["target-2025-01-02-0-0"]
+    assert [r["filled_at"][11:19] for r in orders] == ["10:30:00"]
+    # The 10:00 IF decision has no IF bar to price and stays visible as a gap.
+    assert len(orders) == 1
     gap = [r for r in tables["allocations"].to_pylist() if r["decision_id"] == "2025-01-02#2"]
     assert [(r["requested_quantity"], r["reason"]) for r in gap] == [
         (None, "no contract bar for CFFEX.IF2502 at the decision time")
@@ -343,13 +349,11 @@ def engine_bar(day, clock, symbol, price=100.0):
 def make_engine(capital=100, **gateway_inputs):
     from gateway_stub import gateway_engine as TradingDayEngine
 
-    from joseph_mini.trading.economics import ProductCommissionConfig
-
     return TradingDayEngine(
         initial_capital=capital,
         multiplier=1,
         margin_rate=1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(),
         **gateway_inputs,
     )
 
@@ -393,8 +397,6 @@ def test_skipped_intraday_order_is_not_enqueued():
 
     from gateway_stub import gateway_replay as replay_day
 
-    from joseph_mini.trading.economics import ProductCommissionConfig
-
     a = "CFFEX.IF2502"
     first = engine_bar(2, "10:00", a)
     result = replay_day(
@@ -403,7 +405,7 @@ def test_skipped_intraday_order_is_not_enqueued():
         initial_capital=100,
         multiplier=1,
         margin_rate=1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(),
         settlement_price={a: 100},
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={a: 1},
@@ -419,7 +421,6 @@ def test_rejected_intraday_order_is_not_enqueued(monkeypatch):
 
     from gateway_stub import gateway_replay as replay_day
 
-    from joseph_mini.trading.economics import ProductCommissionConfig
     from joseph_mini.trading.hard_risk import MarginCheckResult, SimpleMarginChecker
 
     monkeypatch.setattr(
@@ -435,7 +436,7 @@ def test_rejected_intraday_order_is_not_enqueued(monkeypatch):
         initial_capital=100,
         multiplier=1,
         margin_rate=1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(),
         settlement_price={a: 100},
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={a: 1},
@@ -446,11 +447,20 @@ def test_rejected_intraday_order_is_not_enqueued(monkeypatch):
     assert not result.fills
 
 
-def test_a_roll_target_submits_both_legs_at_the_decision_bar(tmp_path, env, next_open):
-    from test_batch_weights import _after_cut_rows
+def test_a_roll_target_submits_both_legs_at_the_decision_bar(tmp_path, env, next_open, monkeypatch):
+    from test_batch_universe_wiring import (
+        _activate_selector_fixture,
+        _selector_config,
+        _selector_data_with_null_on,
+    )
 
+    _activate_selector_fixture(monkeypatch)
+    data = _selector_data_with_null_on(None)
+    for row in data["contract-observation"]:
+        if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2503":
+            row["open_interest"]["value"] = 9000
     # IF2503 becomes the main contract on 2025-01-03: the morning target rolls the position.
-    result = run(tmp_path, env(_after_cut_rows()))
+    result = run(tmp_path, _selector_config(env, data))
     orders = [
         r
         for r in result.instances["strategy-1"].tables["orders"].to_pylist()
@@ -530,7 +540,6 @@ def test_a_skipped_closing_leg_keeps_the_opening_leg_from_leaving():
 
     from gateway_stub import gateway_replay as replay_day
 
-    from joseph_mini.trading.economics import ProductCommissionConfig
     from joseph_mini.trading.models import Fill
     from joseph_mini.trading.position import PositionManager
 
@@ -557,7 +566,7 @@ def test_a_skipped_closing_leg_keeps_the_opening_leg_from_leaving():
         initial_capital=1000,
         multiplier=1,
         margin_rate=1,
-        commission_config=ProductCommissionConfig(rate=0),
+        cost_inputs=Costs(),
         settlement_price={old: 100, new: 100},
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={old: 1, new: 1},

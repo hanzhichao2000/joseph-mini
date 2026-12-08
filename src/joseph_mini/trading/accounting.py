@@ -2,12 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from joseph_mini.trading.economics import (
-    AccountMarginBasis,
-    ProductCommissionConfig,
-    account_collateral_margin,
-    calculate_commission,
-)
+from joseph_mini.trading.economics import AccountMarginBasis, account_collateral_margin
 from joseph_mini.trading.ledger import EntryType, LedgerStore
 from joseph_mini.trading.models import Fill, Position
 from joseph_mini.trading.position import PositionManager
@@ -35,6 +30,7 @@ class FuturesFillAccounting:
         self._ledger = ledger
         self._position_manager = position_manager
         self._margin_basis = margin_basis
+        self._applied: dict[str, tuple[Fill, FuturesAccountingResult]] = {}
 
     def apply(
         self,
@@ -42,9 +38,15 @@ class FuturesFillAccounting:
         *,
         multiplier: float,
         margin_rate: float,
-        commission_config: ProductCommissionConfig,
     ) -> FuturesAccountingResult:
-        commission = calculate_commission(fill, multiplier, commission_config)
+        previous = self._applied.get(fill.fill_id)
+        if previous is not None:
+            if previous[0] != fill:
+                raise ValueError("conflicting fill identity")
+            return previous[1]
+        if fill.fee is None:
+            raise ValueError("fill fee is required")
+        commission = fill.fee
         realized_before = self._position_manager.daily_realized_pnl
         position = self._position_manager.update(fill, multiplier, commission, margin_rate)
         realized = self._position_manager.daily_realized_pnl - realized_before
@@ -64,7 +66,7 @@ class FuturesFillAccounting:
                 symbol=fill.symbol,
                 timestamp=fill.timestamp,
             )
-        return FuturesAccountingResult(
+        result = FuturesAccountingResult(
             commission=commission,
             realized_pnl=realized,
             capital=self._ledger.balance(),
@@ -72,3 +74,5 @@ class FuturesFillAccounting:
             updated_position=position,
             frozen_margin=account_collateral_margin(positions, margin_basis=self._margin_basis),
         )
+        self._applied[fill.fill_id] = (fill, result)
+        return result

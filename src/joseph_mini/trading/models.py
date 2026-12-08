@@ -368,9 +368,7 @@ class Fill(ExecutionEvent):
     Represents a completed or partial order execution.
     Immutable record of what was executed.
 
-    This matches real-world trading interfaces (e.g., CTP OnRtnTrade) which
-    provide execution details but not commission (commission is calculated
-    separately by the client based on fee schedules).
+    The actual fee is supplied by the execution report when available.
     """
 
     fill_id: str = Field(..., min_length=1, description="Unique fill identifier")
@@ -380,6 +378,9 @@ class Fill(ExecutionEvent):
     order_id: str = Field(..., min_length=1, description="Parent order ID")
     fill_price: float = Field(..., gt=0, description="Execution price")
     fill_quantity: float = Field(..., gt=0, description="Executed quantity")
+    fee: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False, description="Actual fill fee"
+    )
     reference_bar_open: float | None = Field(
         default=None, description="Reference bar open price used for fill calculation"
     )

@@ -14,11 +14,17 @@ def bar_session(**gateway_inputs):
 
 def gateway_replay(gateway_inputs=None, **kwargs) -> DayResult:
     """`replay_day` with a fresh bar gateway session and its feed."""
-    session, feed = bar_session(**(gateway_inputs or {}))
+    inputs = dict(gateway_inputs or {})
+    if "cost_inputs" in kwargs:
+        inputs.setdefault("cost_inputs", kwargs["cost_inputs"])
+    session, feed = bar_session(**inputs)
     return replay_day(_gateway=session, _feed=feed, **kwargs)
 
 
 def gateway_engine(gateway_inputs=None, **kwargs) -> TradingDayEngine:
     """`TradingDayEngine` with a fresh bar gateway session and its feed."""
-    session, feed = bar_session(**(gateway_inputs or {}))
+    inputs = dict(gateway_inputs or {})
+    if "cost_inputs" in kwargs:
+        inputs.setdefault("cost_inputs", kwargs["cost_inputs"])
+    session, feed = bar_session(**inputs)
     return TradingDayEngine(gateway=session, feed=feed, **kwargs)

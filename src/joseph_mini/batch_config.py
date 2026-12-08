@@ -39,6 +39,8 @@ class StrategyConfig(BaseModel):
     @field_validator("params")
     @classmethod
     def reject_money(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if "product" in value:
+            raise ConfigError("product is no longer supported; use primary_instrument")
         if any(
             "capital" in key.lower()
             or "commission" in key.lower()
@@ -49,19 +51,18 @@ class StrategyConfig(BaseModel):
         return value
 
 
-class CommissionConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-
-    rate: float = Field(default=0, ge=0)
-    fixed_per_lot: float = Field(default=0, ge=0)
-
-
 class AccountConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     initial_capital: float = Field(ge=0)
     kind: Literal["virtual", "physical"] = "virtual"
-    commission: CommissionConfig
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_commission(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "commission" in value:
+            raise ConfigError("portfolio commission is no longer supported; use execution-costs")
+        return value
 
 
 class PortfolioConfig(BaseModel):
@@ -80,7 +81,7 @@ class PortfolioConfig(BaseModel):
 
 
 class RuleConfig(BaseModel):
-    """The consumer's main-contract selection rule; DAL chooses no rule."""
+    """Legacy rule value used by existing runtime components."""
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
@@ -94,12 +95,24 @@ class RuleConfig(BaseModel):
 
 
 class UniverseConfig(BaseModel):
-    """The consumer's main-contract rule and, when no earlier history exists, its initial state."""
+    """Explicitly activated Universe plugins and their filter options."""
 
     model_config = ConfigDict(extra="forbid")
 
-    rule: RuleConfig
-    initial: dict[Name, Name] = Field(default_factory=dict)
+    plugins: list[Name] = Field(min_length=1)
+    filters: dict[Name, dict[str, Any]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_plugins(self) -> Self:
+        if len(self.plugins) != len(set(self.plugins)):
+            raise ValueError("duplicate Universe plugin activation")
+        if self.filters.keys() - set(self.plugins):
+            raise ValueError("filters require an activated Universe plugin")
+        for options in self.filters.values():
+            for key in ("min_volume", "min_open_interest", "min_days_before_expiry"):
+                if key in options and (type(options[key]) not in (int, float) or options[key] < 0):
+                    raise ValueError(f"{key} must be a non-negative number")
+        return self
 
 
 class DalConfig(BaseModel):
@@ -154,6 +167,14 @@ class BatchConfig(BaseModel):
             raise ConfigError("unknown gateway")
         if len(self.plugins) != len(set(self.plugins)):
             raise ValueError("plugins contains a duplicate module name")
+        for strategy in self.strategies:
+            primary = strategy.params.get("primary_instrument")
+            if (
+                isinstance(primary, str)
+                and any(marker in primary for marker in ("*", "%"))
+                and self.universe is None
+            ):
+                raise ValueError("selector requires an activated Universe plugin")
         if self.start is None or self.end is None:
             raise ValueError("start and end dates are required")
         if self.start > self.end:
@@ -161,12 +182,31 @@ class BatchConfig(BaseModel):
         return self
 
 
+def _unique_pairs(pairs: list[tuple[Any, Any]]) -> dict[Any, Any]:
+    result: dict[Any, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate configuration key: {key}")
+        result[key] = value
+    return result
+
+
+class _UniqueLoader(yaml.SafeLoader):
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        self.flatten_mapping(node)
+        return _unique_pairs(self.construct_pairs(node, deep=deep))
+
+
 def load_config(path: Path, *, start: str | None = None, end: str | None = None) -> BatchConfig:
     suffix = path.suffix.lower()
     if suffix not in {".yaml", ".yml", ".json"}:
         raise ValueError("expected a YAML or JSON configuration")
     text = path.read_text(encoding="utf-8")
-    data = json.loads(text) if suffix == ".json" else yaml.safe_load(text)
+    data = (
+        json.loads(text, object_pairs_hook=_unique_pairs)
+        if suffix == ".json"
+        else yaml.load(text, Loader=_UniqueLoader)
+    )
     if (start is None) != (end is None):
         raise ValueError("start and end must be supplied together")
     if start is not None and isinstance(data, dict):

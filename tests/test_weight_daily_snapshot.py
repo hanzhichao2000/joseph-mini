@@ -1,0 +1,197 @@
+from datetime import UTC, date, datetime
+
+import pytest
+from joseph_dal.universe import Rule
+from joseph_dal.universe_filter import DataError, NormalNull, Receipt, Resolved
+
+from joseph_mini.portfolio import EqualNotionalAllocation
+from joseph_mini.weights import WeightDecision, WeightReplay, WeightStrategyError
+
+DAY = date(2024, 1, 3)
+PREVIOUS = date(2024, 1, 2)
+CUTOFF = datetime(2024, 1, 2, 13, tzinfo=UTC)
+
+
+def replay():
+    return WeightReplay(
+        ("CFFEX.IF",),
+        "Asia/Shanghai",
+        Rule("oi", "1", None, None, None, "open_interest", None),
+        EqualNotionalAllocation(1),
+        1,
+        "instance",
+        None,
+        instance="instance",
+    )
+
+
+def receipt():
+    return Receipt("futures", "%1", "CFFEX.IF%1", "instance", (), (), DAY, PREVIOUS, CUTOFF, "1")
+
+
+class Plugin:
+    def __init__(self, result):
+        self.result = result
+        self.calls = 0
+
+    def resolve(self, day, previous, inputs, selector, instance, config):
+        self.calls += 1
+        assert (day, previous, inputs["cutoff"], selector, instance) == (
+            DAY,
+            PREVIOUS,
+            CUTOFF,
+            "CFFEX.IF%1",
+            "instance",
+        )
+        return self.result
+
+
+def test_snapshot_is_frozen_and_preserves_receipt():
+    instance = replay()
+    plugin = Plugin(Resolved("CFFEX.IF2402", receipt()))
+    first = instance.prepare_snapshot(DAY, PREVIOUS, CUTOFF, "CFFEX.IF%1", plugin, {}, {})
+    plugin.result = NormalNull("empty", receipt())
+    second = instance.prepare_snapshot(DAY, PREVIOUS, CUTOFF, "CFFEX.IF%1", plugin, {}, {})
+    assert first is second
+    assert first.contract == "CFFEX.IF2402"
+    assert first.receipt == receipt()
+    assert plugin.calls == 1
+
+
+def test_normal_null_is_not_an_error():
+    snapshot = replay().prepare_snapshot(
+        DAY, PREVIOUS, CUTOFF, "CFFEX.IF%1", Plugin(NormalNull("empty", receipt())), {}, {}
+    )
+    assert snapshot.contract is None
+    assert snapshot.reason == "empty"
+
+
+def test_data_error_is_fatal():
+    with pytest.raises(WeightStrategyError, match="incomplete"):
+        replay().prepare_snapshot(
+            DAY,
+            PREVIOUS,
+            CUTOFF,
+            "CFFEX.IF%1",
+            Plugin(DataError(DAY, "instance", "CFFEX.IF%1", "incomplete")),
+            {},
+            {},
+        )
+
+
+def test_fixed_contract_bypasses_plugin():
+    snapshot = replay().prepare_snapshot(DAY, PREVIOUS, CUTOFF, "CFFEX.IF2402", None, {}, {})
+    assert snapshot.contract == "CFFEX.IF2402"
+    assert snapshot.receipt is None
+    assert snapshot.reason is None
+
+
+def test_invalid_predecessor_is_fatal():
+    with pytest.raises(WeightStrategyError):
+        replay().prepare_snapshot(DAY, DAY, CUTOFF, "CFFEX.IF2402", None, {}, {})
+
+
+def test_unfinished_order_keeps_execution_economics():
+    from test_batch_weights import rows
+
+    instance = replay()
+    day = date(2025, 1, 2)
+    events = rows()
+    bars = instance.load(events, [day])
+    instance.retain_bar_window(day, 0, [day], bars)
+    symbol = "CFFEX.IF2502"
+    result, _ = instance.plan(day, [], (), None, unfinished_contracts={symbol})
+    assert result.settlement_price[symbol] == 3000
+    assert result.multiplier[symbol] == 300
+    assert any(symbol in group for group in result.bars)
+
+
+def test_normal_null_plan_suppresses_strategy_target():
+    from test_batch_weights import rows
+
+    from joseph_mini.weights import WeightDecision
+
+    instance = replay()
+    day = date(2025, 1, 2)
+    previous = date(2024, 12, 31)
+    cutoff = datetime(2025, 1, 2, 1, tzinfo=UTC)
+    events = rows()
+    bars = instance.load(events, [previous, day])
+    instance.retain_bar_window(day, 0, [previous, day], bars)
+    null_receipt = Receipt(
+        "futures", "%1", "CFFEX.IF%1", "instance", (), (), day, previous, cutoff, "1"
+    )
+
+    class NullPlugin:
+        def resolve(self, *args):
+            return NormalNull("empty", null_receipt)
+
+    instance.prepare_snapshot(day, previous, cutoff, "CFFEX.IF%1", NullPlugin(), {}, {})
+    result, _ = instance.plan(day, [WeightDecision(cutoff, (("CFFEX.IF", 1.0),))], (), None)
+    assert result.opportunities == []
+    assert instance.gaps == []
+
+
+def test_context_allocation_release_uses_the_instance_episode():
+    from joseph_mini.weights import _Context
+
+    instance = replay()
+    instance.allocation.account_capital = 9_000_000
+    instance.allocation.share(2)
+    snapshot = instance.prepare_snapshot(DAY, PREVIOUS, CUTOFF, "CFFEX.IF2502", None, {}, {})
+    context = _Context(instance, DAY, None, CUTOFF, snapshot)
+    target = lambda: context.allocation.target("CFFEX.IF", "CFFEX.IF2502", 0.6, 3000, 300)
+    assert target() == 3
+    instance.allocation.release("instance")
+    instance.allocation.share(1)
+    assert target() == 6
+
+
+def test_unchanged_episode_target_keeps_locked_share_when_valid_count_changes():
+    from test_batch_weights import rows
+    from weight_stub import WeightStub
+
+    instance = replay()
+    instance.builder = WeightStub()
+    instance.allocation.account_capital = 3_000_000
+    instance.allocation.share(1)
+    instance.share = 3_000_000
+    day = date(2025, 1, 2)
+    previous = date(2024, 12, 31)
+    cutoff = datetime(2025, 1, 2, 1, 35, tzinfo=UTC)
+    bars = instance.load(rows(), [previous, day])
+    instance.retain_bar_window(day, 0, [previous, day], bars)
+    instance.prepare_snapshot(day, previous, cutoff, "CFFEX.IF2502", None, {}, {})
+    decision = WeightDecision(cutoff, (("CFFEX.IF", 0.6),))
+    instance.plan(day, [decision], (), None)
+    instance.allocation.account_capital = 6_000_000
+    instance.allocation.share(1)
+    instance.share = 6_000_000
+    result, _ = instance.plan(day, [decision], (), None)
+    assert result.opportunities[0][1] == 2
+
+
+def test_snapshot_does_not_map_other_products():
+    from joseph_mini.weights import _Context
+
+    instance = replay()
+    instance.products = ("CFFEX.IF", "CFFEX.IM")
+    snapshot = instance.prepare_snapshot(DAY, PREVIOUS, CUTOFF, "CFFEX.IF2402", None, {}, {})
+    context = _Context(instance, DAY, None, CUTOFF, snapshot)
+    assert context.main("CFFEX.IF", CUTOFF) == "CFFEX.IF2402"
+    assert context.main("CFFEX.IM", CUTOFF) is None
+
+
+def test_decision_cannot_precede_snapshot_cutoff():
+    from test_batch_weights import rows
+
+    from joseph_mini.weights import WeightDecision
+
+    instance = replay()
+    day = date(2025, 1, 2)
+    cutoff = datetime(2025, 1, 2, 1, tzinfo=UTC)
+    bars = instance.load(rows(), [day])
+    instance.retain_bar_window(day, 0, [day], bars)
+    instance.prepare_snapshot(day, date(2024, 12, 31), cutoff, "CFFEX.IF2502", None, {}, {})
+    with pytest.raises(WeightStrategyError, match="cutoff"):
+        instance.plan(day, [WeightDecision(datetime(2025, 1, 2, 0, tzinfo=UTC), ())], (), None)

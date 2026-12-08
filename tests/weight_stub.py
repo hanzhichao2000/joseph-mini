@@ -25,10 +25,12 @@ class WeightStub:
         weight: float = 0.6,
         products: tuple[str, ...] = ("IF",),
         weights_by_day: dict[str, float] | None = None,
+        primary_instrument: str = "CFFEX.IF2502",
     ):
         self.weight = weight
         self.weights_by_day = weights_by_day or {}
         self.products = tuple(products)
+        self.primary_instrument = primary_instrument
         self.decisions: list[dict] = []
         self._clock_calls: dict[datetime, int] = {}
 

@@ -7,9 +7,9 @@ from datetime import date, datetime, time, timedelta
 from io import BytesIO
 
 import pandas as pd
+from cost_stub import Costs
 
 from joseph_mini.trading.day_engine import TradingDayEngine
-from joseph_mini.trading.economics import ProductCommissionConfig
 from joseph_mini.trading.models import Bar
 
 
@@ -79,7 +79,7 @@ def replay_capture_days(
         initial_capital=notional_basis,
         multiplier=multipliers,
         margin_rate=fill_rates,
-        commission_config=ProductCommissionConfig(rate=0.0001),
+        cost_inputs=Costs(rate=0.0001),
         session_admission=True,
     )
     managed = {}
