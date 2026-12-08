@@ -374,9 +374,20 @@ def test_null_universe_exits_existing_position(tmp_path, monkeypatch):
         self.primary_instrument = primary_instrument
 
     monkeypatch.setattr(WeightStub, "__init__", init)
+    from joseph_mini.portfolio import EqualNotionalAllocation
+
+    released = []
+    release = EqualNotionalAllocation.release
+
+    def record_release(self, instance):
+        released.append(instance)
+        release(self, instance)
+
+    monkeypatch.setattr(EqualNotionalAllocation, "release", record_release)
     result = run(tmp_path, config_path)
     fills = result.instances["strategy-1"].tables["fills"]
     positions = result.instances["strategy-1"].tables["positions"]
+    assert released == ["strategy-1"]
     assert fills.num_rows > 0
     assert fills["offset"].to_pylist()[-1] == "CLOSE"
     assert positions["trading_date"].to_pylist() == [date(2025, 1, 2)]
@@ -385,6 +396,54 @@ def test_null_universe_exits_existing_position(tmp_path, monkeypatch):
     ]
     assert len(null_entries) == 1
     assert null_entries[0]["receipt"]["day"] == "2025-01-03"
+
+
+def test_partial_null_exit_keeps_share_locked(tmp_path, monkeypatch):
+    build = env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    data = _selector_data_with_null_on("2025-01-02")
+    for row in data["contract-bars-5m"]:
+        if row["day"] == "2025-01-03":
+            row["volume"] = 2.0
+    config_path = _selector_config(build, data)
+
+    import joseph_trading_gw
+    from weight_stub import WeightStub
+
+    from joseph_mini.portfolio import EqualNotionalAllocation
+
+    original = WeightStub.__init__
+
+    def init(self, primary_instrument, **kwargs):
+        original(self, **kwargs)
+        self.primary_instrument = primary_instrument
+
+    monkeypatch.setattr(WeightStub, "__init__", init)
+    open_session = joseph_trading_gw.open_session
+    monkeypatch.setattr(
+        joseph_trading_gw,
+        "open_session",
+        lambda name, **kwargs: open_session(name, participation=0.5, **kwargs),
+    )
+    released = []
+    monkeypatch.setattr(
+        EqualNotionalAllocation, "release", lambda self, instance: released.append(instance)
+    )
+    from joseph_mini.trading.day_engine import TradingDayEngine
+
+    replay_day = TradingDayEngine.replay_target_day
+
+    def without_finalization(self, **kwargs):
+        kwargs["finalize"] = False
+        return replay_day(self, **kwargs)
+
+    monkeypatch.setattr(TradingDayEngine, "replay_target_day", without_finalization)
+    from joseph_mini.batch import BatchError
+
+    with pytest.raises(BatchError, match="replay failed") as error:
+        run(tmp_path, config_path)
+    assert "partial target order" in str(error.value.__cause__)
+    assert not released
 
 
 def test_null_universe_without_holdings_has_no_exit(tmp_path, monkeypatch):
@@ -413,10 +472,13 @@ def test_null_universe_without_holdings_has_no_exit(tmp_path, monkeypatch):
     assert null_entries[0]["receipt"]["selector"] == "CFFEX.IF%1"
 
 
-def test_null_instance_does_not_consume_opening_share(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("weight", "requested"), [(0.6, 2.0), (1.2, 4.0)])
+def test_null_instance_does_not_consume_opening_share(tmp_path, monkeypatch, weight, requested):
     build = env_builder(tmp_path, monkeypatch)
     _activate_selector_fixture(monkeypatch)
     data = _selector_data_with_null_on(None)
+    for row in data["contract-day"]:
+        row["margin_rate"] = 1.0
     for day in ("2024-12-31", "2025-01-02"):
         known = f"{day}T07:00:00+00:00"
         data["contract-catalog"].append(
@@ -445,6 +507,7 @@ def test_null_instance_does_not_consume_opening_share(tmp_path, monkeypatch):
         data[capability].extend(additions)
     config_path = _selector_config(build, data)
     config = yaml.safe_load(config_path.read_text())
+    config["strategies"][0]["params"]["weight"] = weight
     config["strategies"].append(
         {
             "klass": "WeightStub",
@@ -465,5 +528,163 @@ def test_null_instance_does_not_consume_opening_share(tmp_path, monkeypatch):
     result = run(tmp_path, config_path)
     allocations = result.instances["strategy-1"].tables["allocations"].to_pylist()
     assert [row["share"] for row in allocations] == [3_000_000] * 4
-    assert [row["requested_quantity"] for row in allocations] == [2.0] * 4
+    assert [row["requested_quantity"] for row in allocations] == [requested] * 4
+    fills = result.instances["strategy-1"].tables["fills"].to_pylist()
+    if requested == 2.0:
+        assert fills[0]["fill_quantity"] == 2.0
+    else:
+        assert fills[0]["fill_quantity"] == pytest.approx(3.333, abs=0.001)
     assert result.instances["strategy-2"].tables["fills"].num_rows == 0
+
+
+@pytest.mark.parametrize("first_weight", [0.0, 0.6])
+def test_session_funding_moves_only_idle_principal(tmp_path, monkeypatch, first_weight):
+    build = env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    data = _selector_data_with_null_on("2025-01-02")
+    full = _selector_data_with_null_on(None)
+    for capability in (
+        "example-bars",
+        "contract-day",
+        "contract-bars-5m",
+        "contract-catalog",
+        "contract-observation",
+        "execution-costs",
+    ):
+        for row in full[capability]:
+            if "IF" not in row["symbol"]:
+                continue
+            clone = dict(row)
+            for key in ("subject", "symbol", "product"):
+                if clone.get(key) is not None:
+                    clone[key] = clone[key].replace("IF", "IM")
+            data[capability].append(clone)
+    for row in data["contract-day"]:
+        row["margin_rate"] = 1.0
+    for capability in ("example-bars", "contract-bars-5m"):
+        for row in data[capability]:
+            if row["day"] == "2025-01-03" and row["subject"] == "IF":
+                row["timestamp"] = row["timestamp"].replace("T01:35:", "T01:40:")
+    config_path = _selector_config(build, data)
+    config = yaml.safe_load(config_path.read_text())
+    config["strategies"][0]["params"]["weight"] = first_weight
+    config["strategies"].append(
+        {
+            "klass": "WeightStub",
+            "params": {
+                "products": ["IM"],
+                "primary_instrument": "CFFEX.IM%1",
+                "weights_by_day": {"2025-01-02": 0.0},
+            },
+        }
+    )
+    config_path.write_text(yaml.safe_dump(config))
+
+    result = run(tmp_path, config_path)
+    left, right = (result.instances[f"strategy-{i}"].tables for i in (1, 2))
+    for tables in (left, right):
+        entries = tables["ledger"].to_pylist()
+        assert entries[0]["amount"] == 1_500_000
+    transfers = [
+        [row for row in tables["ledger"].to_pylist() if row["entry_type"] == "PORTFOLIO_TRANSFER"]
+        for tables in (left, right)
+    ]
+    assert right["allocations"].to_pylist()[-1]["share"] == 3_000_000
+    fill = right["fills"].to_pylist()[0]
+    assert fill["trading_date"] == date(2025, 1, 3)
+    if first_weight == 0.0:
+        assert [[entry["amount"] for entry in rows] for rows in transfers] == [
+            [-1_500_000],
+            [1_500_000],
+        ]
+        assert transfers[0][0]["timestamp"] == transfers[1][0]["timestamp"]
+        assert transfers[1][0]["timestamp"] <= fill["timestamp"]
+        assert fill["fill_quantity"] == 2.0
+    else:
+        assert transfers == [[], []]
+        exit_fill = left["fills"].to_pylist()[-1]
+        assert exit_fill["offset"] == "CLOSE"
+        assert datetime.fromisoformat(exit_fill["timestamp"]).strftime("%H:%M") == "09:40"
+        assert fill["fill_quantity"] == pytest.approx(1.6665, abs=0.001)
+
+
+def test_weight_account_rejects_mismatched_session_plans(tmp_path, monkeypatch):
+    from weight_stub import WeightStub
+
+    from joseph_mini.batch import BatchError
+
+    build = env_builder(tmp_path, monkeypatch)
+    config_path = build(rows(), universe=None)
+    config = yaml.safe_load(config_path.read_text())
+    config["strategies"].append({"klass": "WeightStub", "params": {"weight": 0.5}})
+    config_path.write_text(yaml.safe_dump(config))
+    original_plan = WeightStub.plan
+
+    def plan(self, sessions, warmup_sessions):
+        original_plan(self, sessions[:1] if self.weight == 0.5 else sessions, warmup_sessions)
+
+    monkeypatch.setattr(WeightStub, "plan", plan)
+    with pytest.raises(BatchError, match="require the same trading sessions"):
+        run(tmp_path, config_path)
+    assert not (tmp_path / "out" / "run.json").exists()
+
+
+def test_filled_flat_reopens_at_current_session_share(tmp_path, monkeypatch):
+    build = env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    data = _selector_data_with_null_on(None)
+    for capability in ("example-bars", "contract-bars-5m"):
+        for row in list(data[capability]):
+            if row["day"] == "2025-01-03" and "01:35:00" in row["timestamp"]:
+                data[capability].append(
+                    dict(row, timestamp=row["timestamp"].replace("01:35:00", "01:40:00"))
+                )
+    for capability in (
+        "example-bars",
+        "contract-day",
+        "contract-bars-5m",
+        "contract-catalog",
+        "contract-observation",
+        "execution-costs",
+    ):
+        for row in list(data[capability]):
+            if "IF" not in row["symbol"]:
+                continue
+            clone = dict(row)
+            if capability == "contract-catalog" and row["day"] == "2025-01-02":
+                clone["listing_date"] = "2025-06-01"
+            for key in ("subject", "symbol", "product"):
+                if clone.get(key) is not None:
+                    clone[key] = clone[key].replace("IF", "IM")
+            data[capability].append(clone)
+    for row in data["contract-day"]:
+        row["margin_rate"] = 1.0
+    config_path = _selector_config(build, data)
+    config = yaml.safe_load(config_path.read_text())
+    config["strategies"].append(
+        {
+            "klass": "WeightStub",
+            "params": {"products": ["IM"], "primary_instrument": "CFFEX.IM%1"},
+        }
+    )
+    config_path.write_text(yaml.safe_dump(config))
+
+    from weight_stub import WeightStub
+
+    decide = WeightStub.decide
+
+    def exit_then_reopen(self, as_of, view):
+        result = decide(self, as_of, view)
+        if result and as_of.day == 3 and as_of.minute == 35:
+            self.decisions[-1]["weight"] = 0.0
+            return [(result[0][0], 0.0)]
+        return result
+
+    monkeypatch.setattr(WeightStub, "decide", exit_then_reopen)
+    result = run(tmp_path, config_path)
+    allocations = result.instances["strategy-1"].tables["allocations"].to_pylist()
+    reopened = next(row for row in allocations if row["decision_id"] == "2025-01-03#1")
+    assert reopened["share"] == 3_000_000
+    assert reopened["requested_quantity"] == pytest.approx(2.0)
+    assert reopened["admitted_quantity"] < reopened["requested_quantity"]
+    assert reopened["reason"] == "capital, fee or margin allocation"

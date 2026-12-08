@@ -140,6 +140,9 @@ class WeightReplay:
     context: dict[tuple[date, int], dict[str, Any]] = field(default_factory=dict, init=False)
     target_counts: dict[date, int] = field(default_factory=dict, init=False)
     gaps: list[dict[str, Any]] = field(default_factory=list, init=False)
+    opportunity_sizing: dict[tuple[date, int], tuple[str, float, float, float]] = field(
+        default_factory=dict, init=False
+    )
     _sizing_inputs: dict[str, tuple[str, float, float, float]] = field(
         default_factory=dict, init=False
     )
@@ -458,8 +461,16 @@ class WeightReplay:
                     "receipt": receipt,
                 }
             )
-            stamp = self._local(snapshot.cutoff)
+            earliest = self._local(snapshot.cutoff)
             for symbol in sorted(held & known):
+                stamp = min(
+                    (
+                        bar.timestamp
+                        for bar in self.bars_by_day.get(day, {}).get(symbol, ())
+                        if bar.timestamp >= earliest
+                    ),
+                    default=earliest,
+                )
                 opportunities.append(
                     (symbol, 0.0, {symbol}, self._opportunity(day, stamp, {symbol}))
                 )
@@ -561,9 +572,16 @@ class WeightReplay:
                         }
                     )
                     continue
+                episode_share = self.allocation.episode_share(product, self.instance)
+                self.opportunity_sizing[(day, len(opportunities))] = (
+                    product,
+                    weight,
+                    context.price(contract, as_of),
+                    context.multiplier(contract, as_of),
+                )
                 self.context[(day, len(opportunities))] = {
-                    "share": self.share,
-                    "notional": self.share * abs(weight),
+                    "share": episode_share,
+                    "notional": episode_share * abs(weight),
                     "decision_id": f"{day.isoformat()}#{index}",
                 }
                 if snapshot is not None:

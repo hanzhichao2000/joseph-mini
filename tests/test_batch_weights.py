@@ -852,8 +852,8 @@ def test_weight_replay_retains_bar_window_by_trading_session(tmp_path, env, monk
     retained = {}
     fed = {}
 
-    def plan(self, day, targets, positions, previous):
-        result = original_plan(self, day, targets, positions, previous)
+    def plan(self, day, targets, positions, previous, **kwargs):
+        result = original_plan(self, day, targets, positions, previous, **kwargs)
         retained[day] = {bar.trading_date for bar in self.bars.values()}
         fed[day] = {bar.trading_date for at_time in result[0].bars for bar in at_time.values()}
         if day == friday:

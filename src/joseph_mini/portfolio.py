@@ -40,6 +40,49 @@ class Allocation(Protocol):
     def episode_share(self, product: str, instance: str | None = None) -> float: ...
 
 
+@dataclass(frozen=True)
+class SessionCapital:
+    eligible: bool
+    balance: float
+    committed: bool
+
+
+@dataclass
+class SessionFunding:
+    """Assign cash from one portfolio budget without moving committed collateral."""
+
+    capital: float
+    _assigned: dict[int, float] = field(default_factory=dict, init=False)
+    _reserve: float = field(init=False)
+
+    def __post_init__(self) -> None:
+        self._reserve = self.capital
+
+    def allocate(self, states: dict[int, SessionCapital]) -> tuple[int, dict[int, float]]:
+        count = sum(state.eligible for state in states.values())
+        share = self.capital / count if count else 0.0
+        changes: dict[int, float] = {}
+        needs: dict[int, float] = {}
+        for index, state in states.items():
+            assigned = self._assigned.get(index, 0.0)
+            desired = share if state.eligible else 0.0
+            if not state.committed:
+                debit = min(max(0.0, assigned - desired), max(0.0, state.balance))
+                self._reserve += debit
+                self._assigned[index] = assigned - debit
+                changes[index] = -debit
+            if desired > assigned:
+                needs[index] = desired - assigned
+        total = sum(needs.values())
+        budget = min(total, self._reserve)
+        for index, need in needs.items():
+            credit = budget * (need / total)
+            self._assigned[index] = self._assigned.get(index, 0.0) + credit
+            changes[index] = credit
+        self._reserve -= budget
+        return count, changes
+
+
 @dataclass
 class EqualNotionalAllocation:
     account_capital: float

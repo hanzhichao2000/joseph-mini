@@ -7,6 +7,55 @@ from gateway_stub import gateway_engine as TradingDayEngine
 from joseph_mini.trading.models import Bar
 
 
+def test_other_product_position_keeps_instance_share_locked() -> None:
+    from joseph_mini.portfolio import EqualNotionalAllocation
+
+    day = date(2025, 1, 2)
+    first, second = "CFFEX.IC2503", "CFFEX.IF2503"
+
+    def bar(symbol: str, hour: int) -> Bar:
+        return Bar(
+            timestamp=datetime(2025, 1, 2, hour),
+            open_time=datetime(2025, 1, 2, hour - 1),
+            trading_date=day,
+            symbol=symbol,
+            open=100,
+            high=100,
+            low=100,
+            close=100,
+            volume=100,
+        )
+
+    policy = EqualNotionalAllocation(1000)
+    policy.share(2)
+
+    def resize(index, symbol, quantity, active, pending):
+        if index == 1:
+            policy.share(1)
+        if not active and not pending and "instance" in policy._episode_shares:
+            policy.release("instance")
+        return policy.target(symbol[6:-4], symbol, 1, 100, 10, instance="instance")
+
+    engine = TradingDayEngine(
+        initial_capital=1000, multiplier=10, margin_rate=0.1, cost_inputs=Costs(rate=0)
+    )
+    result = engine.replay_target_day(
+        trading_date=day,
+        opportunities=[
+            (first, 1, {first}, {first: bar(first, 10)}),
+            (second, 1, {second}, {second: bar(second, 11)}),
+        ],
+        settlement_price={first: 100, second: 100},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={first: 0.1, second: 0.1},
+        resize_target=resize,
+    )
+    assert {fill.symbol: fill.fill_quantity for fill in result.fills} == {
+        first: 0.5,
+        second: 0.5,
+    }
+
+
 def test_same_slice_allocates_in_product_order_with_opening_fee() -> None:
     day = date(2025, 1, 2)
     timestamp = datetime(2025, 1, 2, 10)

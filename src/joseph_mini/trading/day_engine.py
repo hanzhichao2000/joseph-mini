@@ -14,7 +14,7 @@ from joseph_mini.trading.accounting import FuturesFillAccounting
 from joseph_mini.trading.economics import account_collateral_margin
 from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.hard_risk import SimpleMarginChecker
-from joseph_mini.trading.ledger import LedgerEntry, LedgerStore
+from joseph_mini.trading.ledger import EntryType, LedgerEntry, LedgerStore
 from joseph_mini.trading.models import Bar, Fill, Order, PhysicalAccount, Position
 from joseph_mini.trading.oms import OrderManager, OrderSnapshot
 from joseph_mini.trading.position import PositionManager
@@ -167,6 +167,7 @@ def replay_day(
     _next_open: bool = False,
     _bars: Sequence[Mapping[str, Bar]] | None = None,
     _economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
+    _resize_target: Callable[[int, str, float, bool, bool], float] | None = None,
 ) -> DayResult:
     """Replay index futures with scalar or per-contract fill economics."""
     if not isfinite(initial_capital) or initial_capital < 0:
@@ -463,6 +464,13 @@ def replay_day(
             for index, (symbol, quantity, managed, opportunity) in sorted(
                 batch, key=lambda row: (row[1][0][6:-4], row[1][0])
             ):
+                if _resize_target is not None:
+                    active = bool(held)
+                    pending = bool(waiting_symbols) or any(
+                        oms.snapshot(order_id).status not in {"FILLED", "CANCELLED", "REJECTED"}
+                        for order_id in known_orders
+                    )
+                    quantity = _resize_target(index, symbol, quantity, active, pending)
                 requested = quantity
                 if symbol in seen or any(managed & other for other in admitted_scopes):
                     raise ValueError("overlapping targets in allocation batch")
@@ -925,6 +933,14 @@ class TradingDayEngine:
         self._settlement_timestamp: datetime | None = None
         self._order_ids: set[str] = set()
 
+    @property
+    def unfinished_contracts(self) -> frozenset[str]:
+        return frozenset(
+            order.symbol
+            for order_id, order in self._known_orders.items()
+            if self._oms.snapshot(order_id).status not in {"FILLED", "CANCELLED", "REJECTED"}
+        ) | frozenset(order.symbol for order, _, _ in self._held_orders.values())
+
     def replay_target_day(
         self,
         *,
@@ -941,6 +957,9 @@ class TradingDayEngine:
         next_open: bool = False,
         contract_bars: Sequence[Mapping[str, Bar]] | None = None,
         economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
+        portfolio_transfer: float = 0.0,
+        funding_timestamp: datetime | None = None,
+        resize_target: Callable[[int, str, float, bool, bool], float] | None = None,
     ) -> DayResult:
         """Replay targets, including explicitly planned days with no opportunities.
 
@@ -1005,14 +1024,40 @@ class TradingDayEngine:
                     raise ValueError("day must follow previous settlement")
             except TypeError as exc:
                 raise ValueError("incompatible timestamps") from exc
-        ledger = deepcopy(self._ledger) if self._ledger is not None else None
+        if not isfinite(portfolio_transfer):
+            raise ValueError("invalid portfolio transfer")
+        day_start = min((bar.timestamp for _, bar in events), default=settlement_timestamp)
+        funding_at = funding_timestamp if funding_timestamp is not None else day_start
+        if self._ledger is None or portfolio_transfer:
+            pending = self.unfinished_contracts if self._held_orders else set()
+            if pending:
+                pending_start = min(
+                    (
+                        bar.timestamp
+                        for group in contract_bars or ()
+                        for bar in group.values()
+                        if bar.symbol in pending
+                    ),
+                    default=day_start,
+                )
+                day_start = min(day_start, pending_start)
+            if funding_at > min(day_start, settlement_timestamp) or (
+                self._settlement_timestamp is not None and funding_at <= self._settlement_timestamp
+            ):
+                raise ValueError("session funding must precede trading and follow prior settlement")
         positions = deepcopy(self._positions)
         positions.reset_daily_pnl()
-        if ledger is None:
-            ledger = LedgerStore(
-                self._initial_capital,
-                init_timestamp=events[0][1].timestamp if events else settlement_timestamp,
-            )
+        if self._ledger is None:
+            opening_capital = self._initial_capital + portfolio_transfer
+            if opening_capital < 0:
+                raise ValueError("portfolio transfer exceeds initial capital")
+            ledger = LedgerStore(opening_capital, init_timestamp=funding_at)
+        else:
+            ledger = deepcopy(self._ledger)
+            if portfolio_transfer:
+                ledger.append(
+                    EntryType.PORTFOLIO_TRANSFER, portfolio_transfer, timestamp=funding_at
+                )
         used_ids = set(self._order_ids)
         oms = deepcopy(self._oms)
         reserved_margins = self._reserved_margins.copy()
@@ -1047,6 +1092,7 @@ class TradingDayEngine:
                 _next_open=next_open,
                 _bars=contract_bars,
                 _economic_updates=economic_updates,
+                _resize_target=resize_target,
             )
         except BaseException:
             # A day that asked something of the gateway, applied one of its reports, or pushed a

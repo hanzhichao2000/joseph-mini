@@ -12,6 +12,7 @@ class EntryType(StrEnum):
     COMMISSION = "COMMISSION"
     SETTLEMENT = "SETTLEMENT"
     CORRECTION = "CORRECTION"
+    PORTFOLIO_TRANSFER = "PORTFOLIO_TRANSFER"
 
 
 class LedgerEntry(BaseModel, frozen=True):
