@@ -195,3 +195,75 @@ def test_decision_cannot_precede_snapshot_cutoff():
     instance.prepare_snapshot(day, date(2024, 12, 31), cutoff, "CFFEX.IF2502", None, {}, {})
     with pytest.raises(WeightStrategyError, match="cutoff"):
         instance.plan(day, [WeightDecision(datetime(2025, 1, 2, 0, tzinfo=UTC), ())], (), None)
+
+
+def _instance_without_contract_rows_for(day):
+    from test_batch_weights import rows
+
+    instance = replay()
+    previous = date(2024, 12, 31)
+    cutoff = datetime(2025, 1, 2, 1, tzinfo=UTC)
+    events = rows()
+    events["contract-day"] = [
+        row for row in events["contract-day"] if row["day"] != day.isoformat()
+    ]
+    bars = instance.load(events, [previous, day])
+    instance.retain_bar_window(day, 0, [previous, day], bars)
+    null_receipt = Receipt(
+        "futures", "%1", "CFFEX.IF%1", "instance", (), (), day, previous, cutoff, "1"
+    )
+    return instance, previous, cutoff, null_receipt
+
+
+def test_null_day_without_contract_rows_plans_no_targets():
+    day = date(2025, 1, 2)
+    instance, previous, cutoff, null_receipt = _instance_without_contract_rows_for(day)
+
+    class NullPlugin:
+        def resolve(self, *args):
+            return NormalNull("empty", null_receipt)
+
+    instance.prepare_snapshot(day, previous, cutoff, "CFFEX.IF%1", NullPlugin(), {}, {})
+    result, _ = instance.plan(day, [WeightDecision(cutoff, (("CFFEX.IF", 1.0),))], (), None)
+    assert result.opportunities == []
+    assert instance.gaps == []
+    assert instance.universe[-1]["status"] == "null"
+
+
+def test_resolved_contract_without_contract_rows_fails_closed():
+    day = date(2025, 1, 2)
+    instance, previous, cutoff, _ = _instance_without_contract_rows_for(day)
+
+    class ResolvedPlugin:
+        def resolve(self, *args):
+            return Resolved("CFFEX.IF2402", receipt())
+
+    instance.prepare_snapshot(day, previous, cutoff, "CFFEX.IF%1", ResolvedPlugin(), {}, {})
+    with pytest.raises(WeightStrategyError, match="missing contract-day rows"):
+        instance.plan(day, [], (), None)
+
+
+def test_held_position_without_contract_rows_fails_closed():
+    from joseph_mini.trading.models import Position
+
+    day = date(2025, 1, 2)
+    instance, previous, cutoff, null_receipt = _instance_without_contract_rows_for(day)
+
+    class NullPlugin:
+        def resolve(self, *args):
+            return NormalNull("empty", null_receipt)
+
+    instance.prepare_snapshot(day, previous, cutoff, "CFFEX.IF%1", NullPlugin(), {}, {})
+    held = (
+        Position(
+            symbol="CFFEX.IF2402",
+            direction="LONG",
+            quantity=1,
+            td_quantity=1,
+            avg_price=100,
+            open_trading_date=previous,
+            margin=100,
+        ),
+    )
+    with pytest.raises(WeightStrategyError, match="missing contract-day rows"):
+        instance.plan(day, [], held, None)
