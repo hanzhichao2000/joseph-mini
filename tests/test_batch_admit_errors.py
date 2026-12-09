@@ -42,31 +42,66 @@ def _admit(config, tmp_path):
     )
 
 
-def test_data_access_error_names_the_underlying_cause(tmp_path, monkeypatch):
-    dal_error = type("DalValueError", (ValueError,), {"__module__": "joseph_dal.preflight"})
+def test_data_access_error_names_a_designed_dal_diagnostic(tmp_path, monkeypatch):
+    # A real DAL ValueError raised inside joseph_dal (builtins class, DAL frame):
+    # its message is designed for the command boundary and must reach the CLI.
+    from joseph_dal.coverage import Coverage, coverage_gaps
 
     def conflict(*args, **kwargs):
-        raise dal_error("cache overlap conflict: a-old z-new")
+        coverage_gaps(
+            {CoverageCell("bars", date(2025, 1, 2), "X")},
+            [Coverage("other", "1", frozenset(), True)],
+            source="src",
+            schema_version="1",
+        )
 
     monkeypatch.setattr(batch, "select_preflight", conflict)
     with pytest.raises(
-        BatchError, match=r"data access failed for bars: .*cache overlap conflict: a-old z-new"
+        BatchError, match=r"data access failed for bars: .*coverage source or schema mismatch"
     ):
         _admit(_config(tmp_path), tmp_path)
+
+
+def test_builtin_value_error_outside_the_dal_layer_is_reduced_to_its_type(tmp_path, monkeypatch):
+    def fail(*args, **kwargs):
+        raise ValueError("SENTINEL raised in test code, not a DAL diagnostic")
+
+    monkeypatch.setattr(batch, "select_preflight", fail)
+    with pytest.raises(BatchError) as caught:
+        _admit(_config(tmp_path), tmp_path)
+    assert "ValueError" in str(caught.value)
+    assert "SENTINEL" not in str(caught.value)
+
+
+def test_first_party_dal_exception_messages_are_shown_as_designed(tmp_path, monkeypatch):
+    # DAL wraps filesystem errors into its own RevisionVerificationError whose
+    # message names the local file; that is the user's own path and is shown.
+    from pathlib import Path
+
+    from joseph_dal.verify import admit_receipt_file
+
+    def fail(*args, **kwargs):
+        admit_receipt_file(Path(tmp_path / "missing-root"), "receipt.json")
+
+    monkeypatch.setattr(batch, "select_preflight", fail)
+    with pytest.raises(BatchError) as caught:
+        _admit(_config(tmp_path), tmp_path)
+    assert "cannot open revision receipt" in str(caught.value)
+    assert str(tmp_path) in str(caught.value)
 
 
 @pytest.mark.parametrize(
     ("error", "name", "secret"),
     [
+        (RuntimeError("token=SENTINEL"), "RuntimeError", "SENTINEL"),
         (
             OSError("[Errno 2] No such file or directory: /secret/path/receipt.json"),
             "OSError",
             "/secret/path",
         ),
-        (RuntimeError("token=SENTINEL"), "RuntimeError", "SENTINEL"),
     ],
 )
-def test_untrusted_exception_text_is_hidden(tmp_path, monkeypatch, error, name, secret):
+def test_exception_text_outside_the_dal_layer_is_hidden(tmp_path, monkeypatch, error, name, secret):
     def fail(*args, **kwargs):
         raise error
 
@@ -75,7 +110,6 @@ def test_untrusted_exception_text_is_hidden(tmp_path, monkeypatch, error, name, 
         _admit(_config(tmp_path), tmp_path)
     assert name in str(caught.value)
     assert secret not in str(caught.value)
-    assert "receipt.json" not in str(caught.value)
     assert caught.value.__cause__ is error
 
 

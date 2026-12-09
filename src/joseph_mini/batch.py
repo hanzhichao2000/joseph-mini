@@ -22,6 +22,7 @@ from joseph_dal import (
     discover_batch_providers,
     select_preflight,
 )
+from joseph_dal.exceptions import DalHostError
 from joseph_dal.preflight import GapError, PreflightResult
 from joseph_dal.streaming import ScopedRevision, Stream, open_stream
 from joseph_dal.verify import AdmittedRevision
@@ -269,14 +270,34 @@ def _window(config: BatchConfig) -> tuple[date, date]:
     return config.start, config.end
 
 
+_DAL_LAYER_ROOTS = frozenset(
+    {"joseph_dal", "joseph_dal_tsl", "joseph_dal_universe_futures", "joseph_api"}
+)
+# DAL reports designed, command-boundary-safe diagnostics as DalHostError or
+# ValueError (for example "cache overlap conflict ..."); anything else may
+# carry paths or provider-internal detail.
+_DESIGNED_DIAGNOSTICS = (DalHostError, ValueError)
+
+
+def _raised_in_dal_layer(exc: BaseException) -> bool:
+    trace = exc.__traceback__
+    while trace is not None and trace.tb_next is not None:
+        trace = trace.tb_next
+    module = trace.tb_frame.f_globals.get("__name__", "") if trace is not None else ""
+    return module.split(".")[0] in _DAL_LAYER_ROOTS
+
+
 def _admission_error_message(exc: Exception) -> str:
-    """Expose DAL-layer messages; show only the exception type for other errors."""
-    if type(exc).__module__.split(".")[0] in {
-        "joseph_dal",
-        "joseph_dal_tsl",
-        "joseph_dal_universe_futures",
-        "joseph_api",
-    }:
+    """Expose messages the DAL layer designs for the command boundary; type only otherwise.
+
+    First-party messages are shown as designed and may name local files (the
+    user's own paths, as DAL's receipt errors do). Anything raised outside the
+    DAL layer, or of a type whose text is not designed for the CLI, is reduced
+    to its exception type so provider-internal detail cannot leak.
+    """
+    if type(exc).__module__.split(".")[0] in _DAL_LAYER_ROOTS:
+        return str(exc)
+    if isinstance(exc, _DESIGNED_DIAGNOSTICS) and _raised_in_dal_layer(exc):
         return str(exc)
     return type(exc).__name__
 
