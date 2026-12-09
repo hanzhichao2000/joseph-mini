@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from joseph_dal import CoverageCell
 from joseph_dal.preflight import PreflightResult
@@ -61,6 +61,23 @@ def _admit_incremental_clock(
     )
     if not revisions or set().union(*(r[3] for r in revisions)) != cells:
         raise ValueError("clock grid is outside admitted revision scope")
+    empty: set[CoverageCell] = set()
+    for item in admitted.revisions:
+        scope = item.scope & cells
+        if not scope:
+            continue
+        proof = getattr(item.provider, "covered_empty", None)
+        if proof is not None:
+            if not callable(proof):
+                raise ValueError("invalid empty clock proof")
+            declared = proof(item.revision)
+            if not isinstance(declared, frozenset) or any(
+                not isinstance(cell, CoverageCell) or cell.capability_id != capability
+                for cell in declared
+            ):
+                raise ValueError("invalid empty clock proof")
+            # A revision may cover more cells than this replay selected.
+            empty.update(declared & scope)
     seen: set[tuple[CoverageCell, datetime]] = set()
     with closing(_merged_events(capability, admitted, cells)) as stream:
         for stamp, row in stream:
@@ -82,6 +99,8 @@ def _admit_incremental_clock(
             if not isinstance(subject, str) or not subject:
                 raise ValueError("clock row requires a cell subject")
             coordinate = (CoverageCell(capability, day, subject), clock)
+            if coordinate[0] in empty:
+                raise ValueError("empty clock cell contains an event")
             if coordinate not in expected or coordinate in seen:
                 raise ValueError("unexpected or duplicate clock coordinate")
             known = _instant(row.get("known_at"))
@@ -98,6 +117,18 @@ def _admit_incremental_clock(
                     if visible is None or visible > clock:
                         raise ValueError("required signal field is late")
             seen.add(coordinate)
-    if seen != expected:
+    required = {(cell, stamp) for cell, stamp in expected if cell not in empty}
+    if seen != required:
         raise ValueError("clock grid is incomplete")
+    if empty:
+        if any(cell.day is None for cell in cells):
+            raise ValueError("empty clock proof requires dated cells")
+        first_observed: dict[str | None, date] = {}
+        for cell, _ in seen:
+            assert cell.day is not None
+            first_observed[cell.symbol] = min(cell.day, first_observed.get(cell.symbol, cell.day))
+        for cell in empty:
+            assert cell.day is not None
+            if cell.symbol in first_observed and cell.day >= first_observed[cell.symbol]:
+                raise ValueError("empty clock cell is not in the initial prefix")
     return _ClockAdmission(capability, revisions, frozenset(expected), frozenset(fields))
