@@ -8,6 +8,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
+from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
 from math import fsum
 from pathlib import Path
@@ -481,6 +482,8 @@ def write_results(
     configuration: Any = None,
     base_dir: Path | None = None,
     runtime_config: dict[str, str] | None = None,
+    prepared_inputs: Mapping[str, dict[str, Any]] | None = None,
+    replay_inputs: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> None:
     """Write instance files, the run metadata for v2, then atomically publish the manifest."""
     reservation = path / _INCOMPLETE
@@ -534,12 +537,36 @@ def write_results(
             with (path / registration.files[name]).open("xb") as file:
                 pq.write_table(table, file)
     if date_source is not None:
-        _write_json(
-            path / _RUN,
-            _run_document(
-                start, end, date_source, configuration, instances, base_dir, runtime_config
-            ),
+        run = _run_document(
+            start, end, date_source, configuration, instances, base_dir, runtime_config
         )
+        inputs = prepared_inputs if prepared_inputs is not None else replay_inputs
+        if inputs is not None:
+            run["input_mode"] = "prepare" if prepared_inputs is not None else "strict-replay"
+            run["input_identities"] = {
+                capability: [
+                    {
+                        "source": row["record"]["source"],
+                        "schema_version": row["record"]["schema_version"],
+                        "capability_id": row["record"]["capability_id"],
+                        "revision_id": row["record"]["revision_id"],
+                        "content_digest": row["record"]["content_digest"],
+                        "scope": row["scope"],
+                    }
+                    for row in manifest["revisions"]
+                ]
+                for capability, manifest in inputs.items()
+            }
+        _write_json(path / _RUN, run)
+    if prepared_inputs is not None:
+        input_dir = path / "inputs"
+        input_dir.mkdir()
+        input_hashes = {}
+        for capability, document in sorted(prepared_inputs.items()):
+            destination = input_dir / f"{capability}.json"
+            _write_json(destination, document)
+            input_hashes[capability] = sha256(destination.read_bytes()).hexdigest()
+        _write_json(input_dir / "_index.json", {"format_version": 1, "manifests": input_hashes})
     temporary_manifest = path / ".manifest.json.tmp"
     _write_json(temporary_manifest, manifest.model_dump(mode="json"))
     (path / _MANIFEST).hardlink_to(temporary_manifest)

@@ -7,6 +7,7 @@ from contextlib import ExitStack, closing
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
+from hashlib import sha256
 from heapq import merge
 from importlib import import_module
 from itertools import chain
@@ -138,6 +139,8 @@ class _AdmissionCache(dict[tuple[str, frozenset[CoverageCell]], tuple[str, Prefl
         self.scoped_provenance: dict[
             tuple[str, str, int, frozenset[CoverageCell]], dict[str, Any]
         ] = {}
+        self.prepared: dict[str, dict[str, Any]] | None = None
+        self.prepared_results: dict[str, tuple[str, PreflightResult]] = {}
 
 
 def _index_admitted(cache: _AdmissionCache, result: PreflightResult) -> None:
@@ -490,6 +493,85 @@ def _manifest_demand(capability: str, manifest: Mapping[str, Any]) -> frozenset[
         raise BatchError(f"invalid DAL replay manifest for {capability}") from exc
 
 
+def _prepare_admit(
+    config: BatchConfig,
+    capability: str,
+    requested: frozenset[CoverageCell],
+    providers: Mapping[str, Any],
+    cache: _AdmissionCache,
+    *,
+    work_dir: Path,
+    cache_dir: Path | None,
+) -> tuple[str, PreflightResult]:
+    """Extend verified pinned inputs using automatic preparation only for new cells."""
+    assert cache.prepared is not None
+    current = cache.prepared.get(capability)
+    existing = _manifest_demand(capability, current) if current is not None else frozenset()
+    missing = requested - existing
+    if missing:
+        provider, added = _admit(
+            config,
+            capability,
+            missing,
+            providers,
+            work_dir=work_dir / "new",
+            cache=cache_dir,
+            manifests={},
+        )
+        new_manifest = added.manifest
+        if current is None:
+            combined = deepcopy(new_manifest)
+        else:
+            if (
+                new_manifest["source"],
+                new_manifest["schema_version"],
+                new_manifest["capability_id"],
+            ) != (current["source"], current["schema_version"], current["capability_id"]):
+                raise BatchError(f"new input identity differs for {capability}")
+            combined = deepcopy(current)
+            combined["revisions"].extend(deepcopy(new_manifest["revisions"]))
+            combined["demand"] = sorted(
+                [*current["demand"], *new_manifest["demand"]],
+                key=lambda c: (c["capability_id"], c["day"] or "", c["symbol"] or ""),
+            )
+        # Verify every original pin and each new scope before publishing or using the union.
+        checked_provider, checked = _admit(
+            config,
+            capability,
+            existing | missing,
+            providers,
+            work_dir=work_dir / "verify",
+            cache=None,
+            manifests={capability: combined},
+        )
+        if checked_provider != provider:
+            raise BatchError(f"new input provider differs for {capability}")
+        cache.prepared[capability] = combined
+        cache.prepared_results[capability] = (checked_provider, checked)
+    provider, full = cache.prepared_results[capability]
+    selected = []
+    rows = []
+    for scoped, row in zip(full.revisions, full.manifest["revisions"], strict=True):
+        scope = scoped.scope & requested
+        if scope:
+            selected.append(ScopedRevision(scoped.revision, scope, scoped.provider))
+            allowed = {c for c in scope}
+            row_scope = [
+                item
+                for item in row["scope"]
+                if CoverageCell(
+                    item["capability_id"],
+                    date.fromisoformat(item["day"]) if item["day"] else None,
+                    item["symbol"],
+                )
+                in allowed
+            ]
+            rows.append({**row, "scope": row_scope})
+    return provider, PreflightResult(
+        tuple(selected), full.journal, {**full.manifest, "revisions": rows}
+    )
+
+
 def _admit_cached(
     config: BatchConfig,
     capability: str,
@@ -504,6 +586,10 @@ def _admit_cached(
     allow_manifest_subset: bool = False,
 ) -> tuple[str, PreflightResult]:
     requested = frozenset(cells)
+    if isinstance(cache, _AdmissionCache) and cache.prepared is not None:
+        return _prepare_admit(
+            config, capability, requested, providers, cache, work_dir=work_dir, cache_dir=cache_dir
+        )
     manifest = manifests.get(capability)
     manifest_cells = None
     if allow_manifest_subset and manifest is not None:
@@ -692,7 +778,7 @@ def _plan(
     }
 
     def admit_calendar(requested: set[CoverageCell]) -> tuple[str, PreflightResult]:
-        if CALENDAR in manifests:
+        if CALENDAR in manifests or admission_cache.prepared is not None:
             return _admit_cached(
                 config,
                 CALENDAR,
@@ -772,6 +858,8 @@ def run_batch(
     output: Path,
     date_source: str = "config",
     runtime: RuntimeContext | None = None,
+    prepare: bool = False,
+    base_inputs: Path | None = None,
 ) -> None:
     """Validate registrations, plan sessions, resolve demands, then replay and publish a batch."""
     start, end = _window(config)
@@ -794,6 +882,12 @@ def run_batch(
             raise BatchError("source priority references an unregistered provider")
 
     pinned = bool(config.dal.revisions or config.dal.replay_manifests)
+    if base_inputs is not None and not prepare:
+        raise BatchError("base inputs require explicit preparation")
+    if prepare and pinned:
+        raise BatchError("preparation requires automatic sources, not replay pins")
+    if prepare and any(len(priority) != 1 for priority in config.dal.sources.values()):
+        raise BatchError("preparation requires exactly one provider per capability")
     cache = (
         None if pinned else (base_dir / (config.dal.cache_dir or ".joseph-batch-cache")).resolve()
     )
@@ -851,6 +945,65 @@ def run_batch(
     instances: list[_PlannedStrategy] = []
     admission_cache = _AdmissionCache()
     with TemporaryDirectory(prefix="joseph-batch-") as temp:
+        if prepare:
+            admission_cache.prepared = {}
+            if base_inputs is not None:
+                if not base_inputs.is_dir() or base_inputs.is_symlink():
+                    raise BatchError("base inputs must be a real directory")
+                try:
+                    index_path = base_inputs / "_index.json"
+                    if index_path.is_symlink():
+                        raise ValueError("invalid input index")
+                    index = json.loads(index_path.read_text(encoding="utf-8"))
+                    if (
+                        not isinstance(index, dict)
+                        or set(index) != {"format_version", "manifests"}
+                        or index["format_version"] != 1
+                        or not isinstance(index["manifests"], dict)
+                        or not index["manifests"]
+                    ):
+                        raise ValueError("invalid input index")
+                    indexed = index["manifests"]
+                    if any(
+                        cap not in config.dal.sources or not isinstance(digest, str)
+                        for cap, digest in indexed.items()
+                    ):
+                        raise ValueError("invalid input index")
+                    paths = sorted(base_inputs / f"{cap}.json" for cap in indexed)
+                    if {p.name for p in base_inputs.glob("*.json")} != {
+                        "_index.json",
+                        *(p.name for p in paths),
+                    }:
+                        raise ValueError("input manifest set mismatch")
+                except (OSError, TypeError, ValueError) as exc:
+                    raise BatchError("invalid base input index") from exc
+                for path in paths:
+                    capability = path.stem
+                    if capability not in config.dal.sources or path.is_symlink():
+                        raise BatchError("base inputs contain an unconfigured capability")
+                    try:
+                        content = path.read_bytes()
+                        if sha256(content).hexdigest() != indexed[capability]:
+                            raise ValueError("input manifest digest mismatch")
+                        document = json.loads(content)
+                        if not isinstance(document, dict):
+                            raise TypeError("expected manifest object")
+                        demand = _manifest_demand(capability, document)
+                        provider, admitted = _admit(
+                            config,
+                            capability,
+                            demand,
+                            providers,
+                            work_dir=Path(temp) / "base" / capability,
+                            cache=None,
+                            manifests={capability: document},
+                        )
+                    except BatchError:
+                        raise
+                    except (OSError, TypeError, ValueError) as exc:
+                        raise BatchError(f"invalid base input for {capability}") from exc
+                    admission_cache.prepared[capability] = document
+                    admission_cache.prepared_results[capability] = (provider, admitted)
         for klass, strategy, declaration in validated:
             planning: list[dict[str, Any]] = []
             if getattr(strategy, "planning", "none") == "calendar":
@@ -907,6 +1060,41 @@ def run_batch(
                     klass, strategy, declaration, strategy_cells, demands, planning, uses_selector
                 )
             )
+
+        if prepare:
+            from joseph_dal.universe_filter import require_filter
+
+            catalog_cells: set[CoverageCell] = set()
+            for instance in instances:
+                if not instance.uses_selector:
+                    continue
+                primary = instance.strategy.primary_instrument  # type: ignore[attr-defined]
+                plugin = require_filter(universe_plugins, primary)
+                name = next(key for key, value in universe_plugins.items() if value is plugin)
+                options = config.universe.filters.get(name, {}) if config.universe else {}
+                sessions = tuple(sorted(set(getattr(instance.strategy, "sessions", ()))))
+                calendar = tuple(
+                    sorted({*getattr(instance.strategy, "warmup_dates", ()), *sessions})
+                )
+                previous = []
+                for day in sessions:
+                    position = calendar.index(day)
+                    if position == 0:
+                        raise BatchError("a weight strategy requires a previous trading session")
+                    previous.append(calendar[position - 1])
+                catalog_cells.update(plugin.expand([primary], previous, options).items)
+            if catalog_cells:
+                _admit_cached(
+                    config,
+                    "contract-catalog",
+                    catalog_cells,
+                    providers,
+                    admission_cache,
+                    work_dir=Path(temp) / "prepare-catalog",
+                    cache_dir=cache,
+                    manifests=manifests,
+                    allow_manifest_subset=True,
+                )
 
         weight_sessions = {
             tuple(sorted(set(getattr(instance.strategy, "sessions", ()))))
@@ -1102,6 +1290,8 @@ def run_batch(
         configuration=config,
         base_dir=base_dir,
         runtime_config=runtime.redacted_config() if runtime is not None else None,
+        prepared_inputs=admission_cache.prepared if prepare else None,
+        replay_inputs=manifests if manifests else None,
     )
 
 

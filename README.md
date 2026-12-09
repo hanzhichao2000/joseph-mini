@@ -189,3 +189,30 @@ with every missing capability, date and symbol.
 Compare the bars and resulting
 outputs, and measure admission, scanning, and acquisition separately. The fixture
 tests do not establish equivalence for a real frozen window.
+
+To explicitly prepare inputs while running a batch, use a configuration with one
+provider per capability and an automatic `dal.cache_dir`, then run:
+
+```sh
+joseph batch --path-config config.yaml --dir-output first-run --prepare
+```
+
+Preparation permits acquisition and writes strict replay manifests to
+`first-run/inputs/` before publishing the successful batch result. `run.json`
+records `input_mode: prepare` and the full input identities. To extend those
+inputs for a different window or selector, use a new output directory:
+
+```sh
+joseph batch --path-config expanded.yaml --dir-output expanded-run --prepare \
+  --base-inputs first-run/inputs
+```
+
+The base directory's `_index.json` binds the complete set of manifests and their
+hashes. Preparation first verifies every original pin, retains its scopes in the
+new manifests, and requests only cells outside the old demand. Keep the old
+directory and retained revision files to replay the earlier inputs. Missing or
+changed base files and invalid pinned data stop preparation; they are not replaced
+by acquisition. To replay, remove `dal.cache_dir` and set each configured source's
+`dal.replay_manifests` entry to the corresponding capability JSON file in the
+chosen `inputs/` directory (not `_index.json`). Run without `--prepare`;
+`run.json` records `input_mode: strict-replay` and all pinned input identities.
