@@ -128,16 +128,29 @@ class _WeightInputs:
     contract_day: Sequence[Mapping[str, Any]]
 
 
+@dataclass(frozen=True, eq=False)
+class _ResultKey:
+    """Identity key that retains the admitted result for the life of the cache."""
+
+    result: PreflightResult
+
+    def __hash__(self) -> int:
+        return id(self.result)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _ResultKey) and self.result is other.result
+
+
 class _AdmissionCache(dict[tuple[str, frozenset[CoverageCell]], tuple[str, PreflightResult]]):
     """Per-run manifest demand and revision-scope indexes."""
 
     def __init__(self) -> None:
         super().__init__()
         self.demands: dict[str, frozenset[CoverageCell]] = {}
-        self.scopes: dict[int, dict[CoverageCell, list[int]]] = {}
-        self.provenance: dict[tuple[str, str, int], dict[str, Any]] = {}
+        self.scopes: dict[_ResultKey, dict[CoverageCell, list[int]]] = {}
+        self.provenance: dict[tuple[str, str, _ResultKey], dict[str, Any]] = {}
         self.scoped_provenance: dict[
-            tuple[str, str, int, frozenset[CoverageCell]], dict[str, Any]
+            tuple[str, str, _ResultKey, frozenset[CoverageCell]], dict[str, Any]
         ] = {}
         self.prepared: dict[str, dict[str, Any]] | None = None
         self.prepared_results: dict[str, tuple[str, PreflightResult]] = {}
@@ -145,7 +158,7 @@ class _AdmissionCache(dict[tuple[str, frozenset[CoverageCell]], tuple[str, Prefl
 
 
 def _index_admitted(cache: _AdmissionCache, result: PreflightResult) -> None:
-    identity = id(result)
+    identity = _ResultKey(result)
     if identity not in cache.scopes:
         index: dict[CoverageCell, list[int]] = {}
         for position, revision in enumerate(result.revisions):
@@ -158,9 +171,18 @@ def _daily_admitted(
     cache: _AdmissionCache, result: PreflightResult, cells: Iterable[CoverageCell]
 ) -> PreflightResult:
     """Restrict a validated result before downstream per-revision checks."""
-    _index_admitted(cache, result)
-    identity = id(result)
     requested = frozenset(cells)
+    if cache.prepared is not None:
+        # Preparation returns short-lived, already scoped admissions. Do not
+        # retain them in the run-wide index.
+        revisions = tuple(
+            ScopedRevision(item.revision, scope, item.provider)
+            for item in result.revisions
+            if (scope := item.scope & requested)
+        )
+        return PreflightResult(revisions, result.journal, result.manifest)
+    _index_admitted(cache, result)
+    identity = _ResultKey(result)
     positions = sorted({i for cell in requested for i in cache.scopes[identity].get(cell, ())})
     revisions = tuple(
         ScopedRevision(item.revision, item.scope & requested, item.provider)
@@ -241,7 +263,7 @@ def _cached_provenance(
 ) -> dict[str, Any]:
     if capability not in manifests:
         return _provenance(capability, provider, result)
-    key = (capability, provider, id(result))
+    key = (capability, provider, _ResultKey(result))
     if key not in cache.provenance:
         cache.provenance[key] = _provenance(capability, provider, result)
     if cells is not None:

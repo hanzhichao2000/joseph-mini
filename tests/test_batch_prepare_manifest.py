@@ -165,6 +165,21 @@ def test_cli_prepares_expands_and_replays_immutable_inputs(tmp_path, monkeypatch
 
     config_path = _selector_config(build, _selector_data_with_null_on(None))
     base = ["batch", "--path-config", str(config_path)]
+    original_daily = batch._daily_admitted
+    prepared_capabilities = set()
+
+    def check_daily(cache, result, cells):
+        requested = frozenset(cells)
+        if cache.prepared is not None:
+            before = set(cache.scopes)
+            assert all(item.scope <= requested for item in result.revisions)
+            prepared_capabilities.update(cell.capability_id for cell in requested)
+            narrowed = original_daily(cache, result, requested)
+            assert set(cache.scopes) == before
+            return narrowed
+        return original_daily(cache, result, requested)
+
+    monkeypatch.setattr(batch, "_daily_admitted", check_daily)
 
     def command(output, start, end, *options):
         return main([*base, "--dir-output", str(output), "--start", start, "--end", end, *options])
@@ -204,6 +219,7 @@ def test_cli_prepares_expands_and_replays_immutable_inputs(tmp_path, monkeypatch
         == 0
     )
     assert not calls and not requested
+    assert {"execution-costs", "contract-catalog", "contract-observation"} <= prepared_capabilities
     expanded = tmp_path / "expanded"
     assert (
         command(
@@ -404,6 +420,107 @@ def test_prepare_requires_explicit_mode_for_base(tmp_path, capsys):
         == 1
     )
     assert "requires --prepare" in capsys.readouterr().err
+
+
+def test_successive_prepared_scopes_do_not_cache_transient_revision_positions(tmp_path):
+    from types import SimpleNamespace
+
+    from joseph_dal.preflight import PreflightResult
+    from joseph_dal.streaming import ScopedRevision
+
+    from joseph_mini.batch import _AdmissionCache, _daily_admitted, _prepare_admit
+
+    cache = _AdmissionCache()
+    cache.prepared = {}
+    config = SimpleNamespace()
+    for capability in ("contract-catalog", "execution-costs"):
+        first = CoverageCell(capability, date(2025, 1, 2), None)
+        second = CoverageCell(capability, date(2025, 1, 3), None)
+        rows = [
+            {"capability_id": capability, "day": c.day.isoformat(), "symbol": c.symbol}
+            for c in (first, second)
+        ]
+        cache.prepared[capability] = {
+            "status": "success",
+            "capability_id": capability,
+            "source": "fixture",
+            "schema_version": "1",
+            "demand": rows,
+            "revisions": [],
+        }
+        for order in ((first, second), (second, first)):
+            revisions = tuple(
+                ScopedRevision(SimpleNamespace(name=str(c.day)), frozenset({c}), None)
+                for c in order
+            )
+            full = PreflightResult(
+                revisions,
+                [],
+                {"revisions": [{"scope": [rows[(first, second).index(c)]]} for c in order]},
+            )
+            cache.prepared_results[capability] = ("fixture", full)
+            _, transient = _prepare_admit(
+                config,
+                capability,
+                frozenset({second}),
+                {},
+                cache,
+                work_dir=tmp_path,
+                cache_dir=None,
+            )
+            scoped = _daily_admitted(cache, transient, {second})
+            assert len(scoped.revisions) == 1
+            assert scoped.revisions[0].revision.name == str(second.day)
+            assert scoped.revisions[0].scope == frozenset({second})
+            assert not cache.scopes
+
+
+def test_cached_result_identity_survives_hash_collisions(monkeypatch):
+    from joseph_dal.preflight import PreflightResult
+    from joseph_dal.streaming import ScopedRevision
+
+    from joseph_mini import batch
+
+    monkeypatch.setattr(batch._ResultKey, "__hash__", lambda self: 1)
+    day1 = CoverageCell("contract-catalog", date(2025, 1, 2), "IF")
+    day2 = CoverageCell("contract-catalog", date(2025, 1, 3), "IF")
+    first = PreflightResult((ScopedRevision("first", frozenset({day1}), None),), [], {})
+    second = PreflightResult((ScopedRevision("second", frozenset({day2}), None),), [], {})
+    cache = batch._AdmissionCache()
+    assert batch._daily_admitted(cache, first, {day1}).revisions[0].revision == "first"
+    assert batch._daily_admitted(cache, second, {day2}).revisions[0].revision == "second"
+    assert len(cache.scopes) == 2
+
+    def result(pin):
+        return PreflightResult(
+            (),
+            [],
+            {
+                "revisions": [
+                    {
+                        "record": {"source": "s", "revision_id": pin, "content_digest": pin},
+                        "scope": [
+                            {
+                                "capability_id": "contract-catalog",
+                                "day": "2025-01-02",
+                                "symbol": "IF",
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+
+    first_pin, second_pin = result("first"), result("second")
+    manifests = {"contract-catalog": {}}
+    one = batch._cached_provenance(
+        cache, "contract-catalog", "fixture", first_pin, manifests, {day1}
+    )
+    two = batch._cached_provenance(
+        cache, "contract-catalog", "fixture", second_pin, manifests, {day1}
+    )
+    assert one["revisions"][0]["revision_id"] == "first"
+    assert two["revisions"][0]["revision_id"] == "second"
 
 
 def test_prepare_resolves_priority_and_pins_provider_for_expansion(tmp_path, monkeypatch):
