@@ -290,10 +290,13 @@ def _raised_in_dal_layer(exc: BaseException) -> bool:
 def _admission_error_message(exc: Exception) -> str:
     """Expose messages the DAL layer designs for the command boundary; type only otherwise.
 
-    First-party messages are shown as designed and may name local files (the
-    user's own paths, as DAL's receipt errors do). Anything raised outside the
-    DAL layer, or of a type whose text is not designed for the CLI, is reduced
-    to its exception type so provider-internal detail cannot leak.
+    First-party exception classes are shown as designed wherever they are
+    raised, and designed ValueError/DalHostError diagnostics are shown when
+    raised inside the DAL layer; such messages may name local files (the
+    user's own paths, as DAL's receipt errors do). Anything else is reduced to
+    its exception type so provider-internal detail cannot leak. These checks
+    are a presentation policy, not a security boundary against in-process
+    plugins, which can spoof module metadata.
     """
     if type(exc).__module__.split(".")[0] in _DAL_LAYER_ROOTS:
         return str(exc)
