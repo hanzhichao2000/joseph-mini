@@ -422,7 +422,14 @@ class WeightReplay:
         """Build the engine's day using a prepared snapshot when one is available."""
         self.target_counts[day] = sum(len(decision.weights) for decision in decisions)
         span = self._contract_ranges.get(day)
-        if span is None:
+        snapshot = self._daily_snapshots.get(day)
+        # No contract-day rows today is legitimate only when the Universe resolved
+        # nothing (the product is not listed yet), nothing is held, and no order
+        # remains unfinished; otherwise missing rows must fail closed.
+        unfinished_contracts = tuple(unfinished_contracts)
+        if span is None and (
+            snapshot is None or snapshot.contract is not None or positions or unfinished_contracts
+        ):
             raise WeightStrategyError(f"missing contract-day rows for {day}")
         resolution = previous
         held = {position.symbol for position in positions}
@@ -430,7 +437,6 @@ class WeightReplay:
         consumed = 0
         bundle = None
         previous_boundary = -1
-        snapshot = self._daily_snapshots.get(day)
         declaration = None
         if snapshot is None and decisions:
             if self.rule is None:
@@ -620,7 +626,12 @@ class WeightReplay:
         for name in held | {opportunity[0] for opportunity in opportunities}:
             if name not in economics:
                 raise WeightStrategyError(f"missing contract-day row for {name} on {day}")
-        settlement_timestamp = self._cutoff(day_rows)
+        if day_rows:
+            settlement_timestamp = self._cutoff(day_rows)
+        else:
+            # Empty day: the snapshot cutoff is when "nothing is listed" became known.
+            assert snapshot is not None
+            settlement_timestamp = self._local(snapshot.cutoff)
         settlement_cutoff = self._aware(settlement_timestamp)
         settlement_prices = self._settlement_prices(day_rows, required, day, settlement_cutoff)
         fill_cutoff = self._aware(min(stamps, default=settlement_timestamp))
