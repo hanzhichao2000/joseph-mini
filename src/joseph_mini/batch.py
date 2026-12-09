@@ -157,10 +157,12 @@ def _payloads(
 
 
 def _decode(
-    capability: str, provider: str, result: PreflightResult
+    capability: str, provider: str, result: PreflightResult, cells: set[CoverageCell] | None = None
 ) -> tuple[Generator[Any, None, None], dict[str, Any]]:
     """Return provenance and a lazy stream; consumers must close the stream."""
-    return _payloads(_merged_events(capability, result)), _provenance(capability, provider, result)
+    return _payloads(_merged_events(capability, result, cells)), _provenance(
+        capability, provider, result
+    )
 
 
 def _provenance(capability: str, provider: str, result: PreflightResult) -> dict[str, Any]:
@@ -326,16 +328,52 @@ def _admit_cached(
         # DAL validates a replay manifest against its exact demand. Keep that
         # validation and let the caller read only its requested cells.
         try:
-            manifest_cells = frozenset(
-                CoverageCell(row["capability_id"], date.fromisoformat(row["day"]), row["symbol"])
-                for row in manifest["demand"]
-            )
-        except (KeyError, TypeError, ValueError) as exc:
+            if (
+                manifest.get("status") != "success"
+                or manifest.get("capability_id") != capability
+                or not isinstance(manifest.get("revisions"), list)
+                or not isinstance(manifest.get("source"), str)
+                or not isinstance(manifest.get("schema_version"), str)
+            ):
+                raise ValueError("invalid manifest identity")
+            rows = manifest["demand"]
+            if not isinstance(rows, list) or not rows:
+                raise ValueError("invalid demand")
+            parsed = []
+            for row in rows:
+                if (
+                    not isinstance(row, dict)
+                    or set(row) != {"capability_id", "day", "symbol"}
+                    or row["capability_id"] != capability
+                    or (row["day"] is not None and not isinstance(row["day"], str))
+                    or (row["symbol"] is not None and not isinstance(row["symbol"], str))
+                ):
+                    raise ValueError("invalid demand cell")
+                day = date.fromisoformat(row["day"]) if row["day"] is not None else None
+                if day is not None and day.isoformat() != row["day"]:
+                    raise ValueError("invalid day")
+                parsed.append(CoverageCell(capability, day, row["symbol"]))
+            manifest_cells = frozenset(parsed)
+            if len(manifest_cells) != len(parsed) or parsed != sorted(
+                parsed,
+                key=lambda c: (c.capability_id, c.day.isoformat() if c.day else "", c.symbol or ""),
+            ):
+                raise ValueError("invalid demand order or duplicates")
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise BatchError(f"invalid DAL replay manifest for {capability}") from exc
         if missing := requested - manifest_cells:
+            ordered = sorted(
+                missing,
+                key=lambda c: (c.capability_id, c.day.isoformat() if c.day else "", c.symbol or ""),
+            )
+            details = ", ".join(
+                f"({c.capability_id}, {c.day.isoformat() if c.day else 'None'}, {c.symbol!r})"
+                for c in ordered[:50]
+            )
+            suffix = f"; showing 50 of {len(ordered)}" if len(ordered) > 50 else ""
             raise BatchError(
                 f"insufficient coverage for {capability} in replay manifest: "
-                f"{len(missing)} missing cells"
+                f"{len(missing)} missing cells: {details}{suffix}"
             )
         requested = manifest_cells
     key = (capability, requested)
@@ -700,10 +738,13 @@ def run_batch(
                     cache_dir=cache,
                     manifests=manifests,
                     revisions=tuple(base_dir / p for p in config.dal.revisions.get(capability, ())),
-                    allow_manifest_subset=instance.uses_selector and capability == CONTRACT_BARS,
+                    allow_manifest_subset=(
+                        capability in {"contract-catalog", "contract-observation"}
+                        or (instance.uses_selector and capability == CONTRACT_BARS)
+                    ),
                 )
                 if declaration is None:
-                    decoded, source = _decode(capability, provider, admitted)
+                    decoded, source = _decode(capability, provider, admitted, cells)
                     with closing(decoded):
                         events[capability] = list(decoded)
                 else:
@@ -1200,6 +1241,7 @@ def _replay_weights(
                     cache_dir=cache,
                     manifests=manifests,
                     revisions=tuple(base_dir / p for p in config.dal.revisions.get(capability, ())),
+                    allow_manifest_subset=True,
                 )
                 provenance.append(_provenance(capability, provider, catalog))
                 admitted_inputs["catalog"] = catalog
@@ -1218,6 +1260,7 @@ def _replay_weights(
                         revisions=tuple(
                             base_dir / p for p in config.dal.revisions.get(capability, ())
                         ),
+                        allow_manifest_subset=True,
                     )
                     provenance.append(_provenance(capability, provider, observations))
                     admitted_inputs["observations"] = observations
