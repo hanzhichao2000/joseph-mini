@@ -52,6 +52,7 @@ from joseph_mini.weights import (
     WeightDecision,
     WeightReplay,
     WeightStrategyError,
+    _SharedContractRows,
 )
 
 CALENDAR = "trading_calendar"
@@ -1175,6 +1176,9 @@ def run_batch(
         published: list[BatchInstanceResult] = []
         pending_weights: list[tuple[int, Any, Any]] = []
         weight_capital = share * sum(instance.declaration is not None for instance in instances)
+        contract_rows_cache: dict[
+            tuple[str, int, frozenset[CoverageCell]], _SharedContractRows
+        ] = {}
         for index, instance in enumerate(instances, start=1):
             klass, strategy = instance.klass, instance.strategy
             declaration = instance.declaration
@@ -1202,8 +1206,13 @@ def run_batch(
                 else:
                     admitted_inputs[capability] = admitted
                     if capability == CONTRACT_DAY:
-                        with closing(stream := _merged_events(capability, admitted, cells)):
-                            events[capability] = [row for _, row in stream]
+                        key = (provider, id(admitted), frozenset(cells))
+                        if key not in contract_rows_cache:
+                            with closing(stream := _merged_events(capability, admitted, cells)):
+                                contract_rows_cache[key] = _SharedContractRows(
+                                    row for _, row in stream
+                                )
+                        events[capability] = contract_rows_cache[key]
                 provenance.append(
                     _cached_provenance(
                         admission_cache, capability, provider, admitted, manifests, cells

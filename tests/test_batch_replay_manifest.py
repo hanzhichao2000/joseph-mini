@@ -772,11 +772,16 @@ def test_two_products_replay_combined_manifests_without_cross_scope(tmp_path, mo
     original_load = WeightReplay.load
     original_decide = WeightStub.decide
     seen_products = []
+    row_sets = []
 
     def check_load(self, events, calendar, *args, **kwargs):
-        products = {row["product"] for row in events["contract-day"]}
+        rows = events["contract-day"]
+        row_sets.append(rows)
+        products = {row["product"] for row in rows}
         seen_products.append(products)
         assert products == set(self.products)
+        with pytest.raises(TypeError):
+            rows[0]["product"] = "changed"
         return original_load(self, events, calendar, *args, **kwargs)
 
     def strict_select(demand, *args, **kwargs):
@@ -802,6 +807,7 @@ def test_two_products_replay_combined_manifests_without_cross_scope(tmp_path, mo
     replay = run(tmp_path, config, "replay")
     assert calls == {cap: 1 for cap in demands}
     assert seen_products == [{"IF"}, {"IC"}]
+    assert row_sets[0] is not row_sets[1]
     for instance in ("strategy-1", "strategy-2"):
         for name, table in baseline.instances[instance].tables.items():
             assert table.equals(replay.instances[instance].tables[name])

@@ -8,7 +8,8 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from itertools import groupby
 from math import isclose, isfinite
-from typing import TYPE_CHECKING, Any, NamedTuple
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, NamedTuple, Self
 from zoneinfo import ZoneInfo
 
 from joseph_dal.universe import (
@@ -34,6 +35,25 @@ CONTRACT_DAY = "contract-day"
 
 
 _SNAPSHOT_SCALARS = (type(None), bool, int, float, str, bytes, date, datetime, Decimal)
+
+
+def _freeze_contract_value(value: Any) -> Any:
+    if type(value) in _SNAPSHOT_SCALARS:
+        return value
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze_contract_value(item) for key, item in value.items()})
+    if isinstance(value, (tuple, list)):
+        return tuple(_freeze_contract_value(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze_contract_value(item) for item in value)
+    raise TypeError("contract-day rows must contain immutable scalar or container values")
+
+
+class _SharedContractRows(tuple[Mapping[str, Any], ...]):
+    """An owned, recursively immutable snapshot shared within a batch run."""
+
+    def __new__(cls, rows: Iterable[Mapping[str, Any]]) -> Self:
+        return super().__new__(cls, (_freeze_contract_value(row) for row in rows))
 
 
 def _snapshot_row(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -127,7 +147,7 @@ class WeightReplay:
     _bar_snapshots: dict[date, list[tuple[tuple[date, datetime, str], dict[str, Any]]]] = field(
         default_factory=dict, init=False
     )
-    _contract_rows: list[dict[str, Any]] = field(default_factory=list, init=False)
+    _contract_rows: list[Mapping[str, Any]] = field(default_factory=list, init=False)
     _contract_ranges: dict[date, range] = field(default_factory=dict, init=False)
     _contract_clocks: tuple[datetime, ...] = field(default=(), init=False)
     _bundle_builder: BundleBuilder | None = field(default=None, init=False, repr=False)
@@ -213,7 +233,11 @@ class WeightReplay:
         self._bundle_builder = BundleBuilder(self.calendar, self.state)
         self._bundle_rows = 0
         bar_rows = self.load_bars(events.get(CONTRACT_BARS, ()), bar_arrivals)
-        ordered_rows = sorted(events.get(CONTRACT_DAY, ()), key=self._row_day)
+        contract_rows = events.get(CONTRACT_DAY, ())
+        # Ordinary callers retain the historical top-level snapshot semantics.
+        if not isinstance(contract_rows, _SharedContractRows):
+            contract_rows = tuple(dict(row) for row in contract_rows)
+        ordered_rows = sorted(contract_rows, key=self._row_day)
         self._contract_rows.clear()
         self._contract_ranges.clear()
         self._contract_indices.clear()
@@ -222,7 +246,7 @@ class WeightReplay:
         for day, day_rows in groupby(ordered_rows, key=self._row_day):
             start = len(self._contract_rows)
             for event in day_rows:
-                row = dict(event)
+                row = event
                 self._contract_indices.setdefault(row["symbol"], []).append(
                     (day, len(self._contract_rows))
                 )
