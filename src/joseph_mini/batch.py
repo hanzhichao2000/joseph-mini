@@ -1497,10 +1497,13 @@ def _replay_weights(
                 # If the evidence cannot establish a snapshot at midnight, use
                 # the first available bar as the cutoff, as on carried days.
                 sources_before_snapshot = len(provenance)
+                recorded_before_snapshot = recorded_manifest_capabilities.copy()
                 try:
                     snapshot = before_day(day, datetime.combine(day, time.min, replay.zone))
                 except BatchError as early_error:
                     del provenance[sources_before_snapshot:]
+                    recorded_manifest_capabilities.clear()
+                    recorded_manifest_capabilities.update(recorded_before_snapshot)
                     try:
                         execution_bars(day, set(), stamped, market_loaded=False)
                     except BatchError as market_error:

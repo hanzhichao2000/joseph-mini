@@ -535,3 +535,104 @@ def test_selector_replays_catalog_and_observation_once(tmp_path, monkeypatch):
     assert records[0] == records[1]
     records[0][0]["revisions"][0]["scope"].clear()
     assert records[1][0]["revisions"][0]["scope"]
+
+
+def test_clockless_manifest_retry_keeps_used_provenance(tmp_path, monkeypatch):
+    import json
+
+    import yaml
+    from joseph_dal.batch import discover_batch_providers
+    from joseph_dal.universe_filter import DataError, Resolved
+    from joseph_dal_universe_futures import FuturesUniverseFilter
+    from test_batch_universe_wiring import (
+        _activate_selector_fixture,
+        _selector_config,
+        _selector_data_with_null_on,
+    )
+    from test_batch_weights import env_builder, run
+
+    build = env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    import batch_fixture
+    from weight_stub import WeightStub
+
+    first = date(2025, 1, 2)
+    data = _selector_data_with_null_on(None)
+    data["example-bars"] = [row for row in data["example-bars"] if row["day"] != first.isoformat()]
+    for row in data["contract-observation"]:
+        if row["day"] == "2024-12-31":
+            row["open_interest"]["known_at"] = "2025-01-02T00:30:00+00:00"
+    monkeypatch.setattr(
+        WeightStub,
+        "demands",
+        lambda self, start, end: [CoverageCell("example-bars", date(2025, 1, 3), "IF")],
+    )
+    config = _selector_config(build, data)
+    demands = {}
+    original_select = batch.select_preflight
+
+    def capture(demand, *args, **kwargs):
+        cells = frozenset(demand)
+        demands.setdefault(next(iter(cells)).capability_id, set()).update(cells)
+        return original_select(cells, *args, **kwargs)
+
+    monkeypatch.setattr(batch, "select_preflight", capture)
+    run(tmp_path, config, "baseline")
+    providers = discover_batch_providers([batch_fixture])
+    manifests = {
+        cap: build_input_manifest(
+            tmp_path / "baseline-work" / "cache",
+            "fixture",
+            cap,
+            cells,
+            work_dir=tmp_path / "build",
+            providers=providers,
+        )
+        for cap, cells in demands.items()
+    }
+    config_data = yaml.safe_load(config.read_text())
+    config_data["dal"].pop("cache_dir")
+    config_data["dal"]["replay_manifests"] = {}
+    for cap, manifest in manifests.items():
+        path = tmp_path / f"{cap}.json"
+        path.write_text(json.dumps(manifest))
+        config_data["dal"]["replay_manifests"][cap] = str(path)
+    config.write_text(yaml.safe_dump(config_data))
+    outcomes = []
+    constructions = {"contract-catalog": 0, "contract-observation": 0}
+    original_provenance = batch._provenance
+
+    def count_provenance(capability, provider, result):
+        if capability in constructions:
+            constructions[capability] += 1
+        return original_provenance(capability, provider, result)
+
+    monkeypatch.setattr(batch, "_provenance", count_provenance)
+    original_resolve = FuturesUniverseFilter.resolve
+
+    def capture_resolve(self, day, previous_day, inputs, selector, instance, options):
+        result = original_resolve(self, day, previous_day, inputs, selector, instance, options)
+        if day == first:
+            outcomes.append((inputs["cutoff"], result, set(inputs)))
+        return result
+
+    monkeypatch.setattr(FuturesUniverseFilter, "resolve", capture_resolve)
+    replay = run(tmp_path, config, "replay")
+    assert len(outcomes) == 2
+    assert outcomes[0][0].hour == 0 and isinstance(outcomes[0][1], DataError)
+    assert {"catalog", "observations"} <= outcomes[0][2]
+    assert outcomes[1][0] > outcomes[0][0] and isinstance(outcomes[1][1], Resolved)
+    assert constructions == {"contract-catalog": 1, "contract-observation": 1}
+    entries = replay.manifest["instances"][0]["provenance"]
+    for capability in ("contract-catalog", "contract-observation"):
+        selected = [entry for entry in entries if entry["capability"] == capability]
+        assert len(selected) == 1
+        actual = {
+            (item["revision_id"], item["content_digest"]) for item in selected[0]["revisions"]
+        }
+        expected = {
+            (item["record"]["revision_id"], item["record"]["content_digest"])
+            for item in manifests[capability]["revisions"]
+        }
+        assert actual == expected
+        assert len(selected[0]["revisions"]) == len(expected)
