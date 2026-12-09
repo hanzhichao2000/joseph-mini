@@ -1086,6 +1086,9 @@ def run_batch(
                     if not isinstance(cell, CoverageCell) or cell.day is None:
                         raise ValueError("expected dated coverage cells")
                     demands.setdefault(cell.capability_id, set()).add(cell)
+                _validate_capabilities(
+                    demands, providers, context=f"strategy-{len(instances) + 1} ({klass})"
+                )
                 strategy_cells = {capability: set(cells) for capability, cells in demands.items()}
                 primary = getattr(strategy, "primary_instrument", None)
                 uses_selector = (
