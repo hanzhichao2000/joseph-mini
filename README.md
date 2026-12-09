@@ -180,7 +180,7 @@ replay also requires pins or replay manifests for every other configured source,
 and no `dal.cache_dir`. Run the two-day batch with the same strategy and inputs as
 the automatic run. The bars, catalog, and observation subset paths admit each full
 manifest demand once; bars are then streamed for each day's requested cells. A
-request outside the manifest stops with the missing capability, date and symbol;
-the list is capped at 50 cells with the total reported. Compare the bars and resulting
+request outside the manifest stops with every missing capability, date and symbol.
+Compare the bars and resulting
 outputs, and measure admission, scanning, and acquisition separately. The fixture
 tests do not establish equivalence for a real frozen window.

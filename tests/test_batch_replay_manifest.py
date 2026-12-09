@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +7,8 @@ from joseph_dal import CoverageCell
 from joseph_mini import batch
 from joseph_mini.batch import BatchError, _admit_cached
 from joseph_mini.input_manifest import build_input_manifest
+
+pytest_plugins = ("test_input_manifest",)
 
 
 def cell(capability, day, symbol):
@@ -52,6 +54,105 @@ def test_stale_manifest_lists_every_missing_cell_without_dispatch(tmp_path, monk
     assert all(
         text in str(exc.value) for text in (capability, "2025-01-02", "IF", "2025-01-03", "IC")
     )
+
+
+def test_stale_manifest_reports_more_than_fifty_cells(tmp_path, monkeypatch):
+    capability = "contract-catalog"
+    requested = {
+        CoverageCell(capability, date(2025, 1, 1) + timedelta(days=i), "IF") for i in range(60)
+    }
+    manifest = replay_manifest(capability, [cell(capability, "2024-12-31", "IF")])
+    monkeypatch.setattr(batch, "select_preflight", lambda *a, **k: pytest.fail("dispatch"))
+    with pytest.raises(BatchError) as exc:
+        _admit_cached(
+            None,
+            capability,
+            requested,
+            {},
+            {},
+            work_dir=tmp_path,
+            cache_dir=None,
+            manifests={capability: manifest},
+            allow_manifest_subset=True,
+        )
+    assert all(item.day.isoformat() in str(exc.value) for item in requested)
+
+
+def test_declared_demand_missing_from_valid_revision_scope(cached_bars, tmp_path, monkeypatch):
+    cache_dir, cells, providers = cached_bars
+    capability = "contract-bars-5m"
+    manifest = build_input_manifest(
+        cache_dir, "fixture", capability, cells, work_dir=tmp_path / "build", providers=providers
+    )
+    removed = manifest["revisions"].pop()
+    missing = removed["scope"][0]
+    config = SimpleNamespace(dal=SimpleNamespace(sources={capability: ["fixture"]}))
+    monkeypatch.setattr(
+        providers["fixture"].provider, "acquire", lambda *a, **k: pytest.fail("acquire")
+    )
+    with pytest.raises(BatchError) as exc:
+        _admit_cached(
+            config,
+            capability,
+            cells,
+            providers,
+            {},
+            work_dir=tmp_path / "replay",
+            cache_dir=None,
+            manifests={capability: manifest},
+            allow_manifest_subset=True,
+        )
+    assert all(missing[key] in str(exc.value) for key in ("capability_id", "day", "symbol"))
+
+
+@pytest.mark.parametrize("capability", ["trading_calendar", "execution-costs"])
+def test_non_subset_stale_manifest_reports_missing_before_select(capability, tmp_path, monkeypatch):
+    requested = CoverageCell(capability, date(2025, 1, 3), None)
+    old = CoverageCell(capability, date(2025, 1, 2), None)
+    manifest = {
+        **replay_manifest(capability, []),
+        "demand": [{"capability_id": capability, "day": old.day.isoformat(), "symbol": None}],
+    }
+    config = SimpleNamespace(dal=SimpleNamespace(sources={capability: ["fixture"]}))
+    monkeypatch.setattr(batch, "select_preflight", lambda *a, **k: pytest.fail("dispatch"))
+    with pytest.raises(BatchError) as exc:
+        batch._admit(
+            config,
+            capability,
+            {requested},
+            {},
+            work_dir=tmp_path,
+            cache=None,
+            manifests={capability: manifest},
+        )
+    assert all(value in str(exc.value) for value in (capability, "2025-01-03", "None"))
+
+
+def test_non_subset_manifest_superset_still_requires_exact_demand(tmp_path, monkeypatch):
+    from joseph_dal.preflight import GapError
+
+    capability = "trading_calendar"
+    requested = CoverageCell(capability, date(2025, 1, 2), None)
+    extra = CoverageCell(capability, date(2025, 1, 3), None)
+    manifest = replay_manifest(capability, [requested, extra])
+    config = SimpleNamespace(dal=SimpleNamespace(sources={capability: ["fixture"]}))
+
+    def select(demand, *args, **kwargs):
+        assert demand == {requested}
+        raise ValueError("manifest identity or demand mismatch")
+
+    monkeypatch.setattr(batch, "select_preflight", select)
+    with pytest.raises(BatchError, match="data access failed") as exc:
+        batch._admit(
+            config,
+            capability,
+            {requested},
+            {},
+            work_dir=tmp_path,
+            cache=None,
+            manifests={capability: manifest},
+        )
+    assert not isinstance(exc.value.__cause__, GapError)
 
 
 def test_invalid_manifest_is_not_misreported_as_gap(tmp_path):
