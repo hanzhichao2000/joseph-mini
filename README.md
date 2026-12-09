@@ -118,6 +118,11 @@ Run metadata records installed distribution versions for Alpha and both trading 
 packages alongside Mini and its other recorded dependencies. A missing distribution is recorded
 as `null`; the recorded configuration identifies the gateway selected for the run.
 
+Incremental clock admission permits a leading run of deliberately empty sessions only
+when the admitted provider supplies revision-bound proof of empty coverage. Those sessions
+produce no decisions. Once a clock has events, every declared session and clock slot is
+required; missing or unproven data still fails admission.
+
 Weight strategy `decide` calls follow the admitted clock's stable UTC order, including when
 explicit trading days overlap. Each view uses that decision's cutoff and declared session
 lookback. Contract prices and their arrival times are matched to the decision's explicit trading

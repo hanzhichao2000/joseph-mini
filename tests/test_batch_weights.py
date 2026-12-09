@@ -1535,3 +1535,70 @@ def test_a_weight_strategy_is_never_bound_to_an_account(tmp_path, env, monkeypat
     result = run(tmp_path, config)
     assert bound == []
     assert result.instances["strategy-1"].tables["allocations"].num_rows == 4
+
+
+def test_incremental_clock_rejects_claimed_but_missing_middle_session_before_deciding(
+    tmp_path, env, monkeypatch
+):
+    from batch_fixture import FixtureProvider
+    from joseph_dal import CoverageCell
+    from weight_stub import WeightStub
+
+    data = rows()
+    last = "2025-01-06"
+    for day in ("2025-01-04", "2025-01-05", last):
+        data["trading_calendar"].append(
+            {
+                "day": day,
+                "subject": None,
+                "timestamp": local(day, "00:00"),
+                "is_trading": day == last,
+            }
+        )
+    for capability in ("example-bars", "contract-bars-5m", "contract-day"):
+        for row in list(data[capability]):
+            if row["day"] == "2025-01-03":
+                data[capability].append(
+                    {
+                        key: value.replace("2025-01-03", last) if isinstance(value, str) else value
+                        for key, value in row.items()
+                    }
+                )
+    data["example-bars"] = [
+        row for row in data["example-bars"] if row["timestamp"] == shanghai(row["day"], "09:35")
+    ]
+    for row in data["example-bars"]:
+        row["known_at"] = row["timestamp"]
+
+    original = FixtureProvider.iter_events
+    observed = []
+
+    def events(revision, capability):
+        for cell, stamp, row in original(revision, capability):
+            if capability != "example-bars" or row["day"] != "2025-01-03":
+                if capability == "example-bars":
+                    observed.append(row["day"])
+                yield cell, stamp, row
+
+    def clock_request(self):
+        return (
+            {
+                CoverageCell(self.clock, day, "IF"): {
+                    datetime.fromisoformat(shanghai(day.isoformat(), "09:35"))
+                }
+                for day in self.sessions
+            },
+            {"close"},
+        )
+
+    calls = []
+    monkeypatch.setattr(FixtureProvider, "iter_events", staticmethod(events))
+    monkeypatch.setattr(WeightStub, "incremental_clock_request", clock_request, raising=False)
+    monkeypatch.setattr(WeightStub, "decide", lambda *args: calls.append(args))
+    config = load_config(env(data), start="2025-01-02", end=last)
+    with pytest.raises(
+        BatchError, match="incremental clock admission failed: clock grid is incomplete"
+    ):
+        run_batch(config, base_dir=tmp_path / "work", output=tmp_path / "out", date_source="cli")
+    assert calls == []
+    assert set(observed) == {"2025-01-02", "2025-01-06"}

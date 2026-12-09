@@ -87,3 +87,51 @@ def test_rejects_overlapping_revision_coordinates(clock_data):
     overlapping = PreflightResult(admitted.revisions * 2, [], {})
     with pytest.raises(ValueError, match="duplicate"):
         _admit_incremental_clock("index-bars-5m", overlapping, grid, {"close"})
+
+
+def test_admits_proven_empty_prefix_and_ignores_other_revision_cells(clock_data):
+    admitted, grid, provider, revision = clock_data
+    first, _ = sorted(grid, key=lambda cell: cell.day)
+    outside = CoverageCell(first.capability_id, date(2024, 12, 31), first.symbol)
+    provider.covered_empty = staticmethod(
+        lambda actual: frozenset({first, outside}) if actual is revision else frozenset()
+    )
+    provider.mutate = staticmethod(lambda row: [] if row["day"] == str(first.day) else [row])
+    evidence = _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
+    assert evidence.revisions[0][3] == frozenset(grid)
+
+
+def test_admits_wholly_proven_empty_clock(clock_data):
+    admitted, grid, provider, _ = clock_data
+    provider.covered_empty = staticmethod(lambda revision: frozenset(grid))
+    provider.mutate = staticmethod(lambda row: [])
+    _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
+
+
+def test_rejects_empty_proof_for_populated_cell(clock_data):
+    admitted, grid, provider, _ = clock_data
+    first = min(grid, key=lambda cell: cell.day)
+    provider.covered_empty = staticmethod(lambda revision: frozenset({first}))
+    with pytest.raises(ValueError, match="contains an event"):
+        _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
+
+
+def test_rejects_empty_proof_after_first_observed_session(clock_data):
+    admitted, grid, provider, _ = clock_data
+    last = max(grid, key=lambda cell: cell.day)
+    provider.covered_empty = staticmethod(lambda revision: frozenset({last}))
+    provider.mutate = staticmethod(lambda row: [] if row["day"] == str(last.day) else [row])
+    with pytest.raises(ValueError, match="initial prefix"):
+        _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
+
+
+def test_rejects_missing_slot_after_proven_empty_prefix(clock_data):
+    from datetime import timedelta
+
+    admitted, grid, provider, _ = clock_data
+    first, second = sorted(grid, key=lambda cell: cell.day)
+    provider.covered_empty = staticmethod(lambda revision: frozenset({first}))
+    provider.mutate = staticmethod(lambda row: [] if row["day"] == str(first.day) else [row])
+    grid[second].add(next(iter(grid[second])) + timedelta(minutes=5))
+    with pytest.raises(ValueError, match="incomplete"):
+        _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
