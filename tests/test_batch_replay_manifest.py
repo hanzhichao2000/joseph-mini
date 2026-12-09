@@ -636,3 +636,232 @@ def test_clockless_manifest_retry_keeps_used_provenance(tmp_path, monkeypatch):
         }
         assert actual == expected
         assert len(selected[0]["revisions"]) == len(expected)
+
+
+def test_two_products_replay_combined_manifests_without_cross_scope(tmp_path, monkeypatch):
+    import json
+    from collections import Counter
+
+    import yaml
+    from joseph_dal.batch import discover_batch_providers
+    from test_batch_weights import env_builder, rows, run
+
+    from joseph_mini.weights import WeightReplay
+
+    data = rows()
+    for capability in ("example-bars", "contract-bars-5m", "contract-day", "execution-costs"):
+        originals = [row for row in data[capability] if "IF" in json.dumps(row)]
+        data[capability].extend(
+            json.loads(json.dumps(row).replace("IF", "IC")) for row in originals
+        )
+    build = env_builder(tmp_path, monkeypatch)
+    config = build(data)
+    import batch_fixture
+    from weight_stub import WeightStub
+
+    data["index-bars-5m"] = data.pop("example-bars")
+    # The fixture file is written by build; update it with the chosen clock.
+    (tmp_path / "rows.json").write_text(json.dumps(data))
+    monkeypatch.setattr(WeightStub, "clock", "index-bars-5m")
+    monkeypatch.setattr(
+        WeightStub,
+        "demands",
+        lambda self, start, end: [
+            CoverageCell(self.clock, day, product)
+            for day in self.sessions
+            for product in self.products
+        ],
+    )
+
+    config_data = yaml.safe_load(config.read_text())
+    config_data["dal"]["sources"]["index-bars-5m"] = config_data["dal"]["sources"].pop(
+        "example-bars"
+    )
+    config_data["strategies"].append(
+        {
+            "klass": "WeightStub",
+            "params": {"products": ["IC"], "primary_instrument": "CFFEX.IC2502", "weight": 0.6},
+        }
+    )
+    config.write_text(yaml.safe_dump(config_data))
+    demands = {}
+    original_select = batch.select_preflight
+
+    def capture(demand, *args, **kwargs):
+        cells = frozenset(demand)
+        capability = next(iter(cells)).capability_id
+        demands.setdefault(capability, set()).update(cells)
+        return original_select(cells, *args, **kwargs)
+
+    monkeypatch.setattr(batch, "select_preflight", capture)
+    baseline = run(tmp_path, config, "baseline")
+    providers = discover_batch_providers([batch_fixture])
+    manifests = {
+        cap: build_input_manifest(
+            tmp_path / "baseline-work" / "cache",
+            "fixture",
+            cap,
+            cells,
+            work_dir=tmp_path / "build",
+            providers=providers,
+        )
+        for cap, cells in demands.items()
+    }
+    config_data["dal"].pop("cache_dir")
+    config_data["dal"]["replay_manifests"] = {}
+    for cap, manifest in manifests.items():
+        path = tmp_path / f"{cap}.json"
+        path.write_text(json.dumps(manifest))
+        config_data["dal"]["replay_manifests"][cap] = str(path)
+    config.write_text(yaml.safe_dump(config_data))
+    calls = Counter()
+    original_load = WeightReplay.load
+    original_decide = WeightStub.decide
+    seen_products = []
+
+    def check_load(self, events, calendar, *args, **kwargs):
+        products = {row["product"] for row in events["contract-day"]}
+        seen_products.append(products)
+        assert products == set(self.products)
+        return original_load(self, events, calendar, *args, **kwargs)
+
+    def strict_select(demand, *args, **kwargs):
+        cells = frozenset(demand)
+        cap = next(iter(cells)).capability_id
+        calls[cap] += 1
+        assert kwargs["manifest"] == manifests[cap]
+        assert kwargs["cache_dir"] is None
+        assert cells == demands[cap]
+        return original_select(cells, *args, **kwargs)
+
+    monkeypatch.setattr(WeightReplay, "load", check_load)
+
+    def check_decide(self, as_of, view):
+        assert {row["subject"] for row in view.rows(self.clock)} <= set(self.products)
+        return original_decide(self, as_of, view)
+
+    monkeypatch.setattr(WeightStub, "decide", check_decide)
+    monkeypatch.setattr(
+        batch_fixture.FixtureProvider, "acquire", lambda *a, **k: pytest.fail("acquire")
+    )
+    monkeypatch.setattr(batch, "select_preflight", strict_select)
+    replay = run(tmp_path, config, "replay")
+    assert calls == {cap: 1 for cap in demands}
+    assert seen_products == [{"IF"}, {"IC"}]
+    for instance in ("strategy-1", "strategy-2"):
+        for name, table in baseline.instances[instance].tables.items():
+            assert table.equals(replay.instances[instance].tables[name])
+
+
+def test_calendar_manifest_prefix_and_extra_cells_stay_scoped(tmp_path, monkeypatch):
+    from datetime import datetime
+    from pathlib import Path
+
+    from joseph_dal import Window, publish_revision
+    from joseph_dal.batch import discover_batch_providers, select_preflight
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples/batch-fixture"))
+    import batch_fixture
+
+    start, end = date(2025, 1, 2), date(2025, 1, 3)
+    days = [date(2024, 12, 30) + timedelta(days=i) for i in range(6)]
+    rows = [
+        {
+            "day": day.isoformat(),
+            "subject": None,
+            "timestamp": f"{day}T00:00:00+00:00",
+            "is_trading": day != date(2025, 1, 1),
+        }
+        for day in days
+    ]
+    root = tmp_path / "calendar"
+    publish_revision(
+        batch_fixture._Rows(rows),
+        "trading_calendar",
+        Window(start=days[0], end=days[-1]),
+        root,
+        receipt_name="receipt.json",
+    )
+    providers = discover_batch_providers([batch_fixture])
+    demand = {CoverageCell("trading_calendar", day, None) for day in days}
+    _, admitted = select_preflight(
+        demand, ["fixture"], providers, work_dir=tmp_path / "create", revisions=(root,)
+    )
+    manifest = admitted.manifest
+    config = SimpleNamespace(
+        start=start, end=end, dal=SimpleNamespace(sources={"trading_calendar": ["fixture"]})
+    )
+    cache = batch._AdmissionCache()
+    calls = []
+    original_select, calendar_days = batch.select_preflight, batch._calendar_days
+    observed = []
+
+    def select(*args, **kwargs):
+        calls.append(1)
+        assert frozenset(args[0]) == demand
+        return original_select(*args, **kwargs)
+
+    def inspect(events):
+        data = list(events)
+        observed.extend(row["day"] for row in data)
+        return calendar_days(data)
+
+    monkeypatch.setattr(batch, "select_preflight", select)
+    monkeypatch.setattr(batch, "_calendar_days", inspect)
+    for _ in range(2):
+        strategy = SimpleNamespace(warmup_sessions=1)
+        batch._plan(
+            config,
+            strategy,
+            providers,
+            work_dir=tmp_path / "plan",
+            cache=None,
+            manifests={"trading_calendar": manifest},
+            revisions=(),
+            admission_cache=cache,
+        )
+        assert strategy.sessions == [start, end]
+        assert strategy.warmup_dates == [date(2024, 12, 31)]
+    assert len(calls) == 1
+    assert date(2025, 1, 4).isoformat() not in observed
+    assert datetime.fromisoformat(rows[-1]["timestamp"]).date() == date(2025, 1, 4)
+
+    from copy import deepcopy
+
+    broken = deepcopy(manifest)
+    broken["demand"] = [row for row in broken["demand"] if row["day"] != start.isoformat()]
+    with pytest.raises(BatchError, match="2025-01-02"):
+        batch._plan(
+            config,
+            SimpleNamespace(warmup_sessions=1),
+            providers,
+            work_dir=tmp_path / "missing",
+            cache=None,
+            manifests={"trading_calendar": broken},
+            revisions=(),
+            admission_cache=batch._AdmissionCache(),
+        )
+    with pytest.raises(BatchError, match="insufficient coverage for trading_calendar"):
+        batch._plan(
+            config,
+            SimpleNamespace(warmup_sessions=10),
+            providers,
+            work_dir=tmp_path / "short-warmup",
+            cache=None,
+            manifests={"trading_calendar": manifest},
+            revisions=(),
+            admission_cache=batch._AdmissionCache(),
+        )
+
+
+def test_manifest_execution_costs_reject_unrequested_days():
+    from datetime import UTC, datetime
+
+    class Costs:
+        def cost(self, symbol, trading_day, at):
+            return trading_day
+
+    scoped = batch._ZonedCostInputs(Costs(), "UTC", allowed_days={date(2025, 1, 2)})
+    assert scoped.cost("IF", date(2025, 1, 2), datetime.now(UTC)) == date(2025, 1, 2)
+    with pytest.raises(ValueError, match="outside requested scope"):
+        scoped.cost("IF", date(2025, 1, 3), datetime.now(UTC))

@@ -491,6 +491,8 @@ def _admit_cached(
             if isinstance(cache, _AdmissionCache):
                 cache.demands[capability] = manifest_cells
         if missing := requested - manifest_cells:
+            if capability == CALENDAR:
+                raise BatchError(_replay_gap_message(capability, missing)) from GapError(missing)
             raise BatchError(_replay_gap_message(capability, missing))
         requested = manifest_cells
     key = (capability, requested)
@@ -539,15 +541,18 @@ class _CombinedExecutionCostInputs:
 
 
 class _ZonedCostInputs:
-    def __init__(self, inputs: CostInputs, timezone: str):
+    def __init__(self, inputs: CostInputs, timezone: str, *, allowed_days: set[date] | None = None):
         self._inputs: Any = inputs
         self._zone = ZoneInfo(timezone)
+        self._allowed_days = allowed_days
 
     @property
     def receipt(self) -> Any:
         return self._inputs.receipt
 
     def cost(self, symbol: str, trading_day: date, at: datetime) -> Any:
+        if self._allowed_days is not None and trading_day not in self._allowed_days:
+            raise ValueError("execution costs outside requested scope")
         if at.utcoffset() is None:
             at = at.replace(tzinfo=self._zone)
         return self._inputs.cost(symbol, trading_day, at)
@@ -585,19 +590,29 @@ def _execution_cost_inputs(
         revisions=tuple(
             base_dir / path for path in config.dal.revisions.get("execution-costs", ())
         ),
+        allow_manifest_subset=True,
     )
     provenance.append(
         _cached_provenance(admission_cache, "execution-costs", provider, admitted, manifests)
     )
+    scoped_admitted = (
+        _daily_admitted(admission_cache, admitted, cells)
+        if "execution-costs" in manifests
+        else admitted
+    )
     inputs = tuple(
         ExecutionCostInputs(scoped.revision)
-        for scoped in admitted.revisions
+        for scoped in scoped_admitted.revisions
         if scoped.revision.record.capability_id == "execution-costs"
     )
     if not inputs:
         raise BatchError("missing admitted execution costs")
     combined = inputs[0] if len(inputs) == 1 else _CombinedExecutionCostInputs(inputs)
-    return _ZonedCostInputs(combined, getattr(strategy, "timezone", "Asia/Shanghai"))
+    return _ZonedCostInputs(
+        combined,
+        getattr(strategy, "timezone", "Asia/Shanghai"),
+        allowed_days=set(days) if "execution-costs" in manifests else None,
+    )
 
 
 def _calendar_days(events: Iterable[Any]) -> set[date]:
@@ -618,6 +633,7 @@ def _plan(
     cache: Path | None,
     manifests: Mapping[str, Mapping[str, Any]],
     revisions: tuple[Path, ...],
+    admission_cache: _AdmissionCache,
 ) -> list[dict[str, Any]]:
     """Derive sessions and warm-up from the admitted calendar before data demands exist."""
     count = getattr(strategy, "warmup_sessions", None)
@@ -631,6 +647,19 @@ def _plan(
     }
 
     def admit_calendar(requested: set[CoverageCell]) -> tuple[str, PreflightResult]:
+        if CALENDAR in manifests:
+            return _admit_cached(
+                config,
+                CALENDAR,
+                requested,
+                providers,
+                admission_cache,
+                work_dir=work_dir,
+                cache_dir=cache,
+                manifests=manifests,
+                revisions=revisions,
+                allow_manifest_subset=True,
+            )
         return _admit(
             config,
             CALENDAR,
@@ -643,6 +672,7 @@ def _plan(
         )
 
     missing_prefix = None
+    effective_cells = cells
     try:
         provider, result = admit_calendar(cells)
     except BatchError as error:
@@ -660,8 +690,10 @@ def _plan(
         ):
             raise
         missing_prefix = error
+        effective_cells = suffix
         provider, result = admit_calendar(suffix)
-    events, source = _decode(CALENDAR, provider, result)
+    events = _payloads(_merged_events(CALENDAR, result, effective_cells))
+    source = _cached_provenance(admission_cache, CALENDAR, provider, result, manifests)
     with closing(events):
         days = _calendar_days(events)
     sessions = sorted(day for day in days if start <= day <= end)
@@ -770,6 +802,7 @@ def run_batch(
                 bind(share)
 
     instances: list[_PlannedStrategy] = []
+    admission_cache = _AdmissionCache()
     with TemporaryDirectory(prefix="joseph-batch-") as temp:
         for klass, strategy, declaration in validated:
             planning: list[dict[str, Any]] = []
@@ -785,6 +818,7 @@ def run_batch(
                         revisions=tuple(
                             base_dir / p for p in config.dal.revisions.get(CALENDAR, ())
                         ),
+                        admission_cache=admission_cache,
                     )
                 except BatchError:
                     raise
@@ -844,7 +878,6 @@ def run_batch(
         published: list[BatchInstanceResult] = []
         pending_weights: list[tuple[int, Any, Any]] = []
         weight_capital = share * sum(instance.declaration is not None for instance in instances)
-        admission_cache = _AdmissionCache()
         for index, instance in enumerate(instances, start=1):
             klass, strategy = instance.klass, instance.strategy
             declaration = instance.declaration
@@ -863,10 +896,7 @@ def run_batch(
                     cache_dir=cache,
                     manifests=manifests,
                     revisions=tuple(base_dir / p for p in config.dal.revisions.get(capability, ())),
-                    allow_manifest_subset=(
-                        capability in {"contract-catalog", "contract-observation"}
-                        or (instance.uses_selector and capability == CONTRACT_BARS)
-                    ),
+                    allow_manifest_subset=True,
                 )
                 if declaration is None:
                     decoded = _payloads(_merged_events(capability, admitted, cells))
@@ -875,7 +905,7 @@ def run_batch(
                 else:
                     admitted_inputs[capability] = admitted
                     if capability == CONTRACT_DAY:
-                        with closing(stream := _merged_events(capability, admitted)):
+                        with closing(stream := _merged_events(capability, admitted, cells)):
                             events[capability] = [row for _, row in stream]
                 provenance.append(
                     _cached_provenance(admission_cache, capability, provider, admitted, manifests)

@@ -178,8 +178,9 @@ In a replay configuration, set `dal.replay_manifests.contract-bars-5m` to the
 manifest path and route that capability to the same single provider. Explicit
 replay also requires pins or replay manifests for every other configured source,
 and no `dal.cache_dir`. Run the two-day batch with the same strategy and inputs as
-the automatic run. The bars, catalog, and observation subset paths admit each full
-manifest demand once; bars are then streamed for each day's requested cells. A
+the automatic run. Each replay capability admits its full manifest demand once
+across strategies; each consumer reads its requested cells.
+Calendar planning and execution costs also use their requested date scopes. A
 selector's catalog and observation inputs are restricted to its daily cells before
 the existing verification and completeness checks. Manifest provenance is recorded
 once per capability for each strategy instance. A request outside the manifest stops
