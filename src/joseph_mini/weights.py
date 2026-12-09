@@ -424,9 +424,12 @@ class WeightReplay:
         span = self._contract_ranges.get(day)
         snapshot = self._daily_snapshots.get(day)
         # No contract-day rows today is legitimate only when the Universe resolved
-        # nothing (the product is not listed yet) and nothing is held; a listed
-        # contract or an open position without rows must fail closed.
-        if span is None and (snapshot is None or snapshot.contract is not None or positions):
+        # nothing (the product is not listed yet), nothing is held, and no order
+        # remains unfinished; otherwise missing rows must fail closed.
+        unfinished_contracts = tuple(unfinished_contracts)
+        if span is None and (
+            snapshot is None or snapshot.contract is not None or positions or unfinished_contracts
+        ):
             raise WeightStrategyError(f"missing contract-day rows for {day}")
         resolution = previous
         held = {position.symbol for position in positions}
