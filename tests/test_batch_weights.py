@@ -303,6 +303,86 @@ def test_framework_demand_cannot_serve_as_the_strategy_clock(tmp_path, env, monk
     assert not (tmp_path / "out").exists()
 
 
+def test_weight_instances_share_immutable_contract_rows_and_match_copy_baseline(
+    tmp_path, env, monkeypatch
+):
+    from joseph_mini.weights import CONTRACT_DAY, WeightReplay
+
+    config_path = env(rows())
+    config = yaml.safe_load(config_path.read_text())
+    config["strategies"].append(dict(config["strategies"][0]))
+    config_path.write_text(yaml.safe_dump(config))
+    original_load = WeightReplay.load
+    shared = []
+    replays = []
+
+    def capture(self, events, calendar, bar_arrivals=None):
+        contract_rows = events[CONTRACT_DAY]
+        shared.append(contract_rows)
+        replays.append(self)
+        with pytest.raises(TypeError):
+            contract_rows[0]["symbol"] = "changed"
+        with pytest.raises(TypeError):
+            contract_rows[0]["availability"]["multiplier"] = "changed"
+        return original_load(self, events, calendar, bar_arrivals)
+
+    monkeypatch.setattr(WeightReplay, "load", capture)
+    result = run(tmp_path, config_path, output="shared")
+    assert len(shared) == 2 and shared[0] is shared[1]
+    assert replays[0]._contract_rows[0] is replays[1]._contract_rows[0]
+    assert replays[0]._contract_indices is not replays[1]._contract_indices
+    assert replays[0].allocation is not replays[1].allocation
+
+    def copy_baseline(self, events, calendar, bar_arrivals=None):
+        copied = {**events, CONTRACT_DAY: [dict(row) for row in events[CONTRACT_DAY]]}
+        return original_load(self, copied, calendar, bar_arrivals)
+
+    monkeypatch.setattr(WeightReplay, "load", copy_baseline)
+    baseline = run(tmp_path, config_path, output="baseline")
+    for instance_id, instance in result.instances.items():
+        for name, table in instance.tables.items():
+            assert table.equals(baseline.instances[instance_id].tables[name])
+    shared_tables = sorted((tmp_path / "shared").rglob("*.parquet"))
+    assert shared_tables
+    for path in shared_tables:
+        assert (
+            path.read_bytes()
+            == (tmp_path / "baseline" / path.relative_to(tmp_path / "shared")).read_bytes()
+        )
+
+
+def test_different_contract_day_demands_do_not_share_rows(tmp_path, env, monkeypatch):
+    from weight_stub import WeightStub
+
+    from joseph_mini.weights import CONTRACT_DAY, WeightReplay
+
+    config_path = env(rows())
+    config = yaml.safe_load(config_path.read_text())
+    second = {
+        **config["strategies"][0],
+        "params": {**config["strategies"][0]["params"], "weight": 0.7},
+    }
+    config["strategies"].append(second)
+    config_path.write_text(yaml.safe_dump(config))
+    original_init = WeightStub.__init__
+    original_load = WeightReplay.load
+    captured = []
+
+    def initialize(self, **params):
+        original_init(self, **params)
+        self.warmup_sessions = 2 if self.weight == 0.7 else 1
+
+    def capture(self, events, calendar, bar_arrivals=None):
+        captured.append(events[CONTRACT_DAY])
+        return original_load(self, events, calendar, bar_arrivals)
+
+    monkeypatch.setattr(WeightStub, "__init__", initialize)
+    monkeypatch.setattr(WeightReplay, "load", capture)
+    run(tmp_path, config_path)
+    assert len(captured) == 2 and captured[0] is not captured[1]
+    assert len(captured[0]) != len(captured[1])
+
+
 def test_unknown_weight_demand_after_calendar_names_instance(tmp_path, env, monkeypatch, capsys):
     from joseph_dal import CoverageCell
     from weight_stub import WeightStub
