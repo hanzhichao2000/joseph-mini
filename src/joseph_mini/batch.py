@@ -269,6 +269,18 @@ def _window(config: BatchConfig) -> tuple[date, date]:
     return config.start, config.end
 
 
+def _admission_error_message(exc: Exception) -> str:
+    """Expose DAL-layer messages; show only the exception type for other errors."""
+    if type(exc).__module__.split(".")[0] in {
+        "joseph_dal",
+        "joseph_dal_tsl",
+        "joseph_dal_universe_futures",
+        "joseph_api",
+    }:
+        return str(exc)
+    return type(exc).__name__
+
+
 def _admit(
     config: BatchConfig,
     capability: str,
@@ -303,7 +315,9 @@ def _admit(
             + (f" on {dates}" if dates else "")
         ) from exc
     except Exception as exc:
-        raise BatchError(f"data access failed for {capability}: {exc}") from exc
+        raise BatchError(
+            f"data access failed for {capability}: {_admission_error_message(exc)}"
+        ) from exc
     return provider_id, result
 
 
