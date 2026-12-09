@@ -483,6 +483,7 @@ def write_results(
     base_dir: Path | None = None,
     runtime_config: dict[str, str] | None = None,
     prepared_inputs: Mapping[str, dict[str, Any]] | None = None,
+    prepared_providers: Mapping[str, str] | None = None,
     replay_inputs: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> None:
     """Write instance files, the run metadata for v2, then atomically publish the manifest."""
@@ -559,14 +560,29 @@ def write_results(
             }
         _write_json(path / _RUN, run)
     if prepared_inputs is not None:
+        if prepared_providers is None or prepared_inputs.keys() != prepared_providers.keys():
+            raise ValueError("prepared input providers do not match manifests")
         input_dir = path / "inputs"
         input_dir.mkdir()
         input_hashes = {}
         for capability, document in sorted(prepared_inputs.items()):
             destination = input_dir / f"{capability}.json"
             _write_json(destination, document)
-            input_hashes[capability] = sha256(destination.read_bytes()).hexdigest()
-        _write_json(input_dir / "_index.json", {"format_version": 1, "manifests": input_hashes})
+            input_hashes[capability] = {
+                "sha256": sha256(destination.read_bytes()).hexdigest(),
+                "provider": prepared_providers[capability],
+            }
+        _write_json(input_dir / "_index.json", {"format_version": 2, "manifests": input_hashes})
+        _write_json(
+            input_dir / "_routing.json",
+            {
+                "sources": {cap: [prepared_providers[cap]] for cap in sorted(prepared_inputs)},
+                "replay_manifests": {
+                    cap: str((input_dir / f"{cap}.json").resolve())
+                    for cap in sorted(prepared_inputs)
+                },
+            },
+        )
     temporary_manifest = path / ".manifest.json.tmp"
     _write_json(temporary_manifest, manifest.model_dump(mode="json"))
     (path / _MANIFEST).hardlink_to(temporary_manifest)

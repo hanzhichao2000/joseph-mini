@@ -141,6 +141,7 @@ class _AdmissionCache(dict[tuple[str, frozenset[CoverageCell]], tuple[str, Prefl
         ] = {}
         self.prepared: dict[str, dict[str, Any]] | None = None
         self.prepared_results: dict[str, tuple[str, PreflightResult]] = {}
+        self.prepared_providers: dict[str, str] = {}
 
 
 def _index_admitted(cache: _AdmissionCache, result: PreflightResult) -> None:
@@ -399,6 +400,7 @@ def _admit(
     manifests: Mapping[str, Mapping[str, Any]],
     revisions: tuple[Path, ...] = (),
     validated_demand: frozenset[CoverageCell] | None = None,
+    provider_ids: Sequence[str] | None = None,
 ) -> tuple[str, PreflightResult]:
     """Select and preflight revisions once for a capability's combined demand."""
     if capability not in config.dal.sources:
@@ -416,7 +418,7 @@ def _admit(
     try:
         provider_id, result = select_preflight(
             requested,
-            config.dal.sources[capability],
+            provider_ids if provider_ids is not None else config.dal.sources[capability],
             providers,
             work_dir=work_dir,
             cache_dir=cache,
@@ -509,6 +511,9 @@ def _prepare_admit(
     existing = _manifest_demand(capability, current) if current is not None else frozenset()
     missing = requested - existing
     if missing:
+        pinned_provider = cache.prepared_providers.get(capability)
+        if current is not None and pinned_provider is None:
+            raise BatchError(f"missing prepared provider for {capability}")
         provider, added = _admit(
             config,
             capability,
@@ -517,6 +522,7 @@ def _prepare_admit(
             work_dir=work_dir / "new",
             cache=cache_dir,
             manifests={},
+            provider_ids=[pinned_provider] if pinned_provider is not None else None,
         )
         new_manifest = added.manifest
         if current is None:
@@ -543,11 +549,13 @@ def _prepare_admit(
             work_dir=work_dir / "verify",
             cache=None,
             manifests={capability: combined},
+            provider_ids=[provider],
         )
         if checked_provider != provider:
             raise BatchError(f"new input provider differs for {capability}")
         cache.prepared[capability] = combined
         cache.prepared_results[capability] = (checked_provider, checked)
+        cache.prepared_providers[capability] = provider
     provider, full = cache.prepared_results[capability]
     selected = []
     rows = []
@@ -721,17 +729,16 @@ def _execution_cost_inputs(
     provenance.append(
         _cached_provenance(admission_cache, "execution-costs", provider, admitted, manifests, cells)
     )
+    scoped_costs = "execution-costs" in manifests or admission_cache.prepared is not None
     scoped_admitted = (
-        _daily_admitted(admission_cache, admitted, cells)
-        if "execution-costs" in manifests
-        else admitted
+        _daily_admitted(admission_cache, admitted, cells) if scoped_costs else admitted
     )
     inputs = tuple(
         _ScopedExecutionCostInputs(
             ExecutionCostInputs(scoped.revision),
             frozenset(cell.day for cell in scoped.scope if cell.day is not None),
         )
-        if "execution-costs" in manifests
+        if scoped_costs
         else ExecutionCostInputs(scoped.revision)
         for scoped in scoped_admitted.revisions
         if scoped.revision.record.capability_id == "execution-costs"
@@ -742,7 +749,7 @@ def _execution_cost_inputs(
     return _ZonedCostInputs(
         combined,
         getattr(strategy, "timezone", "Asia/Shanghai"),
-        allowed_days=set(days) if "execution-costs" in manifests else None,
+        allowed_days=set(days) if scoped_costs else None,
     )
 
 
@@ -886,8 +893,6 @@ def run_batch(
         raise BatchError("base inputs require explicit preparation")
     if prepare and pinned:
         raise BatchError("preparation requires automatic sources, not replay pins")
-    if prepare and any(len(priority) != 1 for priority in config.dal.sources.values()):
-        raise BatchError("preparation requires exactly one provider per capability")
     cache = (
         None if pinned else (base_dir / (config.dal.cache_dir or ".joseph-batch-cache")).resolve()
     )
@@ -958,22 +963,36 @@ def run_batch(
                     if (
                         not isinstance(index, dict)
                         or set(index) != {"format_version", "manifests"}
-                        or index["format_version"] != 1
+                        or type(index["format_version"]) is not int
+                        or index["format_version"] not in (1, 2)
                         or not isinstance(index["manifests"], dict)
                         or not index["manifests"]
                     ):
                         raise ValueError("invalid input index")
-                    indexed = index["manifests"]
-                    if any(
-                        cap not in config.dal.sources or not isinstance(digest, str)
-                        for cap, digest in indexed.items()
-                    ):
-                        raise ValueError("invalid input index")
+                    indexed = {}
+                    for cap, item in index["manifests"].items():
+                        if cap not in config.dal.sources:
+                            raise ValueError("invalid input index")
+                        if index["format_version"] == 1:
+                            if not isinstance(item, str) or len(config.dal.sources[cap]) != 1:
+                                raise ValueError("legacy input index needs one configured provider")
+                            digest, provider_id = item, config.dal.sources[cap][0]
+                        else:
+                            if not isinstance(item, dict) or set(item) != {"sha256", "provider"}:
+                                raise ValueError("invalid input index")
+                            digest, provider_id = item["sha256"], item["provider"]
+                        if (
+                            not isinstance(digest, str)
+                            or not isinstance(provider_id, str)
+                            or provider_id not in config.dal.sources[cap]
+                        ):
+                            raise ValueError("invalid input provider")
+                        indexed[cap] = {"sha256": digest, "provider": provider_id}
                     paths = sorted(base_inputs / f"{cap}.json" for cap in indexed)
-                    if {p.name for p in base_inputs.glob("*.json")} != {
-                        "_index.json",
-                        *(p.name for p in paths),
-                    }:
+                    permitted = {"_index.json", *(p.name for p in paths)}
+                    if index["format_version"] == 2:
+                        permitted.add("_routing.json")
+                    if {p.name for p in base_inputs.glob("*.json")} != permitted:
                         raise ValueError("input manifest set mismatch")
                 except (OSError, TypeError, ValueError) as exc:
                     raise BatchError("invalid base input index") from exc
@@ -983,7 +1002,7 @@ def run_batch(
                         raise BatchError("base inputs contain an unconfigured capability")
                     try:
                         content = path.read_bytes()
-                        if sha256(content).hexdigest() != indexed[capability]:
+                        if sha256(content).hexdigest() != indexed[capability]["sha256"]:
                             raise ValueError("input manifest digest mismatch")
                         document = json.loads(content)
                         if not isinstance(document, dict):
@@ -997,6 +1016,7 @@ def run_batch(
                             work_dir=Path(temp) / "base" / capability,
                             cache=None,
                             manifests={capability: document},
+                            provider_ids=[indexed[capability]["provider"]],
                         )
                     except BatchError:
                         raise
@@ -1004,6 +1024,7 @@ def run_batch(
                         raise BatchError(f"invalid base input for {capability}") from exc
                     admission_cache.prepared[capability] = document
                     admission_cache.prepared_results[capability] = (provider, admitted)
+                    admission_cache.prepared_providers[capability] = provider
         for klass, strategy, declaration in validated:
             planning: list[dict[str, Any]] = []
             if getattr(strategy, "planning", "none") == "calendar":
@@ -1291,6 +1312,7 @@ def run_batch(
         base_dir=base_dir,
         runtime_config=runtime.redacted_config() if runtime is not None else None,
         prepared_inputs=admission_cache.prepared if prepare else None,
+        prepared_providers=admission_cache.prepared_providers if prepare else None,
         replay_inputs=manifests if manifests else None,
     )
 

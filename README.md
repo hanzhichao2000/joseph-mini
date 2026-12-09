@@ -190,8 +190,8 @@ Compare the bars and resulting
 outputs, and measure admission, scanning, and acquisition separately. The fixture
 tests do not establish equivalence for a real frozen window.
 
-To explicitly prepare inputs while running a batch, use a configuration with one
-provider per capability and an automatic `dal.cache_dir`, then run:
+To explicitly prepare inputs while running a batch, use a configuration with an
+automatic `dal.cache_dir`, then run:
 
 ```sh
 joseph batch --path-config config.yaml --dir-output first-run --prepare
@@ -207,12 +207,16 @@ joseph batch --path-config expanded.yaml --dir-output expanded-run --prepare \
   --base-inputs first-run/inputs
 ```
 
-The base directory's `_index.json` binds the complete set of manifests and their
-hashes. Preparation first verifies every original pin, retains its scopes in the
-new manifests, and requests only cells outside the old demand. Keep the old
+The base directory's `_index.json` binds the complete set of manifests, their
+hashes, and each resolved provider. A priority list may select a provider during
+initial preparation; later expansion uses that same provider and fails if it cannot
+cover the new demand. Preparation first verifies every original pin, retains its
+scopes in the new manifests, and requests only cells outside the old demand. Keep the old
 directory and retained revision files to replay the earlier inputs. Missing or
 changed base files and invalid pinned data stop preparation; they are not replaced
 by acquisition. To replay, remove `dal.cache_dir` and set each configured source's
 `dal.replay_manifests` entry to the corresponding capability JSON file in the
-chosen `inputs/` directory (not `_index.json`). Run without `--prepare`;
+chosen `inputs/` directory. The generated `inputs/_routing.json` provides the
+resolved single-provider `dal` routing and manifest paths to copy into the replay
+configuration; it is not itself a replay manifest. Run without `--prepare`;
 `run.json` records `input_mode: strict-replay` and all pinned input identities.
