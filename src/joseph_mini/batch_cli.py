@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 import yaml
-from joseph_dal import ProviderDiscoveryError
+from joseph_dal import ProviderDiscoveryError, discover_batch_providers
 
 from joseph_mini.batch import BatchError, _load_plugins, run_batch
 from joseph_mini.batch_config import ConfigError, load_config
@@ -17,10 +17,13 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     batch = commands.add_parser("batch", help="replay strategies from a JSON or YAML configuration")
     batch.add_argument("--path-config", required=True, type=Path)
-    batch.add_argument("--dir-output", required=True, type=Path)
+    batch.add_argument("--dir-output", type=Path)
+    batch.add_argument("--list-capabilities", action="store_true")
     batch.add_argument("--start")
     batch.add_argument("--end")
     args = parser.parse_args(argv)
+    if not args.list_capabilities and args.dir_output is None:
+        parser.error("batch requires --dir-output unless --list-capabilities is set")
     try:
         if (args.start is None) != (args.end is None):
             raise ValueError("start and end must be supplied together")
@@ -50,6 +53,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
+        if args.list_capabilities:
+            providers = discover_batch_providers(modules, offline_config=dict(context.values))
+            for provider_id, provider in sorted(providers.items()):
+                for capability, declaration in sorted(provider.capabilities.items()):
+                    print(f"{capability}\t{provider_id}\t{declaration.schema_version}")
+            return 0
         run_batch(
             config,
             base_dir=args.path_config.absolute().parent,
