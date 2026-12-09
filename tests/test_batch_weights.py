@@ -303,6 +303,58 @@ def test_framework_demand_cannot_serve_as_the_strategy_clock(tmp_path, env, monk
     assert not (tmp_path / "out").exists()
 
 
+def test_unknown_weight_demand_after_calendar_names_instance(tmp_path, env, monkeypatch, capsys):
+    from joseph_dal import CoverageCell
+    from weight_stub import WeightStub
+
+    from joseph_mini import batch
+    from joseph_mini.batch_cli import main
+
+    planned = []
+    original_plan = WeightStub.plan
+
+    def plan(self, sessions, warmup):
+        original_plan(self, sessions, warmup)
+        planned.append(tuple(sessions))
+
+    def demands(self, start, end):
+        assert planned
+        return [CoverageCell("example-bar", self.sessions[0], "IF")]
+
+    admitted = []
+    original_admit = batch._admit
+
+    def admit(config, capability, *args, **kwargs):
+        admitted.append(capability)
+        assert capability == "trading_calendar"
+        return original_admit(config, capability, *args, **kwargs)
+
+    monkeypatch.setattr(WeightStub, "plan", plan)
+    monkeypatch.setattr(WeightStub, "demands", demands)
+    monkeypatch.setattr(batch, "_admit", admit)
+    config = env(rows())
+    output = tmp_path / "out"
+    assert (
+        main(
+            [
+                "batch",
+                "--path-config",
+                str(config),
+                "--dir-output",
+                str(output),
+                "--start",
+                "2025-01-02",
+                "--end",
+                "2025-01-03",
+            ]
+        )
+        == 1
+    )
+    error = capsys.readouterr().err
+    assert "strategy-1" in error and "example-bar" in error and "example-bars" in error
+    assert planned and admitted and not output.exists()
+
+
 def test_selector_primary_rejects_duplicate_product_before_data_access(tmp_path, env):
     config_path = env(rows())
     config = yaml.safe_load(config_path.read_text())
