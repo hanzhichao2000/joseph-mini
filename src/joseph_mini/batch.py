@@ -285,9 +285,15 @@ def _admit(
     """Select and preflight revisions once for a capability's combined demand."""
     if capability not in config.dal.sources:
         raise BatchError(f"configure a source for {capability}")
+    requested = frozenset(cells)
+    manifest = manifests.get(capability)
+    if manifest is not None:
+        manifest_cells = _manifest_demand(capability, manifest)
+        if missing := requested - manifest_cells:
+            raise BatchError(_replay_gap_message(capability, missing))
     try:
         provider_id, result = select_preflight(
-            cells,
+            requested,
             config.dal.sources[capability],
             providers,
             work_dir=work_dir,
@@ -296,6 +302,8 @@ def _admit(
             manifest=manifests.get(capability),
         )
     except GapError as exc:
+        if manifest is not None:
+            raise BatchError(_replay_gap_message(capability, exc.gaps)) from exc
         missing_days = sorted({cell.day.isoformat() for cell in exc.gaps if cell.day})
         dates = ", ".join(missing_days[:5])
         if len(missing_days) > 5:
@@ -307,6 +315,58 @@ def _admit(
     except Exception as exc:
         raise BatchError(f"data access failed for {capability}") from exc
     return provider_id, result
+
+
+def _replay_gap_message(capability: str, cells: Iterable[CoverageCell]) -> str:
+    ordered = sorted(
+        cells, key=lambda c: (c.capability_id, c.day.isoformat() if c.day else "", c.symbol or "")
+    )
+    details = ", ".join(
+        f"({c.capability_id}, {c.day.isoformat() if c.day else 'None'}, {c.symbol!r})"
+        for c in ordered
+    )
+    return (
+        f"insufficient coverage for {capability} in replay manifest: "
+        f"{len(ordered)} missing cells: {details}"
+    )
+
+
+def _manifest_demand(capability: str, manifest: Mapping[str, Any]) -> frozenset[CoverageCell]:
+    try:
+        if (
+            manifest.get("status") != "success"
+            or manifest.get("capability_id") != capability
+            or not isinstance(manifest.get("revisions"), list)
+            or not isinstance(manifest.get("source"), str)
+            or not isinstance(manifest.get("schema_version"), str)
+        ):
+            raise ValueError("invalid manifest identity")
+        rows = manifest["demand"]
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("invalid demand")
+        parsed = []
+        for row in rows:
+            if (
+                not isinstance(row, dict)
+                or set(row) != {"capability_id", "day", "symbol"}
+                or row["capability_id"] != capability
+                or (row["day"] is not None and not isinstance(row["day"], str))
+                or (row["symbol"] is not None and not isinstance(row["symbol"], str))
+            ):
+                raise ValueError("invalid demand cell")
+            day = date.fromisoformat(row["day"]) if row["day"] is not None else None
+            if day is not None and day.isoformat() != row["day"]:
+                raise ValueError("invalid day")
+            parsed.append(CoverageCell(capability, day, row["symbol"]))
+        manifest_cells = frozenset(parsed)
+        if len(manifest_cells) != len(parsed) or parsed != sorted(
+            parsed,
+            key=lambda c: (c.capability_id, c.day.isoformat() if c.day else "", c.symbol or ""),
+        ):
+            raise ValueError("invalid demand order or duplicates")
+        return manifest_cells
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise BatchError(f"invalid DAL replay manifest for {capability}") from exc
 
 
 def _admit_cached(
@@ -327,54 +387,9 @@ def _admit_cached(
     if allow_manifest_subset and manifest is not None:
         # DAL validates a replay manifest against its exact demand. Keep that
         # validation and let the caller read only its requested cells.
-        try:
-            if (
-                manifest.get("status") != "success"
-                or manifest.get("capability_id") != capability
-                or not isinstance(manifest.get("revisions"), list)
-                or not isinstance(manifest.get("source"), str)
-                or not isinstance(manifest.get("schema_version"), str)
-            ):
-                raise ValueError("invalid manifest identity")
-            rows = manifest["demand"]
-            if not isinstance(rows, list) or not rows:
-                raise ValueError("invalid demand")
-            parsed = []
-            for row in rows:
-                if (
-                    not isinstance(row, dict)
-                    or set(row) != {"capability_id", "day", "symbol"}
-                    or row["capability_id"] != capability
-                    or (row["day"] is not None and not isinstance(row["day"], str))
-                    or (row["symbol"] is not None and not isinstance(row["symbol"], str))
-                ):
-                    raise ValueError("invalid demand cell")
-                day = date.fromisoformat(row["day"]) if row["day"] is not None else None
-                if day is not None and day.isoformat() != row["day"]:
-                    raise ValueError("invalid day")
-                parsed.append(CoverageCell(capability, day, row["symbol"]))
-            manifest_cells = frozenset(parsed)
-            if len(manifest_cells) != len(parsed) or parsed != sorted(
-                parsed,
-                key=lambda c: (c.capability_id, c.day.isoformat() if c.day else "", c.symbol or ""),
-            ):
-                raise ValueError("invalid demand order or duplicates")
-        except (KeyError, TypeError, ValueError, OverflowError) as exc:
-            raise BatchError(f"invalid DAL replay manifest for {capability}") from exc
+        manifest_cells = _manifest_demand(capability, manifest)
         if missing := requested - manifest_cells:
-            ordered = sorted(
-                missing,
-                key=lambda c: (c.capability_id, c.day.isoformat() if c.day else "", c.symbol or ""),
-            )
-            details = ", ".join(
-                f"({c.capability_id}, {c.day.isoformat() if c.day else 'None'}, {c.symbol!r})"
-                for c in ordered[:50]
-            )
-            suffix = f"; showing 50 of {len(ordered)}" if len(ordered) > 50 else ""
-            raise BatchError(
-                f"insufficient coverage for {capability} in replay manifest: "
-                f"{len(missing)} missing cells: {details}{suffix}"
-            )
+            raise BatchError(_replay_gap_message(capability, missing))
         requested = manifest_cells
     key = (capability, requested)
     if key not in cache:
