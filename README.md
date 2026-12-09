@@ -144,3 +144,41 @@ by the engine's settlement cutoff. If a required price is unavailable at that cu
 reports a settlement gap. Settlement also requires the contract multiplier and margin rate
 visible at that cutoff. Intraday margin uses the rate already visible at the first replay
 event of the session. Contracts the engine does not use need no settlement inputs.
+# Building a bars replay manifest
+
+`tools/build_input_manifest.py` builds a DAL strict replay manifest from retained
+cache receipts. This is a preparation operation: it scans and verifies the cache,
+checks overlapping candidates, and never acquires data. Time it separately from
+replay. Each manifest keeps the original receipt record and absolute revision root;
+those roots must remain available and unchanged for replay.
+
+For a two-session IF/IC check, create a JSON array containing exactly four cells,
+using the actual trading dates and the symbols expected by the provider. For
+example, replace the dates and symbols here if the frozen window uses different ones:
+
+```json
+[
+  {"capability_id": "contract-bars-5m", "day": "2025-01-02", "symbol": "IF"},
+  {"capability_id": "contract-bars-5m", "day": "2025-01-02", "symbol": "IC"},
+  {"capability_id": "contract-bars-5m", "day": "2025-01-03", "symbol": "IF"},
+  {"capability_id": "contract-bars-5m", "day": "2025-01-03", "symbol": "IC"}
+]
+```
+
+With the provider plugin installed in the replay environment and its offline
+settings configured as for batch replay, run from the checkout:
+
+```sh
+venv-formal/bin/python tools/build_input_manifest.py --plugin PROVIDER_MODULE \
+  --provider PROVIDER_ID --capability contract-bars-5m --cache-dir CACHE_DIR \
+  --demand bars-demand.json --work-dir BUILD_WORK_DIR --output bars-input.json
+```
+
+In a replay configuration, set `dal.replay_manifests.contract-bars-5m` to the
+manifest path and route that capability to the same single provider. Explicit
+replay also requires pins or replay manifests for every other configured source,
+and no `dal.cache_dir`. Run the two-day batch with the same strategy and inputs as
+the automatic run. The existing bars subset path admits the full manifest demand
+once, then streams each day's requested cells; compare the bars and resulting
+outputs, and measure admission, scanning, and acquisition separately. The fixture
+tests do not establish equivalence for a real frozen window.
