@@ -127,6 +127,41 @@ class _WeightInputs:
     contract_day: Sequence[Mapping[str, Any]]
 
 
+class _AdmissionCache(dict[tuple[str, frozenset[CoverageCell]], tuple[str, PreflightResult]]):
+    """Per-run manifest demand and revision-scope indexes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.demands: dict[str, frozenset[CoverageCell]] = {}
+        self.scopes: dict[int, dict[CoverageCell, list[int]]] = {}
+
+
+def _index_admitted(cache: _AdmissionCache, result: PreflightResult) -> None:
+    identity = id(result)
+    if identity not in cache.scopes:
+        index: dict[CoverageCell, list[int]] = {}
+        for position, revision in enumerate(result.revisions):
+            for cell in revision.scope:
+                index.setdefault(cell, []).append(position)
+        cache.scopes[identity] = index
+
+
+def _daily_admitted(
+    cache: _AdmissionCache, result: PreflightResult, cells: Iterable[CoverageCell]
+) -> PreflightResult:
+    """Restrict a validated result before downstream per-revision checks."""
+    _index_admitted(cache, result)
+    identity = id(result)
+    requested = frozenset(cells)
+    positions = sorted({i for cell in requested for i in cache.scopes[identity].get(cell, ())})
+    revisions = tuple(
+        ScopedRevision(item.revision, item.scope & requested, item.provider)
+        for i in positions
+        for item in (result.revisions[i],)
+    )
+    return PreflightResult(revisions, result.journal, result.manifest)
+
+
 def _stamped_events(stream: Stream[AdmittedRevision, Any]) -> Iterable[tuple[datetime, Any]]:
     while (stamp := stream.peek()) is not None:
         yield stamp, stream.next()
@@ -317,6 +352,7 @@ def _admit(
     cache: Path | None,
     manifests: Mapping[str, Mapping[str, Any]],
     revisions: tuple[Path, ...] = (),
+    validated_demand: frozenset[CoverageCell] | None = None,
 ) -> tuple[str, PreflightResult]:
     """Select and preflight revisions once for a capability's combined demand."""
     if capability not in config.dal.sources:
@@ -324,7 +360,11 @@ def _admit(
     requested = frozenset(cells)
     manifest = manifests.get(capability)
     if manifest is not None:
-        manifest_cells = _manifest_demand(capability, manifest)
+        manifest_cells = (
+            validated_demand
+            if validated_demand is not None
+            else _manifest_demand(capability, manifest)
+        )
         if missing := requested - manifest_cells:
             raise BatchError(_replay_gap_message(capability, missing))
     try:
@@ -422,10 +462,16 @@ def _admit_cached(
 ) -> tuple[str, PreflightResult]:
     requested = frozenset(cells)
     manifest = manifests.get(capability)
+    manifest_cells = None
     if allow_manifest_subset and manifest is not None:
         # DAL validates a replay manifest against its exact demand. Keep that
         # validation and let the caller read only its requested cells.
-        manifest_cells = _manifest_demand(capability, manifest)
+        if isinstance(cache, _AdmissionCache) and capability in cache.demands:
+            manifest_cells = cache.demands[capability]
+        else:
+            manifest_cells = _manifest_demand(capability, manifest)
+            if isinstance(cache, _AdmissionCache):
+                cache.demands[capability] = manifest_cells
         if missing := requested - manifest_cells:
             raise BatchError(_replay_gap_message(capability, missing))
         requested = manifest_cells
@@ -440,7 +486,13 @@ def _admit_cached(
             cache=cache_dir,
             manifests=manifests,
             revisions=revisions,
+            validated_demand=manifest_cells,
         )
+        if isinstance(cache, _AdmissionCache) and capability in {
+            "contract-catalog",
+            "contract-observation",
+        }:
+            _index_admitted(cache, cache[key][1])
     return cache[key]
 
 
@@ -772,7 +824,7 @@ def run_batch(
         published: list[BatchInstanceResult] = []
         pending_weights: list[tuple[int, Any, Any]] = []
         weight_capital = share * sum(instance.declaration is not None for instance in instances)
-        admission_cache: dict[tuple[str, frozenset[CoverageCell]], tuple[str, PreflightResult]] = {}
+        admission_cache = _AdmissionCache()
         for index, instance in enumerate(instances, start=1):
             klass, strategy = instance.klass, instance.strategy
             declaration = instance.declaration
@@ -1207,7 +1259,7 @@ def _replay_weights(
     cache: Path | None,
     manifests: Mapping[str, Mapping[str, Any]],
     base_dir: Path,
-    admission_cache: dict[tuple[str, frozenset[CoverageCell]], tuple[str, PreflightResult]],
+    admission_cache: _AdmissionCache,
     weight_capital: float,
     *,
     uses_selector: bool,
@@ -1258,6 +1310,15 @@ def _replay_weights(
     results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()
     previous = None
+    recorded_manifest_capabilities = {
+        entry["capability"] for entry in provenance if entry.get("capability") in manifests
+    }
+
+    def record_provenance(capability: str, provider: str, admitted: PreflightResult) -> None:
+        if capability not in manifests or capability not in recorded_manifest_capabilities:
+            provenance.append(_provenance(capability, provider, admitted))
+            if capability in manifests:
+                recorded_manifest_capabilities.add(capability)
 
     def before_day(day: date, cutoff: datetime) -> DailySnapshot:
         primary = getattr(strategy, "primary_instrument", None)
@@ -1296,9 +1357,12 @@ def _replay_weights(
                     revisions=tuple(base_dir / p for p in config.dal.revisions.get(capability, ())),
                     allow_manifest_subset=True,
                 )
-                provenance.append(_provenance(capability, provider, catalog))
-                admitted_inputs["catalog"] = catalog
-                demand = plugin.observation_demand(day, previous_day, catalog, cutoff, primary)
+                record_provenance(capability, provider, catalog)
+                daily_catalog = _daily_admitted(admission_cache, catalog, catalog_demand.items)
+                admitted_inputs["catalog"] = daily_catalog
+                demand = plugin.observation_demand(
+                    day, previous_day, daily_catalog, cutoff, primary
+                )
                 if demand.items:
                     capability = "contract-observation"
                     provider, observations = _admit_cached(
@@ -1315,8 +1379,10 @@ def _replay_weights(
                         ),
                         allow_manifest_subset=True,
                     )
-                    provenance.append(_provenance(capability, provider, observations))
-                    admitted_inputs["observations"] = observations
+                    record_provenance(capability, provider, observations)
+                    admitted_inputs["observations"] = _daily_admitted(
+                        admission_cache, observations, demand.items
+                    )
             except BatchError:
                 raise
             except Exception as exc:
@@ -1358,9 +1424,7 @@ def _replay_weights(
             except BatchError as exc:
                 subject = f" for {names}" if names else ""
                 raise BatchError(f"{exc}{subject} on {day}") from exc
-            source = _provenance(CONTRACT_BARS, provider, admitted)
-            if CONTRACT_BARS not in manifests or source not in provenance:
-                provenance.append(source)
+            record_provenance(CONTRACT_BARS, provider, admitted)
             with closing(stream := _merged_events(CONTRACT_BARS, admitted, missing_cells)):
                 stamped.extend(stream)
         present = {row["symbol"] for _, row in stamped if WeightReplay._row_day(row) == day}
