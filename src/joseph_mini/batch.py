@@ -516,6 +516,21 @@ def _admit_cached(
     return cache[key]
 
 
+class _ScopedExecutionCostInputs:
+    def __init__(self, inputs: Any, days: frozenset[date]) -> None:
+        self._inputs = inputs
+        self._days = days
+
+    @property
+    def receipt(self) -> Any:
+        return self._inputs.receipt
+
+    def cost(self, symbol: str, trading_day: date, at: datetime) -> Any:
+        if trading_day not in self._days:
+            raise ValueError("execution costs outside revision scope")
+        return self._inputs.cost(symbol, trading_day, at)
+
+
 class _CombinedExecutionCostInputs:
     def __init__(self, inputs: tuple[Any, ...]) -> None:
         self._inputs = inputs
@@ -601,7 +616,12 @@ def _execution_cost_inputs(
         else admitted
     )
     inputs = tuple(
-        ExecutionCostInputs(scoped.revision)
+        _ScopedExecutionCostInputs(
+            ExecutionCostInputs(scoped.revision),
+            frozenset(cell.day for cell in scoped.scope if cell.day is not None),
+        )
+        if "execution-costs" in manifests
+        else ExecutionCostInputs(scoped.revision)
         for scoped in scoped_admitted.revisions
         if scoped.revision.record.capability_id == "execution-costs"
     )

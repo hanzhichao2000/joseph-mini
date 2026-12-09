@@ -180,8 +180,9 @@ replay also requires pins or replay manifests for every other configured source,
 and no `dal.cache_dir`. Run the two-day batch with the same strategy and inputs as
 the automatic run. Each replay capability admits its full manifest demand once
 across strategies; each consumer reads its requested cells.
-Calendar planning and execution costs also use their requested date scopes. A
-selector's catalog and observation inputs are restricted to its daily cells before
+Calendar planning and execution costs also use their requested date scopes; a cost
+revision contributes only on dates assigned to it by the manifest. A selector's
+catalog and observation inputs are restricted to its daily cells before
 the existing verification and completeness checks. Manifest provenance is recorded
 once per capability for each strategy instance. A request outside the manifest stops
 with every missing capability, date and symbol.

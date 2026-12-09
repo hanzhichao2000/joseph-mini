@@ -865,3 +865,138 @@ def test_manifest_execution_costs_reject_unrequested_days():
     assert scoped.cost("IF", date(2025, 1, 2), datetime.now(UTC)) == date(2025, 1, 2)
     with pytest.raises(ValueError, match="outside requested scope"):
         scoped.cost("IF", date(2025, 1, 3), datetime.now(UTC))
+
+
+@pytest.mark.parametrize(
+    "competing_clock", ["2025-01-02T10:00:00+00:00", "2025-01-02T09:00:00+00:00"]
+)
+@pytest.mark.parametrize("missing_scoped_row", [False, True])
+def test_execution_costs_respect_each_manifest_revision_scope(
+    tmp_path, monkeypatch, competing_clock, missing_scoped_row
+):
+    import json
+    from datetime import UTC, datetime
+    from pathlib import Path
+
+    from joseph_dal import Window, publish_revision
+    from joseph_dal.batch import discover_batch_providers
+    from joseph_dal.execution_costs import ExecutionCostInputs
+    from joseph_dal.verify import admit_receipt_file
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples/batch-fixture"))
+    import batch_fixture
+
+    days = (date(2025, 1, 2), date(2025, 1, 3))
+    manifest_rows = []
+    for index, root_name in enumerate(("a", "b")):
+        rows = []
+        for day in days:
+            symbol = "OTHER" if index == 1 and day == days[1] and missing_scoped_row else "IF"
+            known = competing_clock if index == 0 else "2025-01-02T09:00:00+00:00"
+            rows.append(
+                {
+                    "day": day.isoformat(),
+                    "subject": None,
+                    "timestamp": known,
+                    "symbol": symbol,
+                    "trading_date": day.isoformat(),
+                    "known_at": known,
+                    "rate": 0.01 if index == 0 else 0.02,
+                    "fixed_per_lot": 0,
+                    "multiplier": 300.0,
+                }
+            )
+        root = tmp_path / root_name
+        publish_revision(
+            batch_fixture._Rows(rows, ("day", "subject", "timestamp")),
+            "execution-costs",
+            Window(start=days[0], end=days[1]),
+            root,
+            receipt_name="receipt.json",
+        )
+        admitted = admit_receipt_file(root, "receipt.json")
+        manifest_rows.append(
+            {
+                "root": str(root),
+                "record": json.loads(admitted.record.to_json()),
+                "scope": [
+                    {
+                        "capability_id": "execution-costs",
+                        "day": days[index].isoformat(),
+                        "symbol": None,
+                    }
+                ],
+            }
+        )
+    manifest = {
+        "status": "success",
+        "source": "fixture",
+        "schema_version": "1",
+        "capability_id": "execution-costs",
+        "demand": [
+            {"capability_id": "execution-costs", "day": day.isoformat(), "symbol": None}
+            for day in days
+        ],
+        "revisions": manifest_rows,
+    }
+    config = SimpleNamespace(
+        dal=SimpleNamespace(sources={"execution-costs": ["fixture"]}, revisions={})
+    )
+    strategy = SimpleNamespace(sessions=days, timezone="UTC")
+    providers = discover_batch_providers([batch_fixture])
+    monkeypatch.setattr(
+        batch_fixture.FixtureProvider, "acquire", lambda *a, **k: pytest.fail("acquire")
+    )
+    result = batch._execution_cost_inputs(
+        config,
+        strategy,
+        days[0],
+        days[-1],
+        providers,
+        batch._AdmissionCache(),
+        work_dir=tmp_path / "work",
+        cache_dir=None,
+        manifests={"execution-costs": manifest},
+        base_dir=tmp_path,
+        provenance=[],
+    )
+    at = datetime(2025, 1, 3, 12, tzinfo=UTC)
+    assert result.cost("IF", days[0], at).rate == 0.01
+    if missing_scoped_row:
+        with pytest.raises(ValueError, match="missing or unavailable execution costs"):
+            result.cost("IF", days[1], at)
+    else:
+        assert result.cost("IF", days[1], at).rate == 0.02
+        pinned = ExecutionCostInputs(
+            admit_receipt_file(Path(manifest_rows[1]["root"]), "receipt.json")
+        )
+        assert result.cost("IF", days[1], at) == pinned.cost("IF", days[1], at)
+
+    legacy = batch._CombinedExecutionCostInputs(
+        tuple(
+            ExecutionCostInputs(admit_receipt_file(Path(item["root"]), "receipt.json"))
+            for item in manifest_rows
+        )
+    )
+    if competing_clock.endswith("T10:00:00+00:00"):
+        assert legacy.cost("IF", days[1], at).rate == 0.01
+    else:
+        with pytest.raises(ValueError, match="conflicting execution costs"):
+            legacy.cost("IF", days[0], at)
+
+    path = Path(manifest_rows[1]["root"]) / "execution-costs.json"
+    path.write_bytes(path.read_bytes() + b" ")
+    with pytest.raises(BatchError, match="data access failed for execution-costs"):
+        batch._execution_cost_inputs(
+            config,
+            strategy,
+            days[0],
+            days[-1],
+            providers,
+            batch._AdmissionCache(),
+            work_dir=tmp_path / "corrupt",
+            cache_dir=None,
+            manifests={"execution-costs": manifest},
+            base_dir=tmp_path,
+            provenance=[],
+        )
