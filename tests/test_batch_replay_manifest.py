@@ -236,6 +236,214 @@ def test_subset_uses_full_demand_once_and_missing_manifest_keeps_daily_requests(
         assert [item[0] for item in calls] == list(map(frozenset, expected))
 
 
+def test_extra_dates_do_not_expand_daily_scope_or_reparse_manifest(tmp_path, monkeypatch):
+    from joseph_dal.preflight import PreflightResult
+    from joseph_dal.streaming import ScopedRevision
+
+    capability = "contract-observation"
+    first = date(2025, 1, 1)
+    cells = [CoverageCell(capability, first + timedelta(days=i), "IF") for i in range(101)]
+    manifest = replay_manifest(capability, cells)
+    revisions = tuple(ScopedRevision(object(), frozenset({item}), object()) for item in cells)
+    result = PreflightResult(revisions, [], {"revisions": []})
+    config = SimpleNamespace(dal=SimpleNamespace(sources={capability: ["fixture"]}))
+    counts = {"parse": 0, "select": 0}
+    parse = batch._manifest_demand
+
+    def count_parse(*args):
+        counts["parse"] += 1
+        return parse(*args)
+
+    def select(*args, **kwargs):
+        counts["select"] += 1
+        return "fixture", result
+
+    monkeypatch.setattr(batch, "_manifest_demand", count_parse)
+    monkeypatch.setattr(batch, "select_preflight", select)
+    admissions = batch._AdmissionCache()
+    for item in (cells[0], cells[1], cells[0]):
+        _, admitted = _admit_cached(
+            config,
+            capability,
+            {item},
+            {},
+            admissions,
+            work_dir=tmp_path,
+            cache_dir=None,
+            manifests={capability: manifest},
+            allow_manifest_subset=True,
+        )
+        scoped = batch._daily_admitted(admissions, admitted, {item})
+        assert len(scoped.revisions) == 1
+        assert scoped.revisions[0].scope == frozenset({item})
+    assert counts == {"parse": 1, "select": 1}
+
+
+def test_irrelevant_revisions_do_not_increase_daily_validation_or_decode(tmp_path, monkeypatch):
+    import hashlib
+    from pathlib import Path
+
+    from joseph_dal import CapabilityDeclaration, Window, publish_revision
+    from joseph_dal.batch import discover_batch_providers, select_preflight
+    from joseph_dal.universe_filter import admitted_observations
+    from joseph_dal.verify import AdmittedRevision
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples/batch-fixture"))
+    import batch_fixture
+
+    provider = batch_fixture.FixtureProvider
+    monkeypatch.setattr(
+        provider,
+        "capabilities",
+        provider.capabilities
+        + (
+            CapabilityDeclaration(
+                capability_id="contract-observation",
+                schema_version="1",
+                source="fixture",
+                history_mode="by_date",
+            ),
+        ),
+    )
+    counts = {"verify": 0, "coverage": 0, "decode": 0}
+    verify, coverage, events = AdmittedRevision.verify_file, provider.coverage, provider.iter_events
+
+    def count_verify(self, *args, **kwargs):
+        counts["verify"] += 1
+        return verify(self, *args, **kwargs)
+
+    def count_coverage(revision):
+        counts["coverage"] += 1
+        return coverage(revision)
+
+    def count_events(revision, capability):
+        for item in events(revision, capability):
+            counts["decode"] += 1
+            yield item
+
+    monkeypatch.setattr(AdmittedRevision, "verify_file", count_verify)
+    monkeypatch.setattr(provider, "coverage", staticmethod(count_coverage))
+    monkeypatch.setattr(provider, "iter_events", staticmethod(count_events))
+    providers = discover_batch_providers([batch_fixture])
+    capability = "contract-observation"
+    start = date(2025, 1, 1)
+    namespace = tmp_path / "cache" / ("provider-" + hashlib.sha256(b"fixture").hexdigest())
+    namespace.mkdir(parents=True)
+    cells = []
+    for i in range(101):
+        day = start + timedelta(days=i)
+        cell = CoverageCell(capability, day, "IF")
+        cells.append(cell)
+        rows = [
+            {
+                "day": day.isoformat(),
+                "subject": "IF",
+                "symbol": "IF",
+                "trading_date": day.isoformat(),
+                "timestamp": f"{day}T09:00:00+00:00",
+            }
+        ]
+        publish_revision(
+            batch_fixture._Rows(rows),
+            capability,
+            Window(start=day, end=day),
+            namespace / str(i),
+            receipt_name="receipt.json",
+        )
+    observed = []
+    startups = []
+    for size in (1, 101):
+        manifest = build_input_manifest(
+            tmp_path / "cache",
+            "fixture",
+            capability,
+            cells[:size],
+            work_dir=tmp_path / "build",
+            providers=providers,
+        )
+        counts.update(verify=0, coverage=0, decode=0)
+        _, full = select_preflight(
+            cells[:size],
+            ["fixture"],
+            providers,
+            work_dir=tmp_path / f"startup-{size}",
+            manifest=manifest,
+        )
+        startups.append(dict(counts))
+        counts.update(verify=0, coverage=0, decode=0)
+        daily = batch._daily_admitted(batch._AdmissionCache(), full, {cells[0]})
+        rows, _ = admitted_observations(daily, frozenset({cells[0]}))
+        assert len(rows) == 1
+        observed.append(dict(counts))
+    assert startups[1]["coverage"] == 101 and startups[0]["coverage"] == 1
+    assert observed[0] == observed[1] == {"verify": 2, "coverage": 1, "decode": 1}
+
+
+def test_daily_catalog_preserves_late_completeness_and_overlap_checks(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from joseph_dal import Window, publish_revision
+    from joseph_dal.batch import discover_batch_providers, select_preflight
+    from joseph_dal.preflight import PreflightResult
+    from joseph_dal.universe_filter import admitted_catalog
+    from test_batch_universe_wiring import _activate_selector_fixture
+    from test_batch_weights import env_builder
+
+    env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    import batch_fixture
+
+    provider = batch_fixture.FixtureProvider
+    original_coverage = provider.coverage
+
+    def late_completeness(revision):
+        coverage = original_coverage(revision)
+        evidence = tuple(
+            replace(item, known_at=datetime(2025, 1, 2, 10, tzinfo=UTC))
+            for item in coverage.catalog_completeness
+        )
+        return replace(coverage, catalog_completeness=evidence)
+
+    monkeypatch.setattr(provider, "coverage", staticmethod(late_completeness))
+
+    day = date(2025, 1, 2)
+    capability = "contract-catalog"
+    requested = CoverageCell(capability, day, "CFFEX.IF")
+    rows = [
+        {
+            "day": day.isoformat(),
+            "subject": "CFFEX.IF",
+            "timestamp": f"{day}T08:00:00+00:00",
+            "known_at": f"{day}T08:00:00+00:00",
+            "symbol": "CFFEX.IF2502",
+            "listing_date": "2024-06-01",
+            "maturity_date": "2025-02-21",
+            "field_known_at": {},
+        }
+    ]
+    root = tmp_path / "catalog"
+    publish_revision(
+        batch_fixture._Rows(rows),
+        capability,
+        Window(start=day, end=day),
+        root,
+        receipt_name="receipt.json",
+    )
+    providers = discover_batch_providers([batch_fixture])
+    _, result = select_preflight(
+        {requested}, ["fixture"], providers, work_dir=tmp_path / "work", revisions=(root,)
+    )
+    daily = batch._daily_admitted(batch._AdmissionCache(), result, {requested})
+    for source in (result, daily):
+        with pytest.raises(ValueError, match="completeness evidence"):
+            admitted_catalog(source, requested, datetime(2025, 1, 2, 9, tzinfo=UTC))
+    duplicate = PreflightResult(result.revisions * 2, result.journal, result.manifest)
+    daily_duplicate = batch._daily_admitted(batch._AdmissionCache(), duplicate, {requested})
+    with pytest.raises(ValueError, match="overlapping catalog revisions"):
+        admitted_catalog(daily_duplicate, requested, datetime(2025, 1, 2, 11, tzinfo=UTC))
+
+
 def test_selector_replays_catalog_and_observation_once(tmp_path, monkeypatch):
     import json
 
@@ -278,6 +486,13 @@ def test_selector_replays_catalog_and_observation_once(tmp_path, monkeypatch):
         for capability in demands
     }
     counts = {capability: 0 for capability in targets}
+    provenance_counts = {capability: 0 for capability in targets}
+    original_provenance = batch._provenance
+
+    def count_provenance(capability, provider, result):
+        if capability in targets:
+            provenance_counts[capability] += 1
+        return original_provenance(capability, provider, result)
 
     def replay_select(demand, *args, **kwargs):
         cells = frozenset(demand)
@@ -290,6 +505,7 @@ def test_selector_replays_catalog_and_observation_once(tmp_path, monkeypatch):
         return original_select(cells, *args, **kwargs)
 
     monkeypatch.setattr(batch, "select_preflight", replay_select)
+    monkeypatch.setattr(batch, "_provenance", count_provenance)
     config_data = yaml.safe_load(config.read_text())
     config_data["dal"].pop("cache_dir")
     config_data["dal"]["replay_manifests"] = {}
@@ -300,5 +516,6 @@ def test_selector_replays_catalog_and_observation_once(tmp_path, monkeypatch):
     config.write_text(yaml.safe_dump(config_data))
     replay = run(tmp_path, config, "replay")
     assert counts == {"contract-catalog": 1, "contract-observation": 1}
+    assert provenance_counts == {"contract-catalog": 1, "contract-observation": 1}
     for name, table in baseline.instances["strategy-1"].tables.items():
         assert table.equals(replay.instances["strategy-1"].tables[name])
