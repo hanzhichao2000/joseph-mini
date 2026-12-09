@@ -135,6 +135,9 @@ class _AdmissionCache(dict[tuple[str, frozenset[CoverageCell]], tuple[str, Prefl
         self.demands: dict[str, frozenset[CoverageCell]] = {}
         self.scopes: dict[int, dict[CoverageCell, list[int]]] = {}
         self.provenance: dict[tuple[str, str, int], dict[str, Any]] = {}
+        self.scoped_provenance: dict[
+            tuple[str, str, int, frozenset[CoverageCell]], dict[str, Any]
+        ] = {}
 
 
 def _index_admitted(cache: _AdmissionCache, result: PreflightResult) -> None:
@@ -230,12 +233,34 @@ def _cached_provenance(
     provider: str,
     result: PreflightResult,
     manifests: Mapping[str, Mapping[str, Any]],
+    cells: Iterable[CoverageCell] | None = None,
 ) -> dict[str, Any]:
     if capability not in manifests:
         return _provenance(capability, provider, result)
     key = (capability, provider, id(result))
     if key not in cache.provenance:
         cache.provenance[key] = _provenance(capability, provider, result)
+    if cells is not None:
+        requested = frozenset(cells)
+        scoped_key = (*key, requested)
+        if scoped_key not in cache.scoped_provenance:
+            base = cache.provenance[key]
+            revisions = []
+            for revision in base["revisions"]:
+                scope = [
+                    row
+                    for row in revision["scope"]
+                    if CoverageCell(
+                        row["capability_id"],
+                        date.fromisoformat(row["day"]) if row["day"] else None,
+                        row["symbol"],
+                    )
+                    in requested
+                ]
+                if scope:
+                    revisions.append({**revision, "scope": scope})
+            cache.scoped_provenance[scoped_key] = {**base, "revisions": revisions}
+        return dict(cache.scoped_provenance[scoped_key])
     # The nested revision data is owned by the admission and only read until
     # serialization; each instance receives its own top-level record.
     return dict(cache.provenance[key])
@@ -608,7 +633,7 @@ def _execution_cost_inputs(
         allow_manifest_subset=True,
     )
     provenance.append(
-        _cached_provenance(admission_cache, "execution-costs", provider, admitted, manifests)
+        _cached_provenance(admission_cache, "execution-costs", provider, admitted, manifests, cells)
     )
     scoped_admitted = (
         _daily_admitted(admission_cache, admitted, cells)
@@ -713,7 +738,9 @@ def _plan(
         effective_cells = suffix
         provider, result = admit_calendar(suffix)
     events = _payloads(_merged_events(CALENDAR, result, effective_cells))
-    source = _cached_provenance(admission_cache, CALENDAR, provider, result, manifests)
+    source = _cached_provenance(
+        admission_cache, CALENDAR, provider, result, manifests, effective_cells
+    )
     with closing(events):
         days = _calendar_days(events)
     sessions = sorted(day for day in days if start <= day <= end)
@@ -928,7 +955,9 @@ def run_batch(
                         with closing(stream := _merged_events(capability, admitted, cells)):
                             events[capability] = [row for _, row in stream]
                 provenance.append(
-                    _cached_provenance(admission_cache, capability, provider, admitted, manifests)
+                    _cached_provenance(
+                        admission_cache, capability, provider, admitted, manifests, cells
+                    )
                 )
             cost_inputs = _execution_cost_inputs(
                 config,
@@ -1381,17 +1410,25 @@ def _replay_weights(
     results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()
     previous = None
-    recorded_manifest_capabilities = {
-        entry["capability"] for entry in provenance if entry.get("capability") in manifests
-    }
+    dynamic_provenance: dict[str, tuple[str, PreflightResult, set[CoverageCell], int]] = {}
 
-    def record_provenance(capability: str, provider: str, admitted: PreflightResult) -> None:
-        if capability not in manifests or capability not in recorded_manifest_capabilities:
-            provenance.append(
-                _cached_provenance(admission_cache, capability, provider, admitted, manifests)
+    def record_provenance(
+        capability: str, provider: str, admitted: PreflightResult, cells: Iterable[CoverageCell]
+    ) -> None:
+        if capability not in manifests:
+            provenance.append(_provenance(capability, provider, admitted))
+            return
+        if capability not in dynamic_provenance:
+            existing = next(
+                (i for i, entry in enumerate(provenance) if entry.get("capability") == capability),
+                None,
             )
-            if capability in manifests:
-                recorded_manifest_capabilities.add(capability)
+            initial = set(inputs.cells.get(capability, ())) if existing is not None else set()
+            if existing is None:
+                existing = len(provenance)
+                provenance.append({})
+            dynamic_provenance[capability] = (provider, admitted, initial, existing)
+        dynamic_provenance[capability][2].update(cells)
 
     def before_day(day: date, cutoff: datetime) -> DailySnapshot:
         primary = getattr(strategy, "primary_instrument", None)
@@ -1403,6 +1440,7 @@ def _replay_weights(
         previous_day = calendar[index - 1]
         plugin = None
         admitted_inputs: dict[str, Any] = {}
+        pending_provenance: list[tuple[str, str, PreflightResult, Iterable[CoverageCell]]] = []
         options: dict[str, Any] = {}
         if uses_selector:
             from joseph_dal.universe_filter import require_filter
@@ -1430,7 +1468,7 @@ def _replay_weights(
                     revisions=tuple(base_dir / p for p in config.dal.revisions.get(capability, ())),
                     allow_manifest_subset=True,
                 )
-                record_provenance(capability, provider, catalog)
+                pending_provenance.append((capability, provider, catalog, catalog_demand.items))
                 daily_catalog = _daily_admitted(admission_cache, catalog, catalog_demand.items)
                 admitted_inputs["catalog"] = daily_catalog
                 demand = plugin.observation_demand(
@@ -1452,7 +1490,7 @@ def _replay_weights(
                         ),
                         allow_manifest_subset=True,
                     )
-                    record_provenance(capability, provider, observations)
+                    pending_provenance.append((capability, provider, observations, demand.items))
                     admitted_inputs["observations"] = _daily_admitted(
                         admission_cache, observations, demand.items
                     )
@@ -1464,9 +1502,12 @@ def _replay_weights(
                     f"{instance_id} on {day} ({primary})"
                 ) from exc
         try:
-            return replay.prepare_snapshot(
+            snapshot = replay.prepare_snapshot(
                 day, previous_day, cutoff, primary, plugin, admitted_inputs, options
             )
+            for capability, provider, admitted, cells in pending_provenance:
+                record_provenance(capability, provider, admitted, cells)
+            return snapshot
         except WeightStrategyError as exc:
             raise BatchError(str(exc)) from exc
 
@@ -1497,7 +1538,7 @@ def _replay_weights(
             except BatchError as exc:
                 subject = f" for {names}" if names else ""
                 raise BatchError(f"{exc}{subject} on {day}") from exc
-            record_provenance(CONTRACT_BARS, provider, admitted)
+            record_provenance(CONTRACT_BARS, provider, admitted, missing_cells)
             with closing(stream := _merged_events(CONTRACT_BARS, admitted, missing_cells)):
                 stamped.extend(stream)
         present = {row["symbol"] for _, row in stamped if WeightReplay._row_day(row) == day}
@@ -1547,13 +1588,10 @@ def _replay_weights(
                 # If the evidence cannot establish a snapshot at midnight, use
                 # the first available bar as the cutoff, as on carried days.
                 sources_before_snapshot = len(provenance)
-                recorded_before_snapshot = recorded_manifest_capabilities.copy()
                 try:
                     snapshot = before_day(day, datetime.combine(day, time.min, replay.zone))
                 except BatchError as early_error:
                     del provenance[sources_before_snapshot:]
-                    recorded_manifest_capabilities.clear()
-                    recorded_manifest_capabilities.update(recorded_before_snapshot)
                     try:
                         execution_bars(day, set(), stamped, market_loaded=False)
                     except BatchError as market_error:
@@ -1665,4 +1703,8 @@ def _replay_weights(
             recorded = sum(1 for record in records if _record_date(record["trading_date"]) == day)
             if recorded != replay.target_counts[day]:
                 raise BatchError(f"recorded decisions do not match targets on {day}")
+    for capability, (provider, admitted, cells, position) in dynamic_provenance.items():
+        provenance[position] = _cached_provenance(
+            admission_cache, capability, provider, admitted, manifests, cells
+        )
     return tuple(results), replay

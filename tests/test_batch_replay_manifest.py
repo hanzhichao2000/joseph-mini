@@ -279,6 +279,32 @@ def test_extra_dates_do_not_expand_daily_scope_or_reparse_manifest(tmp_path, mon
     assert counts == {"parse": 1, "select": 1}
 
 
+def test_scoped_provenance_preserves_overlapping_pins_and_shares_identical_scopes():
+    from joseph_dal.preflight import PreflightResult
+
+    target = cell("contract-catalog", "2025-01-02", "IF")
+    extra = cell("contract-catalog", "2025-01-02", "IC")
+    revisions = [
+        {
+            "record": {"source": "fixture", "revision_id": pin, "content_digest": pin},
+            "scope": [row(target), row(extra)],
+        }
+        for pin in ("a", "b")
+    ]
+    admitted = PreflightResult((), [], {"revisions": revisions})
+    cache = batch._AdmissionCache()
+    manifests = {"contract-catalog": {}}
+    first = batch._cached_provenance(
+        cache, "contract-catalog", "fixture", admitted, manifests, {target}
+    )
+    second = batch._cached_provenance(
+        cache, "contract-catalog", "fixture", admitted, manifests, {target}
+    )
+    assert [item["revision_id"] for item in first["revisions"]] == ["a", "b"]
+    assert all(item["scope"] == [row(target)] for item in first["revisions"])
+    assert first["revisions"] is second["revisions"]
+
+
 def test_irrelevant_revisions_do_not_increase_daily_validation_or_decode(tmp_path, monkeypatch):
     import hashlib
     from pathlib import Path
@@ -444,7 +470,8 @@ def test_daily_catalog_preserves_late_completeness_and_overlap_checks(tmp_path, 
         admitted_catalog(daily_duplicate, requested, datetime(2025, 1, 2, 11, tzinfo=UTC))
 
 
-def test_selector_replays_catalog_and_observation_once(tmp_path, monkeypatch):
+@pytest.mark.parametrize("different_products", [False, True])
+def test_selector_replays_catalog_and_observation_once(tmp_path, monkeypatch, different_products):
     import json
     from copy import deepcopy
 
@@ -461,9 +488,27 @@ def test_selector_replays_catalog_and_observation_once(tmp_path, monkeypatch):
     _activate_selector_fixture(monkeypatch)
     import batch_fixture
 
-    config = _selector_config(build, _selector_data_with_null_on(None))
+    data = _selector_data_with_null_on(None)
+    if different_products:
+        for capability in (
+            "example-bars",
+            "contract-bars-5m",
+            "contract-day",
+            "execution-costs",
+            "contract-catalog",
+            "contract-observation",
+        ):
+            originals = [row for row in data[capability] if "IF" in json.dumps(row)]
+            data[capability].extend(
+                json.loads(json.dumps(row).replace("IF", "IC")) for row in originals
+            )
+    config = _selector_config(build, data)
     config_data = yaml.safe_load(config.read_text())
     config_data["strategies"].append(deepcopy(config_data["strategies"][0]))
+    if different_products:
+        config_data["strategies"][1]["params"].update(
+            products=["IC"], primary_instrument="CFFEX.IC%1"
+        )
     config.write_text(yaml.safe_dump(config_data))
     targets = {"contract-catalog", "contract-observation"}
     demands = {}
@@ -532,9 +577,18 @@ def test_selector_replays_catalog_and_observation_once(tmp_path, monkeypatch):
         )
         assert all(sum(item["capability"] == target for item in entries) == 1 for target in targets)
         records.append([entry for entry in entries if entry["capability"] in targets])
-    assert records[0] == records[1]
-    records[0][0]["revisions"][0]["scope"].clear()
-    assert records[1][0]["revisions"][0]["scope"]
+    if different_products:
+        for index, product in enumerate(("IF", "IC")):
+            assert all(
+                product in cell["symbol"]
+                for entry in records[index]
+                for row in entry["revisions"]
+                for cell in row["scope"]
+            )
+    else:
+        assert records[0] == records[1]
+        records[0][0]["revisions"][0]["scope"].clear()
+        assert records[1][0]["revisions"][0]["scope"]
 
 
 def test_clockless_manifest_retry_keeps_used_provenance(tmp_path, monkeypatch):
@@ -751,6 +805,17 @@ def test_two_products_replay_combined_manifests_without_cross_scope(tmp_path, mo
     for instance in ("strategy-1", "strategy-2"):
         for name, table in baseline.instances[instance].tables.items():
             assert table.equals(replay.instances[instance].tables[name])
+        expected_product = "IF" if instance == "strategy-1" else "IC"
+        entries = next(
+            item["provenance"]
+            for item in replay.manifest["instances"]
+            if item["instance_id"] == instance
+        )
+        for entry in entries:
+            if entry["capability"] in {"contract-day", "index-bars-5m", "contract-bars-5m"}:
+                assert {cell["symbol"] for row in entry["revisions"] for cell in row["scope"]} == {
+                    expected_product
+                }
 
 
 def test_calendar_manifest_prefix_and_extra_cells_stay_scoped(tmp_path, monkeypatch):
