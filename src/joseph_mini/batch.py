@@ -134,6 +134,7 @@ class _AdmissionCache(dict[tuple[str, frozenset[CoverageCell]], tuple[str, Prefl
         super().__init__()
         self.demands: dict[str, frozenset[CoverageCell]] = {}
         self.scopes: dict[int, dict[CoverageCell, list[int]]] = {}
+        self.provenance: dict[tuple[str, str, int], dict[str, Any]] = {}
 
 
 def _index_admitted(cache: _AdmissionCache, result: PreflightResult) -> None:
@@ -221,6 +222,23 @@ def _provenance(capability: str, provider: str, result: PreflightResult) -> dict
         "provider": provider,
         "revisions": revisions,
     }
+
+
+def _cached_provenance(
+    cache: _AdmissionCache,
+    capability: str,
+    provider: str,
+    result: PreflightResult,
+    manifests: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    if capability not in manifests:
+        return _provenance(capability, provider, result)
+    key = (capability, provider, id(result))
+    if key not in cache.provenance:
+        cache.provenance[key] = _provenance(capability, provider, result)
+    # The nested revision data is owned by the admission and only read until
+    # serialization; each instance receives its own top-level record.
+    return dict(cache.provenance[key])
 
 
 def _replay(
@@ -541,7 +559,7 @@ def _execution_cost_inputs(
     start: date,
     end: date,
     providers: Mapping[str, Any],
-    admission_cache: dict[tuple[str, frozenset[CoverageCell]], tuple[str, PreflightResult]],
+    admission_cache: _AdmissionCache,
     *,
     work_dir: Path,
     cache_dir: Path | None,
@@ -568,7 +586,9 @@ def _execution_cost_inputs(
             base_dir / path for path in config.dal.revisions.get("execution-costs", ())
         ),
     )
-    provenance.append(_provenance("execution-costs", provider, admitted))
+    provenance.append(
+        _cached_provenance(admission_cache, "execution-costs", provider, admitted, manifests)
+    )
     inputs = tuple(
         ExecutionCostInputs(scoped.revision)
         for scoped in admitted.revisions
@@ -849,16 +869,17 @@ def run_batch(
                     ),
                 )
                 if declaration is None:
-                    decoded, source = _decode(capability, provider, admitted, cells)
+                    decoded = _payloads(_merged_events(capability, admitted, cells))
                     with closing(decoded):
                         events[capability] = list(decoded)
                 else:
-                    source = _provenance(capability, provider, admitted)
                     admitted_inputs[capability] = admitted
                     if capability == CONTRACT_DAY:
                         with closing(stream := _merged_events(capability, admitted)):
                             events[capability] = [row for _, row in stream]
-                provenance.append(source)
+                provenance.append(
+                    _cached_provenance(admission_cache, capability, provider, admitted, manifests)
+                )
             cost_inputs = _execution_cost_inputs(
                 config,
                 strategy,
@@ -1316,7 +1337,9 @@ def _replay_weights(
 
     def record_provenance(capability: str, provider: str, admitted: PreflightResult) -> None:
         if capability not in manifests or capability not in recorded_manifest_capabilities:
-            provenance.append(_provenance(capability, provider, admitted))
+            provenance.append(
+                _cached_provenance(admission_cache, capability, provider, admitted, manifests)
+            )
             if capability in manifests:
                 recorded_manifest_capabilities.add(capability)
 

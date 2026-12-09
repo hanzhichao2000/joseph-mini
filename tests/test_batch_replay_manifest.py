@@ -446,6 +446,7 @@ def test_daily_catalog_preserves_late_completeness_and_overlap_checks(tmp_path, 
 
 def test_selector_replays_catalog_and_observation_once(tmp_path, monkeypatch):
     import json
+    from copy import deepcopy
 
     import yaml
     from joseph_dal.batch import discover_batch_providers
@@ -461,6 +462,9 @@ def test_selector_replays_catalog_and_observation_once(tmp_path, monkeypatch):
     import batch_fixture
 
     config = _selector_config(build, _selector_data_with_null_on(None))
+    config_data = yaml.safe_load(config.read_text())
+    config_data["strategies"].append(deepcopy(config_data["strategies"][0]))
+    config.write_text(yaml.safe_dump(config_data))
     targets = {"contract-catalog", "contract-observation"}
     demands = {}
     original_select = batch.select_preflight
@@ -517,5 +521,17 @@ def test_selector_replays_catalog_and_observation_once(tmp_path, monkeypatch):
     replay = run(tmp_path, config, "replay")
     assert counts == {"contract-catalog": 1, "contract-observation": 1}
     assert provenance_counts == {"contract-catalog": 1, "contract-observation": 1}
-    for name, table in baseline.instances["strategy-1"].tables.items():
-        assert table.equals(replay.instances["strategy-1"].tables[name])
+    records = []
+    for instance in ("strategy-1", "strategy-2"):
+        for name, table in baseline.instances[instance].tables.items():
+            assert table.equals(replay.instances[instance].tables[name])
+        entries = next(
+            item["provenance"]
+            for item in replay.manifest["instances"]
+            if item["instance_id"] == instance
+        )
+        assert all(sum(item["capability"] == target for item in entries) == 1 for target in targets)
+        records.append([entry for entry in entries if entry["capability"] in targets])
+    assert records[0] == records[1]
+    records[0][0]["revisions"][0]["scope"].clear()
+    assert records[1][0]["revisions"][0]["scope"]
