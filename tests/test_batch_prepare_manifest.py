@@ -433,7 +433,7 @@ def test_successive_prepared_scopes_do_not_cache_transient_revision_positions(tm
     cache = _AdmissionCache()
     cache.prepared = {}
     config = SimpleNamespace()
-    for capability in ("contract-catalog", "execution-costs"):
+    for capability in ("contract-bars-5m", "contract-catalog", "execution-costs"):
         first = CoverageCell(capability, date(2025, 1, 2), None)
         second = CoverageCell(capability, date(2025, 1, 3), None)
         rows = [
