@@ -7,6 +7,7 @@ from contextlib import ExitStack, closing
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
+from difflib import get_close_matches
 from hashlib import sha256
 from heapq import merge
 from importlib import import_module
@@ -58,6 +59,17 @@ CALENDAR = "trading_calendar"
 
 class BatchError(ValueError):
     """An error with a diagnostic safe to show at the CLI boundary."""
+
+
+def _validate_capabilities(
+    names: Iterable[str], providers: Mapping[str, Any], *, context: str
+) -> None:
+    registered = {name for provider in providers.values() for name in provider.capabilities}
+    for name in sorted(names):
+        if name not in registered:
+            closest = get_close_matches(name, sorted(registered), n=1, cutoff=0)
+            suggestion = f"; closest registered capability: {closest[0]}" if closest else ""
+            raise BatchError(f"unknown capability {name!r} for {context}{suggestion}")
 
 
 @dataclass(frozen=True)
@@ -906,6 +918,7 @@ def run_batch(
     providers = cast(Any, discover_batch_providers)(
         modules, offline_config=dict(runtime.values) if runtime is not None else None
     )
+    _validate_capabilities(config.dal.sources, providers, context="dal.sources")
     for priority in config.dal.sources.values():
         if any(provider not in providers for provider in priority):
             raise BatchError("source priority references an unregistered provider")
@@ -1096,6 +1109,9 @@ def run_batch(
                 raise
             except Exception as exc:
                 raise BatchError(f"invalid strategy or parameters for {klass}") from exc
+            _validate_capabilities(
+                demands, providers, context=f"strategy-{len(instances) + 1} ({klass})"
+            )
             if not demands or demands.keys() - config.dal.sources.keys():
                 raise BatchError(f"configure sources for each demand of {klass}")
             instances.append(

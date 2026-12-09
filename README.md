@@ -45,6 +45,10 @@ configuration's dates are used. The output directory must be new or empty. See t
 [installed fixture example](examples/batch-fixture/README.md) and the
 [batch invocation and result contract](https://github.com/hanzhichao2000/joseph-docs-public/blob/main/packages/joseph-mini/contracts/batch-results.md).
 
+To list registered capability names, provider IDs and schema versions without acquiring data
+or running a batch, use `joseph batch --path-config config.yaml --list-capabilities`.
+Unknown capability names are rejected with the closest registered name when available.
+
 JSON and YAML accept the same fields. Provide an inclusive `start` and `end`, in the
 configuration or on the command line, a `plugins` list of Python import names such as `batch_fixture`, and ordered `strategies`
 entries with a registered `klass` and its `params`. Supply one `portfolio` with one
