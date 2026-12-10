@@ -125,6 +125,22 @@ def _no_data(*args, **kwargs):
     pytest.fail("invalid input accessed data")
 
 
+@pytest.mark.parametrize("override", [None, "custom-cache"])
+def test_cache_root_must_be_disjoint_from_output(tmp_path, config, monkeypatch, override):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr(batch, "_load_plugins", lambda _: ([], {}))
+    monkeypatch.setattr(
+        batch, "discover_batch_providers", lambda *args, **kw: {"example": object()}
+    )
+    if override is not None:
+        config["dal"]["cache_dir"] = override
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    root = tmp_path / override if override else tmp_path / "xdg" / "joseph-dal"
+    with pytest.raises(batch.BatchError, match="cache and output directories must be disjoint"):
+        batch.run_batch(load_config(path), base_dir=tmp_path, output=root / "results")
+
+
 @pytest.mark.parametrize("invalid", ["window", "missing", "collision", "klass", "params"])
 def test_invalid_batch_fails_before_data_access(tmp_path, monkeypatch, capsys, config, invalid):
     class Strategy:

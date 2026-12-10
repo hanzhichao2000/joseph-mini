@@ -20,6 +20,7 @@ import joseph_trading_gw
 from joseph_dal import (
     CoverageCell,
     discover_batch_providers,
+    resolve_cache_root,
     select_preflight,
 )
 from joseph_dal.exceptions import DalHostError
@@ -125,6 +126,8 @@ class _WeightInputs:
     strategy_cells: Mapping[str, set[CoverageCell]]
     cells: Mapping[str, set[CoverageCell]]
     contract_day: Sequence[Mapping[str, Any]]
+    windows: Mapping[str, Any] = field(default_factory=dict)
+    provenance: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _stamped_events(stream: Stream[AdmittedRevision, Any]) -> Iterable[tuple[datetime, Any]]:
@@ -146,6 +149,34 @@ def _merged_events(
             stream: Stream[AdmittedRevision, Any] = open_stream((revision,), capability)
             streams.append(_stamped_events(stack.enter_context(closing(stream))))
         # The stable merge uses revision ID order to break ties, like the former stable sort.
+        yield from merge(*streams, key=lambda item: item[0])
+
+
+def _weight_events(
+    inputs: _WeightInputs, capability: str, cells: set[CoverageCell], *, optional: bool = False
+) -> Generator[tuple[datetime, Any], None, None]:
+    """Resolve each actual session demand against its window before reading it."""
+    window = inputs.windows.get(capability)
+    if window is None:
+        yield from _merged_events(capability, inputs.admitted[capability], cells)
+        return
+    groups: dict[tuple[date | None, str | None], set[CoverageCell]] = {}
+    for cell in cells:
+        groups.setdefault((cell.day, cell.symbol if optional else None), set()).add(cell)
+    streams = []
+    with ExitStack() as stack:
+        for key in sorted(groups, key=str):
+            requested = groups[key]
+            if not requested <= window.cells:
+                raise BatchError(f"invalid scoped demand for {capability}")
+            try:
+                provider, result = window.select(requested)
+            except BatchError:
+                if optional:
+                    continue
+                raise
+            inputs.provenance.append(_window_provenance(capability, provider, result))
+            streams.append(stack.enter_context(closing(_merged_events(capability, result))))
         yield from merge(*streams, key=lambda item: item[0])
 
 
@@ -359,6 +390,10 @@ def _admit_cached(
     allow_manifest_subset: bool = False,
 ) -> tuple[str, PreflightResult]:
     requested = frozenset(cells)
+    if isinstance(cache, _AdmissionCache) and cache.window_mode and capability in _GOVERNED:
+        if capability not in cache.windows:
+            raise BatchError(f"insufficient coverage for {capability}: required cells missing")
+        return cache.windows[capability].select(requested)
     manifest = manifests.get(capability)
     if allow_manifest_subset and manifest is not None:
         # DAL validates a replay manifest against its exact demand. Keep that
@@ -389,6 +424,253 @@ def _admit_cached(
             revisions=revisions,
         )
     return cache[key]
+
+
+class _AdmissionCache(dict[tuple[str, frozenset[CoverageCell]], tuple[str, PreflightResult]]):
+    def __init__(self) -> None:
+        super().__init__()
+        self.windows: dict[str, _WindowAdmission] = {}
+        self.window_mode = False
+
+
+class _WindowAdmission:
+    """Verified optional coverage, selected as a whole for each actual read demand."""
+
+    def __init__(
+        self,
+        capability: str,
+        cells: Iterable[CoverageCell],
+        priority: Sequence[str],
+        providers: Mapping[str, Any],
+        *,
+        work_dir: Path,
+        cache_dir: Path,
+    ) -> None:
+        self.capability = capability
+        self.cells = frozenset(cells)
+        if not self.cells or any(cell.capability_id != capability for cell in self.cells):
+            raise BatchError("window admission requires cells for one capability")
+        self.candidates: list[tuple[str, PreflightResult, frozenset[CoverageCell]]] = []
+        for provider in priority:
+            try:
+                selected, result = cast(Any, select_preflight)(
+                    self.cells,
+                    [provider],
+                    providers,
+                    work_dir=work_dir / provider,
+                    cache_dir=cache_dir,
+                    allow_partial=True,
+                )
+                gaps = result.gaps
+                covered = frozenset(
+                    cell for revision in result.revisions for cell in revision.scope
+                )
+                if (
+                    selected != provider
+                    or not isinstance(gaps, frozenset)
+                    or not gaps <= self.cells
+                    or covered != self.cells - gaps
+                ):
+                    raise ValueError("invalid partial admission result")
+            except Exception as exc:
+                raise BatchError(
+                    f"data access failed for {capability}: {_admission_error_message(exc)}"
+                ) from exc
+            # A lower provider whose complete coverage is contained in one
+            # earlier provider cannot win any whole-demand selection.
+            if not any(
+                covered <= self.cells - previous_gaps for _, _, previous_gaps in self.candidates
+            ):
+                self.candidates.append((selected, result, gaps))
+            if not gaps:
+                break
+
+    def select(self, cells: Iterable[CoverageCell]) -> tuple[str, PreflightResult]:
+        requested = frozenset(cells)
+        if not requested or not requested <= self.cells:
+            raise BatchError(f"invalid scoped demand for {self.capability}")
+        for provider, admitted, gaps in self.candidates:
+            if requested & gaps:
+                continue
+            revisions = tuple(
+                ScopedRevision(item.revision, item.scope & requested, item.provider)
+                for item in admitted.revisions
+                if item.scope & requested
+            )
+            manifest = {
+                "revisions": [
+                    {
+                        "record": item.revision.record.model_dump(mode="json"),
+                        "scope": [
+                            {
+                                "capability_id": cell.capability_id,
+                                "day": cell.day.isoformat() if cell.day else None,
+                                "symbol": cell.symbol,
+                            }
+                            for cell in sorted(
+                                item.scope,
+                                key=lambda cell: (str(cell.day), str(cell.symbol)),
+                            )
+                        ],
+                    }
+                    for item in revisions
+                ]
+            }
+            return provider, PreflightResult(revisions, [], manifest)
+        raise BatchError(f"insufficient coverage for {self.capability}: required cells missing")
+
+
+def _window_provenance(capability: str, provider: str, result: PreflightResult) -> dict[str, Any]:
+    """Record each selected read's receipt and exact scope from admitted revisions."""
+    source = _provenance(capability, provider, result)
+    rows = sorted(
+        result.manifest["revisions"],
+        key=lambda row: (row["record"]["revision_id"], repr(row["scope"])),
+    )
+    for revision, row in zip(source["revisions"], rows, strict=True):
+        revision["receipt"] = row["record"]
+    return source
+
+
+def _read_provenance(
+    capability: str, provider: str, result: PreflightResult, cache: Mapping[Any, Any]
+) -> dict[str, Any]:
+    if isinstance(cache, _AdmissionCache) and capability in cache.windows:
+        return _window_provenance(capability, provider, result)
+    return _provenance(capability, provider, result)
+
+
+def _catalog_observation_superset(window: _WindowAdmission) -> set[CoverageCell]:
+    """Project all symbols in retained verified catalog scopes without choosing a pick."""
+    if window.capability != "contract-catalog":
+        raise BatchError("observation projection requires a catalog admission")
+    cells: set[CoverageCell] = set()
+    for _, result, _ in window.candidates:
+        for scoped in result.revisions:
+            for cell in scoped.scope:
+                result_for_cell = PreflightResult(
+                    (ScopedRevision(scoped.revision, frozenset({cell}), scoped.provider),), [], {}
+                )
+                with closing(_merged_events("contract-catalog", result_for_cell)) as stream:
+                    for _, row in stream:
+                        if not isinstance(row, Mapping):
+                            raise BatchError("invalid catalog row in window admission")
+                        symbol = row.get("symbol")
+                        product = row.get("product")
+                        if not isinstance(symbol, str) or not symbol or product != cell.symbol:
+                            raise BatchError("invalid catalog row in window admission")
+                        cells.add(CoverageCell("contract-observation", cell.day, symbol))
+    return cells
+
+
+def _validate_window_authority(
+    authority: AdmittedRevision, sources: Iterable[PreflightResult], *, lineage_path: str
+) -> dict[str, Any]:
+    """Validate the actual selected source revisions and return the unpinned receipt."""
+    from joseph_dal.republication import validate_authority
+
+    revisions = [item.revision for result in sources for item in result.revisions]
+    if not revisions:
+        raise BatchError("invalid contract authority: no selected source revisions")
+    try:
+        validate_authority(authority, revisions, path=lineage_path)
+    except Exception as exc:
+        raise BatchError(f"invalid contract authority: {_admission_error_message(exc)}") from exc
+    return {
+        "capability": "contract-authority",
+        "receipt": authority.record.model_dump(mode="json"),
+        "pinned": False,
+    }
+
+
+_GOVERNED = frozenset(
+    {CONTRACT_DAY, CONTRACT_BARS, "index-bars-5m", "contract-catalog", "contract-observation"}
+)
+
+
+def _prepare_window_admissions(
+    config: BatchConfig,
+    instances: Sequence[_PlannedStrategy],
+    providers: Mapping[str, Any],
+    universe_plugins: Mapping[str, Any],
+    admission_cache: _AdmissionCache,
+    *,
+    work_dir: Path,
+    cache_dir: Path,
+) -> dict[str, Any]:
+    """Prepare file-only windows and bind retained fragments to one authority."""
+    from joseph_dal.universe_filter import require_filter
+
+    demands: dict[str, set[CoverageCell]] = {}
+    authority_days: set[date] = set()
+    for instance in instances:
+        strategy = instance.strategy
+        days = tuple(getattr(strategy, "sessions", ()))
+        history = tuple(getattr(strategy, "warmup_dates", ())) + days
+        authority_days.update(history)
+        for capability, cells in instance.demands.items():
+            if capability in _GOVERNED:
+                demands.setdefault(capability, set()).update(cells)
+        if instance.uses_selector:
+            primary = strategy.primary_instrument  # type: ignore[attr-defined]
+            plugin = require_filter(dict(universe_plugins), primary)
+            name = next(key for key, value in universe_plugins.items() if value is plugin)
+            options = config.universe.filters.get(name, {}) if config.universe else {}
+            previous = [history[history.index(day) - 1] for day in days if history.index(day) > 0]
+            demands.setdefault("contract-catalog", set()).update(
+                plugin.expand([primary], previous, options).items
+            )
+            demands.setdefault(CONTRACT_BARS, set()).update(
+                CoverageCell(CONTRACT_BARS, day, product)
+                for day in days
+                for product in strategy.products  # type: ignore[attr-defined]
+            )
+    if not authority_days:
+        start, end = _window(config)
+        authority_days.update(start + timedelta(days=i) for i in range((end - start).days + 1))
+
+    def admit_window(capability: str, cells: set[CoverageCell]) -> None:
+        if not cells:
+            return
+        priority = config.dal.sources.get(capability)
+        if not priority or any(providers[name].transports != ("file",) for name in priority):
+            raise BatchError(f"window admission requires file-only providers for {capability}")
+        admission_cache.windows[capability] = _WindowAdmission(
+            capability,
+            cells,
+            priority,
+            providers,
+            work_dir=work_dir / capability,
+            cache_dir=cache_dir,
+        )
+
+    for capability, cells in sorted(demands.items()):
+        admit_window(capability, cells)
+    if catalog := admission_cache.windows.get("contract-catalog"):
+        observations = _catalog_observation_superset(catalog)
+        admit_window("contract-observation", observations)
+    _, authority = _admit(
+        config,
+        "contract-authority",
+        {CoverageCell("contract-authority", day, None) for day in authority_days},
+        providers,
+        work_dir=work_dir / "authority",
+        cache=cache_dir,
+        manifests={},
+    )
+    if len(authority.revisions) != 1:
+        raise BatchError("contract authority must be one revision covering the run")
+    sources = [
+        result
+        for window in admission_cache.windows.values()
+        for _, result, _ in window.candidates
+        if result.revisions
+    ]
+    provenance = _validate_window_authority(
+        authority.revisions[0].revision, sources, lineage_path="lineage.json"
+    )
+    admission_cache.window_mode = True
+    return provenance
 
 
 class _CombinedExecutionCostInputs:
@@ -590,9 +872,8 @@ def run_batch(
             raise BatchError("source priority references an unregistered provider")
 
     pinned = bool(config.dal.revisions or config.dal.replay_manifests)
-    cache = (
-        None if pinned else (base_dir / (config.dal.cache_dir or ".joseph-batch-cache")).resolve()
-    )
+    override = base_dir / config.dal.cache_dir if config.dal.cache_dir is not None else None
+    cache = None if pinned else resolve_cache_root(override)
     if cache is not None and (
         cache.is_relative_to(output.resolve()) or output.resolve().is_relative_to(cache)
     ):
@@ -712,6 +993,20 @@ def run_batch(
                 "weight strategies sharing an account require the same trading sessions"
             )
 
+        admission_cache = _AdmissionCache()
+        authority_provenance = None
+        if not pinned and "contract-authority" in config.dal.sources:
+            assert cache is not None
+            authority_provenance = _prepare_window_admissions(
+                config,
+                instances,
+                providers,
+                universe_plugins,
+                admission_cache,
+                work_dir=Path(temp) / "window",
+                cache_dir=cache,
+            )
+
         try:
             reserve_output(output)
         except (FileExistsError, ValueError) as exc:
@@ -719,7 +1014,6 @@ def run_batch(
         published: list[BatchInstanceResult] = []
         pending_weights: list[tuple[int, Any, Any]] = []
         weight_capital = share * sum(instance.declaration is not None for instance in instances)
-        admission_cache: dict[tuple[str, frozenset[CoverageCell]], tuple[str, PreflightResult]] = {}
         for index, instance in enumerate(instances, start=1):
             klass, strategy = instance.klass, instance.strategy
             declaration = instance.declaration
@@ -727,7 +1021,11 @@ def run_batch(
             events: dict[str, Sequence[Any]] = {}
             admitted_inputs: dict[str, PreflightResult] = {}
             provenance = list(instance.planning)
+            if authority_provenance is not None:
+                provenance.append(authority_provenance)
             for demand_index, (capability, cells) in enumerate(sorted(instance.demands.items())):
+                if declaration is not None and capability in admission_cache.windows:
+                    continue
                 provider, admitted = _admit_cached(
                     config,
                     capability,
@@ -745,7 +1043,7 @@ def run_batch(
                     with closing(decoded):
                         events[capability] = list(decoded)
                 else:
-                    source = _provenance(capability, provider, admitted)
+                    source = _read_provenance(capability, provider, admitted, admission_cache)
                     admitted_inputs[capability] = admitted
                     if capability == CONTRACT_DAY:
                         with closing(stream := _merged_events(capability, admitted)):
@@ -768,16 +1066,29 @@ def run_batch(
             days: tuple[tuple[date, DayResult], ...]
             try:
                 if declaration is not None:
+                    weight_inputs = _WeightInputs(
+                        admitted_inputs,
+                        instance.strategy_cells,
+                        instance.demands,
+                        events.get(CONTRACT_DAY, ()),
+                        admission_cache.windows,
+                        provenance,
+                    )
+                    if CONTRACT_DAY in admission_cache.windows:
+                        with closing(
+                            stream := _weight_events(
+                                weight_inputs,
+                                CONTRACT_DAY,
+                                instance.demands[CONTRACT_DAY],
+                                optional=True,
+                            )
+                        ):
+                            weight_inputs.contract_day = [row for _, row in stream]
                     worker = _replay_weights(
                         config,
                         cast(_WeightStrategy, strategy),
                         declaration,
-                        _WeightInputs(
-                            admitted_inputs,
-                            instance.strategy_cells,
-                            instance.demands,
-                            events.get(CONTRACT_DAY, ()),
-                        ),
+                        weight_inputs,
                         share,
                         cost_inputs,
                         provenance,
@@ -1068,11 +1379,7 @@ def _weight_decisions(
         cache.clear()
         events: dict[str, list[tuple[datetime, Any]]] = {}
         for capability, cells in inputs.strategy_cells.items():
-            with closing(
-                stream := _merged_events(
-                    capability, inputs.admitted[capability], _cells_on(cells, window)
-                )
-            ):
+            with closing(stream := _weight_events(inputs, capability, _cells_on(cells, window))):
                 events[capability] = list(stream)
         cache[day] = _ParsedWindow(events, window)
     view = cache[day].view_at(
@@ -1095,7 +1402,7 @@ def _ordered_weight_days(
     """Deliver each trading day's decisions to the settled-day engine in session order."""
     clock = declaration.clock
     cells = inputs.strategy_cells[clock]
-    admitted = inputs.admitted[clock]
+    admitted = inputs.admitted.get(clock)
     verified_clock = None
     clock_request = getattr(strategy, "incremental_clock_request", None)
     if clock_request is not None:
@@ -1107,6 +1414,13 @@ def _ordered_weight_days(
                 grid, fields = request
                 if set(grid) != cells:
                     raise ValueError("incremental clock grid must cover all declared clock cells")
+                if admitted is None:
+                    window = inputs.windows[clock]
+                    revisions = []
+                    for day in sorted({cell.day for cell in cells}, key=str):
+                        _, result = window.select({cell for cell in cells if cell.day == day})
+                        revisions.extend(result.revisions)
+                    admitted = PreflightResult(tuple(revisions), [], {"revisions": []})
                 verified_clock = _admit_incremental_clock(clock, admitted, grid, fields).capability
                 del request, grid
         except (TypeError, ValueError) as exc:
@@ -1114,7 +1428,7 @@ def _ordered_weight_days(
     cache: dict[date, _ParsedWindow] = {}
     for day in days:
         decisions: list[WeightDecision] = []
-        with closing(stream := _merged_events(clock, admitted, _cells_on(cells, (day,)))):
+        with closing(stream := _weight_events(inputs, clock, _cells_on(cells, (day,)))):
             day_events = (
                 (stamp, row) for stamp, row in stream if _trading_day(row.get("day"), clock) == day
             )
@@ -1239,7 +1553,7 @@ def _replay_weights(
                     manifests=manifests,
                     revisions=tuple(base_dir / p for p in config.dal.revisions.get(capability, ())),
                 )
-                provenance.append(_provenance(capability, provider, catalog))
+                provenance.append(_read_provenance(capability, provider, catalog, admission_cache))
                 admitted_inputs["catalog"] = catalog
                 demand = plugin.observation_demand(day, previous_day, catalog, cutoff, primary)
                 if demand.items:
@@ -1257,7 +1571,9 @@ def _replay_weights(
                             base_dir / p for p in config.dal.revisions.get(capability, ())
                         ),
                     )
-                    provenance.append(_provenance(capability, provider, observations))
+                    provenance.append(
+                        _read_provenance(capability, provider, observations, admission_cache)
+                    )
                     admitted_inputs["observations"] = observations
             except BatchError:
                 raise
@@ -1278,9 +1594,31 @@ def _replay_weights(
     ) -> None:
         # DAL coverage is by product/day. Check the actual contracts in the
         # decoded rows as well, since a sibling can cover the same cell.
-        cells = {CoverageCell(CONTRACT_BARS, day, product) for product in strategy.products}
+        products = set(strategy.products)
+        if CONTRACT_BARS in inputs.windows and contracts:
+            products = {
+                str(row["product"])
+                for row in inputs.contract_day
+                if row.get("symbol") in contracts and row.get("product") in strategy.products
+            }
+            known = {
+                str(row["symbol"])
+                for row in inputs.contract_day
+                if row.get("symbol") in contracts and row.get("product") in products
+            }
+            if known != contracts:
+                raise BatchError(
+                    f"missing {CONTRACT_DAY} for {', '.join(sorted(contracts - known))} on {day}"
+                )
+        cells = {CoverageCell(CONTRACT_BARS, day, product) for product in products}
         missing_cells = cells - inputs.cells.get(CONTRACT_BARS, set())
         if missing_cells and not market_loaded:
+            if CONTRACT_BARS in inputs.windows and not contracts:
+                with closing(
+                    stream := _weight_events(inputs, CONTRACT_BARS, missing_cells, optional=True)
+                ):
+                    stamped.extend(stream)
+                return
             names = ", ".join(sorted(contracts))
             try:
                 provider, admitted = _admit_cached(
@@ -1300,7 +1638,7 @@ def _replay_weights(
             except BatchError as exc:
                 subject = f" for {names}" if names else ""
                 raise BatchError(f"{exc}{subject} on {day}") from exc
-            source = _provenance(CONTRACT_BARS, provider, admitted)
+            source = _read_provenance(CONTRACT_BARS, provider, admitted, admission_cache)
             if CONTRACT_BARS not in manifests or source not in provenance:
                 provenance.append(source)
             with closing(stream := _merged_events(CONTRACT_BARS, admitted, missing_cells)):
@@ -1323,12 +1661,12 @@ def _replay_weights(
             previous_window = set(window)
             stamped: list[tuple[datetime, Any]] = []
             admitted_bars = inputs.admitted.get(CONTRACT_BARS)
-            if admitted_bars is not None:
+            if admitted_bars is not None or CONTRACT_BARS in inputs.windows:
                 with closing(
-                    stream := _merged_events(
+                    stream := _weight_events(
+                        inputs,
                         CONTRACT_BARS,
-                        admitted_bars,
-                        _cells_on(inputs.cells[CONTRACT_BARS], new_window),
+                        _cells_on(inputs.cells.get(CONTRACT_BARS, set()), new_window),
                     )
                 ):
                     stamped = list(stream)

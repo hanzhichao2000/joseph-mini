@@ -88,10 +88,18 @@ How orders travel:
   successful day; a `TradingDayEngine` that saw such a day must be replaced before replaying.
 
 Relative DAL paths resolve from the configuration directory. Automatic lookup
-uses `dal.cache_dir` when set, or `.joseph-batch-cache` by default. For explicit
+uses `dal.cache_dir` when set, or DAL's default cache root (`$XDG_CACHE_HOME/joseph-dal`
+when `XDG_CACHE_HOME` is absolute, otherwise `~/.cache/joseph-dal`). For explicit
 offline replay, omit `cache_dir` and supply `dal.revisions` (capability to list of
 revision directories) or `dal.replay_manifests` (capability to DAL manifest file)
 for each capability with one selected provider each.
+
+When automatic sources include `contract-authority`, Mini admits the configured
+file-only market inputs for the window, verifies their retained revisions against
+one authority before replay, and records the authority as unpinned. Session reads
+use the first provider that covers the requested scope; an optional missing cell
+becomes an error when a session requires it. This path requires DAL and provider
+implementations supporting partial published-only admission.
 
 Each listed plugin module exports `STRATEGIES`, `DAL_PROVIDERS`, or both. Each
 mapping gives stable IDs and their classes. A package can expose these mappings
