@@ -2199,6 +2199,8 @@ def _replay_weights(
                 )
             finally:
                 engine.set_decision_views({})
+                for decision in decisions:
+                    object.__setattr__(decision, "view", None)
             policy._episode_shares = runtime_policy._episode_shares
             policy.sizings = runtime_policy.sizings
             replay._sizing_inputs = runtime_sizing_inputs

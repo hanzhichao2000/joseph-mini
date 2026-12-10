@@ -1589,6 +1589,64 @@ def test_batch_execution_receives_and_clears_decision_views(tmp_path, env, monke
     assert all(not assigned[i] for i in range(1, len(assigned), 2))
 
 
+@pytest.mark.parametrize("fails", [False, True])
+def test_batch_releases_views_even_when_decisions_are_retained(tmp_path, env, monkeypatch, fails):
+    import gc
+    import weakref
+
+    import joseph_exec
+    from joseph_exec_immediate import Immediate
+
+    from joseph_mini import batch
+
+    retained, refs = [], []
+    original = batch._ordered_weight_days
+
+    class WeakView:
+        def __init__(self, view):
+            self.view = view
+
+        def __getattr__(self, name):
+            return getattr(self.view, name)
+
+    def ordered(*args, **kwargs):
+        generator = original(*args, **kwargs)
+        try:
+            while True:
+                value = next(generator)
+                if isinstance(value, list):
+                    for decision in value:
+                        if decision.view is not None:
+                            object.__setattr__(decision, "view", WeakView(decision.view))
+                    retained.append(value)
+                yield value
+        except StopIteration:
+            return
+        finally:
+            generator.close()
+
+    class Probe(Immediate):
+        capabilities = ("example-bars",)
+
+        def on_order(self, order, context):
+            refs.append(weakref.ref(context.data))
+            if fails:
+                raise RuntimeError("probe failure")
+            super().on_order(order, context)
+
+    monkeypatch.setattr(batch, "_ordered_weight_days", ordered)
+    monkeypatch.setattr(joseph_exec, "open_execution", lambda _: joseph_exec.Execution(Probe()))
+    if fails:
+        with pytest.raises(BatchError, match="replay failed"):
+            run(tmp_path, env(rows()))
+    else:
+        run(tmp_path, env(rows()))
+    gc.collect()
+    assert retained and refs
+    assert all(ref() is None for ref in refs)
+    assert all(decision.view is None for decisions in retained for decision in decisions)
+
+
 def test_immediate_batch_never_retains_decision_views(tmp_path, env, monkeypatch):
     import joseph_exec
 
