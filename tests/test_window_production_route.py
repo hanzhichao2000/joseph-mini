@@ -19,11 +19,12 @@ from test_batch_weights import env_builder, run
 from joseph_mini import batch
 
 
-def test_published_file_window_uses_real_dal_partial_route(tmp_path, monkeypatch):
+@pytest.mark.parametrize("required", [False, True])
+def test_published_file_window_uses_real_dal_partial_route(tmp_path, monkeypatch, required):
     """A verified missing future bar is harmless until the session selects it."""
     build = env_builder(tmp_path, monkeypatch)
     _activate_selector_fixture(monkeypatch)
-    data = _selector_data_with_null_on("2025-01-02")
+    data = _selector_data_with_null_on(None if required else "2025-01-02")
     data["contract-bars-5m"] = [
         row for row in data["contract-bars-5m"] if row["day"] != "2025-01-03"
     ]
@@ -41,7 +42,11 @@ def test_published_file_window_uses_real_dal_partial_route(tmp_path, monkeypatch
         self.primary_instrument = primary_instrument
 
     monkeypatch.setattr(WeightStub, "__init__", init)
-    run(tmp_path, path, "seed")
+    if required:
+        with pytest.raises(batch.BatchError, match="insufficient coverage for contract-bars-5m"):
+            run(tmp_path, path, "seed")
+    else:
+        run(tmp_path, path, "seed")
     cache = tmp_path / "seed-work" / "cache"
 
     import batch_fixture
@@ -126,6 +131,24 @@ def test_published_file_window_uses_real_dal_partial_route(tmp_path, monkeypatch
     config["dal"]["cache_dir"] = str(cache)
     config["dal"]["sources"]["contract-authority"] = ["authority"]
     path.write_text(yaml.safe_dump(config))
+    if required:
+        decisions = []
+        original_decide = WeightStub.decide
+
+        def capture(self, as_of, view):
+            decisions.append(as_of.date())
+            return original_decide(self, as_of, view)
+
+        monkeypatch.setattr(WeightStub, "decide", capture)
+        with pytest.raises(
+            batch.BatchError,
+            match=r"contract-bars-5m: required cells missing for CFFEX\.IF2502 on 2025-01-03",
+        ):
+            run(tmp_path, path, "real-window")
+        assert date(2025, 1, 2) in decisions
+        assert date(2025, 1, 3) not in decisions
+        return
+
     result = run(tmp_path, path, "real-window")
     universe = result.run["strategies"][0]["universe"]
     assert {row["status"] for row in universe if row["day"] == "2025-01-02"} == {"resolved"}
