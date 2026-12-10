@@ -6,7 +6,7 @@ import pytest
 import yaml
 
 from joseph_mini.batch import BatchError, run_batch
-from joseph_mini.batch_config import RuleConfig, load_config
+from joseph_mini.batch_config import load_config
 from joseph_mini.batch_results import read_results
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,34 +37,6 @@ def shanghai(day, clock):
         .astimezone(UTC)
         .isoformat()
     )
-
-
-def test_bundles_equal_full_rebuild_at_every_boundary():
-    from joseph_dal.universe import Rule, build_bundle
-
-    from joseph_mini.portfolio import EqualNotionalAllocation
-    from joseph_mini.weights import CONTRACT_DAY, WeightReplay
-
-    data = rows()["contract-day"]
-    calendar = tuple(date.fromisoformat(day) for day in trading_days())
-    replay = WeightReplay(
-        ("IF",),
-        "Asia/Shanghai",
-        Rule(**RuleConfig(**RULE).model_dump()),
-        EqualNotionalAllocation(1.0),
-        1.0,
-        "fixture",
-        None,
-    )
-    replay.load({CONTRACT_DAY: data}, calendar)
-    for day in calendar:
-        span = replay._contract_ranges[day]
-        for cutoff in replay._contract_clocks:
-            actual = replay._bundle_at(day, cutoff)
-            expected = build_bundle(
-                replay._contract_rows[: span.stop], calendar, (), cutoff=cutoff, identity="fixture"
-            )
-            assert actual == expected
 
 
 def trading_days(first="2024-12-10", last="2025-01-03"):
@@ -610,7 +582,6 @@ def test_interleaved_trading_days_decide_in_trading_day_order(
 
 
 def test_weight_replay_retains_each_contract_day_row_once():
-    from joseph_dal.universe import Rule
     from weight_stub import WeightStub
 
     from joseph_mini.portfolio import EqualNotionalAllocation
@@ -621,7 +592,6 @@ def test_weight_replay_retains_each_contract_day_row_once():
     replay = WeightReplay(
         strategy.products,
         strategy.timezone,
-        Rule(**RuleConfig(**RULE).model_dump()),
         allocation,
         allocation.share(1),
         "fixture",
@@ -643,7 +613,6 @@ def test_weight_replay_retains_each_contract_day_row_once():
 
 
 def test_load_bars_retains_window_rows():
-    from joseph_dal.universe import RolloverState, Rule
     from weight_stub import WeightStub
 
     from joseph_mini.portfolio import EqualNotionalAllocation
@@ -661,12 +630,10 @@ def test_load_bars_retains_window_rows():
         replay = WeightReplay(
             strategy.products,
             strategy.timezone,
-            Rule(**RuleConfig(**RULE).model_dump()),
             allocation,
             allocation.share(1),
             "fixture",
             strategy,
-            state=(RolloverState("IF", "CFFEX.IF2502", ()),),
         )
         replay.load({CONTRACT_DAY: contract_rows}, calendar)
         return replay
@@ -711,8 +678,10 @@ def test_load_bars_retains_window_rows():
     assert replay._bar_arrivals == baseline._bar_arrivals
     assert replay.bars == baseline.bars
     decision = WeightDecision(stamps[1], (("IF", 0.5),))
-    actual_plan, _ = replay.plan(days[1], [decision], (), replay.prior(days[1], stamps[1]))
-    baseline_plan, _ = baseline.plan(days[1], [decision], (), baseline.prior(days[1], stamps[1]))
+    for instance in (replay, baseline):
+        instance.prepare_snapshot(days[1], days[0], stamps[1], symbol, None, {}, {})
+    actual_plan = replay.plan(days[1], [decision], ())
+    baseline_plan = baseline.plan(days[1], [decision], ())
     assert actual_plan.opportunities == baseline_plan.opportunities
     assert actual_plan.opportunities, (replay.gaps, replay.universe)
     for day, stamp in zip(days[1:], stamps[1:], strict=True):
@@ -734,7 +703,6 @@ def test_load_bars_retains_window_rows():
 
 @pytest.mark.parametrize("lookback", [0, 1])
 def test_contract_bar_price_and_arrival_are_scoped_to_explicit_day(lookback):
-    from joseph_dal.universe import Rule
     from weight_stub import WeightStub
 
     from joseph_mini.portfolio import EqualNotionalAllocation
@@ -759,7 +727,6 @@ def test_contract_bar_price_and_arrival_are_scoped_to_explicit_day(lookback):
     replay = WeightReplay(
         strategy.products,
         strategy.timezone,
-        Rule(**RuleConfig(**RULE).model_dump()),
         allocation,
         allocation.share(1),
         "fixture",
@@ -776,7 +743,6 @@ def test_contract_bar_price_and_arrival_are_scoped_to_explicit_day(lookback):
     replay = WeightReplay(
         strategy.products,
         strategy.timezone,
-        Rule(**RuleConfig(**RULE).model_dump()),
         allocation,
         allocation.share(1),
         "fixture",
@@ -789,7 +755,7 @@ def test_contract_bar_price_and_arrival_are_scoped_to_explicit_day(lookback):
     replay.retain_bar_window(second, lookback, calendar, indexed)
     assert not replay._has_price(second, local_stamp, symbol, stamp)
     assert replay._has_price(second, local_stamp, symbol, delayed)
-    context = _Context(replay, second, None, stamp)
+    context = _Context(replay, second, stamp)
     with pytest.raises(WeightStrategyError, match="missing contract bar"):
         context.price(symbol, stamp)
     replay._bar_arrivals[(second, local_stamp, symbol)] = stamp
@@ -852,14 +818,14 @@ def test_weight_replay_retains_bar_window_by_trading_session(tmp_path, env, monk
     retained = {}
     fed = {}
 
-    def plan(self, day, targets, positions, previous, **kwargs):
-        result = original_plan(self, day, targets, positions, previous, **kwargs)
+    def plan(self, day, targets, positions, **kwargs):
+        result = original_plan(self, day, targets, positions, **kwargs)
         retained[day] = {bar.trading_date for bar in self.bars.values()}
-        fed[day] = {bar.trading_date for at_time in result[0].bars for bar in at_time.values()}
+        fed[day] = {bar.trading_date for at_time in result.bars for bar in at_time.values()}
         if day == friday:
             assert any(
                 bar.timestamp == datetime(2025, 1, 2, 21, 5)
-                for at_time in result[0].bars
+                for at_time in result.bars
                 for bar in at_time.values()
             )
         return result
@@ -902,7 +868,6 @@ def test_pricing_index_work_is_bounded_by_new_sessions(tmp_path, env, monkeypatc
 
 
 def test_economic_field_reuses_resolution_for_session(monkeypatch):
-    from joseph_dal.universe import Rule
     from weight_stub import WeightStub
 
     from joseph_mini.portfolio import EqualNotionalAllocation
@@ -913,7 +878,6 @@ def test_economic_field_reuses_resolution_for_session(monkeypatch):
     replay = WeightReplay(
         strategy.products,
         strategy.timezone,
-        Rule(**RuleConfig(**RULE).model_dump()),
         allocation,
         allocation.share(1),
         "fixture",
