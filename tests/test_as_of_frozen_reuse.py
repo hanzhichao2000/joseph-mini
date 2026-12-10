@@ -152,19 +152,18 @@ def test_weight_decision_retains_only_requested_view(monkeypatch):
     strategy = SimpleNamespace(decide=lambda stamp, view: seen.append(view) or ())
     declaration = _WeightDecisionDeclaration("signal", 1)
     cache = {}
+    views = {}
     first = batch._weight_decisions(
-        strategy, declaration, inputs, CALENDAR[1], CALENDAR, CUTS[0], cache, keep_views=True
+        strategy, declaration, inputs, CALENDAR[1], CALENDAR, CUTS[0], cache, views=views
     )
     later = batch._weight_decisions(
-        strategy, declaration, inputs, CALENDAR[1], CALENDAR, CUTS[-1], cache, keep_views=True
+        strategy, declaration, inputs, CALENDAR[1], CALENDAR, CUTS[-1], cache, views=views
     )
-    assert first.view is seen[0] and later.view is seen[1]
-    assert "settlement" not in first.view.rows("contract-day")[0]
-    assert later.view.rows("contract-day")[0]["settlement"] == 2
-    discarded = batch._weight_decisions(
-        strategy, declaration, inputs, CALENDAR[1], CALENDAR, CUTS[-1], cache
-    )
-    assert discarded.view is None
+    assert views[first.as_of] is seen[0] and views[later.as_of] is seen[1]
+    assert "settlement" not in views[first.as_of].rows("contract-day")[0]
+    assert views[later.as_of].rows("contract-day")[0]["settlement"] == 2
+    batch._weight_decisions(strategy, declaration, inputs, CALENDAR[1], CALENDAR, CUTS[-1], cache)
+    assert len(views) == 2
 
 
 def test_snapshot_is_isolated_from_source_mutation():

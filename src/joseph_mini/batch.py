@@ -1738,7 +1738,7 @@ def _weight_decisions(
     stamp: datetime,
     cache: dict[date, _ParsedWindow],
     verified_clock: str | None = None,
-    keep_views: bool = False,
+    views: dict[datetime, AsOfView] | None = None,
 ) -> WeightDecision:
     window = _window_days(day, calendar, declaration.lookback_sessions)
     if day not in cache:
@@ -1755,7 +1755,11 @@ def _weight_decisions(
         weights = tuple(strategy.decide(stamp, view))
     except Exception as exc:
         raise BatchError("weight strategy decision failed") from exc
-    return WeightDecision(stamp, weights, view if keep_views else None)
+    if views is not None:
+        if stamp in views:
+            raise BatchError(f"duplicate decision view at {stamp}")
+        views[stamp] = view
+    return WeightDecision(stamp, weights)
 
 
 def _ordered_weight_days(
@@ -1765,7 +1769,7 @@ def _ordered_weight_days(
     days: tuple[date, ...],
     calendar: tuple[date, ...],
     keep_views: bool = False,
-) -> Generator[datetime | list[WeightDecision] | None, None, None]:
+) -> Generator[datetime | tuple[list[WeightDecision], dict[datetime, AsOfView]] | None, None, None]:
     """Deliver each trading day's decisions to the settled-day engine in session order."""
     clock = declaration.clock
     cells = inputs.strategy_cells[clock]
@@ -1812,6 +1816,8 @@ def _ordered_weight_days(
             first_index, stop = history.window(day, day)
             yield history.timestamps[first_index] if first_index < stop else None
             day_decisions: list[WeightDecision] = []
+            day_views: dict[datetime, AsOfView] = {}
+            view = None
             for index in range(first_index, stop):
                 stamp = history.timestamps[index]
                 view = history.view(clock, stamp, start, stop)
@@ -1819,13 +1825,19 @@ def _ordered_weight_days(
                     weights = tuple(strategy.decide(stamp, view))
                 except Exception as exc:
                     raise BatchError("weight strategy decision failed") from exc
-                day_decisions.append(WeightDecision(stamp, weights, view if keep_views else None))
-            yield day_decisions
+                if keep_views:
+                    if stamp in day_views:
+                        raise BatchError(f"duplicate decision view at {stamp}")
+                    day_views[stamp] = view
+                day_decisions.append(WeightDecision(stamp, weights))
+            view = None
+            yield day_decisions, day_views
         return
 
     cache: dict[date, _ParsedWindow] = {}
     for day in days:
         decisions: list[WeightDecision] = []
+        day_views = {}
         with closing(stream := _weight_events(inputs, clock, _cells_on(cells, (day,)))):
             day_events = (
                 (stamp, row) for stamp, row in stream if _trading_day(row.get("day"), clock) == day
@@ -1843,10 +1855,10 @@ def _ordered_weight_days(
                         stamp,
                         cache,
                         verified_clock,
-                        keep_views,
+                        day_views if keep_views else None,
                     )
                 )
-        yield decisions
+        yield decisions, day_views
 
 
 def _replay_weights(
@@ -2134,15 +2146,15 @@ def _replay_weights(
             count, transfer = allocation
             if eligible:
                 replay.share = policy.share(count)
-            decisions = next(ordered)
-            assert isinstance(decisions, list)
-            views = {}
-            for decision in decisions:
-                if decision.view is not None:
-                    key = replay._local(decision.as_of)
-                    if key in views:
-                        raise BatchError(f"duplicate decision view at {key}")
-                    views[key] = decision.view
+            value = next(ordered)
+            assert isinstance(value, tuple)
+            decisions, day_views = value
+            views: dict[datetime, AsOfView] = {}
+            for stamp in day_views:
+                key = replay._local(stamp)
+                if key in views:
+                    raise BatchError(f"duplicate decision view at {key}")
+                views[key] = day_views[stamp]
             runtime_policy = deepcopy(policy)
             runtime_sizing_inputs = replay._sizing_inputs.copy()
             try:
@@ -2201,8 +2213,7 @@ def _replay_weights(
                 )
             finally:
                 engine.set_decision_views({})
-                for decision in decisions:
-                    object.__setattr__(decision, "view", None)
+                day_views.clear()
             policy._episode_shares = runtime_policy._episode_shares
             policy.sizings = runtime_policy.sizings
             replay._sizing_inputs = runtime_sizing_inputs

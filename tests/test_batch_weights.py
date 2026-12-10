@@ -1589,18 +1589,43 @@ def test_batch_execution_receives_and_clears_decision_views(tmp_path, env, monke
     assert all(not assigned[i] for i in range(1, len(assigned), 2))
 
 
+@pytest.mark.parametrize("incremental", [False, True])
 @pytest.mark.parametrize("fails", [False, True])
-def test_batch_releases_views_even_when_decisions_are_retained(tmp_path, env, monkeypatch, fails):
+def test_batch_releases_day_views_before_next_day(tmp_path, env, monkeypatch, incremental, fails):
     import gc
     import weakref
 
     import joseph_exec
+    import weight_stub
+    from joseph_dal import CoverageCell, verify
     from joseph_exec_immediate import Immediate
 
     from joseph_mini import batch
+    from joseph_mini._clock_admission import _ClockHistory
+    from joseph_mini.weights import WeightDecision
 
-    retained, refs = [], []
-    original = batch._ordered_weight_days
+    assert "view" not in WeightDecision.__dataclass_fields__
+    data = rows()
+    for row in data["example-bars"]:
+        row["known_at"] = row["timestamp"]
+    if incremental:
+
+        def clock_request(self):
+            return (
+                {
+                    CoverageCell(self.clock, day, "IF"): {
+                        datetime.fromisoformat(shanghai(day.isoformat(), clock))
+                        for clock in ("09:35", "15:00")
+                    }
+                    for day in self.sessions
+                },
+                {"close"},
+            )
+
+        monkeypatch.setattr(
+            weight_stub.WeightStub, "incremental_clock_request", clock_request, raising=False
+        )
+        monkeypatch.setattr(verify, "replay_verification_covers", lambda revisions: True)
 
     class WeakView:
         def __init__(self, view):
@@ -1609,42 +1634,71 @@ def test_batch_releases_views_even_when_decisions_are_retained(tmp_path, env, mo
         def __getattr__(self, name):
             return getattr(self.view, name)
 
-    def ordered(*args, **kwargs):
-        generator = original(*args, **kwargs)
-        try:
-            while True:
-                value = next(generator)
-                if isinstance(value, list):
-                    for decision in value:
-                        if decision.view is not None:
-                            object.__setattr__(decision, "view", WeakView(decision.view))
-                    retained.append(value)
-                yield value
-        except StopIteration:
-            return
-        finally:
-            generator.close()
+    history_calls = []
+    view_at = batch._ParsedWindow.view_at
+    history_view = _ClockHistory.view
+
+    def standard(*args, **kwargs):
+        return WeakView(view_at(*args, **kwargs))
+
+    def fast(*args, **kwargs):
+        history_calls.append(True)
+        return WeakView(history_view(*args, **kwargs))
+
+    monkeypatch.setattr(batch._ParsedWindow, "view_at", standard)
+    monkeypatch.setattr(_ClockHistory, "view", fast)
+    decisions = {}
+    original_decide = weight_stub.WeightStub.decide
+
+    def decide(self, stamp, view):
+        decisions[stamp] = weakref.ref(view)
+        return original_decide(self, stamp, view)
+
+    refs = []
 
     class Probe(Immediate):
         capabilities = ("example-bars",)
 
         def on_order(self, order, context):
+            assert decisions[context.data.as_of]() is context.data
             refs.append(weakref.ref(context.data))
             if fails:
                 raise RuntimeError("probe failure")
             super().on_order(order, context)
 
+    original_ordered = batch._ordered_weight_days
+    checked = []
+
+    def ordered(*args, **kwargs):
+        generator = original_ordered(*args, **kwargs)
+        try:
+            while True:
+                if refs and not checked:
+                    gc.collect()
+                    assert all(ref() is None for ref in refs)
+                    checked.append(True)
+                yield next(generator)
+        except StopIteration:
+            return
+        finally:
+            generator.close()
+            if fails and refs:
+                gc.collect()
+                assert all(ref() is None for ref in refs)
+                checked.append(True)
+
+    monkeypatch.setattr(weight_stub.WeightStub, "decide", decide)
     monkeypatch.setattr(batch, "_ordered_weight_days", ordered)
     monkeypatch.setattr(joseph_exec, "open_execution", lambda _: joseph_exec.Execution(Probe()))
     if fails:
         with pytest.raises(BatchError, match="replay failed"):
-            run(tmp_path, env(rows()))
+            run(tmp_path, env(data))
+        gc.collect()
+        assert refs and all(ref() is None for ref in refs)
     else:
-        run(tmp_path, env(rows()))
-    gc.collect()
-    assert retained and refs
-    assert all(ref() is None for ref in refs)
-    assert all(decision.view is None for decisions in retained for decision in decisions)
+        run(tmp_path, env(data))
+        assert checked
+    assert bool(history_calls) is incremental
 
 
 def test_immediate_batch_never_retains_decision_views(tmp_path, env, monkeypatch):
@@ -1782,14 +1836,28 @@ def test_duplicate_decision_view_keys_are_rejected(tmp_path, env, monkeypatch):
         capabilities = ("example-bars",)
 
     monkeypatch.setattr(joseph_exec, "open_execution", lambda _: joseph_exec.Execution(Probe()))
+    from datetime import timedelta
+
+    from joseph_mini.weights import WeightReplay
+
     original = batch._ordered_weight_days
+    original_local = WeightReplay._local
+    aliases = {}
+
+    def local(self, stamp):
+        return original_local(self, aliases.get(stamp, stamp))
 
     def ordered(*args, **kwargs):
         for value in original(*args, **kwargs):
-            if isinstance(value, list) and value:
-                value.append(value[0])
+            if isinstance(value, tuple) and value[1]:
+                views = value[1]
+                stamp = next(iter(views))
+                alias = stamp + timedelta(seconds=1)
+                aliases[alias] = stamp
+                views[alias] = views[stamp]
             yield value
 
+    monkeypatch.setattr(WeightReplay, "_local", local)
     monkeypatch.setattr(batch, "_ordered_weight_days", ordered)
     with pytest.raises(BatchError, match="duplicate decision view"):
         run(tmp_path, env(rows()))

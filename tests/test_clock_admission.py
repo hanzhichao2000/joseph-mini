@@ -102,9 +102,9 @@ def test_ordered_incremental_decisions_keep_strategy_views(clock_data, monkeypat
     )
     for index, day in enumerate(days):
         assert next(ordered) == next(iter(grid[next(cell for cell in grid if cell.day == day)]))
-        decisions = next(ordered)
+        decisions, views = next(ordered)
         assert len(decisions) == 1
-        assert decisions[0].view is seen[index]
+        assert views[decisions[0].as_of] is seen[index]
         assert [row["day"] for row in seen[index].rows("index-bars-5m")] == [
             str(d) for d in days[: index + 1]
         ]
