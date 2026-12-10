@@ -119,6 +119,37 @@ def test_roll_commands_preserve_timing_and_dependencies(next_open):
     assert opening.after == ((close.order_id,) if next_open else ())
 
 
+def test_decision_views_are_isolated_between_engines():
+    symbol = "CFFEX.IF2502"
+    bar = engine_bar(2, "10:00", symbol)
+    first, second = CountingExecution(), CountingExecution()
+    engine_a, _ = make_recording_engine(first)
+    engine_b, _ = make_recording_engine(second)
+    view_a, view_b = object(), object()
+    engine_a.set_decision_views({bar.timestamp: view_a})
+    engine_b.set_decision_views({bar.timestamp: view_b})
+    replay_target(engine_a, 2, symbol, 1, {symbol: bar})
+    replay_target(engine_b, 2, symbol, 1, {symbol: bar})
+    assert first.orders[0][1] is view_a
+    assert second.orders[0][1] is view_b
+
+
+def test_missing_decision_view_fails_before_submission():
+    import joseph_exec
+    from joseph_exec_immediate import Immediate
+
+    class Probe(Immediate):
+        def on_order(self, order, context):
+            context.data.rows("example-bars")
+            super().on_order(order, context)
+
+    engine, gateway = make_recording_engine(joseph_exec.Execution(Probe()))
+    symbol = "CFFEX.IF2502"
+    with pytest.raises(joseph_exec.ExecutionError, match="no bounded as-of view on this path"):
+        replay_target(engine, 2, symbol, 1, {symbol: engine_bar(2, "10:00", symbol)})
+    assert not gateway.commands
+
+
 def test_margin_rejection_never_reaches_gateway(monkeypatch):
     from joseph_mini.trading.hard_risk import MarginCheckResult, SimpleMarginChecker
 

@@ -22,7 +22,7 @@ from joseph_dal.universe import (
     resolve,
 )
 
-from joseph_mini.as_of import _visible_row
+from joseph_mini.as_of import AsOfView, _visible_row
 from joseph_mini.portfolio import Allocation
 
 if TYPE_CHECKING:
@@ -63,6 +63,7 @@ class DailySnapshot:
 class WeightDecision:
     as_of: datetime
     weights: tuple[tuple[str, float], ...]
+    view: AsOfView | None = None
 
 
 def _universe_evidence(

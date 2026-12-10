@@ -978,6 +978,10 @@ class TradingDayEngine:
         self._date: date | None = None
         self._settlement_timestamp: datetime | None = None
         self._order_ids: set[str] = set()
+        self._decision_views: Mapping[datetime, joseph_exec.AsOfView] = {}
+
+    def set_decision_views(self, views: Mapping[datetime, joseph_exec.AsOfView]) -> None:
+        self._decision_views = dict(views)
 
     @property
     def unfinished_contracts(self) -> frozenset[str]:
@@ -1140,6 +1144,7 @@ class TradingDayEngine:
                 _economic_updates=economic_updates,
                 _resize_target=resize_target,
                 _execution=self._execution,
+                _decision_views=self._decision_views,
             )
         except BaseException:
             # A day that asked something of the gateway, applied one of its reports, or pushed a

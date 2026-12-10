@@ -1727,6 +1727,7 @@ def _weight_decisions(
     stamp: datetime,
     cache: dict[date, _ParsedWindow],
     verified_clock: str | None = None,
+    keep_views: bool = False,
 ) -> WeightDecision:
     window = _window_days(day, calendar, declaration.lookback_sessions)
     if day not in cache:
@@ -1743,7 +1744,7 @@ def _weight_decisions(
         weights = tuple(strategy.decide(stamp, view))
     except Exception as exc:
         raise BatchError("weight strategy decision failed") from exc
-    return WeightDecision(stamp, weights)
+    return WeightDecision(stamp, weights, view if keep_views else None)
 
 
 def _ordered_weight_days(
@@ -1752,6 +1753,7 @@ def _ordered_weight_days(
     inputs: _WeightInputs,
     days: tuple[date, ...],
     calendar: tuple[date, ...],
+    keep_views: bool = False,
 ) -> Generator[datetime | list[WeightDecision] | None, None, None]:
     """Deliver each trading day's decisions to the settled-day engine in session order."""
     clock = declaration.clock
@@ -1806,7 +1808,7 @@ def _ordered_weight_days(
                     weights = tuple(strategy.decide(stamp, view))
                 except Exception as exc:
                     raise BatchError("weight strategy decision failed") from exc
-                day_decisions.append(WeightDecision(stamp, weights))
+                day_decisions.append(WeightDecision(stamp, weights, view if keep_views else None))
             yield day_decisions
         return
 
@@ -1830,6 +1832,7 @@ def _ordered_weight_days(
                         stamp,
                         cache,
                         verified_clock,
+                        keep_views,
                     )
                 )
         yield decisions
@@ -1889,6 +1892,7 @@ def _replay_weights(
     multiplier: dict[str, float] = {}
     margin_rates: dict[str, float] = {}
     feed = GatewayFeed()
+    execution = joseph_exec.open_execution(config.execution)
     engine = TradingDayEngine(
         initial_capital=0.0,
         multiplier=multiplier,
@@ -1897,7 +1901,7 @@ def _replay_weights(
         session_admission=strategy.session_admission,
         gateway=joseph_trading_gw.open_session(config.gateway, feed=feed, cost_inputs=cost_inputs),
         feed=feed,
-        execution=joseph_exec.open_execution(config.execution),
+        execution=execution,
     )
     results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()
@@ -2034,7 +2038,9 @@ def _replay_weights(
             names = ", ".join(sorted(missing))
             raise BatchError(f"missing {CONTRACT_BARS} for {names} on {day}")
 
-    ordered = _ordered_weight_days(strategy, declaration, inputs, days, calendar)
+    ordered = _ordered_weight_days(
+        strategy, declaration, inputs, days, calendar, keep_views=bool(execution.capabilities)
+    )
     previous_window: set[date] = set()
     replay._incremental_bars = True
     try:
@@ -2158,20 +2164,30 @@ def _replay_weights(
                 replay.context[(session, index)].update(share=share, notional=share * abs(weight))
                 return quantity
 
-            result = engine.replay_target_day(
-                trading_date=day,
-                opportunities=plan.opportunities,
-                contract_bars=plan.bars,
-                economic_updates=plan.economic_updates,
-                settlement_price=plan.settlement_price,
-                margin_rates=plan.margin_rates,
-                settlement_timestamp=plan.settlement_timestamp,
-                finalize=day == days[-1],
-                next_open=strategy.decision_timing == "next_open",
-                portfolio_transfer=transfer,
-                funding_timestamp=(replay._local(session_cutoff) if session_cutoff else None),
-                resize_target=resize_target,
+            engine.set_decision_views(
+                {
+                    replay._local(decision.as_of): decision.view
+                    for decision in decisions
+                    if decision.view is not None
+                }
             )
+            try:
+                result = engine.replay_target_day(
+                    trading_date=day,
+                    opportunities=plan.opportunities,
+                    contract_bars=plan.bars,
+                    economic_updates=plan.economic_updates,
+                    settlement_price=plan.settlement_price,
+                    margin_rates=plan.margin_rates,
+                    settlement_timestamp=plan.settlement_timestamp,
+                    finalize=day == days[-1],
+                    next_open=strategy.decision_timing == "next_open",
+                    portfolio_transfer=transfer,
+                    funding_timestamp=(replay._local(session_cutoff) if session_cutoff else None),
+                    resize_target=resize_target,
+                )
+            finally:
+                engine.set_decision_views({})
             policy._episode_shares = runtime_policy._episode_shares
             policy.sizings = runtime_policy.sizings
             replay._sizing_inputs = runtime_sizing_inputs

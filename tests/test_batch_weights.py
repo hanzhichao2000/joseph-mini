@@ -1537,6 +1537,98 @@ def test_a_weight_strategy_is_never_bound_to_an_account(tmp_path, env, monkeypat
     assert result.instances["strategy-1"].tables["allocations"].num_rows == 4
 
 
+def test_batch_execution_receives_and_clears_decision_views(tmp_path, env, monkeypatch):
+    import joseph_exec
+    from joseph_exec_immediate import Immediate
+
+    from joseph_mini.trading.day_engine import TradingDayEngine
+
+    seen = []
+    assigned = []
+
+    class Probe(Immediate):
+        algo_id = "probe"
+        capabilities = ("example-bars",)
+
+        def on_order(self, order, context):
+            seen.append((context.data.as_of, context.data.rows("example-bars")))
+            super().on_order(order, context)
+
+    original = TradingDayEngine.set_decision_views
+
+    def track(engine, views):
+        assigned.append(dict(views))
+        original(engine, views)
+
+    monkeypatch.setattr(joseph_exec, "open_execution", lambda name: joseph_exec.Execution(Probe()))
+    monkeypatch.setattr(TradingDayEngine, "set_decision_views", track)
+    run(tmp_path, env(rows()))
+    assert seen
+    for stamp, visible in seen:
+        assert visible
+        assert all(datetime.fromisoformat(row["timestamp"]) <= stamp for row in visible)
+    assert assigned and assigned[-1] == {}
+    assert all(not assigned[i] for i in range(1, len(assigned), 2))
+
+
+def test_immediate_batch_never_retains_decision_views(tmp_path, env, monkeypatch):
+    import joseph_exec
+
+    from joseph_mini.trading.day_engine import TradingDayEngine
+
+    original_open = joseph_exec.open_execution
+    original_execute = joseph_exec.Execution.execute
+    original_set = TradingDayEngine.set_decision_views
+    data_seen, mappings = [], []
+
+    def execute(execution, order, *, data, submit):
+        data_seen.append(data)
+        return original_execute(execution, order, data=data, submit=submit)
+
+    def set_views(engine, views):
+        mappings.append(dict(views))
+        original_set(engine, views)
+
+    monkeypatch.setattr(joseph_exec, "open_execution", original_open)
+    monkeypatch.setattr(joseph_exec.Execution, "execute", execute)
+    monkeypatch.setattr(TradingDayEngine, "set_decision_views", set_views)
+    run(tmp_path, env(rows()))
+    assert data_seen and all(data is None for data in data_seen)
+    assert mappings and all(not mapping for mapping in mappings)
+
+
+def test_batch_clears_decision_views_after_execution_failure(tmp_path, env, monkeypatch):
+    import joseph_exec
+    from joseph_exec_immediate import Immediate
+
+    from joseph_mini.trading.day_engine import TradingDayEngine
+
+    assigned = []
+
+    class Failing(Immediate):
+        capabilities = ("example-bars",)
+
+        def on_order(self, order, context):
+            assert context.data.rows("example-bars")
+            raise RuntimeError("probe failure")
+
+    original = TradingDayEngine.set_decision_views
+
+    def track(engine, views):
+        assigned.append(dict(views))
+        original(engine, views)
+
+    monkeypatch.setattr(
+        joseph_exec, "open_execution", lambda name: joseph_exec.Execution(Failing())
+    )
+    monkeypatch.setattr(TradingDayEngine, "set_decision_views", track)
+    with pytest.raises(BatchError, match="replay failed") as error:
+        run(tmp_path, env(rows()))
+    assert isinstance(error.value.__cause__, RuntimeError)
+    assert str(error.value.__cause__) == "probe failure"
+    assert assigned[0] and assigned[-1] == {}
+
+
 def test_incremental_clock_rejects_claimed_but_missing_middle_session_before_deciding(
     tmp_path, env, monkeypatch
 ):

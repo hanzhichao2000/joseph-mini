@@ -137,6 +137,36 @@ def test_incremental_cutoff_visits_only_changed_rows(monkeypatch):
     assert third.rows("contract-day")[0]["settlement"] == 2
 
 
+def test_weight_decision_retains_only_requested_view(monkeypatch):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+
+    events = fixture_events()
+    inputs = SimpleNamespace(strategy_cells={cap: set() for cap in events})
+    monkeypatch.setattr(
+        batch, "_weight_events", lambda inputs, cap, cells: (e for e in events[cap])
+    )
+    seen = []
+    strategy = SimpleNamespace(decide=lambda stamp, view: seen.append(view) or ())
+    declaration = _WeightDecisionDeclaration("signal", 1)
+    cache = {}
+    first = batch._weight_decisions(
+        strategy, declaration, inputs, CALENDAR[1], CALENDAR, CUTS[0], cache, keep_views=True
+    )
+    later = batch._weight_decisions(
+        strategy, declaration, inputs, CALENDAR[1], CALENDAR, CUTS[-1], cache, keep_views=True
+    )
+    assert first.view is seen[0] and later.view is seen[1]
+    assert "settlement" not in first.view.rows("contract-day")[0]
+    assert later.view.rows("contract-day")[0]["settlement"] == 2
+    discarded = batch._weight_decisions(
+        strategy, declaration, inputs, CALENDAR[1], CALENDAR, CUTS[-1], cache
+    )
+    assert discarded.view is None
+
+
 def test_snapshot_is_isolated_from_source_mutation():
     events = fixture_events()
     events["signal"][0][1]["nested"] = {"value": [1]}
