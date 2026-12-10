@@ -79,7 +79,7 @@ def replay_capture_days(
         initial_capital=notional_basis,
         multiplier=multipliers,
         margin_rate=fill_rates,
-        cost_inputs=Costs(rate=0.0001),
+        cost_inputs=Costs(rate=0.0001, multiplier=multipliers),
         session_admission=True,
     )
     managed = {}

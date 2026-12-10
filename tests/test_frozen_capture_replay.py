@@ -2,6 +2,7 @@ import hashlib
 import json
 from dataclasses import replace
 from datetime import date
+from decimal import ROUND_HALF_UP, Decimal
 from io import BytesIO
 
 import pandas as pd
@@ -187,6 +188,32 @@ def test_synthetic_roll_uses_recorded_daily_economics():
     assert second.capital == pytest.approx(10199.59)
     assert second.account_margin == pytest.approx(315.0)
     assert [(p.symbol, p.quantity) for p in second.positions] == [("CFFEX.IF2506", 1)]
+
+
+def test_replay_fee_uses_recorded_contract_multiplier():
+    old, new = "CFFEX.IF2503", "CFFEX.IF2506"
+    packet = replace(
+        capture(),
+        metadata=json.dumps(
+            {
+                "2025-01-02:IF": [{"symbol": old, "multiplier": 300.0}],
+                "2025-01-03:IF": [
+                    {"symbol": old, "multiplier": 300.0},
+                    {"symbol": new, "multiplier": 300.0},
+                ],
+            }
+        ).encode(),
+    )
+    first, second = replay_capture_days(
+        packet, days=[date(2025, 1, 2), date(2025, 1, 3)], notional_basis=10000
+    )
+    # The bar gateway rounds each fee half-up to the cent.
+    rate, multiplier = Decimal("0.0001"), Decimal(300)
+    for fill in (*first.fills, *second.fills):
+        raw = Decimal(str(fill.fill_quantity)) * (Decimal(str(fill.fill_price)) * multiplier * rate)
+        assert fill.fee == pytest.approx(
+            float(raw.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        )
 
 
 @pytest.mark.parametrize("field", ["settlement_daily", "margin_rules"])
