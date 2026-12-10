@@ -77,3 +77,52 @@ def test_replay_uses_the_execution_instance_checked_for_capabilities(tmp_path, m
     run_batch(config, base_dir=tmp_path / "work", output=tmp_path / "out")
     assert len(created) == 1
     assert seen and all(view is not None for view in seen)
+
+
+def test_later_unadmitted_strategy_prevents_all_market_acquisition(tmp_path, monkeypatch):
+    import joseph_exec
+    import yaml
+    from joseph_exec_immediate import Immediate
+
+    from joseph_mini import batch
+
+    class Missing(Immediate):
+        algo_id = "missing"
+        capabilities = ("missing-bars",)
+
+    created = []
+
+    def factory(_):
+        algo = Immediate() if not created else Missing()
+        created.append(algo)
+        return joseph_exec.Execution(algo)
+
+    monkeypatch.setattr(joseph_exec, "open_execution", factory)
+    path = env_builder(tmp_path, monkeypatch)(rows())
+    data = yaml.safe_load(path.read_text())
+    data["strategies"].append(data["strategies"][0].copy())
+    path.write_text(yaml.safe_dump(data))
+    admissions = []
+    original = batch._admit
+
+    def admit(config, capability, *args, **kwargs):
+        admissions.append(capability)
+        return original(config, capability, *args, **kwargs)
+
+    monkeypatch.setattr(batch, "_admit", admit)
+    import batch_fixture
+
+    acquisitions = []
+    acquire = batch_fixture.FixtureProvider.acquire
+
+    def acquire_spy(provider, cells, *, target_dir):
+        acquisitions.extend(cell.capability_id for cell in cells)
+        return acquire(provider, cells, target_dir=target_dir)
+
+    monkeypatch.setattr(batch_fixture.FixtureProvider, "acquire", acquire_spy)
+    config = load_config(path, start="2025-01-02", end="2025-01-03")
+    with pytest.raises(BatchError, match="missing.*missing-bars.*WeightStub"):
+        run_batch(config, base_dir=tmp_path / "work", output=tmp_path / "out")
+    assert len(created) == 2
+    assert admissions == ["trading_calendar", "trading_calendar"]
+    assert acquisitions and set(acquisitions) == {"trading_calendar"}
