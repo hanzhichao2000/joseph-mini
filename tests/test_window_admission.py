@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 from hashlib import sha256
 from types import SimpleNamespace
 
@@ -56,7 +56,9 @@ def test_window_selection_defers_gaps_preserves_priority_and_records_selected_re
     assert provider == "first"
     assert result.revisions[0].scope == {first}
     assert batch._provenance("bars", provider, result)["revisions"][0]["revision_id"] == "first"
-    assert batch._window_provenance("bars", provider, result)["revisions"][0]["receipt"] == {
+    assert batch._window_provenance("bars", provider, result, window)["revisions"][0][
+        "receipt"
+    ] == {
         "source": "fixture",
         "revision_id": "first",
         "content_digest": "digest",
@@ -67,6 +69,18 @@ def test_window_selection_defers_gaps_preserves_priority_and_records_selected_re
     assert batch._provenance("bars", provider, result)["revisions"][0]["revision_id"] == "second"
     with pytest.raises(batch.BatchError, match="required cells missing"):
         window.select({missing})
+    _, first_read = window.select({first})
+    _, repeated_read = window.select({first})
+    first_revision = first_read.manifest["revisions"][0]
+    repeated_revision = repeated_read.manifest["revisions"][0]
+    first_provenance = batch._window_provenance("bars", "first", first_read, window)
+    repeated_provenance = batch._window_provenance("bars", "first", repeated_read, window)
+    receipt = first_provenance["revisions"][0]["receipt"]
+    assert receipt is repeated_provenance["revisions"][0]["receipt"]
+    assert receipt == first_revision["record"] == repeated_revision["record"]
+    assert receipt is not first_revision["record"]
+    assert first_revision["record"] is not repeated_revision["record"]
+    assert first_revision["scope"] is not repeated_revision["scope"]
     assert calls == ["first", "second"]
 
 
@@ -132,42 +146,86 @@ def test_window_does_not_admit_shadowed_provider(tmp_path, monkeypatch):
     assert calls == ["first"]
 
 
-def test_catalog_projection_includes_fallback_symbols_without_deciding_cutoff(monkeypatch):
-    cell = CoverageCell("contract-catalog", date(2025, 1, 2), "CFFEX.IF")
-    first = SimpleNamespace(record=Record("first"))
-    fallback = SimpleNamespace(record=Record("fallback"))
+def test_catalog_projection_reads_each_revision_once_and_uses_the_coverage_cell(tmp_path):
+    capability = "contract-catalog"
+    first = CoverageCell(capability, date(2025, 1, 2), "CFFEX.IF")
+    second = CoverageCell(capability, date(2025, 1, 3), "CFFEX.IF")
+    empty = CoverageCell(capability, second.day, "CFFEX.IM")
+    outside = CoverageCell(capability, date(2025, 1, 4), "CFFEX.IF")
+    stamp = datetime(2024, 12, 31, tzinfo=UTC)
+    calls = []
+
+    def revision(name):
+        root = tmp_path / name
+        root.mkdir()
+        payload = b"catalog"
+        (root / "catalog.json").write_bytes(payload)
+        files = (
+            RevisionFile(
+                path="catalog.json", size=len(payload), digest=sha256(payload).hexdigest()
+            ),
+        )
+        record = RevisionRecord(
+            capability_id=capability,
+            schema_version="1",
+            source="fixture",
+            revision_id=name,
+            files=files,
+            content_digest=RevisionRecord.compute_content_digest(capability, "1", "fixture", files),
+        )
+        (root / "receipt.json").write_text(record.to_json())
+        return admit_receipt_file(root, "receipt.json")
+
+    class ScopedProvider:
+        def iter_events_scoped(self, revision, capability, *, cells):
+            calls.append((revision.record.revision_id, cells))
+            yield first, stamp, {"product": first.symbol, "symbol": "IF2501"}
+            yield second, stamp, {"product": second.symbol, "symbol": "IF2502"}
+
+    class FallbackProvider:
+        def iter_events(self, revision, capability):
+            calls.append((revision.record.revision_id, None))
+            yield second, stamp, {"product": second.symbol, "symbol": "IF2503"}
+            yield outside, stamp, {"product": outside.symbol, "symbol": "IF2504"}
+
     window = SimpleNamespace(
-        capability="contract-catalog",
+        capability=capability,
         candidates=[
             (
                 "first",
-                SimpleNamespace(revisions=(ScopedRevision(first, frozenset({cell}), None),)),
+                PreflightResult(
+                    (
+                        ScopedRevision(
+                            revision("first"), frozenset({first, second, empty}), ScopedProvider()
+                        ),
+                    ),
+                    [],
+                    {},
+                ),
                 frozenset(),
             ),
             (
                 "fallback",
-                SimpleNamespace(revisions=(ScopedRevision(fallback, frozenset({cell}), None),)),
-                frozenset(),
+                PreflightResult(
+                    (
+                        ScopedRevision(
+                            revision("fallback"), frozenset({second}), FallbackProvider()
+                        ),
+                    ),
+                    [],
+                    {},
+                ),
+                frozenset({first, empty}),
             ),
         ],
     )
 
-    def rows(capability, result):
-        revision = result.revisions[0]
-        assert revision.scope == {cell}
-        yield (
-            None,
-            {
-                "product": "CFFEX.IF",
-                "symbol": revision.revision.record.revision_id,
-            },
-        )
-
-    monkeypatch.setattr(batch, "_merged_events", rows)
     assert batch._catalog_observation_superset(window) == {
-        CoverageCell("contract-observation", cell.day, "first"),
-        CoverageCell("contract-observation", cell.day, "fallback"),
+        CoverageCell("contract-observation", first.day, "IF2501"),
+        CoverageCell("contract-observation", second.day, "IF2502"),
+        CoverageCell("contract-observation", second.day, "IF2503"),
     }
+    assert calls == [("first", {first, second, empty}), ("fallback", None)]
 
 
 def test_weight_reads_resolve_each_session_when_requested(tmp_path, monkeypatch):

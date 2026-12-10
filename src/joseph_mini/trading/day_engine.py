@@ -1053,13 +1053,13 @@ class TradingDayEngine:
                 raise ValueError("portfolio transfer exceeds initial capital")
             ledger = LedgerStore(opening_capital, init_timestamp=funding_at)
         else:
-            ledger = deepcopy(self._ledger)
+            ledger = self._ledger._fork()
             if portfolio_transfer:
                 ledger.append(
                     EntryType.PORTFOLIO_TRANSFER, portfolio_transfer, timestamp=funding_at
                 )
         used_ids = set(self._order_ids)
-        oms = deepcopy(self._oms)
+        oms = self._oms._fork()
         reserved_margins = self._reserved_margins.copy()
         self._require_usable()
         held_before, known_before = self._held_orders.copy(), self._known_orders.copy()
@@ -1135,12 +1135,12 @@ class TradingDayEngine:
                     raise ValueError("events must follow previous settlement")
             except TypeError as exc:
                 raise ValueError("incompatible timestamps") from exc
-        ledger = deepcopy(self._ledger) if self._ledger is not None else None
+        ledger = self._ledger._fork() if self._ledger is not None else None
         positions = deepcopy(self._positions)
         positions.reset_daily_pnl()
         if ledger is None and events:
             ledger = LedgerStore(self._initial_capital, init_timestamp=events[0][1].timestamp)
-        oms = deepcopy(self._oms)
+        oms = self._oms._fork()
         reserved_margins = self._reserved_margins.copy()
         self._require_usable()
         held_before, known_before = self._held_orders.copy(), self._known_orders.copy()

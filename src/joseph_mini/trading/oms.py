@@ -49,6 +49,14 @@ class OrderManager:
             result._fills = deepcopy(self._fills, memo)
             return result
 
+    def _fork(self) -> "OrderManager":
+        """Copy the indexes; snapshots and privately retained fills are never edited."""
+        with self._lock:
+            result = OrderManager()
+            result._orders = self._orders.copy()
+            result._fills = self._fills.copy()
+            return result
+
     def submit(self, order: Order) -> OrderSnapshot:
         with self._lock:
             if order.order_id in self._orders:

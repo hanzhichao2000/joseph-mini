@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import copy
 from datetime import datetime
 from enum import StrEnum
 
@@ -51,6 +52,12 @@ class LedgerStore:
         return self._append_internal(
             entry_type, amount, source_id, symbol, strategy_id, note, timestamp
         )
+
+    def _fork(self) -> LedgerStore:
+        """Copy the append/reset state while sharing immutable ledger entries."""
+        result = copy(self)
+        result._entries = self._entries.copy()
+        return result
 
     def balance(self) -> float:
         return self._balance

@@ -341,6 +341,7 @@ def _entries(result, index, capability):
 _ORIGINAL = SimpleNamespace(
     select=batch.select_preflight,
     admit=verify.admit_receipt_file,
+    admit_with_memo=getattr(verify, "_admit_receipt_file", None),
     prepare=batch._prepare_pinned_admissions,
     calendar=batch._prepare_pinned_calendar,
     decide=WeightStub.decide,
@@ -369,6 +370,11 @@ def _record(monkeypatch, *, previous=False):
         seen.reads.append(json.loads((Path(root) / name).read_text())["capability_id"])
         return original.admit(root, name, pin)
 
+    def verified_with_memo(root, name, pin, memo):
+        if memo is not None:
+            seen.reads.append(json.loads((Path(root) / name).read_text())["capability_id"])
+        return original.admit_with_memo(root, name, pin, memo)
+
     def capturing(config, instances, providers, universe_plugins, cache, **kwargs):
         seen.caches.append(cache)
         if previous:
@@ -388,6 +394,8 @@ def _record(monkeypatch, *, previous=False):
     )
     monkeypatch.setattr(batch, "select_preflight", counted)
     monkeypatch.setattr(verify, "admit_receipt_file", verified)
+    if original.admit_with_memo is not None:
+        monkeypatch.setattr(verify, "_admit_receipt_file", verified_with_memo)
     monkeypatch.setattr(batch, "_prepare_pinned_admissions", capturing)
     monkeypatch.setattr(WeightStub, "decide", decided)
     return seen

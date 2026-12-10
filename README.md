@@ -98,15 +98,22 @@ With `dal.revisions`, Mini admits each capability's pinned revisions once for th
 whole run before the first session, strictly and from that one provider, and scopes every
 later demand from that admission instead of admitting per demand. A cell a strategy
 declares must be covered before replay; a cell only a later session can need is reported
-when that session requires it. Replay manifests keep their exact-demand validation on every
-read.
+when that session requires it. With DAL replay verification, an eligible immutable revision is
+checked before replay and again before the results are published. Its actual file reads retain
+the DAL verification rules. For a strategy that demands only its verified incremental clock,
+Mini can reuse the admitted clock history when all fields are visible at each bar and trading
+days arrive in order. Otherwise it uses the general as-of path. Replay manifests keep their
+exact-demand validation on every read.
 
 When automatic sources include `contract-authority`, Mini admits the configured
 file-only market inputs for the window, verifies their retained revisions against
 one authority before replay, and records the authority as unpinned. Session reads
 use the first provider that covers the requested scope; an optional missing cell
-becomes an error when a session requires it. This path requires DAL and provider
-implementations supporting partial published-only admission.
+becomes an error when a session requires it. Before replay, Mini reads each admitted
+catalog revision once to prepare observation coverage. It uses the coverage cell supplied
+by DAL for each row. Scoped reads share the admitted receipt in memory. The published
+manifest continues to include the full receipt and the scope for each read. This path
+requires DAL and provider implementations supporting partial published-only admission.
 
 Each listed plugin module exports `STRATEGIES`, `DAL_PROVIDERS`, or both. Each
 mapping gives stable IDs and their classes. A package can expose these mappings

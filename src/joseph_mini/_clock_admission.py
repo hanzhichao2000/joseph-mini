@@ -4,6 +4,7 @@ The caller supplies the complete calendar-derived grid, including warmup. Passin
 this scan does not establish that a source will never silently revise data.
 """
 
+from bisect import bisect_left, bisect_right
 from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from contextlib import closing
@@ -13,8 +14,24 @@ from datetime import UTC, date, datetime, timedelta
 from joseph_dal import CoverageCell
 from joseph_dal.preflight import PreflightResult
 
-from joseph_mini.as_of import _instant, _trading_day
+from joseph_mini.as_of import AsOfView, _instant, _ParsedRow, _trading_day, _visible_parsed
 from joseph_mini.batch import _merged_events
+
+
+@dataclass(frozen=True)
+class _ClockHistory:
+    days: tuple[date, ...]
+    timestamps: tuple[datetime, ...]
+    rows: tuple[Mapping[str, object], ...]
+
+    def window(self, first: date, day: date) -> tuple[int, int]:
+        return bisect_left(self.days, first), bisect_right(self.days, day)
+
+    def view(self, clock: str, stamp: datetime, left: int, right: int) -> AsOfView:
+        end = bisect_right(self.timestamps, stamp, left, right)
+        return AsOfView._verified_clock_slice(
+            clock, stamp, self.rows[left:end], self.timestamps[left:end]
+        )
 
 
 @dataclass(frozen=True)
@@ -24,6 +41,7 @@ class _ClockAdmission:
     revisions: tuple[tuple[str, str, str, frozenset[CoverageCell]], ...]
     grid: frozenset[tuple[CoverageCell, datetime]]
     fields: frozenset[str]
+    history: _ClockHistory | None = None
 
 
 def _admit_incremental_clock(
@@ -31,6 +49,8 @@ def _admit_incremental_clock(
     admitted: PreflightResult,
     grid: Mapping[CoverageCell, AbstractSet[datetime]],
     fields: AbstractSet[str],
+    *,
+    keep_history: bool = False,
 ) -> _ClockAdmission:
     """Scan selected cells once; grid must describe every replay and warmup clock.
 
@@ -79,6 +99,9 @@ def _admit_incremental_clock(
             # A revision may cover more cells than this replay selected.
             empty.update(declared & scope)
     seen: set[tuple[CoverageCell, datetime]] = set()
+    days: list[date] = []
+    timestamps: list[datetime] = []
+    rows: list[Mapping[str, object]] = []
     with closing(_merged_events(capability, admitted, cells)) as stream:
         for stamp, row in stream:
             if not isinstance(stamp, datetime) or stamp.utcoffset() != timedelta(0):
@@ -117,6 +140,29 @@ def _admit_incremental_clock(
                     if visible is None or visible > clock:
                         raise ValueError("required signal field is late")
             seen.add(coordinate)
+            if keep_history:
+                available = tuple((key, _instant(value)) for key, value in availability.items())
+                # Keep the ordinary AsOf path where a day overlaps out of order
+                # or where an optional value becomes visible after its own bar.
+                if (days and day < days[-1]) or any(
+                    visible is None or visible > clock for _, visible in available
+                ):
+                    keep_history = False
+                    days.clear()
+                    timestamps.clear()
+                    rows.clear()
+                else:
+                    parsed = _ParsedRow(day, clock, known, available, clock, len(rows), row)
+                    visible_row = _visible_parsed(parsed, clock, False, None)
+                    if visible_row is None:
+                        keep_history = False
+                        days.clear()
+                        timestamps.clear()
+                        rows.clear()
+                    else:
+                        days.append(day)
+                        timestamps.append(clock)
+                        rows.append(visible_row)
     required = {(cell, stamp) for cell, stamp in expected if cell not in empty}
     if seen != required:
         raise ValueError("clock grid is incomplete")
@@ -131,4 +177,5 @@ def _admit_incremental_clock(
             assert cell.day is not None
             if cell.symbol in first_observed and cell.day >= first_observed[cell.symbol]:
                 raise ValueError("empty clock cell is not in the initial prefix")
-    return _ClockAdmission(capability, revisions, frozenset(expected), frozenset(fields))
+    history = _ClockHistory(tuple(days), tuple(timestamps), tuple(rows)) if keep_history else None
+    return _ClockAdmission(capability, revisions, frozenset(expected), frozenset(fields), history)

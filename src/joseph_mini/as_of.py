@@ -1,13 +1,13 @@
 """Weight decision declarations and host-built, read-only observation snapshots."""
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from types import MappingProxyType
-from typing import TypeVar
+from typing import TypeVar, cast
 
 _Key = TypeVar("_Key")
 
@@ -61,6 +61,7 @@ class AsOfView:
     verified_clock: str | None
     _rows: Mapping[str, tuple[Mapping[str, object], ...]] = field(repr=False)
     _timestamps: Mapping[str, tuple[datetime | None, ...]] = field(repr=False)
+    _ordered_clock: str | None = field(default=None, repr=False, compare=False)
 
     def __init__(
         self,
@@ -95,6 +96,7 @@ class AsOfView:
             )
         object.__setattr__(self, "as_of", as_of)
         object.__setattr__(self, "verified_clock", verified_clock)
+        object.__setattr__(self, "_ordered_clock", None)
         object.__setattr__(self, "_rows", MappingProxyType(rows))
         object.__setattr__(
             self,
@@ -135,8 +137,25 @@ class AsOfView:
         view = object.__new__(cls)
         object.__setattr__(view, "as_of", as_of)
         object.__setattr__(view, "verified_clock", verified_clock)
+        object.__setattr__(view, "_ordered_clock", None)
         object.__setattr__(view, "_rows", MappingProxyType(rows))
         object.__setattr__(view, "_timestamps", MappingProxyType(timestamps))
+        return view
+
+    @classmethod
+    def _verified_clock_slice(
+        cls,
+        clock: str,
+        as_of: datetime,
+        rows: tuple[Mapping[str, object], ...],
+        timestamps: tuple[datetime, ...],
+    ) -> "AsOfView":
+        view = object.__new__(cls)
+        object.__setattr__(view, "as_of", as_of)
+        object.__setattr__(view, "verified_clock", clock)
+        object.__setattr__(view, "_ordered_clock", clock)
+        object.__setattr__(view, "_rows", MappingProxyType({clock: rows}))
+        object.__setattr__(view, "_timestamps", MappingProxyType({clock: timestamps}))
         return view
 
     def rows(self, capability: str) -> tuple[Mapping[str, object], ...]:
@@ -149,9 +168,13 @@ class AsOfView:
         cutoff = _instant(after)
         if cutoff is None:
             raise ValueError("after must be timezone-aware")
+        rows = self.rows(capability)
+        if self._ordered_clock == capability:
+            timestamps = cast(tuple[datetime, ...], self._timestamps[capability])
+            return rows[bisect_right(timestamps, cutoff) :]
         return tuple(
             row
-            for row, stamp in zip(self.rows(capability), self._timestamps[capability], strict=True)
+            for row, stamp in zip(rows, self._timestamps[capability], strict=True)
             if stamp is not None and stamp > cutoff
         )
 
