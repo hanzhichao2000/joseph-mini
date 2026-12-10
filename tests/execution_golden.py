@@ -1,3 +1,5 @@
+"""Hash all published files as raw bytes, except canonical run.json without configuration.execution."""
+
 import hashlib
 import json
 from datetime import date
@@ -164,6 +166,107 @@ def direct(tmp_path, kind):
     return output
 
 
+def margin_rejection(tmp_path, monkeypatch):
+    from cost_stub import Costs
+    from gateway_stub import bar_session
+
+    from joseph_mini.trading.day_engine import TradingDayEngine
+    from joseph_mini.trading.hard_risk import MarginCheckResult, SimpleMarginChecker
+
+    monkeypatch.setattr(
+        SimpleMarginChecker,
+        "check_margin",
+        lambda *args: MarginCheckResult(False, 1, 0, "rejected"),
+    )
+    costs = Costs()
+    session, feed = bar_session(cost_inputs=costs)
+    commands = []
+    original = session.submit
+
+    class Gateway:
+        def submit(self, command):
+            commands.append(command)
+            original(command)
+
+        def __getattr__(self, name):
+            return getattr(session, name)
+
+    engine = TradingDayEngine(
+        initial_capital=1000,
+        multiplier=1,
+        margin_rate=1,
+        cost_inputs=costs,
+        gateway=Gateway(),
+        feed=feed,
+    )
+    bar = engine_bar(2, "10:00", OLD)
+    day = engine.replay_target_day(
+        trading_date=bar.trading_date,
+        opportunities=[(OLD, 1, {OLD}, {OLD: bar})],
+        settlement_price={OLD: 100},
+        margin_rates={OLD: 1},
+        settlement_timestamp=bar.timestamp.replace(hour=15),
+    )
+    assert not commands and day.orders[0].status == "REJECTED"
+    output = tmp_path / "out"
+    reserve_output(output)
+    write_results(
+        output,
+        bar.trading_date,
+        bar.trading_date,
+        [
+            BatchInstanceResult(
+                "strategy-1", "Example", ((bar.trading_date, day),), [], "same_close"
+            )
+        ],
+        date_source="cli",
+    )
+    return output
+
+
+def partial_fill_failure(tmp_path, monkeypatch):
+    import joseph_trading_gw
+    from weight_stub import WeightStub
+
+    from joseph_mini.batch import BatchError
+    from joseph_mini.trading.day_engine import TradingDayEngine
+
+    build = env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    data = _selector_data_with_null_on("2025-01-02")
+    for row in data["contract-bars-5m"]:
+        if row["day"] == "2025-01-03":
+            row["volume"] = 2.0
+    config = _selector_config(build, data)
+    original_init = WeightStub.__init__
+
+    def init(self, primary_instrument, **kwargs):
+        original_init(self, **kwargs)
+        self.primary_instrument = primary_instrument
+
+    monkeypatch.setattr(WeightStub, "__init__", init)
+    open_session = joseph_trading_gw.open_session
+    monkeypatch.setattr(
+        joseph_trading_gw,
+        "open_session",
+        lambda name, **kwargs: open_session(name, participation=0.5, **kwargs),
+    )
+    replay_day = TradingDayEngine.replay_target_day
+
+    def without_finalization(self, **kwargs):
+        kwargs["finalize"] = False
+        return replay_day(self, **kwargs)
+
+    monkeypatch.setattr(TradingDayEngine, "replay_target_day", without_finalization)
+    try:
+        run(tmp_path, config)
+    except BatchError as exc:
+        cause = exc.__cause__
+        assert cause is not None and "partial target order cannot be safely replanned" in str(cause)
+        return {"type": type(cause).__name__, "message": str(cause)}
+    raise AssertionError("partial target order did not fail")
+
+
 def scenarios():
     return {
         "example_same_close": example_same_close,
@@ -176,15 +279,15 @@ def scenarios():
         "finalization": lambda p, m: direct(p, "finalization"),
         "risk_recheck_cancel": risk_recheck_cancel,
         "order_pending": lambda p, m: direct(p, "order_pending"),
+        "margin_rejection": margin_rejection,
+        "partial_fill_failure": partial_fill_failure,
     }
 
 
 def digest(result_dir):
     result = {}
     for path in sorted(result_dir.rglob("*")):
-        if path.is_file() and (
-            path.suffix == ".parquet" or path.name in {"summary.json", "run.json"}
-        ):
+        if path.is_file():
             content = path.read_bytes()
             if path.name == "run.json":
                 document = json.loads(content)
@@ -201,5 +304,6 @@ def capture(tmp_path, monkeypatch):
         path = tmp_path / name
         path.mkdir()
         with monkeypatch.context() as isolated:
-            result[name] = digest(scenario(path, isolated))
+            value = scenario(path, isolated)
+            result[name] = digest(value) if isinstance(value, Path) else value
     return result
