@@ -1,3 +1,5 @@
+from collections.abc import Mapping
+
 from joseph_dal.execution_costs import CostRecord
 
 
@@ -9,8 +11,11 @@ class Costs:
         self.rates = rates
 
     def cost(self, symbol, trading_day, at):
+        multiplier = (
+            self.multiplier[symbol] if isinstance(self.multiplier, Mapping) else self.multiplier
+        )
         return CostRecord(
-            symbol, trading_day, at, self.rate, self.fixed_per_lot, self.multiplier, **self.rates
+            symbol, trading_day, at, self.rate, self.fixed_per_lot, multiplier, **self.rates
         )
 
 
