@@ -80,20 +80,6 @@ class PortfolioConfig(BaseModel):
         return self
 
 
-class RuleConfig(BaseModel):
-    """Legacy rule value used by existing runtime components."""
-
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-
-    name: Name
-    version: Name
-    min_open_interest: float | None = Field(default=None, ge=0)
-    min_volume: float | None = Field(default=None, ge=0)
-    min_days_before_expiry: int | None = Field(default=None, ge=0)
-    metric: Literal["open_interest", "volume"]
-    ratio: float | None = Field(default=None, gt=0)
-
-
 class UniverseConfig(BaseModel):
     """Explicitly activated Universe plugins and their filter options."""
 

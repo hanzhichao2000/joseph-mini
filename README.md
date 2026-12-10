@@ -148,9 +148,9 @@ required; missing or unproven data still fails admission.
 Weight strategy `decide` calls follow the admitted clock's stable UTC order, including when
 explicit trading days overlap. Each view uses that decision's cutoff and declared session
 lookback. Contract prices and their arrival times are matched to the decision's explicit trading
-day. DAL evaluates each contract field at its own availability clock. A latest partially
-known observation without the ranking metric excludes that contract until the metric is known;
-this can produce a universe gap. Target building and the engine still advance by trading day, so a later trading day's
+day. The daily universe snapshot uses previous-session inputs; missing, invalid, or unavailable
+required fields produce a data error rather than silently excluding a contract. Target building
+and the engine still advance by trading day, so a later trading day's
 signal can be decided before the earlier day is built and settled. The day engine requires each
 day's execution to follow the preceding settlement; overlapping execution bars are not supported.
 

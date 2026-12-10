@@ -1,8 +1,5 @@
 from datetime import UTC, date, datetime
 
-from joseph_dal.universe import Rule
-
-from joseph_mini.batch_config import RuleConfig
 from joseph_mini.portfolio import EqualNotionalAllocation
 from joseph_mini.weights import WeightReplay
 
@@ -11,7 +8,6 @@ def replay_and_row():
     replay = WeightReplay(
         ("IF",),
         "UTC",
-        Rule(**RuleConfig(name="oi", version="1", metric="open_interest").model_dump()),
         EqualNotionalAllocation(1),
         1,
         "fixture",
