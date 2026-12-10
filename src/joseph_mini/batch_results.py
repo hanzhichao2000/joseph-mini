@@ -206,6 +206,37 @@ class _Manifest(BaseModel):
     runtime: dict[str, str] | None = None
 
 
+class _WindowReceipt(dict[str, Any]):
+    """A window receipt converted to JSON values and shared by its scoped reads."""
+
+
+def _manifest_document(manifest: _Manifest) -> dict[str, Any]:
+    # Serializing shared receipts again would expand them into one full copy per read.
+    # They already contain JSON values, and the writer streams the same inline receipts.
+    receipts: dict[tuple[int, int, int], _WindowReceipt] = {}
+    exclusions: dict[int, Any] = {}
+    for instance_index, instance in enumerate(manifest.instances):
+        for source_index, source in enumerate(instance.provenance):
+            revisions = source.get("revisions")
+            if not isinstance(revisions, list):
+                continue
+            for revision_index, revision in enumerate(revisions):
+                if not isinstance(revision, dict):
+                    continue
+                receipt = revision.get("receipt")
+                if isinstance(receipt, _WindowReceipt):
+                    receipts[instance_index, source_index, revision_index] = receipt
+                    sources = exclusions.setdefault(instance_index, {"provenance": {}})
+                    entry = sources["provenance"].setdefault(source_index, {"revisions": {}})
+                    entry["revisions"][revision_index] = {"receipt"}
+
+    document = manifest.model_dump(mode="json", exclude={"instances": exclusions})
+    for (instance_index, source_index, revision_index), receipt in receipts.items():
+        source = document["instances"][instance_index]["provenance"][source_index]
+        source["revisions"][revision_index]["receipt"] = receipt
+    return document
+
+
 def _decision_id(order_id: str) -> str | None:
     match = re.fullmatch(r"target-(\d{4}-\d{2}-\d{2})-(\d+)-\d+", order_id)
     return f"{match[1]}#{int(match[2])}" if match else None
@@ -541,7 +572,7 @@ def write_results(
             ),
         )
     temporary_manifest = path / ".manifest.json.tmp"
-    _write_json(temporary_manifest, manifest.model_dump(mode="json"))
+    _write_json(temporary_manifest, _manifest_document(manifest))
     (path / _MANIFEST).hardlink_to(temporary_manifest)
     temporary_manifest.unlink()
     reservation.unlink()

@@ -53,6 +53,7 @@ def test_weight_window_path_matches_legacy_tables_through_batch(tmp_path, monkey
                 manifests={},
             )
             window = object.__new__(batch._WindowAdmission)
+            window._receipts = {}
             window.capability = capability
             window.cells = frozenset(cells)
             window.candidates = [(provider, result, frozenset())]
@@ -165,6 +166,7 @@ def test_no_pick_does_not_require_a_missing_session_bar_through_batch(tmp_path, 
                 tuple(revision for _, part in parts for revision in part.revisions), [], {}
             )
             window = object.__new__(batch._WindowAdmission)
+            window._receipts = {}
             window.capability = capability
             window.cells = frozenset(cells)
             window.candidates = [(provider, result, missing)]

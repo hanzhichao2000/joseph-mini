@@ -61,6 +61,35 @@ def test_admits_complete_grid_and_binds_real_revision(clock_data):
     assert len(evidence.grid) == 2
 
 
+def test_verified_history_matches_visibility_and_bounds(clock_data):
+    admitted, grid, _, _ = clock_data
+    evidence = _admit_incremental_clock(
+        "index-bars-5m", admitted, grid, {"close"}, keep_history=True
+    )
+    history = evidence.history
+    assert history is not None
+    first, last = sorted(grid, key=lambda cell: cell.day)
+    left, right = history.window(first.day, last.day)
+    cut = next(iter(grid[last]))
+    view = history.view(first.capability_id, cut, left, right)
+    assert [row["day"] for row in view.rows(first.capability_id)] == [str(first.day), str(last.day)]
+    assert view.rows_after(first.capability_id, next(iter(grid[first]))) == (
+        view.rows(first.capability_id)[-1],
+    )
+    assert view.rows_after(first.capability_id, cut) == ()
+
+
+def test_optional_late_field_keeps_the_general_visibility_path(clock_data):
+    admitted, grid, provider, _ = clock_data
+    provider.mutate = staticmethod(
+        lambda row: [dict(row, extra=3, availability={"extra": "2030-01-01T00:00:00Z"})]
+    )
+    evidence = _admit_incremental_clock(
+        "index-bars-5m", admitted, grid, {"close"}, keep_history=True
+    )
+    assert evidence.history is None
+
+
 @pytest.mark.parametrize(
     "mutation",
     [

@@ -2,6 +2,7 @@
 
 import json
 from bisect import bisect_left, bisect_right
+from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, closing
 from copy import deepcopy
@@ -38,7 +39,12 @@ from joseph_mini.as_of import (
     _WeightDeclarationError,
 )
 from joseph_mini.batch_config import BatchConfig
-from joseph_mini.batch_results import BatchInstanceResult, reserve_output, write_results
+from joseph_mini.batch_results import (
+    BatchInstanceResult,
+    _WindowReceipt,
+    reserve_output,
+    write_results,
+)
 from joseph_mini.portfolio import EqualNotionalAllocation, SessionCapital, SessionFunding
 from joseph_mini.runtime import RuntimeContext
 from joseph_mini.trading.day_engine import CostInputs, DayResult, TradingDayEngine
@@ -175,7 +181,7 @@ def _weight_events(
                 if optional:
                     continue
                 raise
-            inputs.provenance.append(_window_provenance(capability, provider, result))
+            inputs.provenance.append(_window_provenance(capability, provider, result, window))
             streams.append(stack.enter_context(closing(_merged_events(capability, result))))
         yield from merge(*streams, key=lambda item: item[0])
 
@@ -260,9 +266,9 @@ def _replay(
         positions = result.positions
     if hasattr(strategy, "decisions"):
         records = list(strategy.decisions)
+        recorded = Counter(_record_date(record["trading_date"]) for record in records)
         for day, result in results:
-            recorded = sum(1 for record in records if _record_date(record["trading_date"]) == day)
-            if recorded != len(result.allocations):
+            if recorded[day] != len(result.allocations):
                 raise BatchError(f"recorded decisions do not match opportunities on {day}")
     return tuple(results)
 
@@ -511,6 +517,7 @@ class _WindowAdmission:
         if not self.cells or any(cell.capability_id != capability for cell in self.cells):
             raise BatchError("window admission requires cells for one capability")
         self.candidates: list[tuple[str, PreflightResult, frozenset[CoverageCell]]] = []
+        self._receipts: dict[int, _WindowReceipt] = {}
         for provider in priority:
             try:
                 selected, result = cast(Any, select_preflight)(
@@ -544,6 +551,14 @@ class _WindowAdmission:
                 self.candidates.append((selected, result, gaps))
             if not gaps:
                 break
+
+    def _receipt(self, revision: AdmittedRevision) -> _WindowReceipt:
+        # Candidates retain each revision for the life of the window. Session reads
+        # share its receipt while maintaining their independent scope records.
+        key = id(revision)
+        if key not in self._receipts:
+            self._receipts[key] = _WindowReceipt(revision.record.model_dump(mode="json"))
+        return self._receipts[key]
 
     def select(self, cells: Iterable[CoverageCell]) -> tuple[str, PreflightResult]:
         requested = frozenset(cells)
@@ -580,15 +595,17 @@ class _WindowAdmission:
         raise BatchError(f"insufficient coverage for {self.capability}: required cells missing")
 
 
-def _window_provenance(capability: str, provider: str, result: PreflightResult) -> dict[str, Any]:
-    """Record each selected read's receipt and exact scope from admitted revisions."""
+def _window_provenance(
+    capability: str, provider: str, result: PreflightResult, window: _WindowAdmission
+) -> dict[str, Any]:
+    """Record each scoped read without retaining copies of the same admitted receipt."""
     source = _provenance(capability, provider, result)
     rows = sorted(
-        result.manifest["revisions"],
-        key=lambda row: (row["record"]["revision_id"], repr(row["scope"])),
+        zip(result.revisions, result.manifest["revisions"], strict=True),
+        key=lambda pair: (pair[1]["record"]["revision_id"], repr(pair[1]["scope"])),
     )
-    for revision, row in zip(source["revisions"], rows, strict=True):
-        revision["receipt"] = row["record"]
+    for revision, (scoped, _) in zip(source["revisions"], rows, strict=True):
+        revision["receipt"] = window._receipt(scoped.revision)
     return source
 
 
@@ -596,8 +613,34 @@ def _read_provenance(
     capability: str, provider: str, result: PreflightResult, cache: Mapping[Any, Any]
 ) -> dict[str, Any]:
     if isinstance(cache, _AdmissionCache) and capability in cache.windows:
-        return _window_provenance(capability, provider, result)
+        return _window_provenance(capability, provider, result, cache.windows[capability])
     return _provenance(capability, provider, result)
+
+
+class _CatalogCells:
+    """Keep the provider's coverage cell alongside the payload through a verified stream."""
+
+    def __init__(self, provider: Any) -> None:
+        self.provider = provider
+
+    def iter_events_scoped(
+        self, revision: AdmittedRevision, capability: str, *, cells: frozenset[CoverageCell]
+    ) -> Generator[tuple[CoverageCell, datetime, tuple[CoverageCell, Any]], None, None]:
+        legacy = object()
+        scoped = getattr(self.provider, "iter_events_scoped", legacy)
+        if scoped is legacy:
+            events = iter(self.provider.iter_events(revision, capability))
+        else:
+            if not callable(scoped):
+                raise TypeError("iter_events_scoped must be callable")
+            events = iter(scoped(revision, capability, cells=cells))
+        try:
+            for cell, timestamp, row in events:
+                yield cell, timestamp, (cell, row)
+        finally:
+            close = getattr(events, "close", None)
+            if close is not None:
+                close()
 
 
 def _catalog_observation_superset(window: _WindowAdmission) -> set[CoverageCell]:
@@ -607,19 +650,21 @@ def _catalog_observation_superset(window: _WindowAdmission) -> set[CoverageCell]
     cells: set[CoverageCell] = set()
     for _, result, _ in window.candidates:
         for scoped in result.revisions:
-            for cell in scoped.scope:
-                result_for_cell = PreflightResult(
-                    (ScopedRevision(scoped.revision, frozenset({cell}), scoped.provider),), [], {}
-                )
-                with closing(_merged_events("contract-catalog", result_for_cell)) as stream:
-                    for _, row in stream:
-                        if not isinstance(row, Mapping):
-                            raise BatchError("invalid catalog row in window admission")
-                        symbol = row.get("symbol")
-                        product = row.get("product")
-                        if not isinstance(symbol, str) or not symbol or product != cell.symbol:
-                            raise BatchError("invalid catalog row in window admission")
-                        cells.add(CoverageCell("contract-observation", cell.day, symbol))
+            with closing(
+                open_stream((scoped,), "contract-catalog", _CatalogCells(scoped.provider))
+            ) as stream:
+                while stream.peek() is not None:
+                    cell, row = stream.next()
+                    if not isinstance(row, Mapping):
+                        raise BatchError("invalid catalog row in window admission")
+                    symbol = row.get("symbol")
+                    if (
+                        not isinstance(symbol, str)
+                        or not symbol
+                        or row.get("product") != cell.symbol
+                    ):
+                        raise BatchError("invalid catalog row in window admission")
+                    cells.add(CoverageCell("contract-observation", cell.day, symbol))
     return cells
 
 
@@ -1186,7 +1231,7 @@ def run_batch(
 
     instances: list[_PlannedStrategy] = []
     admission_cache = _AdmissionCache()
-    with TemporaryDirectory(prefix="joseph-batch-") as temp:
+    with TemporaryDirectory(prefix="joseph-batch-") as temp, ExitStack() as replay_scope:
         pinned_work = Path(temp) / "pinned"
         if config.dal.revisions.get(CALENDAR):
             _prepare_pinned_calendar(
@@ -1274,6 +1319,18 @@ def run_batch(
                 work_dir=pinned_work,
                 base_dir=base_dir,
             )
+            # Older DAL versions keep the same per-stream verification behavior.
+            from joseph_dal import verify as dal_verify
+
+            verify_replay = getattr(dal_verify, "replay_verification", None)
+            if verify_replay is not None:
+                replay_scope.enter_context(
+                    verify_replay(
+                        scoped.revision
+                        for window in admission_cache.pinned.values()
+                        for scoped in window.admitted.revisions
+                    )
+                )
         authority_provenance = None
         if not pinned and "contract-authority" in config.dal.sources:
             assert cache is not None
@@ -1616,6 +1673,7 @@ class _ParsedWindow:
         result = object.__new__(AsOfView)
         object.__setattr__(result, "as_of", stamp)
         object.__setattr__(result, "verified_clock", verified_clock)
+        object.__setattr__(result, "_ordered_clock", None)
         object.__setattr__(
             result,
             "_rows",
@@ -1684,6 +1742,7 @@ def _ordered_weight_days(
     cells = inputs.strategy_cells[clock]
     admitted = inputs.admitted.get(clock)
     verified_clock = None
+    history = None
     clock_request = getattr(strategy, "incremental_clock_request", None)
     if clock_request is not None:
         from joseph_mini._clock_admission import _admit_incremental_clock
@@ -1701,10 +1760,40 @@ def _ordered_weight_days(
                         _, result = window.select({cell for cell in cells if cell.day == day})
                         revisions.extend(result.revisions)
                     admitted = PreflightResult(tuple(revisions), [], {"revisions": []})
-                verified_clock = _admit_incremental_clock(clock, admitted, grid, fields).capability
+                from joseph_dal import verify as dal_verify
+
+                covers = getattr(dal_verify, "replay_verification_covers", None)
+                keep_history = (
+                    not inputs.windows
+                    and set(inputs.strategy_cells) == {clock}
+                    and covers is not None
+                    and covers(scoped.revision for scoped in admitted.revisions)
+                )
+                proof = _admit_incremental_clock(
+                    clock, admitted, grid, fields, keep_history=keep_history
+                )
+                verified_clock, history = proof.capability, proof.history
                 del request, grid
         except (TypeError, ValueError) as exc:
             raise BatchError(f"incremental clock admission failed: {exc}") from exc
+    if history is not None:
+        for day in days:
+            first_day = _window_days(day, calendar, declaration.lookback_sessions)[0]
+            start, _ = history.window(first_day, day)
+            first_index, stop = history.window(day, day)
+            yield history.timestamps[first_index] if first_index < stop else None
+            day_decisions: list[WeightDecision] = []
+            for index in range(first_index, stop):
+                stamp = history.timestamps[index]
+                view = history.view(clock, stamp, start, stop)
+                try:
+                    weights = tuple(strategy.decide(stamp, view))
+                except Exception as exc:
+                    raise BatchError("weight strategy decision failed") from exc
+                day_decisions.append(WeightDecision(stamp, weights))
+            yield day_decisions
+        return
+
     cache: dict[date, _ParsedWindow] = {}
     for day in days:
         decisions: list[WeightDecision] = []
@@ -2081,8 +2170,8 @@ def _replay_weights(
         ordered.close()
     if hasattr(strategy, "decisions"):
         records = list(strategy.decisions)
+        recorded = Counter(_record_date(record["trading_date"]) for record in records)
         for day, _ in results:
-            recorded = sum(1 for record in records if _record_date(record["trading_date"]) == day)
-            if recorded != replay.target_counts[day]:
+            if recorded[day] != replay.target_counts[day]:
                 raise BatchError(f"recorded decisions do not match targets on {day}")
     return tuple(results), replay
