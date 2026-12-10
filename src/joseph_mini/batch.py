@@ -1,6 +1,7 @@
 """Plan and replay configured strategies through the settled-day engine."""
 
 import json
+import re
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
@@ -17,6 +18,7 @@ from types import MappingProxyType, ModuleType
 from typing import Any, Protocol, cast, runtime_checkable
 from zoneinfo import ZoneInfo
 
+import joseph_exec
 import joseph_trading_gw
 from joseph_dal import (
     CoverageCell,
@@ -124,6 +126,7 @@ class _PlannedStrategy:
     demands: dict[str, set[CoverageCell]]
     planning: list[dict[str, Any]]
     uses_selector: bool
+    execution: joseph_exec.Execution | None
 
 
 @dataclass
@@ -246,6 +249,7 @@ def _replay(
         session_admission=strategy.session_admission,
         gateway=joseph_trading_gw.open_session(config.gateway, feed=feed, cost_inputs=cost_inputs),
         feed=feed,
+        route=False,
     )
     results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()
@@ -1275,8 +1279,22 @@ def run_batch(
                     and isinstance(primary, str)
                     and any(marker in primary for marker in "%@$*")
                 )
+                execution = None
                 if declaration is not None:
                     declaration.require_clock_demand(strategy_cells.keys())
+                    execution = joseph_exec.open_execution(config.execution)
+                    try:
+                        joseph_exec.check_capabilities(execution, strategy_cells.keys())
+                    except joseph_exec.ExecutionError:
+
+                        def safe(value: str) -> str:
+                            return value if re.fullmatch(r"[A-Za-z0-9_.-]+", value) else "<invalid>"
+
+                        missing = sorted(set(execution.capabilities) - strategy_cells.keys())
+                        raise BatchError(
+                            f"algorithm {safe(execution.algo_id)} has unadmitted capabilities "
+                            f"{', '.join(map(safe, missing))} for strategy {safe(klass)}"
+                        ) from None
                     products = _weight_products(strategy, config)
                     sessions = tuple(getattr(strategy, "sessions", ()))
                     history = (*getattr(strategy, "warmup_dates", ()), *sessions)
@@ -1295,7 +1313,14 @@ def run_batch(
                 raise BatchError(f"configure sources for each demand of {klass}")
             instances.append(
                 _PlannedStrategy(
-                    klass, strategy, declaration, strategy_cells, demands, planning, uses_selector
+                    klass,
+                    strategy,
+                    declaration,
+                    strategy_cells,
+                    demands,
+                    planning,
+                    uses_selector,
+                    execution,
                 )
             )
 
@@ -1421,6 +1446,7 @@ def run_batch(
                             )
                         ):
                             weight_inputs.contract_day = [row for _, row in stream]
+                    assert instance.execution is not None
                     worker = _replay_weights(
                         config,
                         cast(_WeightStrategy, strategy),
@@ -1438,6 +1464,7 @@ def run_batch(
                         base_dir,
                         admission_cache,
                         weight_capital,
+                        execution=instance.execution,
                         uses_selector=instance.uses_selector,
                     )
                     pending_weights.append((len(published), worker, strategy))
@@ -1711,6 +1738,7 @@ def _weight_decisions(
     stamp: datetime,
     cache: dict[date, _ParsedWindow],
     verified_clock: str | None = None,
+    views: dict[datetime, AsOfView] | None = None,
 ) -> WeightDecision:
     window = _window_days(day, calendar, declaration.lookback_sessions)
     if day not in cache:
@@ -1727,6 +1755,10 @@ def _weight_decisions(
         weights = tuple(strategy.decide(stamp, view))
     except Exception as exc:
         raise BatchError("weight strategy decision failed") from exc
+    if views is not None:
+        if stamp in views:
+            raise BatchError(f"duplicate decision view at {stamp}")
+        views[stamp] = view
     return WeightDecision(stamp, weights)
 
 
@@ -1736,7 +1768,8 @@ def _ordered_weight_days(
     inputs: _WeightInputs,
     days: tuple[date, ...],
     calendar: tuple[date, ...],
-) -> Generator[datetime | list[WeightDecision] | None, None, None]:
+    keep_views: bool = False,
+) -> Generator[datetime | tuple[list[WeightDecision], dict[datetime, AsOfView]] | None, None, None]:
     """Deliver each trading day's decisions to the settled-day engine in session order."""
     clock = declaration.clock
     cells = inputs.strategy_cells[clock]
@@ -1783,40 +1816,58 @@ def _ordered_weight_days(
             first_index, stop = history.window(day, day)
             yield history.timestamps[first_index] if first_index < stop else None
             day_decisions: list[WeightDecision] = []
-            for index in range(first_index, stop):
-                stamp = history.timestamps[index]
-                view = history.view(clock, stamp, start, stop)
-                try:
-                    weights = tuple(strategy.decide(stamp, view))
-                except Exception as exc:
-                    raise BatchError("weight strategy decision failed") from exc
-                day_decisions.append(WeightDecision(stamp, weights))
-            yield day_decisions
+            day_views: dict[datetime, AsOfView] = {}
+            view = None
+            try:
+                for index in range(first_index, stop):
+                    stamp = history.timestamps[index]
+                    view = history.view(clock, stamp, start, stop)
+                    try:
+                        weights = tuple(strategy.decide(stamp, view))
+                    except Exception as exc:
+                        raise BatchError("weight strategy decision failed") from exc
+                    if keep_views:
+                        if stamp in day_views:
+                            raise BatchError(f"duplicate decision view at {stamp}")
+                        day_views[stamp] = view
+                    day_decisions.append(WeightDecision(stamp, weights))
+            except BaseException:
+                day_views.clear()
+                view = None
+                raise
+            view = None
+            yield day_decisions, day_views
         return
 
     cache: dict[date, _ParsedWindow] = {}
     for day in days:
         decisions: list[WeightDecision] = []
+        day_views = {}
         with closing(stream := _weight_events(inputs, clock, _cells_on(cells, (day,)))):
             day_events = (
                 (stamp, row) for stamp, row in stream if _trading_day(row.get("day"), clock) == day
             )
             first = next(day_events, None)
             yield first[0] if first is not None else None
-            for stamp, _ in chain((first,) if first is not None else (), day_events):
-                decisions.append(
-                    _weight_decisions(
-                        strategy,
-                        declaration,
-                        inputs,
-                        day,
-                        calendar,
-                        stamp,
-                        cache,
-                        verified_clock,
+            try:
+                for stamp, _ in chain((first,) if first is not None else (), day_events):
+                    decisions.append(
+                        _weight_decisions(
+                            strategy,
+                            declaration,
+                            inputs,
+                            day,
+                            calendar,
+                            stamp,
+                            cache,
+                            verified_clock,
+                            day_views if keep_views else None,
+                        )
                     )
-                )
-        yield decisions
+            except BaseException:
+                day_views.clear()
+                raise
+        yield decisions, day_views
 
 
 def _replay_weights(
@@ -1837,6 +1888,7 @@ def _replay_weights(
     admission_cache: dict[tuple[str, frozenset[CoverageCell]], tuple[str, PreflightResult]],
     weight_capital: float,
     *,
+    execution: joseph_exec.Execution,
     uses_selector: bool,
 ) -> Generator[
     date | datetime | SessionCapital | None,
@@ -1881,6 +1933,7 @@ def _replay_weights(
         session_admission=strategy.session_admission,
         gateway=joseph_trading_gw.open_session(config.gateway, feed=feed, cost_inputs=cost_inputs),
         feed=feed,
+        execution=execution,
     )
     results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()
@@ -2017,7 +2070,9 @@ def _replay_weights(
             names = ", ".join(sorted(missing))
             raise BatchError(f"missing {CONTRACT_BARS} for {names} on {day}")
 
-    ordered = _ordered_weight_days(strategy, declaration, inputs, days, calendar)
+    ordered = _ordered_weight_days(
+        strategy, declaration, inputs, days, calendar, keep_views=bool(execution.capabilities)
+    )
     previous_window: set[date] = set()
     replay._incremental_bars = True
     try:
@@ -2100,61 +2155,81 @@ def _replay_weights(
             count, transfer = allocation
             if eligible:
                 replay.share = policy.share(count)
-            decisions = next(ordered)
-            assert isinstance(decisions, list)
-            runtime_policy = deepcopy(policy)
-            runtime_sizing_inputs = replay._sizing_inputs.copy()
+            value = next(ordered)
+            assert isinstance(value, tuple)
+            decisions, day_views = value
+            views: dict[datetime, AsOfView] = {}
             try:
-                replay.retain_bar_window(day, declaration.lookback_sessions, calendar, bar_rows)
-                plan, previous = replay.plan(
-                    day, decisions, positions, previous, unfinished_contracts=unfinished
-                )
-            except WeightStrategyError as exc:
-                raise BatchError(str(exc)) from exc
-            multiplier.update(plan.multiplier)
-            margin_rates.update(plan.fill_margin_rates)
+                for stamp in day_views:
+                    key = replay._local(stamp)
+                    if key in views:
+                        raise BatchError(f"duplicate decision view at {key}")
+                    views[key] = day_views[stamp]
+                runtime_policy = deepcopy(policy)
+                runtime_sizing_inputs = replay._sizing_inputs.copy()
+                try:
+                    replay.retain_bar_window(day, declaration.lookback_sessions, calendar, bar_rows)
+                    plan, previous = replay.plan(
+                        day, decisions, positions, previous, unfinished_contracts=unfinished
+                    )
+                except WeightStrategyError as exc:
+                    raise BatchError(str(exc)) from exc
+                multiplier.update(plan.multiplier)
+                margin_rates.update(plan.fill_margin_rates)
 
-            def resize_target(
-                index: int,
-                symbol: str,
-                quantity: float,
-                active: bool,
-                pending: bool,
-                *,
-                session: date = day,
-                current_policy: EqualNotionalAllocation = runtime_policy,
-                sizing_inputs: dict[str, tuple[str, float, float, float]] = runtime_sizing_inputs,
-            ) -> float:
-                sizing = replay.opportunity_sizing.get((session, index))
-                if sizing is None:
+                def resize_target(
+                    index: int,
+                    symbol: str,
+                    quantity: float,
+                    active: bool,
+                    pending: bool,
+                    *,
+                    session: date = day,
+                    current_policy: EqualNotionalAllocation = runtime_policy,
+                    sizing_inputs: dict[
+                        str, tuple[str, float, float, float]
+                    ] = runtime_sizing_inputs,
+                ) -> float:
+                    sizing = replay.opportunity_sizing.get((session, index))
+                    if sizing is None:
+                        return quantity
+                    product, weight, price, contract_multiplier = sizing
+                    if not active and not pending and instance_id in current_policy._episode_shares:
+                        current_policy.release(instance_id)
+                        sizing_inputs.pop(product, None)
+                    if product not in sizing_inputs or sizing_inputs[product][:2] != (
+                        symbol,
+                        weight,
+                    ):
+                        sizing_inputs[product] = (symbol, weight, price, contract_multiplier)
+                    quantity = current_policy.target(
+                        product, symbol, weight, price, contract_multiplier, instance=instance_id
+                    )
+                    share = current_policy.episode_share(product, instance_id)
+                    replay.context[(session, index)].update(
+                        share=share, notional=share * abs(weight)
+                    )
                     return quantity
-                product, weight, price, contract_multiplier = sizing
-                if not active and not pending and instance_id in current_policy._episode_shares:
-                    current_policy.release(instance_id)
-                    sizing_inputs.pop(product, None)
-                if product not in sizing_inputs or sizing_inputs[product][:2] != (symbol, weight):
-                    sizing_inputs[product] = (symbol, weight, price, contract_multiplier)
-                quantity = current_policy.target(
-                    product, symbol, weight, price, contract_multiplier, instance=instance_id
-                )
-                share = current_policy.episode_share(product, instance_id)
-                replay.context[(session, index)].update(share=share, notional=share * abs(weight))
-                return quantity
 
-            result = engine.replay_target_day(
-                trading_date=day,
-                opportunities=plan.opportunities,
-                contract_bars=plan.bars,
-                economic_updates=plan.economic_updates,
-                settlement_price=plan.settlement_price,
-                margin_rates=plan.margin_rates,
-                settlement_timestamp=plan.settlement_timestamp,
-                finalize=day == days[-1],
-                next_open=strategy.decision_timing == "next_open",
-                portfolio_transfer=transfer,
-                funding_timestamp=(replay._local(session_cutoff) if session_cutoff else None),
-                resize_target=resize_target,
-            )
+                engine.set_decision_views(views)
+                result = engine.replay_target_day(
+                    trading_date=day,
+                    opportunities=plan.opportunities,
+                    contract_bars=plan.bars,
+                    economic_updates=plan.economic_updates,
+                    settlement_price=plan.settlement_price,
+                    margin_rates=plan.margin_rates,
+                    settlement_timestamp=plan.settlement_timestamp,
+                    finalize=day == days[-1],
+                    next_open=strategy.decision_timing == "next_open",
+                    portfolio_transfer=transfer,
+                    funding_timestamp=(replay._local(session_cutoff) if session_cutoff else None),
+                    resize_target=resize_target,
+                )
+            finally:
+                engine.set_decision_views({})
+                views.clear()
+                day_views.clear()
             policy._episode_shares = runtime_policy._episode_shares
             policy.sizings = runtime_policy.sizings
             replay._sizing_inputs = runtime_sizing_inputs

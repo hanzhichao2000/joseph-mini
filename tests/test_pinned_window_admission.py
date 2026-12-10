@@ -711,3 +711,37 @@ def test_replay_manifests_keep_their_exact_demand_validation(tmp_path, monkeypat
         assert (
             table.read_bytes() == (tmp_path / "manifests" / "strategy-1" / table.name).read_bytes()
         )
+
+
+def test_pinned_calendar_later_unadmitted_algorithm_stops_before_market_admission(
+    tmp_path, monkeypatch
+):
+    import joseph_exec
+    from joseph_exec_immediate import Immediate
+
+    build = env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    data = _rows()
+    _run(tmp_path, _config(build, data, "automatic"), "automatic")
+    revisions = _pins(tmp_path)
+    path = _config(build, data, "pinned", revisions)
+    seen = _record(monkeypatch)
+
+    class Missing(Immediate):
+        algo_id = "missing"
+        capabilities = ("missing-bars",)
+
+    created = []
+
+    def factory(_):
+        algo = Immediate() if not created else Missing()
+        created.append(algo)
+        return joseph_exec.Execution(algo)
+
+    monkeypatch.setattr(joseph_exec, "open_execution", factory)
+    with pytest.raises(batch.BatchError, match="missing.*missing-bars.*WeightStub"):
+        _run(tmp_path, path, "pinned")
+    assert len(created) == 2
+    assert seen.log
+    assert all(capability == "trading_calendar" for _, capability in seen.log)
+    assert set(seen.reads) <= {"trading_calendar"}

@@ -5,6 +5,7 @@ from datetime import date
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
+import joseph_exec
 import joseph_trading_gw
 import yaml
 from pydantic import (
@@ -149,6 +150,7 @@ class BatchConfig(BaseModel):
     dal: DalConfig
     universe: UniverseConfig | None = None
     gateway: str = "gw-bar"
+    execution: str = "immediate"
 
     @field_validator("start", "end", mode="before")
     @classmethod
@@ -163,6 +165,8 @@ class BatchConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_window(self) -> Self:
+        if self.execution not in joseph_exec.discover_execution_algos():
+            raise ConfigError("unknown execution algorithm")
         if self.gateway not in joseph_trading_gw.discover_gateways():
             raise ConfigError("unknown gateway")
         if len(self.plugins) != len(set(self.plugins)):

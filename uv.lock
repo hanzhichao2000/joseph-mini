@@ -168,12 +168,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "joseph-exec"
+version = "0.1.0"
+source = { git = "https://github.com/hanzhichao2000/joseph-exec.git?rev=1f16c84261f6ddcc37a35b0d6bf144926a7e9591#1f16c84261f6ddcc37a35b0d6bf144926a7e9591" }
+dependencies = [
+    { name = "joseph-api" },
+    { name = "rfc8785" },
+]
+
+[[package]]
+name = "joseph-exec-immediate"
+version = "0.1.0"
+source = { git = "https://github.com/hanzhichao2000/joseph-exec.git?subdirectory=plugins%2Fimmediate&rev=1f16c84261f6ddcc37a35b0d6bf144926a7e9591#1f16c84261f6ddcc37a35b0d6bf144926a7e9591" }
+dependencies = [
+    { name = "joseph-exec" },
+]
+
+[[package]]
 name = "joseph-mini"
 version = "0.6.1"
 source = { editable = "." }
 dependencies = [
     { name = "joseph-api" },
     { name = "joseph-dal" },
+    { name = "joseph-exec" },
+    { name = "joseph-exec-immediate" },
     { name = "joseph-trading-gw" },
     { name = "joseph-trading-gw-bar" },
     { name = "pyarrow" },
@@ -200,6 +219,8 @@ requires-dist = [
     { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=a3e7c0a211e6edda1000b33282c20ce90742422f" },
     { name = "joseph-dal", git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=9d8f45f56d7483e098ce7de2b35e94aab6fe649c" },
     { name = "joseph-dal-universe-futures", marker = "extra == 'dev'", git = "https://github.com/hanzhichao2000/joseph-dal.git?subdirectory=providers%2Funiverse-futures&rev=9d8f45f56d7483e098ce7de2b35e94aab6fe649c" },
+    { name = "joseph-exec", git = "https://github.com/hanzhichao2000/joseph-exec.git?rev=1f16c84261f6ddcc37a35b0d6bf144926a7e9591" },
+    { name = "joseph-exec-immediate", git = "https://github.com/hanzhichao2000/joseph-exec.git?subdirectory=plugins%2Fimmediate&rev=1f16c84261f6ddcc37a35b0d6bf144926a7e9591" },
     { name = "joseph-trading-gw", git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?rev=f6a2340e1eff466afef2e5c8ff8d65266a34cf9a" },
     { name = "joseph-trading-gw-bar", git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?subdirectory=plugins%2Fbar&rev=f6a2340e1eff466afef2e5c8ff8d65266a34cf9a" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=2.4.1" },
@@ -1092,6 +1113,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/bb/85/62d54e223b4bc89ff85f087a5ce2648e5d929d3214d64613dbae17d5e045/pyyaml-6.0.4-cp315-cp315t-musllinux_1_2_x86_64.whl", hash = "sha256:a65339c24f2fb8d4419e06ceec1bda98bdcff727b3b533a81d5af6bb2dd34520", size = 845763, upload-time = "2026-11-20T23:37:01.331Z" },
     { url = "https://files.pythonhosted.org/packages/eb/40/6bd9090368664be984a83fd7fe64f8e044b067a52449679c309706e3199d/pyyaml-6.0.4-cp315-cp315t-win_amd64.whl", hash = "sha256:a3cc63af3d639d1609143711837b926183418260aae89ed95193c07b25b99d33", size = 163170, upload-time = "2026-11-20T23:37:02.3Z" },
     { url = "https://files.pythonhosted.org/packages/0d/22/468d36762a0c650cf2295052998eb1d419053335ea9ff48a043f5ae4d578/pyyaml-6.0.4-cp315-cp315t-win_arm64.whl", hash = "sha256:d276f23e2371deb5ee68dd252cc9c2402b806b54d8d2cc7efbb6c34c3a78d886", size = 156942, upload-time = "2026-11-20T23:37:03.209Z" },
+]
+
+[[package]]
+name = "rfc8785"
+version = "0.1.4"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ef/2f/fa1d2e740c490191b572d33dbca5daa180cb423c24396b856f5886371d8b/rfc8785-0.1.4.tar.gz", hash = "sha256:e545841329fe0eee4f6a3b44e7034343100c12b4ec566dc06ca9735681deb4da", size = 14321, upload-time = "2024-09-27T16:33:31.206Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4d/78/119878110660b2ad709888c8a1614fce7e2fab39080ab960656dc8605bf6/rfc8785-0.1.4-py3-none-any.whl", hash = "sha256:520d690b448ecf0703691c76e1a34a24ddcd4fc5bc41d589cb7c58ec651bcd48", size = 9240, upload-time = "2024-09-27T16:33:29.683Z" },
 ]
 
 [[package]]

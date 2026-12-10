@@ -838,3 +838,40 @@ def test_a_contract_bar_beyond_the_day_is_refused(clock, day):
             settlement_timestamp=datetime(2025, 1, 2, 15),
             contract_bars=[{old: engine_bar(day, clock, old)}],
         )
+
+
+def test_execution_receives_its_own_strategy_view(tmp_path, env, monkeypatch):
+    import joseph_exec
+    import weight_stub
+    from joseph_exec_immediate import Immediate
+
+    decisions = {}
+    probes = []
+    original = weight_stub.WeightStub.decide
+
+    def decide(self, as_of, view):
+        decisions.setdefault(self.products[0], []).append(view)
+        return original(self, as_of, view)
+
+    class Probe(Immediate):
+        capabilities = ("example-bars",)
+
+        def on_order(self, order, context):
+            probes.append((order.command.symbol, context.data))
+            super().on_order(order, context)
+
+    monkeypatch.setattr(weight_stub.WeightStub, "decide", decide)
+    monkeypatch.setattr(joseph_exec, "open_execution", lambda _: joseph_exec.Execution(Probe()))
+    path = env(with_ih(rows()))
+    config = yaml.safe_load(path.read_text())
+    other = deepcopy(config["strategies"][0])
+    other["params"].update(products=["IH"], primary_instrument="CFFEX.IH2502")
+    config["strategies"].append(other)
+    path.write_text(yaml.safe_dump(config))
+    run(tmp_path, path)
+    assert {symbol[6:8] for symbol, _ in probes} == {"IF", "IH"}
+    for symbol, view in probes:
+        own = symbol[6:8]
+        other = "IH" if own == "IF" else "IF"
+        assert any(view is candidate for candidate in decisions[own])
+        assert all(view is not candidate for candidate in decisions[other])

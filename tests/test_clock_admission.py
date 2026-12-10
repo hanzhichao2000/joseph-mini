@@ -79,6 +79,37 @@ def test_verified_history_matches_visibility_and_bounds(clock_data):
     assert view.rows_after(first.capability_id, cut) == ()
 
 
+def test_ordered_incremental_decisions_keep_strategy_views(clock_data, monkeypatch):
+    from types import SimpleNamespace
+
+    from joseph_dal import verify
+
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+    from joseph_mini.batch import _ordered_weight_days, _WeightInputs
+
+    admitted, grid, _, _ = clock_data
+    monkeypatch.setattr(verify, "replay_verification_covers", lambda revisions: True)
+    seen = []
+    strategy = SimpleNamespace(
+        incremental_clock_request=lambda: (grid, {"close"}),
+        decide=lambda stamp, view: seen.append(view) or (),
+    )
+    days = tuple(sorted(cell.day for cell in grid))
+    inputs = _WeightInputs({}, {"index-bars-5m": set(grid)}, {}, ())
+    inputs.admitted["index-bars-5m"] = admitted
+    ordered = _ordered_weight_days(
+        strategy, _WeightDecisionDeclaration("index-bars-5m", 1), inputs, days, days, True
+    )
+    for index, day in enumerate(days):
+        assert next(ordered) == next(iter(grid[next(cell for cell in grid if cell.day == day)]))
+        decisions, views = next(ordered)
+        assert len(decisions) == 1
+        assert views[decisions[0].as_of] is seen[index]
+        assert [row["day"] for row in seen[index].rows("index-bars-5m")] == [
+            str(d) for d in days[: index + 1]
+        ]
+
+
 def test_optional_late_field_keeps_the_general_visibility_path(clock_data):
     admitted, grid, provider, _ = clock_data
     provider.mutate = staticmethod(

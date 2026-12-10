@@ -1128,6 +1128,18 @@ def test_intraday_truncation_leaves_the_morning_decision_unchanged(tmp_path, env
         self.weight = view.rows(self.clock)[-1]["close"] / 5000
         return original_decide(self, as_of, view)
 
+    import joseph_trading_gw
+    from test_execution_routing import RecordingGateway
+
+    original_open = joseph_trading_gw.open_session
+    sessions = []
+
+    def recording_session(*args, **kwargs):
+        session = RecordingGateway(original_open(*args, **kwargs))
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(joseph_trading_gw, "open_session", recording_session)
     monkeypatch.setattr(WeightStub, "decide", decide)
     morning_cutoff = datetime(2025, 1, 2, 9, 35)
     source = rows()
@@ -1160,6 +1172,12 @@ def test_intraday_truncation_leaves_the_morning_decision_unchanged(tmp_path, env
         }
 
     assert through_cutoff(baseline) == through_cutoff(altered) == through_cutoff(truncated)
+    commands = [
+        [command for command in session.commands if command.as_of <= morning_cutoff]
+        for session in sessions
+    ]
+    assert len(commands) == 3 and commands[0]
+    assert commands[0] == commands[1] == commands[2]
     assert [r["weight"] for r in _decision_rows(altered, "2025-01-02#1")[0]] == [0.2]
     morning = "2025-01-02#0"  # the 09:35 decision
     for name, left, right in zip(
@@ -1537,6 +1555,210 @@ def test_a_weight_strategy_is_never_bound_to_an_account(tmp_path, env, monkeypat
     assert result.instances["strategy-1"].tables["allocations"].num_rows == 4
 
 
+def test_batch_execution_receives_and_clears_decision_views(tmp_path, env, monkeypatch):
+    import joseph_exec
+    from joseph_exec_immediate import Immediate
+
+    from joseph_mini.trading.day_engine import TradingDayEngine
+
+    seen = []
+    assigned = []
+
+    class Probe(Immediate):
+        algo_id = "probe"
+        capabilities = ("example-bars",)
+
+        def on_order(self, order, context):
+            seen.append((context.data.as_of, context.data.rows("example-bars")))
+            super().on_order(order, context)
+
+    original = TradingDayEngine.set_decision_views
+
+    def track(engine, views):
+        assigned.append(dict(views))
+        original(engine, views)
+
+    monkeypatch.setattr(joseph_exec, "open_execution", lambda name: joseph_exec.Execution(Probe()))
+    monkeypatch.setattr(TradingDayEngine, "set_decision_views", track)
+    run(tmp_path, env(rows()))
+    assert seen
+    for stamp, visible in seen:
+        assert visible
+        assert all(datetime.fromisoformat(row["timestamp"]) <= stamp for row in visible)
+    assert assigned and assigned[-1] == {}
+    assert all(not assigned[i] for i in range(1, len(assigned), 2))
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+@pytest.mark.parametrize("fails", [False, True])
+def test_batch_releases_day_views_before_next_day(tmp_path, env, monkeypatch, incremental, fails):
+    import gc
+    import weakref
+
+    import joseph_exec
+    import weight_stub
+    from joseph_dal import CoverageCell, verify
+    from joseph_exec_immediate import Immediate
+
+    from joseph_mini import batch
+    from joseph_mini._clock_admission import _ClockHistory
+    from joseph_mini.weights import WeightDecision
+
+    assert "view" not in WeightDecision.__dataclass_fields__
+    data = rows()
+    for row in data["example-bars"]:
+        row["known_at"] = row["timestamp"]
+    if incremental:
+
+        def clock_request(self):
+            return (
+                {
+                    CoverageCell(self.clock, day, "IF"): {
+                        datetime.fromisoformat(shanghai(day.isoformat(), clock))
+                        for clock in ("09:35", "15:00")
+                    }
+                    for day in self.sessions
+                },
+                {"close"},
+            )
+
+        monkeypatch.setattr(
+            weight_stub.WeightStub, "incremental_clock_request", clock_request, raising=False
+        )
+        monkeypatch.setattr(verify, "replay_verification_covers", lambda revisions: True)
+
+    class WeakView:
+        def __init__(self, view):
+            self.view = view
+
+        def __getattr__(self, name):
+            return getattr(self.view, name)
+
+    history_calls = []
+    view_at = batch._ParsedWindow.view_at
+    history_view = _ClockHistory.view
+
+    def standard(*args, **kwargs):
+        return WeakView(view_at(*args, **kwargs))
+
+    def fast(*args, **kwargs):
+        history_calls.append(True)
+        return WeakView(history_view(*args, **kwargs))
+
+    monkeypatch.setattr(batch._ParsedWindow, "view_at", standard)
+    monkeypatch.setattr(_ClockHistory, "view", fast)
+    decisions = {}
+    original_decide = weight_stub.WeightStub.decide
+
+    def decide(self, stamp, view):
+        decisions[stamp] = weakref.ref(view)
+        return original_decide(self, stamp, view)
+
+    refs = []
+
+    class Probe(Immediate):
+        capabilities = ("example-bars",)
+
+        def on_order(self, order, context):
+            assert decisions[context.data.as_of]() is context.data
+            refs.append(weakref.ref(context.data))
+            if fails:
+                raise RuntimeError("probe failure")
+            super().on_order(order, context)
+
+    original_ordered = batch._ordered_weight_days
+    checked = []
+
+    def ordered(*args, **kwargs):
+        generator = original_ordered(*args, **kwargs)
+        try:
+            while True:
+                if refs and not checked:
+                    gc.collect()
+                    assert all(ref() is None for ref in refs)
+                    checked.append(True)
+                yield next(generator)
+        except StopIteration:
+            return
+        finally:
+            generator.close()
+            if fails and refs:
+                gc.collect()
+                assert all(ref() is None for ref in refs)
+                checked.append(True)
+
+    monkeypatch.setattr(weight_stub.WeightStub, "decide", decide)
+    monkeypatch.setattr(batch, "_ordered_weight_days", ordered)
+    monkeypatch.setattr(joseph_exec, "open_execution", lambda _: joseph_exec.Execution(Probe()))
+    if fails:
+        with pytest.raises(BatchError, match="replay failed"):
+            run(tmp_path, env(data))
+        gc.collect()
+        assert refs and all(ref() is None for ref in refs)
+    else:
+        run(tmp_path, env(data))
+        assert checked
+    assert bool(history_calls) is incremental
+
+
+def test_immediate_batch_never_retains_decision_views(tmp_path, env, monkeypatch):
+    import joseph_exec
+
+    from joseph_mini.trading.day_engine import TradingDayEngine
+
+    original_open = joseph_exec.open_execution
+    original_execute = joseph_exec.Execution.execute
+    original_set = TradingDayEngine.set_decision_views
+    data_seen, mappings = [], []
+
+    def execute(execution, order, *, data, submit):
+        data_seen.append(data)
+        return original_execute(execution, order, data=data, submit=submit)
+
+    def set_views(engine, views):
+        mappings.append(dict(views))
+        original_set(engine, views)
+
+    monkeypatch.setattr(joseph_exec, "open_execution", original_open)
+    monkeypatch.setattr(joseph_exec.Execution, "execute", execute)
+    monkeypatch.setattr(TradingDayEngine, "set_decision_views", set_views)
+    run(tmp_path, env(rows()))
+    assert data_seen and all(data is None for data in data_seen)
+    assert mappings and all(not mapping for mapping in mappings)
+
+
+def test_batch_clears_decision_views_after_execution_failure(tmp_path, env, monkeypatch):
+    import joseph_exec
+    from joseph_exec_immediate import Immediate
+
+    from joseph_mini.trading.day_engine import TradingDayEngine
+
+    assigned = []
+
+    class Failing(Immediate):
+        capabilities = ("example-bars",)
+
+        def on_order(self, order, context):
+            assert context.data.rows("example-bars")
+            raise RuntimeError("probe failure")
+
+    original = TradingDayEngine.set_decision_views
+
+    def track(engine, views):
+        assigned.append(dict(views))
+        original(engine, views)
+
+    monkeypatch.setattr(
+        joseph_exec, "open_execution", lambda name: joseph_exec.Execution(Failing())
+    )
+    monkeypatch.setattr(TradingDayEngine, "set_decision_views", track)
+    with pytest.raises(BatchError, match="replay failed") as error:
+        run(tmp_path, env(rows()))
+    assert isinstance(error.value.__cause__, RuntimeError)
+    assert str(error.value.__cause__) == "probe failure"
+    assert assigned[0] and assigned[-1] == {}
+
+
 def test_incremental_clock_rejects_claimed_but_missing_middle_session_before_deciding(
     tmp_path, env, monkeypatch
 ):
@@ -1602,3 +1824,40 @@ def test_incremental_clock_rejects_claimed_but_missing_middle_session_before_dec
         run_batch(config, base_dir=tmp_path / "work", output=tmp_path / "out", date_source="cli")
     assert calls == []
     assert set(observed) == {"2025-01-02", "2025-01-06"}
+
+
+def test_duplicate_decision_view_keys_are_rejected(tmp_path, env, monkeypatch):
+    import joseph_exec
+    from joseph_exec_immediate import Immediate
+
+    from joseph_mini import batch
+
+    class Probe(Immediate):
+        capabilities = ("example-bars",)
+
+    monkeypatch.setattr(joseph_exec, "open_execution", lambda _: joseph_exec.Execution(Probe()))
+    from datetime import timedelta
+
+    from joseph_mini.weights import WeightReplay
+
+    original = batch._ordered_weight_days
+    original_local = WeightReplay._local
+    aliases = {}
+
+    def local(self, stamp):
+        return original_local(self, aliases.get(stamp, stamp))
+
+    def ordered(*args, **kwargs):
+        for value in original(*args, **kwargs):
+            if isinstance(value, tuple) and value[1]:
+                views = value[1]
+                stamp = next(iter(views))
+                alias = stamp + timedelta(seconds=1)
+                aliases[alias] = stamp
+                views[alias] = views[stamp]
+            yield value
+
+    monkeypatch.setattr(WeightReplay, "_local", local)
+    monkeypatch.setattr(batch, "_ordered_weight_days", ordered)
+    with pytest.raises(BatchError, match="duplicate decision view"):
+        run(tmp_path, env(rows()))
