@@ -1,7 +1,9 @@
 """Hash all published files as raw bytes, except canonical run.json without configuration.execution."""
 
+import argparse
 import hashlib
 import json
+import tempfile
 from datetime import date
 from pathlib import Path
 
@@ -307,3 +309,22 @@ def capture(tmp_path, monkeypatch):
             value = scenario(path, isolated)
             result[name] = digest(value) if isinstance(value, Path) else value
     return result
+
+
+# Update explicitly with: .venv/bin/python tests/execution_golden.py --write
+
+
+def write_fixture():
+    from pytest import MonkeyPatch
+
+    fixture = Path(__file__).parent / "fixtures" / "execution_seam_golden.json"
+    with tempfile.TemporaryDirectory(dir=ROOT) as directory, MonkeyPatch.context() as monkeypatch:
+        actual = capture(Path(directory), monkeypatch)
+    fixture.write_text(json.dumps(actual, indent=2, sort_keys=True) + "\n")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--write", action="store_true", required=True)
+    parser.parse_args()
+    write_fixture()
