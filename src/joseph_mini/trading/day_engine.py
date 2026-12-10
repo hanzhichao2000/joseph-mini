@@ -828,20 +828,19 @@ def replay_day(
             tuple(fill.model_copy(deep=True) for fill in fills),
         ):
             return
-        forced = order.intent_source == "BACKTEST_FINALIZE"
-        command = OrderCommand(
-            order_id=order.order_id,
-            symbol=order.symbol,
-            side=order.side,
-            offset=order.offset,
-            type=order.order_type,
-            quantity=order.quantity,
-            price=order.price,
-            timing="same_close" if forced or not _next_open else "next_open",
-            as_of=bar.timestamp,
-            after=event.after,
-        )
         if event.decision_id is not None and _execution is not None:
+            command = OrderCommand(
+                order_id=order.order_id,
+                symbol=order.symbol,
+                side=order.side,
+                offset=order.offset,
+                type=order.order_type,
+                quantity=order.quantity,
+                price=order.price,
+                timing="next_open" if _next_open else "same_close",
+                as_of=bar.timestamp,
+                after=event.after,
+            )
 
             def admitted(command: OrderCommand) -> None:
                 child = Order(
@@ -862,9 +861,9 @@ def replay_day(
                 submit=admitted,
             )
         else:
-            place(order, bar, command)
+            place(order, bar)
 
-    def place(order: Order, bar: Bar, command: OrderCommand) -> None:
+    def place(order: Order, bar: Bar, command: OrderCommand | None = None) -> None:
         nonlocal admitted_record
         oms.submit(order)
         if order.offset == "OPEN":
@@ -875,6 +874,18 @@ def replay_day(
                 return
         oms.accept(order.order_id)
         forced = order.intent_source == "BACKTEST_FINALIZE"
+        if command is None:
+            command = OrderCommand(
+                order_id=order.order_id,
+                symbol=order.symbol,
+                side=order.side,
+                offset=order.offset,
+                type=order.order_type,
+                quantity=order.quantity,
+                price=order.price,
+                timing="same_close" if forced or not _next_open else "next_open",
+                as_of=bar.timestamp,
+            )
         known_orders[order.order_id] = order
         _gateway.submit(command)
         if drain() and recheck(bar.timestamp):
