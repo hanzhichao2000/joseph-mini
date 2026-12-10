@@ -1770,3 +1770,26 @@ def test_incremental_clock_rejects_claimed_but_missing_middle_session_before_dec
         run_batch(config, base_dir=tmp_path / "work", output=tmp_path / "out", date_source="cli")
     assert calls == []
     assert set(observed) == {"2025-01-02", "2025-01-06"}
+
+
+def test_duplicate_decision_view_keys_are_rejected(tmp_path, env, monkeypatch):
+    import joseph_exec
+    from joseph_exec_immediate import Immediate
+
+    from joseph_mini import batch
+
+    class Probe(Immediate):
+        capabilities = ("example-bars",)
+
+    monkeypatch.setattr(joseph_exec, "open_execution", lambda _: joseph_exec.Execution(Probe()))
+    original = batch._ordered_weight_days
+
+    def ordered(*args, **kwargs):
+        for value in original(*args, **kwargs):
+            if isinstance(value, list) and value:
+                value.append(value[0])
+            yield value
+
+    monkeypatch.setattr(batch, "_ordered_weight_days", ordered)
+    with pytest.raises(BatchError, match="duplicate decision view"):
+        run(tmp_path, env(rows()))

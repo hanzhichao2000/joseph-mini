@@ -2136,6 +2136,13 @@ def _replay_weights(
                 replay.share = policy.share(count)
             decisions = next(ordered)
             assert isinstance(decisions, list)
+            views = {}
+            for decision in decisions:
+                if decision.view is not None:
+                    key = replay._local(decision.as_of)
+                    if key in views:
+                        raise BatchError(f"duplicate decision view at {key}")
+                    views[key] = decision.view
             runtime_policy = deepcopy(policy)
             runtime_sizing_inputs = replay._sizing_inputs.copy()
             try:
@@ -2175,13 +2182,8 @@ def _replay_weights(
                 replay.context[(session, index)].update(share=share, notional=share * abs(weight))
                 return quantity
 
-            engine.set_decision_views(
-                {
-                    replay._local(decision.as_of): decision.view
-                    for decision in decisions
-                    if decision.view is not None
-                }
-            )
+            engine.set_decision_views(views)
+            views.clear()
             try:
                 result = engine.replay_target_day(
                     trading_date=day,
