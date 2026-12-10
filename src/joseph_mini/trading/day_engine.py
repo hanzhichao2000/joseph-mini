@@ -958,11 +958,14 @@ class TradingDayEngine:
         gateway: GatewaySession | None = None,
         feed: GatewayFeed | None = None,
         execution: joseph_exec.Execution | None = None,
+        route: bool = True,
     ) -> None:
         """Carry settled state between day replays. Without a session, the bar gateway `gw-bar`
         is opened on a fresh feed."""
         self._execution = (
-            execution if execution is not None else joseph_exec.open_execution("immediate")
+            (execution if execution is not None else joseph_exec.open_execution("immediate"))
+            if route
+            else None
         )
         self._session_admission = session_admission
         self._feed = feed if feed is not None else GatewayFeed()

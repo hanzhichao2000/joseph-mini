@@ -249,7 +249,7 @@ def _replay(
         session_admission=strategy.session_admission,
         gateway=joseph_trading_gw.open_session(config.gateway, feed=feed, cost_inputs=cost_inputs),
         feed=feed,
-        execution=joseph_exec.open_execution(config.execution),
+        route=False,
     )
     results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()
