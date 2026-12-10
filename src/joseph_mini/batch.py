@@ -2150,53 +2150,59 @@ def _replay_weights(
             assert isinstance(value, tuple)
             decisions, day_views = value
             views: dict[datetime, AsOfView] = {}
-            for stamp in day_views:
-                key = replay._local(stamp)
-                if key in views:
-                    raise BatchError(f"duplicate decision view at {key}")
-                views[key] = day_views[stamp]
-            runtime_policy = deepcopy(policy)
-            runtime_sizing_inputs = replay._sizing_inputs.copy()
             try:
-                replay.retain_bar_window(day, declaration.lookback_sessions, calendar, bar_rows)
-                plan, previous = replay.plan(
-                    day, decisions, positions, previous, unfinished_contracts=unfinished
-                )
-            except WeightStrategyError as exc:
-                raise BatchError(str(exc)) from exc
-            multiplier.update(plan.multiplier)
-            margin_rates.update(plan.fill_margin_rates)
+                for stamp in day_views:
+                    key = replay._local(stamp)
+                    if key in views:
+                        raise BatchError(f"duplicate decision view at {key}")
+                    views[key] = day_views[stamp]
+                runtime_policy = deepcopy(policy)
+                runtime_sizing_inputs = replay._sizing_inputs.copy()
+                try:
+                    replay.retain_bar_window(day, declaration.lookback_sessions, calendar, bar_rows)
+                    plan, previous = replay.plan(
+                        day, decisions, positions, previous, unfinished_contracts=unfinished
+                    )
+                except WeightStrategyError as exc:
+                    raise BatchError(str(exc)) from exc
+                multiplier.update(plan.multiplier)
+                margin_rates.update(plan.fill_margin_rates)
 
-            def resize_target(
-                index: int,
-                symbol: str,
-                quantity: float,
-                active: bool,
-                pending: bool,
-                *,
-                session: date = day,
-                current_policy: EqualNotionalAllocation = runtime_policy,
-                sizing_inputs: dict[str, tuple[str, float, float, float]] = runtime_sizing_inputs,
-            ) -> float:
-                sizing = replay.opportunity_sizing.get((session, index))
-                if sizing is None:
+                def resize_target(
+                    index: int,
+                    symbol: str,
+                    quantity: float,
+                    active: bool,
+                    pending: bool,
+                    *,
+                    session: date = day,
+                    current_policy: EqualNotionalAllocation = runtime_policy,
+                    sizing_inputs: dict[
+                        str, tuple[str, float, float, float]
+                    ] = runtime_sizing_inputs,
+                ) -> float:
+                    sizing = replay.opportunity_sizing.get((session, index))
+                    if sizing is None:
+                        return quantity
+                    product, weight, price, contract_multiplier = sizing
+                    if not active and not pending and instance_id in current_policy._episode_shares:
+                        current_policy.release(instance_id)
+                        sizing_inputs.pop(product, None)
+                    if product not in sizing_inputs or sizing_inputs[product][:2] != (
+                        symbol,
+                        weight,
+                    ):
+                        sizing_inputs[product] = (symbol, weight, price, contract_multiplier)
+                    quantity = current_policy.target(
+                        product, symbol, weight, price, contract_multiplier, instance=instance_id
+                    )
+                    share = current_policy.episode_share(product, instance_id)
+                    replay.context[(session, index)].update(
+                        share=share, notional=share * abs(weight)
+                    )
                     return quantity
-                product, weight, price, contract_multiplier = sizing
-                if not active and not pending and instance_id in current_policy._episode_shares:
-                    current_policy.release(instance_id)
-                    sizing_inputs.pop(product, None)
-                if product not in sizing_inputs or sizing_inputs[product][:2] != (symbol, weight):
-                    sizing_inputs[product] = (symbol, weight, price, contract_multiplier)
-                quantity = current_policy.target(
-                    product, symbol, weight, price, contract_multiplier, instance=instance_id
-                )
-                share = current_policy.episode_share(product, instance_id)
-                replay.context[(session, index)].update(share=share, notional=share * abs(weight))
-                return quantity
 
-            engine.set_decision_views(views)
-            views.clear()
-            try:
+                engine.set_decision_views(views)
                 result = engine.replay_target_day(
                     trading_date=day,
                     opportunities=plan.opportunities,
@@ -2213,6 +2219,7 @@ def _replay_weights(
                 )
             finally:
                 engine.set_decision_views({})
+                views.clear()
                 day_views.clear()
             policy._episode_shares = runtime_policy._episode_shares
             policy.sizings = runtime_policy.sizings
