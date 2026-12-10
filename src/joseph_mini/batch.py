@@ -1818,18 +1818,23 @@ def _ordered_weight_days(
             day_decisions: list[WeightDecision] = []
             day_views: dict[datetime, AsOfView] = {}
             view = None
-            for index in range(first_index, stop):
-                stamp = history.timestamps[index]
-                view = history.view(clock, stamp, start, stop)
-                try:
-                    weights = tuple(strategy.decide(stamp, view))
-                except Exception as exc:
-                    raise BatchError("weight strategy decision failed") from exc
-                if keep_views:
-                    if stamp in day_views:
-                        raise BatchError(f"duplicate decision view at {stamp}")
-                    day_views[stamp] = view
-                day_decisions.append(WeightDecision(stamp, weights))
+            try:
+                for index in range(first_index, stop):
+                    stamp = history.timestamps[index]
+                    view = history.view(clock, stamp, start, stop)
+                    try:
+                        weights = tuple(strategy.decide(stamp, view))
+                    except Exception as exc:
+                        raise BatchError("weight strategy decision failed") from exc
+                    if keep_views:
+                        if stamp in day_views:
+                            raise BatchError(f"duplicate decision view at {stamp}")
+                        day_views[stamp] = view
+                    day_decisions.append(WeightDecision(stamp, weights))
+            except BaseException:
+                day_views.clear()
+                view = None
+                raise
             view = None
             yield day_decisions, day_views
         return
@@ -1844,20 +1849,24 @@ def _ordered_weight_days(
             )
             first = next(day_events, None)
             yield first[0] if first is not None else None
-            for stamp, _ in chain((first,) if first is not None else (), day_events):
-                decisions.append(
-                    _weight_decisions(
-                        strategy,
-                        declaration,
-                        inputs,
-                        day,
-                        calendar,
-                        stamp,
-                        cache,
-                        verified_clock,
-                        day_views if keep_views else None,
+            try:
+                for stamp, _ in chain((first,) if first is not None else (), day_events):
+                    decisions.append(
+                        _weight_decisions(
+                            strategy,
+                            declaration,
+                            inputs,
+                            day,
+                            calendar,
+                            stamp,
+                            cache,
+                            verified_clock,
+                            day_views if keep_views else None,
+                        )
                     )
-                )
+            except BaseException:
+                day_views.clear()
+                raise
         yield decisions, day_views
 
 
