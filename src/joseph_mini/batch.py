@@ -361,19 +361,25 @@ def _admit(
             manifest=manifests.get(capability),
         )
     except GapError as exc:
-        missing_days = sorted({cell.day.isoformat() for cell in exc.gaps if cell.day})
-        dates = ", ".join(missing_days[:5])
-        if len(missing_days) > 5:
-            dates += ", …"
-        raise BatchError(
-            f"insufficient coverage for {capability}: {len(exc.gaps)} missing cells"
-            + (f" on {dates}" if dates else "")
-        ) from exc
+        raise _insufficient_coverage(capability, exc.gaps) from exc
     except Exception as exc:
         raise BatchError(
             f"data access failed for {capability}: {_admission_error_message(exc)}"
         ) from exc
     return provider_id, result
+
+
+def _insufficient_coverage(capability: str, gaps: Iterable[CoverageCell]) -> BatchError:
+    """Name the cells no selected revision covers."""
+    missing = frozenset(gaps)
+    missing_days = sorted({cell.day.isoformat() for cell in missing if cell.day})
+    dates = ", ".join(missing_days[:5])
+    if len(missing_days) > 5:
+        dates += ", …"
+    return BatchError(
+        f"insufficient coverage for {capability}: {len(missing)} missing cells"
+        + (f" on {dates}" if dates else "")
+    )
 
 
 def _admit_cached(
@@ -390,6 +396,8 @@ def _admit_cached(
     allow_manifest_subset: bool = False,
 ) -> tuple[str, PreflightResult]:
     requested = frozenset(cells)
+    if isinstance(cache, _AdmissionCache) and capability in cache.pinned:
+        return cache.pinned[capability].scoped(requested)
     if isinstance(cache, _AdmissionCache) and cache.window_mode and capability in _GOVERNED:
         if capability not in cache.windows:
             raise BatchError(f"insufficient coverage for {capability}: required cells missing")
@@ -430,7 +438,59 @@ class _AdmissionCache(dict[tuple[str, frozenset[CoverageCell]], tuple[str, Prefl
     def __init__(self) -> None:
         super().__init__()
         self.windows: dict[str, _WindowAdmission] = {}
+        self.pinned: dict[str, _PinnedWindow] = {}
         self.window_mode = False
+
+
+def _scope_rows(cells: Iterable[CoverageCell]) -> list[dict[str, str | None]]:
+    """Write scope cells in the order DAL writes them into a receipt manifest."""
+    return [
+        {
+            "capability_id": cell.capability_id,
+            "day": cell.day.isoformat() if cell.day else None,
+            "symbol": cell.symbol,
+        }
+        for cell in sorted(
+            cells,
+            key=lambda cell: (
+                cell.capability_id,
+                cell.day.isoformat() if cell.day else "",
+                cell.symbol or "",
+            ),
+        )
+    ]
+
+
+@dataclass(frozen=True)
+class _PinnedWindow:
+    """One strict exact-pin admission of a capability's whole demand for one run."""
+
+    capability: str
+    cells: frozenset[CoverageCell]
+    provider: str
+    admitted: PreflightResult
+    gaps: frozenset[CoverageCell]
+
+    def scoped(self, cells: Iterable[CoverageCell]) -> tuple[str, PreflightResult]:
+        """Derive one demand's result from the admitted revisions without admitting again."""
+        requested = frozenset(cells)
+        if not requested or not requested <= self.cells:
+            raise BatchError(f"invalid scoped demand for {self.capability}")
+        if missing := requested & self.gaps:
+            gap = GapError(missing)
+            raise _insufficient_coverage(self.capability, gap.gaps) from gap
+        revisions = []
+        rows = []
+        for scoped, row in zip(
+            self.admitted.revisions, self.admitted.manifest["revisions"], strict=True
+        ):
+            scope = scoped.scope & requested
+            if scope:
+                revisions.append(ScopedRevision(scoped.revision, scope, scoped.provider))
+                rows.append(
+                    {"root": row["root"], "record": row["record"], "scope": _scope_rows(scope)}
+                )
+        return self.provider, PreflightResult(tuple(revisions), [], {"revisions": rows})
 
 
 class _WindowAdmission:
@@ -673,6 +733,188 @@ def _prepare_window_admissions(
     return provenance
 
 
+def _admit_pinned(
+    config: BatchConfig,
+    capability: str,
+    cells: Iterable[CoverageCell],
+    *,
+    required: Iterable[CoverageCell],
+    providers: Mapping[str, Any],
+    work_dir: Path,
+    base_dir: Path,
+) -> _PinnedWindow:
+    """Admit a capability's exact pins once, for every cell the run can request of it."""
+    demand = frozenset(cells)
+    revisions = tuple(base_dir / path for path in config.dal.revisions[capability])
+
+    def admit(requested: frozenset[CoverageCell], directory: Path) -> tuple[str, PreflightResult]:
+        return _admit(
+            config,
+            capability,
+            requested,
+            providers,
+            work_dir=directory,
+            cache=None,
+            manifests={},
+            revisions=revisions,
+        )
+
+    try:
+        provider, admitted = admit(demand, work_dir)
+        gaps: frozenset[CoverageCell] = frozenset()
+    except BatchError as error:
+        gap = error.__cause__
+        # A strategy's declared cells must be covered before the first session. A cell only
+        # a later session can need stays a gap until that session requires it.
+        if not isinstance(gap, GapError) or gap.gaps & set(required):
+            raise
+        gaps = gap.gaps
+        if not (covered := demand - gaps):
+            # Nothing is covered: each session still reports the cells it requires.
+            return _PinnedWindow(
+                capability, demand, "", PreflightResult((), [], {"revisions": []}), gaps
+            )
+        provider, admitted = admit(covered, work_dir.with_name(f"{work_dir.name}-covered"))
+    return _PinnedWindow(capability, demand, provider, admitted, gaps)
+
+
+def _prepare_pinned_calendar(
+    config: BatchConfig,
+    validated: Sequence[tuple[str, Strategy, _WeightDecisionDeclaration | None]],
+    providers: Mapping[str, Any],
+    admission_cache: _AdmissionCache,
+    *,
+    work_dir: Path,
+    base_dir: Path,
+) -> None:
+    """Admit the pinned calendar once, for the widest planning range a strategy requests."""
+    planning = [
+        strategy
+        for _, strategy, _ in validated
+        if getattr(strategy, "planning", "none") == "calendar"
+    ]
+    if not planning:
+        return
+    start, end = _window(config)
+    first = start
+    for strategy in planning:
+        if count := _warmup_sessions(strategy):
+            first = min(first, start - timedelta(days=max(21, 3 * count)))
+    admission_cache.pinned[CALENDAR] = _admit_pinned(
+        config,
+        CALENDAR,
+        _calendar_cells(first, end),
+        required=(),
+        providers=providers,
+        work_dir=work_dir / CALENDAR,
+        base_dir=base_dir,
+    )
+
+
+def _pinned_observation_superset(admitted: PreflightResult) -> set[CoverageCell]:
+    """Project every admitted catalog row's contract as a cell a session can observe."""
+    cells: set[CoverageCell] = set()
+    for scoped in admitted.revisions:
+        # One verifying read per revision binds each row by its own day and product.
+        with closing(
+            _merged_events("contract-catalog", PreflightResult((scoped,), [], {}))
+        ) as stream:
+            for _, row in stream:
+                if not isinstance(row, Mapping):
+                    raise BatchError("invalid catalog row in window admission")
+                symbol, product = row.get("symbol"), row.get("product")
+                try:
+                    cell = CoverageCell("contract-catalog", _record_date(row.get("day")), product)
+                except (TypeError, ValueError):
+                    raise BatchError("invalid catalog row in window admission") from None
+                if not isinstance(symbol, str) or not symbol or cell not in scoped.scope:
+                    raise BatchError("invalid catalog row in window admission")
+                cells.add(CoverageCell("contract-observation", cell.day, symbol))
+    return cells
+
+
+def _prepare_pinned_admissions(
+    config: BatchConfig,
+    instances: Sequence[_PlannedStrategy],
+    providers: Mapping[str, Any],
+    universe_plugins: Mapping[str, Any],
+    admission_cache: _AdmissionCache,
+    *,
+    work_dir: Path,
+    base_dir: Path,
+) -> None:
+    """Admit each remaining exact-pinned capability once, before the first replay session."""
+    from joseph_dal.universe_filter import require_filter
+
+    start, end = _window(config)
+    declared: dict[str, set[CoverageCell]] = {}
+    sessions: dict[str, set[CoverageCell]] = {}
+    for instance in instances:
+        for capability, cells in instance.demands.items():
+            if capability in config.dal.revisions:
+                declared.setdefault(capability, set()).update(cells)
+        if instance.uses_selector:
+            strategy = instance.strategy
+            primary = strategy.primary_instrument  # type: ignore[attr-defined]
+            try:
+                plugin = require_filter(dict(universe_plugins), primary)
+            except ValueError:
+                # The first session still reports a selector no activated plugin owns.
+                continue
+            name = next(key for key, value in universe_plugins.items() if value is plugin)
+            options = config.universe.filters.get(name, {}) if config.universe else {}
+            days = tuple(getattr(strategy, "sessions", ()))
+            history = (*getattr(strategy, "warmup_dates", ()), *days)
+            # A session demands the catalog of the session before it, as in the automatic path.
+            previous = [history[history.index(day) - 1] for day in days if history.index(day) > 0]
+            if "contract-catalog" in config.dal.revisions:
+                sessions.setdefault("contract-catalog", set()).update(
+                    plugin.expand([primary], previous, options).items
+                )
+            if CONTRACT_BARS in config.dal.revisions:
+                sessions.setdefault(CONTRACT_BARS, set()).update(
+                    CoverageCell(CONTRACT_BARS, day, product)
+                    for day in days
+                    for product in strategy.products  # type: ignore[attr-defined]
+                )
+    if "execution-costs" in config.dal.revisions:
+        for instance in instances:
+            declared.setdefault("execution-costs", set()).update(
+                _execution_cost_cells(instance.strategy, start, end)
+            )
+
+    def admit(capability: str, cells: set[CoverageCell]) -> _PinnedWindow | None:
+        if not cells:
+            return None
+        return _admit_pinned(
+            config,
+            capability,
+            cells,
+            required=declared.get(capability, ()),
+            providers=providers,
+            work_dir=work_dir / capability,
+            base_dir=base_dir,
+        )
+
+    # Observation cells are read from the admitted catalog, so they follow that admission.
+    for capability in sorted((declared.keys() | sessions.keys()) - {"contract-observation"}):
+        cells = declared.get(capability, set()) | sessions.get(capability, set())
+        if window := admit(capability, cells):
+            admission_cache.pinned[capability] = window
+    catalog = admission_cache.pinned.get("contract-catalog")
+    if catalog is None or "contract-observation" not in config.dal.revisions:
+        return
+    try:
+        observations = _pinned_observation_superset(catalog.admitted)
+    except BatchError:
+        # A row the projection cannot bind is left to the session that reads it.
+        return
+    if window := admit(
+        "contract-observation", observations | declared.get("contract-observation", set())
+    ):
+        admission_cache.pinned["contract-observation"] = window
+
+
 class _CombinedExecutionCostInputs:
     def __init__(self, inputs: tuple[Any, ...]) -> None:
         self._inputs = inputs
@@ -712,6 +954,14 @@ class _ZonedCostInputs:
         return self._inputs.cost(symbol, trading_day, at)
 
 
+def _execution_cost_cells(strategy: Strategy, start: date, end: date) -> set[CoverageCell]:
+    """The execution-cost cells one strategy's replay sessions need."""
+    days = tuple(getattr(strategy, "sessions", ())) or tuple(
+        {cell.day for cell in strategy.demands(start, end) if cell.day is not None}
+    )
+    return {CoverageCell("execution-costs", day, None) for day in days}
+
+
 def _execution_cost_inputs(
     config: BatchConfig,
     strategy: Strategy,
@@ -728,14 +978,10 @@ def _execution_cost_inputs(
 ) -> CostInputs:
     from joseph_dal.execution_costs import ExecutionCostInputs
 
-    days = tuple(getattr(strategy, "sessions", ())) or tuple(
-        {cell.day for cell in strategy.demands(start, end) if cell.day is not None}
-    )
-    cells = {CoverageCell("execution-costs", day, None) for day in days}
     provider, admitted = _admit_cached(
         config,
         "execution-costs",
-        cells,
+        _execution_cost_cells(strategy, start, end),
         providers,
         admission_cache,
         work_dir=work_dir / "execution-costs",
@@ -766,6 +1012,20 @@ def _calendar_days(events: Iterable[Any]) -> set[date]:
     return days
 
 
+def _warmup_sessions(strategy: Strategy) -> int:
+    count = getattr(strategy, "warmup_sessions", None)
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise BatchError("invalid warm-up session count")
+    return count
+
+
+def _calendar_cells(first: date, end: date) -> set[CoverageCell]:
+    return {
+        CoverageCell(CALENDAR, first + timedelta(days=offset), None)
+        for offset in range((end - first).days + 1)
+    }
+
+
 def _plan(
     config: BatchConfig,
     strategy: Strategy,
@@ -775,19 +1035,18 @@ def _plan(
     cache: Path | None,
     manifests: Mapping[str, Mapping[str, Any]],
     revisions: tuple[Path, ...],
+    admission_cache: _AdmissionCache,
 ) -> list[dict[str, Any]]:
     """Derive sessions and warm-up from the admitted calendar before data demands exist."""
-    count = getattr(strategy, "warmup_sessions", None)
-    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-        raise BatchError("invalid warm-up session count")
+    count = _warmup_sessions(strategy)
     start, end = _window(config)
     first = start - timedelta(days=max(21, 3 * count)) if count else start
-    cells = {
-        CoverageCell(CALENDAR, first + timedelta(days=offset), None)
-        for offset in range((end - first).days + 1)
-    }
+    cells = _calendar_cells(first, end)
 
     def admit_calendar(requested: set[CoverageCell]) -> tuple[str, PreflightResult]:
+        window = admission_cache.pinned.get(CALENDAR)
+        if window is not None:
+            return window.scoped(requested)
         return _admit(
             config,
             CALENDAR,
@@ -926,7 +1185,18 @@ def run_batch(
                 bind(share)
 
     instances: list[_PlannedStrategy] = []
+    admission_cache = _AdmissionCache()
     with TemporaryDirectory(prefix="joseph-batch-") as temp:
+        pinned_work = Path(temp) / "pinned"
+        if config.dal.revisions.get(CALENDAR):
+            _prepare_pinned_calendar(
+                config,
+                validated,
+                providers,
+                admission_cache,
+                work_dir=pinned_work,
+                base_dir=base_dir,
+            )
         for klass, strategy, declaration in validated:
             planning: list[dict[str, Any]] = []
             if getattr(strategy, "planning", "none") == "calendar":
@@ -941,6 +1211,7 @@ def run_batch(
                         revisions=tuple(
                             base_dir / p for p in config.dal.revisions.get(CALENDAR, ())
                         ),
+                        admission_cache=admission_cache,
                     )
                 except BatchError:
                     raise
@@ -993,7 +1264,16 @@ def run_batch(
                 "weight strategies sharing an account require the same trading sessions"
             )
 
-        admission_cache = _AdmissionCache()
+        if config.dal.revisions:
+            _prepare_pinned_admissions(
+                config,
+                instances,
+                providers,
+                universe_plugins,
+                admission_cache,
+                work_dir=pinned_work,
+                base_dir=base_dir,
+            )
         authority_provenance = None
         if not pinned and "contract-authority" in config.dal.sources:
             assert cache is not None
