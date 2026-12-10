@@ -126,6 +126,7 @@ class _PlannedStrategy:
     demands: dict[str, set[CoverageCell]]
     planning: list[dict[str, Any]]
     uses_selector: bool
+    execution: joseph_exec.Execution | None
 
 
 @dataclass
@@ -1278,6 +1279,7 @@ def run_batch(
                     and isinstance(primary, str)
                     and any(marker in primary for marker in "%@$*")
                 )
+                execution = None
                 if declaration is not None:
                     declaration.require_clock_demand(strategy_cells.keys())
                     execution = joseph_exec.open_execution(config.execution)
@@ -1311,7 +1313,14 @@ def run_batch(
                 raise BatchError(f"configure sources for each demand of {klass}")
             instances.append(
                 _PlannedStrategy(
-                    klass, strategy, declaration, strategy_cells, demands, planning, uses_selector
+                    klass,
+                    strategy,
+                    declaration,
+                    strategy_cells,
+                    demands,
+                    planning,
+                    uses_selector,
+                    execution,
                 )
             )
 
@@ -1437,6 +1446,7 @@ def run_batch(
                             )
                         ):
                             weight_inputs.contract_day = [row for _, row in stream]
+                    assert instance.execution is not None
                     worker = _replay_weights(
                         config,
                         cast(_WeightStrategy, strategy),
@@ -1454,6 +1464,7 @@ def run_batch(
                         base_dir,
                         admission_cache,
                         weight_capital,
+                        execution=instance.execution,
                         uses_selector=instance.uses_selector,
                     )
                     pending_weights.append((len(published), worker, strategy))
@@ -1856,6 +1867,7 @@ def _replay_weights(
     admission_cache: dict[tuple[str, frozenset[CoverageCell]], tuple[str, PreflightResult]],
     weight_capital: float,
     *,
+    execution: joseph_exec.Execution,
     uses_selector: bool,
 ) -> Generator[
     date | datetime | SessionCapital | None,
@@ -1892,7 +1904,6 @@ def _replay_weights(
     multiplier: dict[str, float] = {}
     margin_rates: dict[str, float] = {}
     feed = GatewayFeed()
-    execution = joseph_exec.open_execution(config.execution)
     engine = TradingDayEngine(
         initial_capital=0.0,
         multiplier=multiplier,

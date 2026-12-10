@@ -15,7 +15,16 @@ def test_unadmitted_execution_capability_stops_before_market_data(tmp_path, monk
         capabilities = ("missing-bars",)
 
     execution = joseph_exec.Execution(Algo())
-    monkeypatch.setattr(joseph_exec, "open_execution", lambda _: execution)
+    calls = []
+    original_open = joseph_exec.open_execution
+
+    def factory(_):
+        calls.append(True)
+        if len(calls) == 1:
+            return execution
+        return original_open("immediate")
+
+    monkeypatch.setattr(joseph_exec, "open_execution", factory)
     accessed = []
     original = batch._admit
 
@@ -40,3 +49,31 @@ def test_unadmitted_execution_capability_stops_before_market_data(tmp_path, monk
         run_batch(config, base_dir=tmp_path / "work", output=tmp_path / "out")
     assert accessed == ["trading_calendar"]
     assert provider_calls and set(provider_calls) == {"trading_calendar"}
+    assert len(calls) == 1
+
+
+def test_replay_uses_the_execution_instance_checked_for_capabilities(tmp_path, monkeypatch):
+    import joseph_exec
+    from joseph_exec_immediate import Immediate
+
+    seen = []
+    created = []
+
+    class Checked(Immediate):
+        capabilities = ("example-bars",)
+
+        def on_order(self, order, context):
+            seen.append(context.data)
+            super().on_order(order, context)
+
+    def factory(_):
+        algorithm = Checked() if not created else Immediate()
+        created.append(algorithm)
+        return joseph_exec.Execution(algorithm)
+
+    monkeypatch.setattr(joseph_exec, "open_execution", factory)
+    path = env_builder(tmp_path, monkeypatch)(rows())
+    config = load_config(path, start="2025-01-02", end="2025-01-03")
+    run_batch(config, base_dir=tmp_path / "work", output=tmp_path / "out")
+    assert len(created) == 1
+    assert seen and all(view is not None for view in seen)
