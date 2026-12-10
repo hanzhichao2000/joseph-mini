@@ -1,6 +1,7 @@
 """Plan and replay configured strategies through the settled-day engine."""
 
 import json
+import re
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
@@ -17,6 +18,7 @@ from types import MappingProxyType, ModuleType
 from typing import Any, Protocol, cast, runtime_checkable
 from zoneinfo import ZoneInfo
 
+import joseph_exec
 import joseph_trading_gw
 from joseph_dal import (
     CoverageCell,
@@ -246,6 +248,7 @@ def _replay(
         session_admission=strategy.session_admission,
         gateway=joseph_trading_gw.open_session(config.gateway, feed=feed, cost_inputs=cost_inputs),
         feed=feed,
+        execution=joseph_exec.open_execution(config.execution),
     )
     results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()
@@ -1277,6 +1280,19 @@ def run_batch(
                 )
                 if declaration is not None:
                     declaration.require_clock_demand(strategy_cells.keys())
+                    execution = joseph_exec.open_execution(config.execution)
+                    try:
+                        joseph_exec.check_capabilities(execution, strategy_cells.keys())
+                    except joseph_exec.ExecutionError:
+
+                        def safe(value: str) -> str:
+                            return value if re.fullmatch(r"[A-Za-z0-9_.-]+", value) else "<invalid>"
+
+                        missing = sorted(set(execution.capabilities) - strategy_cells.keys())
+                        raise BatchError(
+                            f"algorithm {safe(execution.algo_id)} has unadmitted capabilities "
+                            f"{', '.join(map(safe, missing))} for strategy {safe(klass)}"
+                        ) from None
                     products = _weight_products(strategy, config)
                     sessions = tuple(getattr(strategy, "sessions", ()))
                     history = (*getattr(strategy, "warmup_dates", ()), *sessions)
@@ -1881,6 +1897,7 @@ def _replay_weights(
         session_admission=strategy.session_admission,
         gateway=joseph_trading_gw.open_session(config.gateway, feed=feed, cost_inputs=cost_inputs),
         feed=feed,
+        execution=joseph_exec.open_execution(config.execution),
     )
     results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()

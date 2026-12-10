@@ -7,6 +7,7 @@ from itertools import groupby
 from math import fsum, isfinite, nextafter
 from typing import Any, Protocol
 
+import joseph_exec
 from joseph_api.execution import ExecutionReport, ExecutionReportKind, OrderCommand
 from joseph_trading_gw import GatewaySession
 
@@ -100,6 +101,8 @@ class _Submit:
     order: Order
     bar: Bar
     after: tuple[str, ...] = ()
+    decision_id: str | None = None
+    leg: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +171,8 @@ def replay_day(
     _bars: Sequence[Mapping[str, Bar]] | None = None,
     _economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
     _resize_target: Callable[[int, str, float, bool, bool], float] | None = None,
+    _execution: joseph_exec.Execution | None = None,
+    _decision_views: Mapping[datetime, joseph_exec.AsOfView] | None = None,
 ) -> DayResult:
     """Replay index futures with scalar or per-contract fill economics."""
     if not isfinite(initial_capital) or initial_capital < 0:
@@ -611,7 +616,13 @@ def replay_day(
                                 )
                             )
                         else:
-                            yield _Submit(candidate, current, tuple(closing_ids))
+                            yield _Submit(
+                                candidate,
+                                current,
+                                tuple(closing_ids),
+                                f"{trading_date.isoformat()}#{opportunity_index}",
+                                attempt,
+                            )
                             try:
                                 accepted = oms.snapshot(candidate.order_id).status == "ACCEPTED"
                             except KeyError:
@@ -657,7 +668,13 @@ def replay_day(
                         quantity=leg.quantity,
                     )
                     previous_count = len(fills)
-                    yield _Submit(candidate, current)
+                    yield _Submit(
+                        candidate,
+                        current,
+                        (),
+                        f"{trading_date.isoformat()}#{opportunity_index}",
+                        attempt,
+                    )
                     if len(fills) == previous_count:
                         break
                     attempt += 1
@@ -811,6 +828,44 @@ def replay_day(
             tuple(fill.model_copy(deep=True) for fill in fills),
         ):
             return
+        forced = order.intent_source == "BACKTEST_FINALIZE"
+        command = OrderCommand(
+            order_id=order.order_id,
+            symbol=order.symbol,
+            side=order.side,
+            offset=order.offset,
+            type=order.order_type,
+            quantity=order.quantity,
+            price=order.price,
+            timing="same_close" if forced or not _next_open else "next_open",
+            as_of=bar.timestamp,
+            after=event.after,
+        )
+        if event.decision_id is not None and _execution is not None:
+
+            def admitted(command: OrderCommand) -> None:
+                child = Order(
+                    order_id=command.order_id,
+                    timestamp=command.as_of,
+                    symbol=command.symbol,
+                    side=command.side,
+                    offset=command.offset,
+                    order_type=command.type,
+                    quantity=command.quantity,
+                    price=command.price,
+                )
+                place(child, bar, command)
+
+            _execution.execute(
+                joseph_exec.PlannedOrder(command, event.decision_id, event.leg),
+                data=_decision_views.get(bar.timestamp) if _decision_views is not None else None,
+                submit=admitted,
+            )
+        else:
+            place(order, bar, command)
+
+    def place(order: Order, bar: Bar, command: OrderCommand) -> None:
+        nonlocal admitted_record
         oms.submit(order)
         if order.offset == "OPEN":
             reason, admitted_record = admit_opening(order, bar.close, bar.close)
@@ -821,20 +876,7 @@ def replay_day(
         oms.accept(order.order_id)
         forced = order.intent_source == "BACKTEST_FINALIZE"
         known_orders[order.order_id] = order
-        _gateway.submit(
-            OrderCommand(
-                order_id=order.order_id,
-                symbol=order.symbol,
-                side=order.side,
-                offset=order.offset,
-                type=order.order_type,
-                quantity=order.quantity,
-                price=order.price,
-                timing="same_close" if forced or not _next_open else "next_open",
-                as_of=bar.timestamp,
-                after=event.after,
-            )
-        )
+        _gateway.submit(command)
         if drain() and recheck(bar.timestamp):
             drain()
         snapshot = oms.snapshot(order.order_id)
@@ -904,9 +946,13 @@ class TradingDayEngine:
         session_admission: bool = False,
         gateway: GatewaySession | None = None,
         feed: GatewayFeed | None = None,
+        execution: joseph_exec.Execution | None = None,
     ) -> None:
         """Carry settled state between day replays. Without a session, the bar gateway `gw-bar`
         is opened on a fresh feed."""
+        self._execution = (
+            execution if execution is not None else joseph_exec.open_execution("immediate")
+        )
         self._session_admission = session_admission
         self._feed = feed if feed is not None else GatewayFeed()
         session = gateway
@@ -1093,6 +1139,7 @@ class TradingDayEngine:
                 _bars=contract_bars,
                 _economic_updates=economic_updates,
                 _resize_target=resize_target,
+                _execution=self._execution,
             )
         except BaseException:
             # A day that asked something of the gateway, applied one of its reports, or pushed a
