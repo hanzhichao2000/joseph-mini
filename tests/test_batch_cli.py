@@ -74,7 +74,7 @@ def test_numeric_date_is_not_a_configured_day(tmp_path, config):
 def test_cli_bootstraps_plugin_declarations_once_and_passes_context(tmp_path, config, monkeypatch):
     from joseph_api.env import Declaration
 
-    declaration = Declaration(owner="tsl", name="JOSEPH_TSL_WINDOW_ROOT", required=True)
+    declaration = Declaration(owner="fixture", name="JOSEPH_FIXTURE_WINDOW_ROOT", required=True)
     module = ModuleType("example_plugin")
     module.STRATEGIES = {"Example": type("Example", (), {})}
     provider = type(
@@ -82,7 +82,7 @@ def test_cli_bootstraps_plugin_declarations_once_and_passes_context(tmp_path, co
     )
     module.DAL_PROVIDERS = {"example": provider}
     monkeypatch.setattr(batch, "import_module", lambda _: module)
-    context = SimpleNamespace(values={"JOSEPH_TSL_WINDOW_ROOT": "/frozen"})
+    context = SimpleNamespace(values={"JOSEPH_FIXTURE_WINDOW_ROOT": "/frozen"})
     received = []
     bootstraps = []
     monkeypatch.setattr(
@@ -98,7 +98,7 @@ def test_cli_bootstraps_plugin_declarations_once_and_passes_context(tmp_path, co
     assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 0
     assert len(bootstraps) == 1
     assert bootstraps[0]["declarations"] == [declaration]
-    assert bootstraps[0]["reservations"] == [("tsl", "JOSEPH_TSL_")]
+    assert bootstraps[0]["reservations"] == [("fixture", "JOSEPH_FIXTURE_")]
     assert received[0]["runtime"] is context
 
 
@@ -112,13 +112,13 @@ def test_run_batch_passes_frozen_values_to_provider_discovery(tmp_path, config, 
         "discover_batch_providers",
         lambda modules, **kw: seen.append(kw) or (_ for _ in ()).throw(RuntimeError("stop")),
     )
-    context = SimpleNamespace(values={"JOSEPH_TSL_WINDOW_ROOT": "/frozen"})
+    context = SimpleNamespace(values={"JOSEPH_FIXTURE_WINDOW_ROOT": "/frozen"})
     path = tmp_path / "config.json"
     path.write_text(json.dumps(config))
     loaded = load_config(path)
     with pytest.raises(RuntimeError, match="stop"):
         batch.run_batch(loaded, base_dir=tmp_path, output=tmp_path / "out", runtime=context)
-    assert seen == [{"offline_config": {"JOSEPH_TSL_WINDOW_ROOT": "/frozen"}}]
+    assert seen == [{"offline_config": {"JOSEPH_FIXTURE_WINDOW_ROOT": "/frozen"}}]
 
 
 def _no_data(*args, **kwargs):
