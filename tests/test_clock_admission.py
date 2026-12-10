@@ -92,7 +92,7 @@ def test_ordered_incremental_decisions_keep_strategy_views(clock_data, monkeypat
     seen = []
     strategy = SimpleNamespace(
         incremental_clock_request=lambda: (grid, {"close"}),
-        decide=lambda stamp, view: seen.append(view.rows("index-bars-5m")) or (),
+        decide=lambda stamp, view: seen.append(view) or (),
     )
     days = tuple(sorted(cell.day for cell in grid))
     inputs = _WeightInputs({}, {"index-bars-5m": set(grid)}, {}, ())
@@ -104,8 +104,10 @@ def test_ordered_incremental_decisions_keep_strategy_views(clock_data, monkeypat
         assert next(ordered) == next(iter(grid[next(cell for cell in grid if cell.day == day)]))
         decisions = next(ordered)
         assert len(decisions) == 1
-        assert decisions[0].view.rows("index-bars-5m") == seen[index]
-        assert [row["day"] for row in seen[index]] == [str(d) for d in days[: index + 1]]
+        assert decisions[0].view is seen[index]
+        assert [row["day"] for row in seen[index].rows("index-bars-5m")] == [
+            str(d) for d in days[: index + 1]
+        ]
 
 
 def test_optional_late_field_keeps_the_general_visibility_path(clock_data):
