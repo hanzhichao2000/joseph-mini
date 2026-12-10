@@ -11,7 +11,7 @@ requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
 dependencies = [
     "pydantic-settings>=2.13.1",
-    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@d71b113986f9146eb661919e0589d68807a5f7ff",
+    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@fbad302f99b49038f6e32e452bf63c1e09221ac4",
     "joseph-trading-gw @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@f6a2340e1eff466afef2e5c8ff8d65266a34cf9a",
     "joseph-trading-gw-bar @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@f6a2340e1eff466afef2e5c8ff8d65266a34cf9a#subdirectory=plugins/bar",
     "PyYAML>=6",
@@ -22,7 +22,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8", "ruff>=0.17.6", "mypy>=2.4.1", "pre-commit>=3", "pandas>=2", "types-PyYAML>=6",
-    "joseph-dal-universe-futures @ git+https://github.com/hanzhichao2000/joseph-dal.git@d71b113986f9146eb661919e0589d68807a5f7ff#subdirectory=providers/universe-futures",
+    "joseph-dal-universe-futures @ git+https://github.com/hanzhichao2000/joseph-dal.git@fbad302f99b49038f6e32e452bf63c1e09221ac4#subdirectory=providers/universe-futures",
 ]
 ux = ["rich>=14.3.3"]
 

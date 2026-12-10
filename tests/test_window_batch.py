@@ -1,0 +1,217 @@
+import json
+from datetime import date
+
+import pytest
+import yaml
+from joseph_dal.preflight import PreflightResult
+from joseph_dal.streaming import ScopedRevision
+from test_batch_universe_wiring import (
+    _activate_selector_fixture,
+    _selector_config,
+    _selector_data_with_null_on,
+)
+from test_batch_weights import env_builder, rows, run
+
+from joseph_mini import batch
+
+
+def test_weight_window_path_matches_legacy_tables_through_batch(tmp_path, monkeypatch):
+    config_path = env_builder(tmp_path, monkeypatch)(rows())
+    baseline = run(tmp_path, config_path, "baseline")
+    config = yaml.safe_load(config_path.read_text())
+    revisions = {}
+    for receipt in (tmp_path / "baseline-work" / "cache").rglob("receipt.json"):
+        capability = json.loads(receipt.read_text())["capability_id"]
+        revisions.setdefault(capability, []).append(str(receipt.parent))
+    pinned = yaml.safe_load(config_path.read_text())
+    pinned["dal"].pop("cache_dir")
+    pinned["dal"]["revisions"] = revisions
+    pinned_path = tmp_path / "pinned.yaml"
+    pinned_path.write_text(yaml.safe_dump(pinned))
+    run(tmp_path, pinned_path, "pinned")
+    for path in (tmp_path / "baseline" / "strategy-1").glob("*.parquet"):
+        assert path.read_bytes() == (tmp_path / "pinned" / "strategy-1" / path.name).read_bytes()
+    config["dal"]["sources"]["contract-authority"] = ["fixture"]
+    config_path.write_text(yaml.safe_dump(config))
+
+    def prepare(
+        config, instances, providers, universe_plugins, admission_cache, *, work_dir, cache_dir
+    ):
+        demands = {}
+        for instance in instances:
+            for capability, cells in instance.demands.items():
+                if capability in batch._GOVERNED:
+                    demands.setdefault(capability, set()).update(cells)
+        for capability, cells in demands.items():
+            provider, result = batch._admit(
+                config,
+                capability,
+                cells,
+                providers,
+                work_dir=work_dir / capability,
+                cache=cache_dir,
+                manifests={},
+            )
+            window = object.__new__(batch._WindowAdmission)
+            window.capability = capability
+            window.cells = frozenset(cells)
+            window.candidates = [(provider, result, frozenset())]
+            admission_cache.windows[capability] = window
+        admission_cache.window_mode = True
+        return {"capability": "contract-authority", "pinned": False, "receipt": {}}
+
+    monkeypatch.setattr(batch, "_prepare_window_admissions", prepare)
+    actual = run(tmp_path, config_path, "window")
+    for name, table in baseline.instances["strategy-1"].tables.items():
+        assert table.equals(actual.instances["strategy-1"].tables[name]), name
+    for path in (tmp_path / "baseline" / "strategy-1").glob("*.parquet"):
+        assert path.read_bytes() == (tmp_path / "window" / "strategy-1" / path.name).read_bytes()
+    provenance = actual.manifest["instances"][0]["provenance"]
+    assert any(
+        item["capability"] == "contract-authority" and not item["pinned"] for item in provenance
+    )
+    assert any(row.get("receipt") for item in provenance for row in item.get("revisions", []))
+
+    def prepare_gap(*args, **kwargs):
+        result = prepare(*args, **kwargs)
+        window = args[4].windows["contract-bars-5m"]
+        provider, admitted, _ = window.candidates[0]
+        missing = frozenset(cell for cell in window.cells if cell.day == date(2025, 1, 3))
+        remaining = tuple(
+            ScopedRevision(item.revision, item.scope - missing, item.provider)
+            for item in admitted.revisions
+            if item.scope - missing
+        )
+        window.candidates = [(provider, PreflightResult(remaining, [], {}), missing)]
+        return result
+
+    from weight_stub import WeightStub
+
+    decisions = []
+    decide = WeightStub.decide
+
+    def capture(self, as_of, view):
+        decisions.append(as_of.date())
+        return decide(self, as_of, view)
+
+    monkeypatch.setattr(WeightStub, "decide", capture)
+    monkeypatch.setattr(batch, "_prepare_window_admissions", prepare_gap)
+    with pytest.raises(batch.BatchError, match="required cells missing"):
+        run(tmp_path, config_path, "window-gap")
+    assert date(2025, 1, 2) in decisions
+    assert date(2025, 1, 3) not in decisions
+
+
+def test_no_pick_does_not_require_a_missing_session_bar_through_batch(tmp_path, monkeypatch):
+    build = env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    data = _selector_data_with_null_on("2025-01-02")
+    config_path = _selector_config(build, data)
+    config = yaml.safe_load(config_path.read_text())
+    config["strategies"][0]["params"]["weight"] = 0.0
+    config_path.write_text(yaml.safe_dump(config))
+    from weight_stub import WeightStub
+
+    original = WeightStub.__init__
+
+    def init(self, primary_instrument, **kwargs):
+        original(self, **kwargs)
+        self.primary_instrument = primary_instrument
+
+    monkeypatch.setattr(WeightStub, "__init__", init)
+    baseline = run(tmp_path, config_path, "null-baseline")
+    data["contract-bars-5m"] = [
+        row for row in data["contract-bars-5m"] if row["day"] != "2025-01-03"
+    ]
+    config_path = _selector_config(build, data)
+    config = yaml.safe_load(config_path.read_text())
+    config["strategies"][0]["params"]["weight"] = 0.0
+    config["dal"]["sources"]["contract-authority"] = ["fixture"]
+    config_path.write_text(yaml.safe_dump(config))
+
+    def prepare(config, instances, providers, universe_plugins, cache, *, work_dir, cache_dir):
+        instance = instances[0]
+        strategy = instance.strategy
+        history = (*strategy.warmup_dates, *strategy.sessions)
+        plugin = universe_plugins["futures"]
+        previous = [history[history.index(day) - 1] for day in strategy.sessions]
+        demands = {
+            cap: set(cells) for cap, cells in instance.demands.items() if cap in batch._GOVERNED
+        }
+        demands["contract-catalog"] = set(
+            plugin.expand([strategy.primary_instrument], previous, {}).items
+        )
+        demands["contract-bars-5m"] = {
+            batch.CoverageCell("contract-bars-5m", day, product)
+            for day in strategy.sessions
+            for product in strategy.products
+        }
+
+        def add(capability, cells, missing=frozenset()):
+            parts = [
+                batch._admit(
+                    config,
+                    capability,
+                    {cell},
+                    providers,
+                    work_dir=work_dir / capability / str(index),
+                    cache=cache_dir,
+                    manifests={},
+                )
+                for index, cell in enumerate(cells - missing)
+            ]
+            provider = parts[0][0]
+            result = PreflightResult(
+                tuple(revision for _, part in parts for revision in part.revisions), [], {}
+            )
+            window = object.__new__(batch._WindowAdmission)
+            window.capability = capability
+            window.cells = frozenset(cells)
+            window.candidates = [(provider, result, missing)]
+            cache.windows[capability] = window
+
+        for capability, cells in demands.items():
+            missing = frozenset(
+                cell
+                for cell in cells
+                if capability == "contract-bars-5m" and cell.day == date(2025, 1, 3)
+            )
+            add(capability, cells, missing)
+        add(
+            "contract-observation",
+            batch._catalog_observation_superset(cache.windows["contract-catalog"]),
+        )
+        cache.window_mode = True
+        return {"capability": "contract-authority", "pinned": False, "receipt": {}}
+
+    monkeypatch.setattr(batch, "_prepare_window_admissions", prepare)
+    result = run(tmp_path, config_path, "null-window")
+    assert all(
+        table.equals(result.instances["strategy-1"].tables[name])
+        for name, table in baseline.instances["strategy-1"].tables.items()
+    )
+    for path in (tmp_path / "null-baseline" / "strategy-1").glob("*.parquet"):
+        assert (
+            path.read_bytes() == (tmp_path / "null-window" / "strategy-1" / path.name).read_bytes()
+        )
+
+    # Keep the same missing bar, but make its session resolve a contract.
+    required = _selector_data_with_null_on(None)
+    required["contract-bars-5m"] = data["contract-bars-5m"]
+    config_path = _selector_config(build, required)
+    config = yaml.safe_load(config_path.read_text())
+    config["strategies"][0]["params"]["weight"] = 0.0
+    config["dal"]["sources"]["contract-authority"] = ["fixture"]
+    config_path.write_text(yaml.safe_dump(config))
+    decisions = []
+    original_decide = WeightStub.decide
+
+    def capture(self, as_of, view):
+        decisions.append(as_of.date())
+        return original_decide(self, as_of, view)
+
+    monkeypatch.setattr(WeightStub, "decide", capture)
+    with pytest.raises(batch.BatchError, match="required cells missing"):
+        run(tmp_path, config_path, "null-required")
+    assert date(2025, 1, 2) in decisions
+    assert date(2025, 1, 3) not in decisions
