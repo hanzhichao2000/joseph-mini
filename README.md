@@ -94,6 +94,13 @@ offline replay, omit `cache_dir` and supply `dal.revisions` (capability to list 
 revision directories) or `dal.replay_manifests` (capability to DAL manifest file)
 for each capability with one selected provider each.
 
+With `dal.revisions`, Mini admits each capability's pinned revisions once for the
+whole run before the first session, strictly and from that one provider, and scopes every
+later demand from that admission instead of admitting per demand. A cell a strategy
+declares must be covered before replay; a cell only a later session can need is reported
+when that session requires it. Replay manifests keep their exact-demand validation on every
+read.
+
 When automatic sources include `contract-authority`, Mini admits the configured
 file-only market inputs for the window, verifies their retained revisions against
 one authority before replay, and records the authority as unpinned. Session reads
