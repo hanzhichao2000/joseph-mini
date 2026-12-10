@@ -1128,6 +1128,18 @@ def test_intraday_truncation_leaves_the_morning_decision_unchanged(tmp_path, env
         self.weight = view.rows(self.clock)[-1]["close"] / 5000
         return original_decide(self, as_of, view)
 
+    import joseph_trading_gw
+    from test_execution_routing import RecordingGateway
+
+    original_open = joseph_trading_gw.open_session
+    sessions = []
+
+    def recording_session(*args, **kwargs):
+        session = RecordingGateway(original_open(*args, **kwargs))
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(joseph_trading_gw, "open_session", recording_session)
     monkeypatch.setattr(WeightStub, "decide", decide)
     morning_cutoff = datetime(2025, 1, 2, 9, 35)
     source = rows()
@@ -1160,6 +1172,12 @@ def test_intraday_truncation_leaves_the_morning_decision_unchanged(tmp_path, env
         }
 
     assert through_cutoff(baseline) == through_cutoff(altered) == through_cutoff(truncated)
+    commands = [
+        [command for command in session.commands if command.as_of <= morning_cutoff]
+        for session in sessions
+    ]
+    assert len(commands) == 3 and commands[0]
+    assert commands[0] == commands[1] == commands[2]
     assert [r["weight"] for r in _decision_rows(altered, "2025-01-02#1")[0]] == [0.2]
     morning = "2025-01-02#0"  # the 09:35 decision
     for name, left, right in zip(
