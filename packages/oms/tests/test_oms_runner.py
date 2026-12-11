@@ -75,7 +75,7 @@ def test_wakeup_planner_checks_visible_reports(tmp_path):
 
     suite = load_vector_suite("extensions")
     case = next(c for c in suite["cases"] if c["name"] == "stepping_wakeup_and_event_order")
-    case["input"]["planner"]["plans"][1]["expect_state"]["filled_quantity"] = 3
+    case["input"]["planner"]["plans"][2]["expect_state"]["filled_quantity"] = 6
     suite["cases"] = [case]
     suite["digests"] = {
         case["name"]: digest(

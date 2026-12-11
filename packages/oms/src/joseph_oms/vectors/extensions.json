@@ -996,18 +996,7 @@
                   "logical_order_id": "s"
                 }
               ],
-              "next_wakeup": "2025-01-01T09:03:00",
-              "expect_state": {
-                "filled_quantity": 4,
-                "admitted_reports": [
-                  {
-                    "report_id": "f1"
-                  },
-                  {
-                    "report_id": "f1b"
-                  }
-                ]
-              }
+              "next_wakeup": "2025-01-01T09:03:00"
             },
             {
               "logical_order_id": "s",
@@ -1025,7 +1014,21 @@
                   "logical_order_id": "s"
                 }
               ],
-              "call_index": 1
+              "call_index": 1,
+              "expect_state": {
+                "filled_quantity": 7.0,
+                "admitted_reports": [
+                  {
+                    "report_id": "f1"
+                  },
+                  {
+                    "report_id": "f2"
+                  },
+                  {
+                    "report_id": "f2b"
+                  }
+                ]
+              }
             }
           ],
           "owner_needs": [
@@ -1058,7 +1061,7 @@
                 "kind": "fill",
                 "gateway_id": "gw-bar",
                 "venue_clock": "2025-01-01T09:01:00",
-                "quantity": 3,
+                "quantity": 4,
                 "price": 100,
                 "trading_day": "2025-01-01"
               }
@@ -1073,28 +1076,14 @@
             "logical_order_id": "s",
             "expect": {
               "status": "PARTIAL",
-              "in_flight_quantity": 1
+              "filled_quantity": 4.0,
+              "in_flight_quantity": 0.0
             }
           },
           {
             "op": "assert_has_open_order",
             "symbol": "IF2506",
             "expect": true
-          },
-          {
-            "op": "queue_reports",
-            "reports": [
-              {
-                "report_id": "f1b",
-                "order_id": "s1",
-                "kind": "fill",
-                "gateway_id": "gw-bar",
-                "venue_clock": "2025-01-01T09:02:00",
-                "quantity": 1,
-                "price": 100,
-                "trading_day": "2025-01-01"
-              }
-            ]
           },
           {
             "op": "step",
@@ -1116,8 +1105,36 @@
                 "order_id": "s2",
                 "kind": "fill",
                 "gateway_id": "gw-bar",
+                "venue_clock": "2025-01-01T09:02:30",
+                "quantity": 2,
+                "price": 100,
+                "trading_day": "2025-01-01"
+              }
+            ]
+          },
+          {
+            "op": "step",
+            "at": "2025-01-01T09:02:30"
+          },
+          {
+            "op": "assert_logical_status",
+            "logical_order_id": "s",
+            "expect": {
+              "status": "PARTIAL",
+              "filled_quantity": 6.0,
+              "in_flight_quantity": 1.0
+            }
+          },
+          {
+            "op": "queue_reports",
+            "reports": [
+              {
+                "report_id": "f2b",
+                "order_id": "s2",
+                "kind": "fill",
+                "gateway_id": "gw-bar",
                 "venue_clock": "2025-01-01T09:03:00",
-                "quantity": 3,
+                "quantity": 1,
                 "price": 100,
                 "trading_day": "2025-01-01"
               }
@@ -1126,6 +1143,15 @@
           {
             "op": "step",
             "at": "2025-01-01T09:03:00"
+          },
+          {
+            "op": "assert_logical_status",
+            "logical_order_id": "s",
+            "expect": {
+              "status": "PARTIAL",
+              "filled_quantity": 7.0,
+              "in_flight_quantity": 3.0
+            }
           },
           {
             "op": "queue_reports",
@@ -1405,7 +1431,7 @@
     "deadline_delta_risk_refusal": "5004c945405c451bd3869f533853ea94c3a6ef97d71c492fc9fbf736e5bf38d1",
     "deadline_no_gap_fill": "952700cdbdfd081535b9dd3d5b04f71f2989f19160c38be0a1d2f5c3e8db25d8",
     "deadline_window_overtakes": "1d52830915651cdf491c6211063c0728ad14cc4860bea3615abe6482ceb58a34",
-    "stepping_wakeup_and_event_order": "4fe152307c627b7717e65b2967909be28cd05f19c1e1cd1ad41678bd781861e0",
+    "stepping_wakeup_and_event_order": "730c56ba3b7247bb33601b73d46bc042c45cf43b61efb17669c1d1250bc89753",
     "unsupported_owner_capabilities_refused": "9daba3ba84c85a9b7528a565191004e550a0c8389550949cb3f55adac9eab5c7",
     "invalid_algo_and_timing_combinations_refused": "9024d3c437d6a5cf4830f533cf64cb907f522ffbed209003c42aa88d83e7c432",
     "window_cancel_without_delta": "f103680b416c851bb23470f582eb7561cef5365afa63b7f7ae90e173f159047f"
