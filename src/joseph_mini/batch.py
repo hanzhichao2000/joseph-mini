@@ -1821,6 +1821,7 @@ def _ordered_weight_days(
     admitted = inputs.admitted.get(clock)
     verified_clock = None
     history = None
+    window_clock_provenance: list[dict[str, Any]] = []
     clock_request = getattr(strategy, "incremental_clock_request", None)
     if clock_request is not None:
         from joseph_mini._clock_admission import _admit_incremental_clock
@@ -1835,8 +1836,13 @@ def _ordered_weight_days(
                     window = inputs.windows[clock]
                     revisions = []
                     for day in sorted({cell.day for cell in cells}, key=str):
-                        _, result = window.select({cell for cell in cells if cell.day == day})
+                        provider, result = window.select(
+                            {cell for cell in cells if cell.day == day}
+                        )
                         revisions.extend(result.revisions)
+                        window_clock_provenance.append(
+                            _window_provenance(clock, provider, result, window)
+                        )
                     admitted = PreflightResult(
                         _coalesce_scoped_revisions(revisions), [], {"revisions": []}
                     )
@@ -1844,8 +1850,7 @@ def _ordered_weight_days(
 
                 covers = getattr(dal_verify, "replay_verification_covers", None)
                 keep_history = (
-                    not inputs.windows
-                    and set(inputs.strategy_cells) == {clock}
+                    set(inputs.strategy_cells) == {clock}
                     and covers is not None
                     and covers(scoped.revision for scoped in admitted.revisions)
                 )
@@ -1853,6 +1858,8 @@ def _ordered_weight_days(
                     clock, admitted, grid, fields, keep_history=keep_history
                 )
                 verified_clock, history = proof.capability, proof.history
+                if history is not None and window_clock_provenance:
+                    inputs.provenance.extend(window_clock_provenance)
                 del request, grid
         except (TypeError, ValueError) as exc:
             raise BatchError(f"incremental clock admission failed: {exc}") from exc

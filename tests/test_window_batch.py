@@ -470,3 +470,95 @@ def test_no_pick_does_not_require_a_missing_session_bar_through_batch(tmp_path, 
         run(tmp_path, config_path, "null-required")
     assert date(2025, 1, 2) in decisions
     assert date(2025, 1, 3) not in decisions
+
+
+def test_window_incremental_clock_matches_non_history_tables_and_keeps_clock_provenance(
+    tmp_path, monkeypatch
+):
+    from datetime import datetime
+
+    from joseph_dal import CoverageCell
+    from test_batch_weights import shanghai
+    from weight_stub import WeightStub
+
+    data = rows()
+    for row in list(data["example-bars"]):
+        if row["day"] == "2025-01-02":
+            data["example-bars"].append(
+                {
+                    key: value.replace("2025-01-02", "2024-12-31")
+                    if isinstance(value, str)
+                    else value
+                    for key, value in row.items()
+                }
+            )
+    for row in data["example-bars"]:
+        row["known_at"] = row["timestamp"]
+    monkeypatch.setattr(WeightStub, "lookback_sessions", 1)
+    monkeypatch.setattr(
+        WeightStub,
+        "demands",
+        lambda self, start, end: [
+            CoverageCell(self.clock, day, product)
+            for day in (*self.warmup_dates, *self.sessions)
+            for product in self.products
+        ],
+    )
+    config_path, _, _ = _window_replay_fixture_with_data(tmp_path, monkeypatch, data)
+    revisions = {}
+    for receipt in (tmp_path / "baseline-work" / "cache").rglob("receipt.json"):
+        capability = json.loads(receipt.read_text())["capability_id"]
+        revisions.setdefault(capability, []).append(str(receipt.parent))
+    pinned = yaml.safe_load(config_path.read_text())
+    pinned["dal"].pop("cache_dir")
+    pinned["dal"]["sources"].pop("contract-authority")
+    pinned["dal"]["revisions"] = revisions
+    pinned_path = tmp_path / "pinned.yaml"
+    pinned_path.write_text(yaml.safe_dump(pinned))
+    run(tmp_path, pinned_path, "pinned")
+
+    def clock_request(self):
+        return (
+            {
+                CoverageCell(self.clock, day, "IF"): {
+                    datetime.fromisoformat(shanghai(day.isoformat(), clock))
+                    for clock in ("09:35", "15:00")
+                }
+                for day in (*self.warmup_dates, *self.sessions)
+            },
+            {"close"},
+        )
+
+    monkeypatch.setattr(WeightStub, "incremental_clock_request", clock_request, raising=False)
+    monkeypatch.setattr(batch, "_GOVERNED", batch._GOVERNED | {"example-bars"})
+    monkeypatch.setattr(
+        batch._ParsedWindow, "__init__", lambda *args, **kwargs: pytest.fail("parsed window used")
+    )
+    run(tmp_path, config_path, "incremental")
+    paths = list((tmp_path / "baseline" / "strategy-1").glob("*.parquet"))
+    assert paths
+    for path in paths:
+        for name in ("pinned", "incremental"):
+            assert path.read_bytes() == (tmp_path / name / "strategy-1" / path.name).read_bytes()
+    manifest = json.loads((tmp_path / "incremental" / "manifest.json").read_text())
+    provenance = [
+        item
+        for item in manifest["instances"][0]["provenance"]
+        if item["capability"] == "example-bars"
+    ]
+    assert len(provenance) == 3
+    assert [item["revisions"][0]["scope"][0]["day"] for item in provenance] == [
+        "2024-12-31",
+        "2025-01-02",
+        "2025-01-03",
+    ]
+    assert provenance[0]["revisions"][0]["receipt"] == provenance[1]["revisions"][0]["receipt"]
+
+
+def _window_replay_fixture_with_data(tmp_path, monkeypatch, data):
+    original = globals()["rows"]
+    monkeypatch.setitem(globals(), "rows", lambda: data)
+    try:
+        return _window_replay_fixture(tmp_path, monkeypatch)
+    finally:
+        monkeypatch.setitem(globals(), "rows", original)

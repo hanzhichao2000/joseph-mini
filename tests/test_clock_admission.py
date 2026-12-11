@@ -263,3 +263,123 @@ def test_rejects_missing_slot_after_proven_empty_prefix(clock_data):
     grid[second].add(next(iter(grid[second])) + timedelta(minutes=5))
     with pytest.raises(ValueError, match="incomplete"):
         _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
+
+
+def _window_clock_fixture(clock_data, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from joseph_dal import verify
+
+    from joseph_mini import batch
+
+    admitted, grid, provider, _ = clock_data
+    capability = "index-bars-5m"
+    monkeypatch.setattr(batch, "select_preflight", lambda *args, **kwargs: ("fixture", admitted))
+    monkeypatch.setattr(verify, "replay_verification_covers", lambda revisions: True)
+    window = batch._WindowAdmission(
+        capability, grid, ["fixture"], {}, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    inputs = batch._WeightInputs({}, {capability: set(grid)}, {}, (), {capability: window}, [])
+    seen = []
+    strategy = SimpleNamespace(
+        incremental_clock_request=lambda: (grid, {"close"}),
+        decide=lambda stamp, view: seen.append(view) or (),
+    )
+    return inputs, strategy, grid, provider, seen
+
+
+def test_ordered_weight_days_uses_window_history_and_records_clock_provenance_once_per_day(
+    clock_data, monkeypatch, tmp_path
+):
+    from joseph_mini import batch
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+
+    inputs, strategy, grid, _, seen = _window_clock_fixture(clock_data, monkeypatch, tmp_path)
+    calls = []
+    original = batch._weight_events
+
+    def events(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(batch, "_weight_events", events)
+    days = tuple(sorted(cell.day for cell in grid))
+    ordered = batch._ordered_weight_days(
+        strategy, _WeightDecisionDeclaration("index-bars-5m", 1), inputs, days, days, True
+    )
+    for index, day in enumerate(days):
+        assert next(ordered) == next(iter(grid[next(cell for cell in grid if cell.day == day)]))
+        decisions, views = next(ordered)
+        assert len(decisions) == 1
+        assert views[decisions[0].as_of] is seen[index]
+        assert [row["day"] for row in seen[index].rows("index-bars-5m")] == [
+            str(d) for d in days[: index + 1]
+        ]
+    assert not calls
+    assert len(inputs.provenance) == 2
+    receipts = []
+    for day, item in zip(days, inputs.provenance):
+        assert item["capability"] == "index-bars-5m"
+        assert item["revisions"][0]["scope"] == [
+            {"capability_id": "index-bars-5m", "day": str(day), "symbol": "IF"}
+        ]
+        receipts.append(item["revisions"][0]["receipt"])
+    assert isinstance(receipts[0], batch._WindowReceipt)
+    assert receipts[0] is receipts[1]
+
+
+def test_ordered_weight_days_window_fallback_does_not_duplicate_provenance(
+    clock_data, monkeypatch, tmp_path
+):
+    from joseph_mini import batch
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+
+    inputs, strategy, grid, provider, seen = _window_clock_fixture(
+        clock_data, monkeypatch, tmp_path
+    )
+    provider.mutate = staticmethod(
+        lambda row: [dict(row, extra=3, availability={"extra": "2030-01-01T00:00:00Z"})]
+    )
+    calls = []
+    original = batch._weight_events
+
+    def events(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(batch, "_weight_events", events)
+    days = tuple(sorted(cell.day for cell in grid))
+    values = list(
+        batch._ordered_weight_days(
+            strategy, _WeightDecisionDeclaration("index-bars-5m", 1), inputs, days, days, True
+        )
+    )
+    assert len(values) == 4 and len(seen) == 2
+    assert len(calls) == 4
+    assert len(inputs.provenance) == 5
+
+
+def test_ordered_weight_days_multi_capability_window_stays_on_parsed_window(
+    clock_data, monkeypatch, tmp_path
+):
+    from joseph_mini import _clock_admission, batch
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+
+    inputs, strategy, grid, _, _ = _window_clock_fixture(clock_data, monkeypatch, tmp_path)
+    inputs.strategy_cells["other"] = set()
+    inputs.admitted["other"] = PreflightResult((), [], {})
+    observed = []
+    original = _clock_admission._admit_incremental_clock
+
+    def admit(*args, **kwargs):
+        observed.append(kwargs["keep_history"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(_clock_admission, "_admit_incremental_clock", admit)
+    days = tuple(sorted(cell.day for cell in grid))
+    list(
+        batch._ordered_weight_days(
+            strategy, _WeightDecisionDeclaration("index-bars-5m", 1), inputs, days, days
+        )
+    )
+    assert observed == [False]
