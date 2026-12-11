@@ -68,6 +68,17 @@ class BatchError(ValueError):
     """An error with a diagnostic safe to show at the CLI boundary."""
 
 
+def _enter_replay_verification(
+    replay_scope: ExitStack, revisions: Iterable[AdmittedRevision]
+) -> None:
+    # Older DAL versions keep the same per-stream verification behavior.
+    from joseph_dal import verify as dal_verify
+
+    verify_replay = getattr(dal_verify, "replay_verification", None)
+    if verify_replay is not None:
+        replay_scope.enter_context(verify_replay(revisions))
+
+
 @dataclass(frozen=True)
 class ReplayDay:
     opportunities: Sequence[tuple[str, float, set[str], Mapping[str, Bar]]]
@@ -1344,18 +1355,14 @@ def run_batch(
                 work_dir=pinned_work,
                 base_dir=base_dir,
             )
-            # Older DAL versions keep the same per-stream verification behavior.
-            from joseph_dal import verify as dal_verify
-
-            verify_replay = getattr(dal_verify, "replay_verification", None)
-            if verify_replay is not None:
-                replay_scope.enter_context(
-                    verify_replay(
-                        scoped.revision
-                        for window in admission_cache.pinned.values()
-                        for scoped in window.admitted.revisions
-                    )
-                )
+            _enter_replay_verification(
+                replay_scope,
+                (
+                    scoped.revision
+                    for window in admission_cache.pinned.values()
+                    for scoped in window.admitted.revisions
+                ),
+            )
         authority_provenance = None
         if not pinned and "contract-authority" in config.dal.sources:
             assert cache is not None
@@ -1376,8 +1383,9 @@ def run_batch(
         published: list[BatchInstanceResult] = []
         pending_weights: list[tuple[int, Any, Any]] = []
         weight_capital = share * sum(instance.declaration is not None for instance in instances)
+        prepared = []
         for index, instance in enumerate(instances, start=1):
-            klass, strategy = instance.klass, instance.strategy
+            strategy = instance.strategy
             declaration = instance.declaration
             instance_id = f"strategy-{index}"
             events: dict[str, Sequence[Any]] = {}
@@ -1424,6 +1432,24 @@ def run_batch(
                 base_dir=base_dir,
                 provenance=provenance,
             )
+            prepared.append(
+                (instance_id, instance, events, admitted_inputs, provenance, cost_inputs)
+            )
+
+        if admission_cache.window_mode:
+            _enter_replay_verification(
+                replay_scope,
+                (
+                    scoped.revision
+                    for window in admission_cache.windows.values()
+                    for _, admitted, _ in window.candidates
+                    for scoped in admitted.revisions
+                ),
+            )
+
+        for instance_id, instance, events, admitted_inputs, provenance, cost_inputs in prepared:
+            klass, strategy = instance.klass, instance.strategy
+            declaration = instance.declaration
             extra: dict[str, Any] = {}
             days: tuple[tuple[date, DayResult], ...]
             try:

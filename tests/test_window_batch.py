@@ -1,10 +1,16 @@
 import json
+import os
 from datetime import date
 
 import pytest
 import yaml
 from joseph_dal.preflight import PreflightResult
 from joseph_dal.streaming import ScopedRevision
+from joseph_dal.verify import (
+    AdmittedRevision,
+    RevisionVerificationError,
+    replay_verification_covers,
+)
 from test_batch_universe_wiring import (
     _activate_selector_fixture,
     _selector_config,
@@ -13,6 +19,128 @@ from test_batch_universe_wiring import (
 from test_batch_weights import env_builder, rows, run
 
 from joseph_mini import batch
+
+
+def _window_replay_fixture(tmp_path, monkeypatch):
+    config_path = env_builder(tmp_path, monkeypatch)(rows())
+    baseline = run(tmp_path, config_path, "baseline")
+    config = yaml.safe_load(config_path.read_text())
+    config["dal"]["sources"]["contract-authority"] = ["fixture"]
+    config_path.write_text(yaml.safe_dump(config))
+    revisions = []
+
+    def prepare(config, instances, providers, universe_plugins, cache, *, work_dir, cache_dir):
+        demands = {}
+        for instance in instances:
+            for capability, cells in instance.demands.items():
+                if capability in batch._GOVERNED:
+                    demands.setdefault(capability, set()).update(cells)
+        for capability, cells in demands.items():
+            provider, result = batch._admit(
+                config,
+                capability,
+                cells,
+                providers,
+                work_dir=work_dir / capability,
+                cache=cache_dir,
+                manifests={},
+            )
+            window = object.__new__(batch._WindowAdmission)
+            window._receipts = {}
+            window.capability = capability
+            window.cells = frozenset(cells)
+            window.candidates = [(provider, result, frozenset())]
+            cache.windows[capability] = window
+            revisions.extend(scoped.revision for scoped in result.revisions)
+        cache.window_mode = True
+        return {"capability": "contract-authority", "pinned": False, "receipt": {}}
+
+    monkeypatch.setattr(batch, "_prepare_window_admissions", prepare)
+    return config_path, baseline, revisions
+
+
+def test_window_replay_enters_replay_verification_and_reduces_receipt_walks(tmp_path, monkeypatch):
+    config_path, baseline, revisions = _window_replay_fixture(tmp_path, monkeypatch)
+    from weight_stub import WeightStub
+
+    walks = []
+    coverage = []
+    original_verify = AdmittedRevision._verify_receipt
+    original_decide = WeightStub.decide
+
+    def verify(self):
+        if self in revisions:
+            walks.append(self)
+        return original_verify(self)
+
+    def decide(self, as_of, view):
+        coverage.append(bool(revisions) and replay_verification_covers(revisions))
+        return original_decide(self, as_of, view)
+
+    monkeypatch.setattr(AdmittedRevision, "_verify_receipt", verify)
+    monkeypatch.setattr(WeightStub, "decide", decide)
+    actual = run(tmp_path, config_path, "window")
+    assert coverage and all(coverage)
+    assert not walks
+    receipts = {
+        json.loads(path.read_text())["capability_id"]: path
+        for path in (tmp_path / "window-work" / "cache").rglob("receipt.json")
+    }
+    assert receipts["execution-costs"].parent.parent == receipts["contract-bars-5m"].parent.parent
+    assert all(
+        table.equals(actual.instances["strategy-1"].tables[name])
+        for name, table in baseline.instances["strategy-1"].tables.items()
+    )
+    paths = list((tmp_path / "baseline" / "strategy-1").glob("*.parquet"))
+    assert paths
+    for path in paths:
+        assert path.read_bytes() == (tmp_path / "window" / "strategy-1" / path.name).read_bytes()
+
+
+def test_window_replay_verification_rejects_in_replay_mutation_and_honors_full_verification(
+    tmp_path, monkeypatch
+):
+    config_path, _, revisions = _window_replay_fixture(tmp_path, monkeypatch)
+    from weight_stub import WeightStub
+
+    original_decide = WeightStub.decide
+    mutated = []
+
+    def tamper(self, as_of, view):
+        if not mutated:
+            revision = revisions[0]
+            path = revision._root / revision.record.files[0].path
+            stat = path.stat()
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+            mutated.append(path)
+        return original_decide(self, as_of, view)
+
+    monkeypatch.setattr(WeightStub, "decide", tamper)
+    with pytest.raises(RevisionVerificationError):
+        run(tmp_path, config_path, "tampered")
+    assert mutated
+    assert not (tmp_path / "tampered" / "manifest.json").exists()
+
+    monkeypatch.setenv("JOSEPH_DAL_FULL_VERIFICATION", "1")
+    revisions.clear()
+    coverage = []
+    walks = []
+    original_verify = AdmittedRevision._verify_receipt
+
+    def verify(self):
+        if self in revisions:
+            walks.append(self)
+        return original_verify(self)
+
+    def decide(self, as_of, view):
+        coverage.append(bool(revisions) and replay_verification_covers(revisions))
+        return original_decide(self, as_of, view)
+
+    monkeypatch.setattr(AdmittedRevision, "_verify_receipt", verify)
+    monkeypatch.setattr(WeightStub, "decide", decide)
+    run(tmp_path, config_path, "full")
+    assert coverage and not any(coverage)
+    assert walks
 
 
 def test_weight_window_path_matches_legacy_tables_through_batch(tmp_path, monkeypatch):
