@@ -12,10 +12,26 @@ def _names(text: str, package: str, *, constants: bool) -> list[str]:
             module = node.module or ""
             if node.level:
                 module = importlib.util.resolve_name("." * node.level + module, package)
-            if module:
-                names.append(module)
             for alias in node.names:
-                names.extend((alias.name, f"{module}.{alias.name}"))
+                if alias.name == "*":
+                    names.append(module)
+                else:
+                    names.append(alias.name)
+                    if module:
+                        names.append(f"{module}.{alias.name}")
+        elif (
+            constants
+            and isinstance(node, ast.Call)
+            and (
+                isinstance(node.func, ast.Name)
+                and node.func.id in {"import_module", "__import__"}
+                or isinstance(node.func, ast.Attribute)
+                and node.func.attr == "import_module"
+            )
+        ):
+            for arg in (*node.args, *(keyword.value for keyword in node.keywords)):
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    names.append(arg.value)
         elif (
             constants
             and isinstance(node, ast.Constant)

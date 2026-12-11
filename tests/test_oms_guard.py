@@ -10,6 +10,9 @@ from joseph_mini.oms.guards import owner_package_import_violations, owner_plugin
     [
         "import joseph_mini",
         "from joseph_mini import batch",
+        "from joseph_mini import *",
+        'importlib.import_module("joseph_oms.owners")',
+        '__import__("joseph_oms.owners")',
         "from joseph_mini.trading import oms",
         "from ..trading import oms",
         "from .. import batch",
@@ -55,6 +58,8 @@ def test_forbidden_plugin_imports(source):
     "source",
     [
         "from joseph_api.execution import OrderCommand",
+        "from joseph_mini import oms",
+        'GROUP = "joseph_oms.owners"',
         "from joseph_mini.oms.protocols import OrderOwner",
         "from .protocols import OrderOwner",
         'x = "hello"',
