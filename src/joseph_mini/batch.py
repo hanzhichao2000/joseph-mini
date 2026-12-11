@@ -380,6 +380,7 @@ def _admit(
             cache_dir=cache,
             revisions=revisions,
             manifest=manifests.get(capability),
+            persist_manifest=False,
         )
     except GapError as exc:
         raise _insufficient_coverage(capability, exc.gaps) from exc
@@ -542,6 +543,7 @@ class _WindowAdmission:
                     work_dir=work_dir / provider,
                     cache_dir=cache_dir,
                     allow_partial=True,
+                    persist_manifest=False,
                 )
                 gaps = result.gaps
                 covered = frozenset(

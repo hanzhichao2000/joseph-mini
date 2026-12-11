@@ -59,6 +59,24 @@ def _window_replay_fixture(tmp_path, monkeypatch):
     return config_path, baseline, revisions
 
 
+def test_batch_skips_ephemeral_preflight_manifest_persistence(tmp_path, monkeypatch):
+    from joseph_dal import preflight
+
+    config_path = env_builder(tmp_path, monkeypatch)(rows())
+    calls = []
+    original = preflight._persist
+
+    def spy(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(preflight, "_persist", spy)
+    result = run(tmp_path, config_path, "no-persist")
+    assert result.instances["strategy-1"]
+    assert not calls
+    assert list((tmp_path / "no-persist-work" / "cache").rglob("receipt.json"))
+
+
 def test_window_replay_enters_replay_verification_and_reduces_receipt_walks(tmp_path, monkeypatch):
     config_path, baseline, revisions = _window_replay_fixture(tmp_path, monkeypatch)
     from weight_stub import WeightStub
@@ -195,7 +213,9 @@ def test_weight_window_path_matches_legacy_tables_through_batch(tmp_path, monkey
         assert table.equals(actual.instances["strategy-1"].tables[name]), name
     for path in (tmp_path / "baseline" / "strategy-1").glob("*.parquet"):
         assert path.read_bytes() == (tmp_path / "window" / "strategy-1" / path.name).read_bytes()
-    provenance = actual.manifest["instances"][0]["provenance"]
+    from joseph_mini.batch_results import resolve_manifest_receipts
+
+    provenance = resolve_manifest_receipts(actual.manifest)["instances"][0]["provenance"]
     assert any(
         item["capability"] == "contract-authority" and not item["pinned"] for item in provenance
     )
@@ -481,7 +501,7 @@ def test_window_incremental_clock_matches_non_history_tables_and_keeps_clock_pro
     from test_batch_weights import shanghai
     from weight_stub import WeightStub
 
-    from joseph_mini.batch_results import read_results
+    from joseph_mini.batch_results import read_results, resolve_manifest_receipts
 
     data = rows()
     for row in list(data["example-bars"]):
@@ -545,7 +565,7 @@ def test_window_incremental_clock_matches_non_history_tables_and_keeps_clock_pro
     manifest = json.loads((tmp_path / "incremental" / "manifest.json").read_text())
     provenance = [
         item
-        for item in manifest["instances"][0]["provenance"]
+        for item in resolve_manifest_receipts(manifest)["instances"][0]["provenance"]
         if item["capability"] == "example-bars"
     ]
     assert len(provenance) == 3

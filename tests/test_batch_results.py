@@ -336,6 +336,23 @@ def test_reader_rejects_invalid_receipt_references(tmp_path, instance, case):
         read_results(tmp_path)
 
 
+def test_traced_writer_deduplicates_source_and_revision_receipts(tmp_path, instance):
+    from joseph_mini.batch_results import _WindowReceipt, resolve_manifest_receipts
+
+    receipt = _WindowReceipt({"source": "fixture", "revision_id": "r1", "content_digest": "abc"})
+    provenance = [{"receipt": {}, "revisions": [{"receipt": receipt}, {"receipt": receipt}]}]
+    reserve_output(tmp_path)
+    write_results(
+        tmp_path, START, END, [replace(instance, provenance=provenance)], date_source="cli"
+    )
+    manifest = read_results(tmp_path).manifest
+    assert manifest["format_version"] == "v3"
+    assert len(manifest["receipts"]) == 2
+    source = manifest["instances"][0]["provenance"][0]
+    assert source["revisions"][0]["receipt_ref"] == source["revisions"][1]["receipt_ref"]
+    assert resolve_manifest_receipts(manifest)["instances"][0]["provenance"] == provenance
+
+
 def test_v1_result_stays_readable_without_trace(tmp_path, instance):
     reserve_output(tmp_path / "out")
     write_results(tmp_path / "out", START, END, [instance])
@@ -350,7 +367,7 @@ def test_v1_result_stays_readable_without_trace(tmp_path, instance):
     assert not (tmp_path / "out" / "run.json").exists()
 
 
-def test_v2_publishes_trace_and_run_metadata(tmp_path, instance):
+def test_v3_publishes_trace_and_run_metadata(tmp_path, instance):
     from joseph_mini.batch_results import _project
 
     configuration = {
@@ -370,7 +387,7 @@ def test_v2_publishes_trace_and_run_metadata(tmp_path, instance):
         base_dir=tmp_path,
     )
     result = read_results(tmp_path / "out")
-    assert result.manifest["format_version"] == "v2"
+    assert result.manifest["format_version"] == "v3"
     assert result.manifest["date_source"] == "cli" and result.manifest["run"] == "run.json"
     entry = result.manifest["instances"][0]
     assert entry["decisions_recorded"] is True
@@ -429,6 +446,11 @@ def test_run_metadata_records_optional_installed_distributions(tmp_path, instanc
 def test_v2_reader_accepts_legacy_run_metadata_without_input_bounds(tmp_path, instance):
     reserve_output(tmp_path)
     write_results(tmp_path, START, END, [_trace_instance(instance)], date_source="cli")
+    manifest_path = tmp_path / "manifest.json"
+    legacy_manifest = json.loads(manifest_path.read_text())
+    legacy_manifest["format_version"] = "v2"
+    del legacy_manifest["receipts"]
+    manifest_path.write_text(json.dumps(legacy_manifest))
     legacy_run = {
         "format_version": 1,
         "start": START.isoformat(),
@@ -453,6 +475,7 @@ def test_v2_reader_accepts_legacy_run_metadata_without_input_bounds(tmp_path, in
     result = read_results(tmp_path)
 
     assert result.manifest["format_version"] == "v2"
+    assert "receipts" not in result.manifest
     assert result.run == legacy_run
     published = result.instances["strategy-1"]
     assert published.tables["daily"]["trading_date"].to_pylist() == [START, END]

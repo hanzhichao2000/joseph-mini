@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import platform
 import re
@@ -212,7 +213,54 @@ class _WindowReceipt(dict[str, Any]):
     """A window receipt converted to JSON values and shared by its scoped reads."""
 
 
+def _receipt_key(receipt: Mapping[str, Any], receipts: Mapping[str, dict[str, Any]]) -> str:
+    parts = [receipt.get(name) for name in ("source", "revision_id", "content_digest")]
+    if all(isinstance(part, str) and part for part in parts):
+        candidate = ":".join(str(part) for part in parts)
+        if candidate not in receipts or receipts[candidate] == receipt:
+            return candidate
+    encoded = json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return f"sha256:{hashlib.sha256(encoded.encode('utf-8')).hexdigest()}"
+
+
 def _manifest_document(manifest: _Manifest) -> dict[str, Any]:
+    if manifest.format_version == "v3":
+        receipts_v3: dict[str, dict[str, Any]] = {}
+        memo: dict[int, str] = {}
+        exclusions_v3: dict[int, Any] = {}
+        entries: list[tuple[int, int, int | None, str]] = []
+        for instance_index, instance in enumerate(manifest.instances):
+            for source_index, source in enumerate(instance.provenance):
+                for revision_index, entry in [
+                    (None, source),
+                    *enumerate(source.get("revisions", [])),
+                ]:
+                    if not isinstance(entry, dict) or not isinstance(entry.get("receipt"), dict):
+                        continue
+                    receipt = entry["receipt"]
+                    identity = id(receipt)
+                    key = memo.get(identity) if isinstance(receipt, _WindowReceipt) else None
+                    if key is None:
+                        key = _receipt_key(receipt, receipts_v3)
+                        receipts_v3[key] = receipt
+                        if isinstance(receipt, _WindowReceipt):
+                            memo[identity] = key
+                    entries.append((instance_index, source_index, revision_index, key))
+                    sources = exclusions_v3.setdefault(instance_index, {"provenance": {}})
+                    source_exclusion = sources["provenance"].setdefault(source_index, {})
+                    if revision_index is None:
+                        source_exclusion["receipt"] = True
+                    else:
+                        source_exclusion.setdefault("revisions", {})[revision_index] = {"receipt"}
+        document = manifest.model_dump(
+            mode="json", exclude={"instances": exclusions_v3, "receipts": True}
+        )
+        for instance_index, source_index, revision_index, key in entries:
+            source = document["instances"][instance_index]["provenance"][source_index]
+            entry = source if revision_index is None else source["revisions"][revision_index]
+            entry["receipt_ref"] = key
+        document["receipts"] = receipts_v3
+        return document
     # Serializing shared receipts again would expand them into one full copy per read.
     # They already contain JSON values, and the writer streams the same inline receipts.
     receipts: dict[tuple[int, int, int], _WindowReceipt] = {}
@@ -579,14 +627,14 @@ def write_results(
     base_dir: Path | None = None,
     runtime_config: dict[str, str] | None = None,
 ) -> None:
-    """Write instance files, the run metadata for v2, then atomically publish the manifest."""
+    """Write instance files and traced run metadata, then atomically publish the manifest."""
     reservation = path / _INCOMPLETE
     if set(path.iterdir()) != {reservation}:
         raise ValueError("batch output requires a fresh reservation")
     if start > end:
         raise ValueError("invalid batch result interval")
     trace = date_source is not None
-    format_version: Literal["v1", "v2"] = "v2" if trace else "v1"
+    format_version: Literal["v1", "v3"] = "v3" if trace else "v1"
     manifest = _Manifest(
         format_version=format_version,
         status="complete",
