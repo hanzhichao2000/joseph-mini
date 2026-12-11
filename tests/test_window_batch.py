@@ -481,6 +481,8 @@ def test_window_incremental_clock_matches_non_history_tables_and_keeps_clock_pro
     from test_batch_weights import shanghai
     from weight_stub import WeightStub
 
+    from joseph_mini.batch_results import read_results
+
     data = rows()
     for row in list(data["example-bars"]):
         if row["day"] == "2025-01-02":
@@ -552,7 +554,10 @@ def test_window_incremental_clock_matches_non_history_tables_and_keeps_clock_pro
         "2025-01-02",
         "2025-01-03",
     ]
-    assert provenance[0]["revisions"][0]["receipt"] == provenance[1]["revisions"][0]["receipt"]
+    receipts = [item["revisions"][0]["receipt"] for item in provenance]
+    assert len(receipts) == 3
+    assert all(receipt == receipts[0] for receipt in receipts)
+    assert read_results(tmp_path / "incremental").instances["strategy-1"]
 
 
 def _window_replay_fixture_with_data(tmp_path, monkeypatch, data):
