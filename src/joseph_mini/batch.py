@@ -68,6 +68,17 @@ class BatchError(ValueError):
     """An error with a diagnostic safe to show at the CLI boundary."""
 
 
+def _enter_replay_verification(
+    replay_scope: ExitStack, revisions: Iterable[AdmittedRevision]
+) -> None:
+    # Older DAL versions keep the same per-stream verification behavior.
+    from joseph_dal import verify as dal_verify
+
+    verify_replay = getattr(dal_verify, "replay_verification", None)
+    if verify_replay is not None:
+        replay_scope.enter_context(verify_replay(revisions))
+
+
 @dataclass(frozen=True)
 class ReplayDay:
     opportunities: Sequence[tuple[str, float, set[str], Mapping[str, Bar]]]
@@ -579,7 +590,7 @@ class _WindowAdmission:
             manifest = {
                 "revisions": [
                     {
-                        "record": item.revision.record.model_dump(mode="json"),
+                        "record": dict(self._receipt(item.revision)),
                         "scope": [
                             {
                                 "capability_id": cell.capability_id,
@@ -1344,18 +1355,14 @@ def run_batch(
                 work_dir=pinned_work,
                 base_dir=base_dir,
             )
-            # Older DAL versions keep the same per-stream verification behavior.
-            from joseph_dal import verify as dal_verify
-
-            verify_replay = getattr(dal_verify, "replay_verification", None)
-            if verify_replay is not None:
-                replay_scope.enter_context(
-                    verify_replay(
-                        scoped.revision
-                        for window in admission_cache.pinned.values()
-                        for scoped in window.admitted.revisions
-                    )
-                )
+            _enter_replay_verification(
+                replay_scope,
+                (
+                    scoped.revision
+                    for window in admission_cache.pinned.values()
+                    for scoped in window.admitted.revisions
+                ),
+            )
         authority_provenance = None
         if not pinned and "contract-authority" in config.dal.sources:
             assert cache is not None
@@ -1376,8 +1383,9 @@ def run_batch(
         published: list[BatchInstanceResult] = []
         pending_weights: list[tuple[int, Any, Any]] = []
         weight_capital = share * sum(instance.declaration is not None for instance in instances)
+        prepared = []
         for index, instance in enumerate(instances, start=1):
-            klass, strategy = instance.klass, instance.strategy
+            strategy = instance.strategy
             declaration = instance.declaration
             instance_id = f"strategy-{index}"
             events: dict[str, Sequence[Any]] = {}
@@ -1424,6 +1432,24 @@ def run_batch(
                 base_dir=base_dir,
                 provenance=provenance,
             )
+            prepared.append(
+                (instance_id, instance, events, admitted_inputs, provenance, cost_inputs)
+            )
+
+        if admission_cache.window_mode:
+            _enter_replay_verification(
+                replay_scope,
+                (
+                    scoped.revision
+                    for window in admission_cache.windows.values()
+                    for _, admitted, _ in window.candidates
+                    for scoped in admitted.revisions
+                ),
+            )
+
+        for instance_id, instance, events, admitted_inputs, provenance, cost_inputs in prepared:
+            klass, strategy = instance.klass, instance.strategy
+            declaration = instance.declaration
             extra: dict[str, Any] = {}
             days: tuple[tuple[date, DayResult], ...]
             try:
@@ -1762,6 +1788,25 @@ def _weight_decisions(
     return WeightDecision(stamp, weights)
 
 
+def _coalesce_scoped_revisions(
+    revisions: Sequence[ScopedRevision[AdmittedRevision]],
+) -> tuple[ScopedRevision[AdmittedRevision], ...]:
+    entries: list[tuple[AdmittedRevision, set[CoverageCell], Any]] = []
+    first_index: dict[tuple[int, int], int] = {}
+    for scoped in revisions:
+        key = (id(scoped.revision), id(scoped.provider))
+        index = first_index.get(key)
+        if index is not None and not entries[index][1] & scoped.scope:
+            entries[index][1].update(scoped.scope)
+        else:
+            first_index.setdefault(key, len(entries))
+            entries.append((scoped.revision, set(scoped.scope), scoped.provider))
+    return tuple(
+        ScopedRevision(revision, frozenset(scope), provider)
+        for revision, scope, provider in entries
+    )
+
+
 def _ordered_weight_days(
     strategy: _WeightStrategy,
     declaration: _WeightDecisionDeclaration,
@@ -1776,6 +1821,7 @@ def _ordered_weight_days(
     admitted = inputs.admitted.get(clock)
     verified_clock = None
     history = None
+    window_clock_provenance: list[dict[str, Any]] = []
     clock_request = getattr(strategy, "incremental_clock_request", None)
     if clock_request is not None:
         from joseph_mini._clock_admission import _admit_incremental_clock
@@ -1790,15 +1836,21 @@ def _ordered_weight_days(
                     window = inputs.windows[clock]
                     revisions = []
                     for day in sorted({cell.day for cell in cells}, key=str):
-                        _, result = window.select({cell for cell in cells if cell.day == day})
+                        provider, result = window.select(
+                            {cell for cell in cells if cell.day == day}
+                        )
                         revisions.extend(result.revisions)
-                    admitted = PreflightResult(tuple(revisions), [], {"revisions": []})
+                        window_clock_provenance.append(
+                            _window_provenance(clock, provider, result, window)
+                        )
+                    admitted = PreflightResult(
+                        _coalesce_scoped_revisions(revisions), [], {"revisions": []}
+                    )
                 from joseph_dal import verify as dal_verify
 
                 covers = getattr(dal_verify, "replay_verification_covers", None)
                 keep_history = (
-                    not inputs.windows
-                    and set(inputs.strategy_cells) == {clock}
+                    set(inputs.strategy_cells) == {clock}
                     and covers is not None
                     and covers(scoped.revision for scoped in admitted.revisions)
                 )
@@ -1806,6 +1858,8 @@ def _ordered_weight_days(
                     clock, admitted, grid, fields, keep_history=keep_history
                 )
                 verified_clock, history = proof.capability, proof.history
+                if history is not None and window_clock_provenance:
+                    inputs.provenance.extend(window_clock_provenance)
                 del request, grid
         except (TypeError, ValueError) as exc:
             raise BatchError(f"incremental clock admission failed: {exc}") from exc

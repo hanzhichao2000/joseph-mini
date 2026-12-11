@@ -84,6 +84,34 @@ def test_window_selection_defers_gaps_preserves_priority_and_records_selected_re
     assert calls == ["first", "second"]
 
 
+def test_window_select_caches_record_dump_without_sharing_manifest_row_dict(tmp_path, monkeypatch):
+    first = CoverageCell("bars", date(2025, 1, 2), "IF")
+    dump_calls = []
+
+    class CountingRecord(Record):
+        def model_dump(self, *, mode):
+            dump_calls.append(mode)
+            return super().model_dump(mode=mode)
+
+    revision = SimpleNamespace(record=CountingRecord("first"))
+    admitted = SimpleNamespace(
+        revisions=(ScopedRevision(revision, frozenset({first}), object()),), gaps=frozenset()
+    )
+    monkeypatch.setattr(batch, "select_preflight", lambda *args, **kwargs: ("first", admitted))
+    window = batch._WindowAdmission(
+        "bars", {first}, ["first"], {}, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    reads = [window.select({first})[1] for _ in range(5)]
+    receipt = batch._window_provenance("bars", "first", reads[0], window)["revisions"][0]["receipt"]
+    other = batch._window_provenance("bars", "first", reads[1], window)["revisions"][0]["receipt"]
+    first_record = reads[0].manifest["revisions"][0]["record"]
+    second_record = reads[1].manifest["revisions"][0]["record"]
+    assert dump_calls == ["json"]
+    assert receipt is other
+    assert receipt is not first_record and first_record is not second_record
+    assert receipt == first_record == second_record
+
+
 def test_window_does_not_combine_providers_or_ignore_admission_errors(tmp_path, monkeypatch):
     first = CoverageCell("bars", date(2025, 1, 2), "IF")
     second = CoverageCell("bars", date(2025, 1, 3), "IF")
