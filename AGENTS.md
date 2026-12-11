@@ -5,16 +5,15 @@ Keep changes focused on reusable execution and venue-simulator contracts.
 ## Local checks
 
 Use Python 3.11 or newer. From the repository root, install the locked development environment
-into a temporary directory. CI uses the same locked install.
+into the worktree's `.venv`. CI uses the same locked install.
 
 ```sh
-dev_env="$(mktemp -d)"
 uv lock --check
-UV_PROJECT_ENVIRONMENT="$dev_env" uv sync --locked --extra dev --extra ux
-"$dev_env/bin/ruff" check src tests tools
-"$dev_env/bin/ruff" format --check src tests tools
-"$dev_env/bin/mypy"
-"$dev_env/bin/pytest" -q
+UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv sync --locked --all-packages --extra dev --extra ux
+.venv/bin/ruff check src tests tools packages
+.venv/bin/ruff format --check src tests tools packages
+.venv/bin/mypy
+.venv/bin/pytest -q
 ```
 
 CI also runs `.venv/bin/pre-commit run --all-files` after installing the development dependencies.

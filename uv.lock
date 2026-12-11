@@ -16,6 +16,12 @@ resolution-markers = [
     "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 
+[manifest]
+members = [
+    "joseph-mini",
+    "joseph-oms",
+]
+
 [[package]]
 name = "annotated-types"
 version = "0.8.0"
@@ -235,6 +241,21 @@ requires-dist = [
     { name = "types-pyyaml", marker = "extra == 'dev'", specifier = ">=6" },
 ]
 provides-extras = ["dev", "ux"]
+
+[[package]]
+name = "joseph-oms"
+version = "0.1.0"
+source = { editable = "packages/oms" }
+dependencies = [
+    { name = "joseph-api" },
+    { name = "rfc8785" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=d8d62b59fdae88456ca34804e0791f5ee248802b" },
+    { name = "rfc8785", specifier = ">=0.1.4" },
+]
 
 [[package]]
 name = "joseph-trading-gw"

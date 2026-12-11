@@ -39,12 +39,15 @@ where = ["src"]
 line-length = 100
 target-version = "py311"
 
+[tool.uv.workspace]
+members = ["packages/oms"]
+
 [tool.mypy]
 strict = true
-files = ["src/joseph_mini"]
+files = ["src/joseph_mini", "packages/oms/src/joseph_oms"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "packages/oms/tests"]
 
 [[tool.mypy.overrides]]
 module = ["pyarrow", "pyarrow.*"]
