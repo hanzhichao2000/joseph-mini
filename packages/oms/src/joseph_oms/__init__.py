@@ -25,6 +25,14 @@ from .protocols import (
     RemainderRecord,
     StepResult,
 )
+from .vectors import (
+    VectorResult,
+    canonicalize,
+    digest,
+    load_vector_suite,
+    run_owner_vectors,
+    verify_vector_digests,
+)
 
 __all__ = [
     "ALGO_FEATURES",
@@ -46,9 +54,15 @@ __all__ = [
     "PlanningTrigger",
     "RemainderRecord",
     "StepResult",
+    "VectorResult",
+    "canonicalize",
+    "digest",
     "discover_order_owners",
+    "load_vector_suite",
     "open_order_owner",
     "owner_package_import_violations",
     "owner_plugin_import_violations",
+    "run_owner_vectors",
     "validate_compatibility",
+    "verify_vector_digests",
 ]

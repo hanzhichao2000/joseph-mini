@@ -1,0 +1,1393 @@
+{
+  "schema": 1,
+  "suite": "baseline",
+  "float_tolerance": {
+    "abs_tol": 1e-09,
+    "rel_tol": 1e-09
+  },
+  "cases": [
+    {
+      "name": "book_six_quantities_larger_side",
+      "kind": "scenario",
+      "required_features": [],
+      "input": {
+        "policy": {
+          "initial_positions": {
+            "IF2506": {
+              "long": 2,
+              "short": 1
+            }
+          },
+          "margin_basis": "larger_side",
+          "margin_per_lot": 144000.0,
+          "available_cash": 2000000.0
+        },
+        "events": [
+          {
+            "op": "submit_physical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "buy3",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 3,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00"
+            }
+          },
+          {
+            "op": "submit_physical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "sell2",
+              "symbol": "IF2506",
+              "side": "SELL",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 2,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00"
+            }
+          },
+          {
+            "op": "assert_snapshot",
+            "expect": {
+              "positions": [
+                {
+                  "symbol": "IF2506",
+                  "current_long": 2,
+                  "current_short": 1,
+                  "estimated_long": 5,
+                  "estimated_short": 3
+                }
+              ],
+              "margins": [
+                {
+                  "account_id": "acct-1",
+                  "margin_current": 288000,
+                  "margin_max": 720000
+                }
+              ]
+            }
+          },
+          {
+            "op": "submit_physical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "close1",
+              "symbol": "IF2506",
+              "side": "SELL",
+              "offset": "CLOSE",
+              "type": "MARKET",
+              "quantity": 1,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00"
+            }
+          },
+          {
+            "op": "assert_snapshot",
+            "expect": {
+              "positions": [
+                {
+                  "symbol": "IF2506",
+                  "current_long": 2,
+                  "current_short": 1,
+                  "estimated_long": 4,
+                  "estimated_short": 3
+                }
+              ],
+              "margins": [
+                {
+                  "account_id": "acct-1",
+                  "margin_current": 288000,
+                  "margin_max": 720000
+                }
+              ]
+            }
+          },
+          {
+            "op": "submit_physical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "sell1",
+              "symbol": "IF2506",
+              "side": "SELL",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 1,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00"
+            }
+          },
+          {
+            "op": "assert_snapshot",
+            "expect": {
+              "positions": [
+                {
+                  "symbol": "IF2506",
+                  "current_long": 2,
+                  "current_short": 1,
+                  "estimated_long": 4,
+                  "estimated_short": 4
+                }
+              ],
+              "margins": [
+                {
+                  "account_id": "acct-1",
+                  "margin_current": 288000,
+                  "margin_max": 720000
+                }
+              ]
+            }
+          },
+          {
+            "op": "submit_physical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "buy1",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 1,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "snapshot": {
+          "positions": [
+            {
+              "symbol": "IF2506",
+              "current_long": 2,
+              "current_short": 1,
+              "estimated_long": 5,
+              "estimated_short": 4
+            }
+          ],
+          "margins": [
+            {
+              "account_id": "acct-1",
+              "margin_current": 288000,
+              "margin_max": 864000
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "book_six_quantities_sum_both_sides",
+      "kind": "scenario",
+      "required_features": [],
+      "input": {
+        "policy": {
+          "initial_positions": {
+            "IF2506": {
+              "long": 2,
+              "short": 1
+            }
+          },
+          "margin_basis": "sum_both_sides",
+          "margin_per_lot": 144000.0,
+          "available_cash": 2000000.0
+        },
+        "events": [
+          {
+            "op": "submit_physical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "buy3",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 3,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00"
+            }
+          },
+          {
+            "op": "submit_physical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "sell2",
+              "symbol": "IF2506",
+              "side": "SELL",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 2,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "snapshot": {
+          "positions": [
+            {
+              "symbol": "IF2506",
+              "current_long": 2,
+              "current_short": 1,
+              "estimated_long": 5,
+              "estimated_short": 3
+            }
+          ],
+          "margins": [
+            {
+              "account_id": "acct-1",
+              "margin_current": 432000,
+              "margin_max": 1152000
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "available_to_close_guard",
+      "kind": "scenario",
+      "required_features": [],
+      "input": {
+        "events": [
+          {
+            "op": "submit_physical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "c1",
+              "symbol": "IF2506",
+              "side": "SELL",
+              "offset": "CLOSE",
+              "type": "MARKET",
+              "quantity": 3,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00"
+            }
+          },
+          {
+            "op": "submit_physical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "o1",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 2,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00"
+            }
+          },
+          {
+            "op": "submit_physical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "c2",
+              "symbol": "IF2506",
+              "side": "SELL",
+              "offset": "CLOSE",
+              "type": "MARKET",
+              "quantity": 2,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00"
+            }
+          }
+        ],
+        "policy": {
+          "initial_positions": {
+            "IF2506": {
+              "long": 4,
+              "short": 0
+            }
+          }
+        }
+      },
+      "expect": {
+        "admissions": [
+          {
+            "admitted": [
+              "c1"
+            ],
+            "refused": []
+          },
+          {
+            "admitted": [
+              "o1"
+            ],
+            "refused": []
+          },
+          {
+            "admitted": [],
+            "refused": [
+              {
+                "order_id": "c2",
+                "reason_contains": "available-to-close"
+              }
+            ]
+          }
+        ],
+        "snapshot": {
+          "positions": [
+            {
+              "symbol": "IF2506",
+              "current_long": 4,
+              "estimated_long": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "reports_partial_fill_cancel_and_duplicate",
+      "kind": "scenario",
+      "required_features": [],
+      "input": {
+        "events": [
+          {
+            "op": "submit_logical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "l",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 3,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00",
+              "decision_id": "dec-l",
+              "leg": 0
+            }
+          },
+          {
+            "op": "queue_reports",
+            "reports": [
+              {
+                "report_id": "f",
+                "order_id": "p",
+                "kind": "fill",
+                "gateway_id": "gw-bar",
+                "venue_clock": "2025-01-01T09:00:00",
+                "quantity": 2,
+                "price": 100,
+                "trading_day": "2025-01-01"
+              }
+            ]
+          },
+          {
+            "op": "step",
+            "at": "2025-01-01T09:01:00"
+          },
+          {
+            "op": "queue_reports",
+            "reports": [
+              {
+                "report_id": "f",
+                "order_id": "p",
+                "kind": "fill",
+                "gateway_id": "gw-bar",
+                "venue_clock": "2025-01-01T09:00:00",
+                "quantity": 2,
+                "price": 100,
+                "trading_day": "2025-01-01"
+              }
+            ]
+          },
+          {
+            "op": "step",
+            "at": "2025-01-01T09:01:00"
+          },
+          {
+            "op": "queue_reports",
+            "reports": [
+              {
+                "report_id": "c",
+                "order_id": "p",
+                "kind": "cancel",
+                "gateway_id": "gw-bar",
+                "venue_clock": "2025-01-01T09:00:00"
+              }
+            ]
+          },
+          {
+            "op": "step",
+            "at": "2025-01-01T09:01:00"
+          }
+        ],
+        "policy": {
+          "initial_positions": {
+            "IF2506": {
+              "long": 2,
+              "short": 0
+            }
+          }
+        },
+        "planner": {
+          "plans": [
+            {
+              "logical_order_id": "l",
+              "trigger": "decision",
+              "orders": [
+                {
+                  "order_id": "p",
+                  "symbol": "IF2506",
+                  "side": "BUY",
+                  "offset": "OPEN",
+                  "type": "MARKET",
+                  "quantity": 3,
+                  "timing": "next_open",
+                  "as_of": "2025-01-01T09:00:00",
+                  "logical_order_id": "l"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "snapshot": {
+          "positions": [
+            {
+              "symbol": "IF2506",
+              "current_long": 4,
+              "estimated_long": 4
+            }
+          ]
+        },
+        "logical_statuses": {
+          "l": {
+            "status": "CANCELLED",
+            "filled_quantity": 2,
+            "remaining_quantity": 1,
+            "in_flight_quantity": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "report_fill_beyond_remainder",
+      "kind": "scenario",
+      "required_features": [],
+      "input": {
+        "events": [
+          {
+            "op": "submit_physical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "p",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 1,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00"
+            }
+          },
+          {
+            "op": "queue_reports",
+            "reports": [
+              {
+                "report_id": "f",
+                "order_id": "p",
+                "kind": "fill",
+                "gateway_id": "gw-bar",
+                "venue_clock": "2025-01-01T09:00:00",
+                "quantity": 2,
+                "price": 100,
+                "trading_day": "2025-01-01"
+              }
+            ]
+          },
+          {
+            "op": "step",
+            "at": "2025-01-01T09:01:00",
+            "expect_error_contains": "invalid fill"
+          }
+        ]
+      },
+      "expect": {}
+    },
+    {
+      "name": "report_fill_after_cancel",
+      "kind": "scenario",
+      "required_features": [],
+      "input": {
+        "events": [
+          {
+            "op": "submit_physical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "p",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 1,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00"
+            }
+          },
+          {
+            "op": "queue_reports",
+            "reports": [
+              {
+                "report_id": "c",
+                "order_id": "p",
+                "kind": "cancel",
+                "gateway_id": "gw-bar",
+                "venue_clock": "2025-01-01T09:00:00"
+              }
+            ]
+          },
+          {
+            "op": "step",
+            "at": "2025-01-01T09:01:00"
+          },
+          {
+            "op": "queue_reports",
+            "reports": [
+              {
+                "report_id": "f",
+                "order_id": "p",
+                "kind": "fill",
+                "gateway_id": "gw-bar",
+                "venue_clock": "2025-01-01T09:00:00",
+                "quantity": 1,
+                "price": 100,
+                "trading_day": "2025-01-01"
+              }
+            ]
+          },
+          {
+            "op": "step",
+            "at": "2025-01-01T09:01:00",
+            "expect_error_contains": "invalid fill"
+          }
+        ]
+      },
+      "expect": {}
+    },
+    {
+      "name": "report_unknown_order",
+      "kind": "scenario",
+      "required_features": [],
+      "input": {
+        "events": [
+          {
+            "op": "queue_reports",
+            "reports": [
+              {
+                "report_id": "f",
+                "order_id": "missing",
+                "kind": "fill",
+                "gateway_id": "gw-bar",
+                "venue_clock": "2025-01-01T09:00:00",
+                "quantity": 1,
+                "price": 100,
+                "trading_day": "2025-01-01"
+              }
+            ]
+          },
+          {
+            "op": "step",
+            "at": "2025-01-01T09:01:00",
+            "expect_error_contains": "unknown order"
+          }
+        ]
+      },
+      "expect": {}
+    },
+    {
+      "name": "replay_day_checkpoint_and_restore",
+      "kind": "scenario",
+      "required_features": [],
+      "input": {
+        "events": [
+          {
+            "op": "checkpoint",
+            "label": "day"
+          },
+          {
+            "op": "submit_physical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "p",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 2,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00"
+            }
+          },
+          {
+            "op": "queue_reports",
+            "reports": [
+              {
+                "report_id": "f",
+                "order_id": "p",
+                "kind": "fill",
+                "gateway_id": "gw-bar",
+                "venue_clock": "2025-01-01T09:00:00",
+                "quantity": 1,
+                "price": 100,
+                "trading_day": "2025-01-01"
+              }
+            ]
+          },
+          {
+            "op": "step",
+            "at": "2025-01-01T09:01:00"
+          },
+          {
+            "op": "restore",
+            "label": "day"
+          }
+        ],
+        "policy": {
+          "initial_positions": {
+            "IF2506": {
+              "long": 2,
+              "short": 0
+            }
+          }
+        }
+      },
+      "expect": {
+        "snapshot": {
+          "positions": [
+            {
+              "symbol": "IF2506",
+              "current_long": 2,
+              "estimated_long": 2
+            }
+          ]
+        },
+        "has_open_order": {
+          "IF2506": false
+        }
+      }
+    },
+    {
+      "name": "risk_recheck_cancels_latest_decision_first",
+      "kind": "scenario",
+      "required_features": [],
+      "input": {
+        "policy": {
+          "margin_rate": 1,
+          "multiplier": 1,
+          "available_cash": 250
+        },
+        "events": [
+          {
+            "op": "submit_logical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "dec-1",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 1,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00",
+              "decision_id": "dec-1",
+              "leg": 0
+            },
+            "marks": {
+              "IF2506": 100
+            }
+          },
+          {
+            "op": "submit_logical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "dec-2",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 1,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:01:00",
+              "decision_id": "dec-2",
+              "leg": 0
+            },
+            "marks": {
+              "IF2506": 100
+            }
+          },
+          {
+            "op": "step",
+            "at": "2025-01-01T09:01:00",
+            "marks": {
+              "IF2506": 200
+            }
+          },
+          {
+            "op": "assert_snapshot",
+            "expect": {
+              "margins": [
+                {
+                  "margin_max": 400
+                }
+              ]
+            }
+          },
+          {
+            "op": "queue_reports",
+            "reports": [
+              {
+                "report_id": "cancel",
+                "order_id": "later",
+                "kind": "cancel",
+                "gateway_id": "gw-bar",
+                "venue_clock": "2025-01-01T09:01:00"
+              }
+            ]
+          },
+          {
+            "op": "step",
+            "at": "2025-01-01T09:01:00"
+          }
+        ],
+        "planner": {
+          "plans": [
+            {
+              "logical_order_id": "dec-1",
+              "trigger": "decision",
+              "orders": [
+                {
+                  "order_id": "earlier",
+                  "symbol": "IF2506",
+                  "side": "BUY",
+                  "offset": "OPEN",
+                  "type": "MARKET",
+                  "quantity": 1,
+                  "timing": "next_open",
+                  "as_of": "2025-01-01T09:00:00",
+                  "logical_order_id": "dec-1"
+                }
+              ]
+            },
+            {
+              "logical_order_id": "dec-2",
+              "trigger": "decision",
+              "orders": [
+                {
+                  "order_id": "later",
+                  "symbol": "IF2506",
+                  "side": "BUY",
+                  "offset": "OPEN",
+                  "type": "MARKET",
+                  "quantity": 1,
+                  "timing": "next_open",
+                  "as_of": "2025-01-01T09:01:00",
+                  "logical_order_id": "dec-2"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "cancelled_order_ids": [
+          "later"
+        ],
+        "actions": [
+          {
+            "order_id": "later",
+            "reason_contains": "risk re-check",
+            "required_margin": 400,
+            "available_margin": 250
+          }
+        ],
+        "snapshot": {
+          "margins": [
+            {
+              "margin_max": 200
+            }
+          ]
+        },
+        "has_open_order": {
+          "IF2506": true
+        },
+        "logical_statuses": {
+          "dec-1": {
+            "status": "PENDING"
+          }
+        }
+      }
+    },
+    {
+      "name": "admission_refusals_and_allowance",
+      "kind": "scenario",
+      "required_features": [],
+      "input": {
+        "events": [
+          {
+            "op": "submit_physical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "unknown",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 1,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00",
+              "logical_order_id": "missing"
+            }
+          },
+          {
+            "op": "submit_physical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "unique",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 1,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00"
+            }
+          },
+          {
+            "op": "submit_physical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "unique",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 1,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00"
+            }
+          },
+          {
+            "op": "submit_logical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "batch",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 1,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00",
+              "decision_id": "d-batch",
+              "leg": 0
+            }
+          },
+          {
+            "op": "submit_physical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "unfunded",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 100,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00"
+            }
+          }
+        ],
+        "planner": {
+          "plans": [
+            {
+              "logical_order_id": "batch",
+              "trigger": "decision",
+              "orders": [
+                {
+                  "order_id": "b1",
+                  "symbol": "IF2506",
+                  "side": "BUY",
+                  "offset": "OPEN",
+                  "type": "MARKET",
+                  "quantity": 1,
+                  "timing": "next_open",
+                  "as_of": "2025-01-01T09:00:00",
+                  "logical_order_id": "batch"
+                },
+                {
+                  "order_id": "b2",
+                  "symbol": "IF2506",
+                  "side": "BUY",
+                  "offset": "OPEN",
+                  "type": "MARKET",
+                  "quantity": 1,
+                  "timing": "next_open",
+                  "as_of": "2025-01-01T09:00:00",
+                  "logical_order_id": "batch"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "admissions": [
+          {
+            "admitted": [],
+            "refused": [
+              {
+                "order_id": "unknown",
+                "reason_contains": [
+                  "unknown",
+                  "missing"
+                ]
+              }
+            ]
+          },
+          {
+            "admitted": [
+              "unique"
+            ],
+            "refused": []
+          },
+          {
+            "admitted": [],
+            "refused": [
+              {
+                "order_id": "unique",
+                "reason_contains": "duplicate"
+              }
+            ]
+          },
+          {
+            "admitted": [],
+            "refused": [
+              {
+                "order_id": "b1",
+                "reason_contains": "batch"
+              },
+              {
+                "order_id": "b2",
+                "reason_contains": "batch"
+              }
+            ]
+          },
+          {
+            "admitted": [],
+            "refused": [
+              {
+                "order_id": "unfunded",
+                "reason_contains": [
+                  "required",
+                  "available"
+                ]
+              }
+            ]
+          }
+        ],
+        "submitted_commands": [
+          {
+            "order_id": "unique",
+            "symbol": "IF2506",
+            "side": "BUY",
+            "offset": "OPEN",
+            "type": "MARKET",
+            "quantity": 1.0,
+            "price": null,
+            "timing": "next_open",
+            "as_of": "2025-01-01T09:00:00",
+            "after": []
+          }
+        ]
+      }
+    },
+    {
+      "name": "logical_status_and_direct_physical",
+      "kind": "scenario",
+      "required_features": [],
+      "input": {
+        "policy": {
+          "available_cash": 500000
+        },
+        "planner": {
+          "plans": [
+            {
+              "logical_order_id": "l",
+              "trigger": "decision",
+              "orders": [
+                {
+                  "order_id": "p",
+                  "symbol": "IF2506",
+                  "side": "BUY",
+                  "offset": "OPEN",
+                  "type": "MARKET",
+                  "quantity": 2,
+                  "timing": "next_open",
+                  "as_of": "2025-01-01T09:00:00",
+                  "logical_order_id": "l"
+                }
+              ]
+            },
+            {
+              "logical_order_id": "bad",
+              "trigger": "decision",
+              "orders": [
+                {
+                  "order_id": "expensive",
+                  "symbol": "IF2506",
+                  "side": "BUY",
+                  "offset": "OPEN",
+                  "type": "MARKET",
+                  "quantity": 10,
+                  "timing": "next_open",
+                  "as_of": "2025-01-01T09:00:00",
+                  "logical_order_id": "bad"
+                }
+              ]
+            }
+          ]
+        },
+        "events": [
+          {
+            "op": "submit_logical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "l",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 2,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00",
+              "decision_id": "d-l",
+              "leg": 0
+            }
+          },
+          {
+            "op": "assert_logical_status",
+            "logical_order_id": "l",
+            "expect": {
+              "status": "PENDING"
+            }
+          },
+          {
+            "op": "queue_reports",
+            "reports": [
+              {
+                "report_id": "placed",
+                "order_id": "p",
+                "kind": "placed",
+                "gateway_id": "gw-bar",
+                "venue_clock": "2025-01-01T09:00:00"
+              }
+            ]
+          },
+          {
+            "op": "step",
+            "at": "2025-01-01T09:00:00"
+          },
+          {
+            "op": "assert_logical_status",
+            "logical_order_id": "l",
+            "expect": {
+              "status": "ACCEPTED"
+            }
+          },
+          {
+            "op": "queue_reports",
+            "reports": [
+              {
+                "report_id": "f1",
+                "order_id": "p",
+                "kind": "fill",
+                "gateway_id": "gw-bar",
+                "venue_clock": "2025-01-01T09:00:00",
+                "trading_day": "2025-01-01",
+                "quantity": 1,
+                "price": 100
+              }
+            ]
+          },
+          {
+            "op": "step",
+            "at": "2025-01-01T09:00:00"
+          },
+          {
+            "op": "assert_logical_status",
+            "logical_order_id": "l",
+            "expect": {
+              "status": "PARTIAL"
+            }
+          },
+          {
+            "op": "queue_reports",
+            "reports": [
+              {
+                "report_id": "f2",
+                "order_id": "p",
+                "kind": "fill",
+                "gateway_id": "gw-bar",
+                "venue_clock": "2025-01-01T09:00:00",
+                "trading_day": "2025-01-01",
+                "quantity": 1,
+                "price": 100
+              }
+            ]
+          },
+          {
+            "op": "step",
+            "at": "2025-01-01T09:00:00"
+          },
+          {
+            "op": "assert_logical_status",
+            "logical_order_id": "l",
+            "expect": {
+              "status": "FILLED"
+            }
+          },
+          {
+            "op": "submit_logical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "bad",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 1,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00",
+              "decision_id": "d-bad",
+              "leg": 0
+            }
+          },
+          {
+            "op": "submit_physical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "direct",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 1,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00"
+            }
+          },
+          {
+            "op": "queue_reports",
+            "reports": [
+              {
+                "report_id": "f3",
+                "order_id": "direct",
+                "kind": "fill",
+                "gateway_id": "gw-bar",
+                "venue_clock": "2025-01-01T09:00:00",
+                "trading_day": "2025-01-01",
+                "quantity": 1,
+                "price": 100
+              }
+            ]
+          },
+          {
+            "op": "step",
+            "at": "2025-01-01T09:00:00"
+          }
+        ]
+      },
+      "expect": {
+        "logical_statuses": {
+          "l": {
+            "status": "FILLED"
+          },
+          "bad": {
+            "status": "REJECTED",
+            "terminal_reason_contains": "allowance"
+          }
+        },
+        "snapshot": {
+          "positions": [
+            {
+              "symbol": "IF2506",
+              "current_long": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "risk_recheck_same_timestamp_reverse_submission",
+      "kind": "scenario",
+      "required_features": [],
+      "input": {
+        "policy": {
+          "margin_rate": 1,
+          "multiplier": 1,
+          "available_cash": 250
+        },
+        "events": [
+          {
+            "op": "submit_logical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "dec-1",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 1,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00",
+              "decision_id": "dec-1",
+              "leg": 0
+            },
+            "marks": {
+              "IF2506": 100
+            }
+          },
+          {
+            "op": "submit_logical",
+            "at": "2025-01-01T09:00:00",
+            "order": {
+              "order_id": "dec-2",
+              "symbol": "IF2506",
+              "side": "BUY",
+              "offset": "OPEN",
+              "type": "MARKET",
+              "quantity": 1,
+              "timing": "next_open",
+              "as_of": "2025-01-01T09:00:00",
+              "decision_id": "dec-2",
+              "leg": 0
+            },
+            "marks": {
+              "IF2506": 100
+            }
+          },
+          {
+            "op": "step",
+            "at": "2025-01-01T09:01:00",
+            "marks": {
+              "IF2506": 200
+            }
+          },
+          {
+            "op": "assert_snapshot",
+            "expect": {
+              "margins": [
+                {
+                  "margin_max": 400
+                }
+              ]
+            }
+          },
+          {
+            "op": "queue_reports",
+            "reports": [
+              {
+                "report_id": "cancel",
+                "order_id": "later",
+                "kind": "cancel",
+                "gateway_id": "gw-bar",
+                "venue_clock": "2025-01-01T09:01:00"
+              }
+            ]
+          },
+          {
+            "op": "step",
+            "at": "2025-01-01T09:01:00"
+          }
+        ],
+        "planner": {
+          "plans": [
+            {
+              "logical_order_id": "dec-1",
+              "trigger": "decision",
+              "orders": [
+                {
+                  "order_id": "earlier",
+                  "symbol": "IF2506",
+                  "side": "BUY",
+                  "offset": "OPEN",
+                  "type": "MARKET",
+                  "quantity": 1,
+                  "timing": "next_open",
+                  "as_of": "2025-01-01T09:00:00",
+                  "logical_order_id": "dec-1"
+                }
+              ]
+            },
+            {
+              "logical_order_id": "dec-2",
+              "trigger": "decision",
+              "orders": [
+                {
+                  "order_id": "later",
+                  "symbol": "IF2506",
+                  "side": "BUY",
+                  "offset": "OPEN",
+                  "type": "MARKET",
+                  "quantity": 1,
+                  "timing": "next_open",
+                  "as_of": "2025-01-01T09:01:00",
+                  "logical_order_id": "dec-2"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "cancelled_order_ids": [
+          "later"
+        ],
+        "actions": [
+          {
+            "order_id": "later",
+            "reason_contains": "risk re-check",
+            "required_margin": 400,
+            "available_margin": 250
+          }
+        ],
+        "snapshot": {
+          "margins": [
+            {
+              "margin_max": 200
+            }
+          ]
+        },
+        "has_open_order": {
+          "IF2506": true
+        },
+        "logical_statuses": {
+          "dec-1": {
+            "status": "PENDING"
+          }
+        }
+      }
+    }
+  ],
+  "digests": {
+    "book_six_quantities_larger_side": "06f7aa4a6d78741ca05c7656b4576767e8f956f2c38c567c9dcbc8db1d073f39",
+    "book_six_quantities_sum_both_sides": "4503bc5e64cecfba22f26715e9f880e89ddf7adde022beb773a07a445fbd769d",
+    "available_to_close_guard": "062749e4f521372afba0b93563ba38d62f57cfaec6eb9f96c88a5f6a6fc714b2",
+    "reports_partial_fill_cancel_and_duplicate": "73df7930036d9f6d48abbb2c771c43a2aaf148b14b526d6c82691bdbbe1534b8",
+    "report_fill_beyond_remainder": "44422b1cd4c7c4fe223e4daf6316689abcbe48bcc1b4d3c0c794c3c7bf936cc1",
+    "report_fill_after_cancel": "1c45216e922ccd54dbdebfdd75333c4f827fbbd2204fb7be776679d101d7d6c1",
+    "report_unknown_order": "5e4423193c994aaaec724301b13df178034b7cd67d08c39400abccb19c494fc4",
+    "replay_day_checkpoint_and_restore": "4afe166bf8f08aa96c6687172dda2a0f69c49e21d4631a08d5f4e8ec3c7f2efe",
+    "risk_recheck_cancels_latest_decision_first": "37f4bfb27384117e51e8141be10eb6dc3ab341ab350b4760d864a484928290b2",
+    "admission_refusals_and_allowance": "735bd6ded3b8443e2a9cc13c68aeaee6b36d2e060429e3015c41800f41f78da9",
+    "logical_status_and_direct_physical": "a7c1f9150d840d420cebb4288bdf519bda19b745ac93658d0cbf8916eaa022e0",
+    "risk_recheck_same_timestamp_reverse_submission": "b9f7241d8c7c043a131f054f4502082a1d02b5db8982a1d54c6cff691f11b30c"
+  }
+}
