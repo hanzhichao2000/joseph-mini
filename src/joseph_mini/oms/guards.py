@@ -20,18 +20,22 @@ def _names(text: str, package: str, *, constants: bool) -> list[str]:
             constants
             and isinstance(node, ast.Constant)
             and isinstance(node.value, str)
+            and node.value != "joseph_oms.owners"
             and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*", node.value)
         ):
             names.append(node.value)
     return names
 
 
-def owner_package_import_violations(text: str, package: str = "joseph_oms") -> list[str]:
+def owner_package_import_violations(text: str, package: str = "joseph_mini.oms") -> list[str]:
     return [
         name
         for name in _names(text, package, constants=True)
         if name.startswith("joseph" + "_")
-        and name.split(".")[0] not in {"joseph_oms", "joseph_api"}
+        and not any(
+            name == allowed or name.startswith(allowed + ".")
+            for allowed in ("joseph_api", "joseph_mini.oms")
+        )
     ]
 
 

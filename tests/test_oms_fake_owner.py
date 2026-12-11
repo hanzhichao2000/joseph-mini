@@ -8,7 +8,8 @@ from joseph_api.execution import (
     OrderBookSnapshot,
     PhysicalOrder,
 )
-from joseph_oms import (
+
+from joseph_mini.oms import (
     AdmissionResult,
     CheckedSessionPort,
     LogicalOrderSummary,

@@ -1,7 +1,8 @@
 from types import SimpleNamespace
 
 import pytest
-from joseph_oms.host import OrderOwnerError, OrderOwnerRefused, validate_compatibility
+
+from joseph_mini.oms.host import OrderOwnerError, OrderOwnerRefused, validate_compatibility
 
 
 def check(**changes):

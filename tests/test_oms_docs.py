@@ -5,12 +5,13 @@ import sys
 from pathlib import Path
 
 import pytest
-from joseph_oms import load_vector_suite, verify_vector_digests
 
-PACKAGE = Path(__file__).resolve().parents[1]
-ROOT = PACKAGE.parents[1]
+from joseph_mini.oms import load_vector_suite, verify_vector_digests
+
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGE = ROOT / "src" / "joseph_mini" / "oms"
 README = PACKAGE / "README.md"
-CONTRACT = PACKAGE / "contracts" / "order-owner-protocol.md"
+CONTRACT = PACKAGE / "order-owner-protocol.md"
 
 
 def test_readme_examples(tmp_path: Path) -> None:

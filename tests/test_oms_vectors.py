@@ -8,20 +8,20 @@ from oms_test_owner import make_baseline_owner, make_capable_owner
 
 
 def test_canonicalize_uses_rfc8785_key_order_and_numbers():
-    from joseph_oms import canonicalize
+    from joseph_mini.oms import canonicalize
 
     assert canonicalize({"z": 1.0, "a": [True, None]}) == b'{"a":[true,null],"z":1}'
 
 
 def test_digest_is_sha256_of_canonical_json():
-    from joseph_oms import digest
+    from joseph_mini.oms import digest
 
     assert digest({}) == "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
 
 
 @pytest.mark.parametrize("name", ["baseline", "extensions"])
 def test_vector_suites_are_packaged_and_valid(name):
-    from joseph_oms import load_vector_suite, verify_vector_digests
+    from joseph_mini.oms import load_vector_suite, verify_vector_digests
 
     suite = load_vector_suite(name)
     assert suite["suite"] == name
@@ -30,7 +30,7 @@ def test_vector_suites_are_packaged_and_valid(name):
 
 @pytest.mark.parametrize("factory", [make_baseline_owner, make_capable_owner])
 def test_baseline_vectors_execute_against_owner(factory):
-    from joseph_oms import run_owner_vectors
+    from joseph_mini.oms import run_owner_vectors
 
     results = run_owner_vectors("baseline", factory)
     assert results
@@ -51,7 +51,7 @@ def test_baseline_vectors_execute_against_owner(factory):
 
 
 def test_extension_vectors_baseline_owner_skips_only_unsupported_scenarios():
-    from joseph_oms import OrderOwnerError, run_owner_vectors
+    from joseph_mini.oms import OrderOwnerError, run_owner_vectors
 
     results = run_owner_vectors("extensions", make_baseline_owner)
     assert any(result.skipped_unsupported for result in results)
@@ -61,7 +61,7 @@ def test_extension_vectors_baseline_owner_skips_only_unsupported_scenarios():
 
 
 def test_extension_vectors_capable_owner_runs_all():
-    from joseph_oms import run_owner_vectors
+    from joseph_mini.oms import run_owner_vectors
 
     results = run_owner_vectors("extensions", make_capable_owner, require_extensions=True)
     assert not any(result.skipped_unsupported for result in results)
@@ -76,7 +76,7 @@ def test_extension_vectors_capable_owner_runs_all():
 
 
 def test_vector_digest_rejects_changed_expectation():
-    from joseph_oms import OrderOwnerError, load_vector_suite, verify_vector_digests
+    from joseph_mini.oms import OrderOwnerError, load_vector_suite, verify_vector_digests
 
     suite = load_vector_suite("baseline")
     suite["cases"][0]["expect"]["tampered"] = True
@@ -101,7 +101,7 @@ def test_vector_digest_rejects_changed_expectation():
     + [(name, "extensions") for name in ("double_delta", "wrong_abandoned")],
 )
 def test_owner_mutations_are_detected(mutation, suite):
-    from joseph_oms import OrderOwnerError, run_owner_vectors
+    from joseph_mini.oms import OrderOwnerError, run_owner_vectors
 
     def factory(*, session, planner, policy):
         return make_capable_owner(
@@ -127,7 +127,7 @@ def test_owner_mutations_are_detected(mutation, suite):
     ],
 )
 def test_invalid_vector_digests_are_rejected(mutation):
-    from joseph_oms import OrderOwnerError, load_vector_suite, verify_vector_digests
+    from joseph_mini.oms import OrderOwnerError, load_vector_suite, verify_vector_digests
 
     suite = load_vector_suite("baseline")
     case = suite["cases"][0]
@@ -150,7 +150,7 @@ def test_invalid_vector_digests_are_rejected(mutation):
 def test_digest_determinism_in_fresh_processes():
     code = """
 import json
-from joseph_oms import digest, load_vector_suite
+from joseph_mini.oms import digest, load_vector_suite
 result = {}
 for name in ("baseline", "extensions"):
     suite = load_vector_suite(name)
@@ -172,7 +172,7 @@ print(json.dumps(result, sort_keys=True))
     "field,value", [("kind", "compatibility"), ("required_features", ["tick"])]
 )
 def test_metadata_tampering_is_rejected(field, value):
-    from joseph_oms import OrderOwnerError, load_vector_suite, verify_vector_digests
+    from joseph_mini.oms import OrderOwnerError, load_vector_suite, verify_vector_digests
 
     suite = load_vector_suite("baseline")
     suite["cases"][0][field] = value
@@ -195,7 +195,7 @@ def test_metadata_tampering_is_rejected(field, value):
     ],
 )
 def test_malformed_suite_raises_owner_error(value):
-    from joseph_oms import OrderOwnerError, verify_vector_digests
+    from joseph_mini.oms import OrderOwnerError, verify_vector_digests
 
     with pytest.raises(OrderOwnerError):
         verify_vector_digests(value)
@@ -213,7 +213,7 @@ def test_malformed_suite_raises_owner_error(value):
     ],
 )
 def test_invalid_case_structure_raises_owner_error(field, value):
-    from joseph_oms import OrderOwnerError, load_vector_suite, verify_vector_digests
+    from joseph_mini.oms import OrderOwnerError, load_vector_suite, verify_vector_digests
 
     suite = load_vector_suite("baseline")
     suite["cases"][0][field] = value

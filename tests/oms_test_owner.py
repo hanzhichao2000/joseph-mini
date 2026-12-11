@@ -5,8 +5,9 @@ from datetime import datetime
 from typing import Any
 
 from joseph_api.execution import ExecutionReport, LogicalOrder, OrderBookSnapshot, PhysicalOrder
-from joseph_oms import OrderOwnerError
-from joseph_oms.protocols import (
+
+from joseph_mini.oms import OrderOwnerError
+from joseph_mini.oms.protocols import (
     AdmissionResult,
     CheckedSessionPort,
     LogicalOrderSummary,

@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
 dependencies = [
     "pydantic-settings>=2.13.1",
+    "rfc8785>=0.1.4",
     "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@8531e9309d4a332e8bfa9eea144ec17734532f9c",
     "joseph-exec @ git+https://github.com/hanzhichao2000/joseph-exec.git@7891788fd103f3874e9fd01cfb8e29132a48a510",
     "joseph-exec-immediate @ git+https://github.com/hanzhichao2000/joseph-exec.git@7891788fd103f3874e9fd01cfb8e29132a48a510#subdirectory=plugins/immediate",
@@ -39,15 +40,15 @@ where = ["src"]
 line-length = 100
 target-version = "py311"
 
-[tool.uv.workspace]
-members = ["packages/oms"]
+[tool.setuptools.package-data]
+"joseph_mini.oms" = ["vectors/*.json"]
 
 [tool.mypy]
 strict = true
-files = ["src/joseph_mini", "packages/oms/src/joseph_oms"]
+files = ["src/joseph_mini"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "packages/oms/tests"]
+testpaths = ["tests"]
 
 [[tool.mypy.overrides]]
 module = ["pyarrow", "pyarrow.*"]

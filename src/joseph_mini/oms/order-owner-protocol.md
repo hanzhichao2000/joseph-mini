@@ -59,13 +59,13 @@ reused. A pending wakeup keeps a logical order active even with no physical orde
 
 Owners register in `joseph_oms.owners`; use `discover_order_owners()` to discover factories and
 `open_order_owner(name, session=..., planner=...)` to open one. Among Joseph packages,
-`joseph_oms` imports only `joseph_api` and imports no owner plugin. An owner plugin imports no
+`joseph_mini.oms` imports only `joseph_api`, no other `joseph_mini` module, and no owner plugin. An owner plugin imports no
 algorithm plugin (`joseph_exec_*`) and no gateway plugin (`joseph_trading_gw_*`).
 
 ## Admission vectors
 
-The package includes `joseph_oms/vectors/baseline.json` and
-`joseph_oms/vectors/extensions.json`. Each case digest is SHA-256 of the RFC 8785 canonical
+The package includes `joseph_mini/oms/vectors/baseline.json` and
+`joseph_mini/oms/vectors/extensions.json`. Each case digest is SHA-256 of the RFC 8785 canonical
 JSON object containing exactly `kind`, `required_features`, `input`, and `expect`.
 
 ### Baseline

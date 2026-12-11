@@ -1,8 +1,9 @@
 import sys
 
 import pytest
-from joseph_oms.host import OrderOwnerError, discover_order_owners, open_order_owner
-from joseph_oms.protocols import CheckedSessionPort, OrderOwner, PlanningPort
+
+from joseph_mini.oms.host import OrderOwnerError, discover_order_owners, open_order_owner
+from joseph_mini.oms.protocols import CheckedSessionPort, OrderOwner, PlanningPort
 
 
 class FakePlanner:

@@ -18,9 +18,9 @@ jobs:
           version: "0.13.7"
       - run: python3 -c "import sys; assert sys.version_info >= (3, 11), sys.version"
       - run: uv lock --check
-      - run: uv sync --locked --all-packages --extra dev --extra ux
+      - run: uv sync --locked --extra dev --extra ux
       - run: .venv/bin/pre-commit run --all-files
-      - run: .venv/bin/ruff check src tests tools packages
-      - run: .venv/bin/ruff format --check src tests tools packages
+      - run: .venv/bin/ruff check src tests tools
+      - run: .venv/bin/ruff format --check src tests tools
       - run: .venv/bin/mypy
       - run: .venv/bin/pytest -q

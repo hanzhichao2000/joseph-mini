@@ -1,13 +1,18 @@
 from pathlib import Path
 
 import pytest
-from joseph_oms.guards import owner_package_import_violations, owner_plugin_import_violations
+
+from joseph_mini.oms.guards import owner_package_import_violations, owner_plugin_import_violations
 
 
 @pytest.mark.parametrize(
     "source",
     [
         "import joseph_mini",
+        "from joseph_mini import batch",
+        "from joseph_mini.trading import oms",
+        "from ..trading import oms",
+        "from .. import batch",
         "from joseph_dal import x",
         "import joseph_exec",
         "import joseph_trading_gw",
@@ -50,7 +55,7 @@ def test_forbidden_plugin_imports(source):
     "source",
     [
         "from joseph_api.execution import OrderCommand",
-        "from joseph_oms.protocols import OrderOwner",
+        "from joseph_mini.oms.protocols import OrderOwner",
         "from .protocols import OrderOwner",
         'x = "hello"',
     ],
@@ -60,9 +65,9 @@ def test_allowed_imports(source):
 
 
 def test_boundary():
-    root = Path(__file__).resolve().parents[1] / "src" / "joseph_oms"
+    root = Path(__file__).resolve().parents[1] / "src" / "joseph_mini" / "oms"
     for path in root.rglob("*.py"):
-        package = ".".join(("joseph_oms", *path.relative_to(root).parent.parts))
+        package = ".".join(("joseph_mini", "oms", *path.relative_to(root).parent.parts))
         assert not owner_package_import_violations(path.read_text(), package), path
 
 

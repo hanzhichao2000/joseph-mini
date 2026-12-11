@@ -36,7 +36,9 @@ def load_vector_suite(suite: Literal["baseline", "extensions"]) -> dict[str, Any
         raise OrderOwnerError(f"unknown vector suite {suite!r}")
     try:
         result = json.loads(
-            files("joseph_oms").joinpath("vectors", f"{suite}.json").read_text(encoding="utf-8")
+            files("joseph_mini.oms")
+            .joinpath("vectors", f"{suite}.json")
+            .read_text(encoding="utf-8")
         )
     except (OSError, ValueError) as exc:
         raise OrderOwnerError(f"cannot load vector suite {suite!r}") from exc

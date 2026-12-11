@@ -2,7 +2,8 @@ from dataclasses import FrozenInstanceError
 from datetime import datetime
 
 import pytest
-from joseph_oms.protocols import OWNER_ENTRY_POINT_GROUP, PlanningState, PlanResult
+
+from joseph_mini.oms.protocols import OWNER_ENTRY_POINT_GROUP, PlanningState, PlanResult
 
 
 def test_planning_contract_is_immutable_and_minimal() -> None:

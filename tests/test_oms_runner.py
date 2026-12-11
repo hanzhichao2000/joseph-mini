@@ -1,7 +1,8 @@
 import json
 
 import pytest
-from joseph_oms import digest, run_owner_vectors
+
+from joseph_mini.oms import digest, run_owner_vectors
 
 
 def test_compatibility_case_validates_owner_capabilities(tmp_path):
@@ -42,7 +43,7 @@ def test_compatibility_case_validates_owner_capabilities(tmp_path):
 
 @pytest.mark.parametrize("content", ["null", "[]", "{invalid"])
 def test_invalid_path_suite_raises_owner_error(tmp_path, content):
-    from joseph_oms import OrderOwnerError
+    from joseph_mini.oms import OrderOwnerError
 
     path = tmp_path / "invalid.json"
     path.write_text(content)
@@ -51,8 +52,9 @@ def test_invalid_path_suite_raises_owner_error(tmp_path, content):
 
 
 def test_scenario_rejects_invalid_planner(tmp_path):
-    from joseph_oms import OrderOwnerError, load_vector_suite
     from oms_test_owner import make_capable_owner
+
+    from joseph_mini.oms import OrderOwnerError, load_vector_suite
 
     suite = load_vector_suite("extensions")
     case = next(c for c in suite["cases"] if c["name"] == "stepping_wakeup_and_event_order")
@@ -70,8 +72,9 @@ def test_scenario_rejects_invalid_planner(tmp_path):
 
 
 def test_wakeup_planner_checks_visible_reports(tmp_path):
-    from joseph_oms import OrderOwnerError, load_vector_suite
     from oms_test_owner import make_capable_owner
+
+    from joseph_mini.oms import OrderOwnerError, load_vector_suite
 
     suite = load_vector_suite("extensions")
     case = next(c for c in suite["cases"] if c["name"] == "stepping_wakeup_and_event_order")
