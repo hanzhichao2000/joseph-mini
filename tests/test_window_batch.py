@@ -231,6 +231,131 @@ def test_weight_window_path_matches_legacy_tables_through_batch(tmp_path, monkey
     assert date(2025, 1, 3) not in decisions
 
 
+def test_selector_fresh_shared_cache_replays_without_new_admissions(tmp_path, monkeypatch):
+    build = env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    config_path = _selector_config(build, _selector_data_with_null_on(None))
+    from weight_stub import WeightStub
+
+    original_init = WeightStub.__init__
+
+    def init(self, primary_instrument, **kwargs):
+        original_init(self, **kwargs)
+        self.primary_instrument = primary_instrument
+
+    monkeypatch.setattr(WeightStub, "__init__", init)
+    run(tmp_path, config_path, "selector-baseline")
+    config = yaml.safe_load(config_path.read_text())
+    config["dal"]["sources"]["contract-authority"] = ["fixture"]
+    config_path.write_text(yaml.safe_dump(config))
+    revisions = {}
+    dynamic = []
+    admissions = []
+    coverage = []
+    replay_started = []
+    original_admit = batch._admit
+    original_cached = batch._admit_cached
+    original_enter = batch._enter_replay_verification
+    original_decide = WeightStub.decide
+
+    def prepare(config, instances, providers, universe_plugins, cache, *, work_dir, cache_dir):
+        instance = instances[0]
+        strategy = instance.strategy
+        history = (*strategy.warmup_dates, *strategy.sessions)
+        previous = [history[history.index(day) - 1] for day in strategy.sessions]
+        plugin = universe_plugins["futures"]
+        demands = {
+            cap: set(cells) for cap, cells in instance.demands.items() if cap in batch._GOVERNED
+        }
+        demands["contract-catalog"] = set(
+            plugin.expand([strategy.primary_instrument], previous, {}).items
+        )
+        demands["contract-bars-5m"] = {
+            batch.CoverageCell("contract-bars-5m", day, product)
+            for day in strategy.sessions
+            for product in strategy.products
+        }
+
+        def add(capability, cells):
+            provider, admitted = original_admit(
+                config,
+                capability,
+                cells,
+                providers,
+                work_dir=work_dir / capability,
+                cache=cache_dir,
+                manifests={},
+            )
+            window = object.__new__(batch._WindowAdmission)
+            window._receipts = {}
+            window.capability = capability
+            window.cells = frozenset(cells)
+            window.candidates = [(provider, admitted, frozenset())]
+            cache.windows[capability] = window
+            revisions[capability] = [item.revision for item in admitted.revisions]
+
+        for capability, cells in demands.items():
+            add(capability, cells)
+        add(
+            "contract-observation",
+            batch._catalog_observation_superset(cache.windows["contract-catalog"]),
+        )
+        cache.window_mode = True
+        return {"capability": "contract-authority", "pinned": False, "receipt": {}}
+
+    def active():
+        items = [revision for group in revisions.values() for revision in group]
+        return bool(items) and replay_verification_covers(items)
+
+    def enter(scope, items):
+        original_enter(scope, items)
+        replay_started.append(True)
+
+    def admit(*args, **kwargs):
+        if replay_started:
+            admissions.append(args[1])
+        return original_admit(*args, **kwargs)
+
+    def cached(*args, **kwargs):
+        if replay_started:
+            dynamic.append(args[1])
+        return original_cached(*args, **kwargs)
+
+    def decide(self, as_of, view):
+        coverage.append(active())
+        return original_decide(self, as_of, view)
+
+    monkeypatch.setattr(batch, "_prepare_window_admissions", prepare)
+    monkeypatch.setattr(batch, "_enter_replay_verification", enter)
+    monkeypatch.setattr(batch, "_admit", admit)
+    monkeypatch.setattr(batch, "_admit_cached", cached)
+    monkeypatch.setattr(WeightStub, "decide", decide)
+    run(tmp_path, config_path, "selector-window")
+    assert all(revisions[capability] for capability in ("contract-catalog", "contract-observation"))
+    assert coverage and all(coverage)
+    assert {"contract-catalog", "contract-observation"} <= set(dynamic)
+    assert not admissions
+    receipts = {
+        json.loads(path.read_text())["capability_id"]: path
+        for path in (tmp_path / "selector-window-work" / "cache").rglob("receipt.json")
+    }
+    capabilities = (
+        "contract-catalog",
+        "contract-observation",
+        "contract-bars-5m",
+        "contract-day",
+        "execution-costs",
+    )
+    assert len({receipts[capability].parent.parent for capability in capabilities}) == 1
+    paths = list((tmp_path / "selector-baseline" / "strategy-1").glob("*.parquet"))
+    assert paths
+    for path in paths:
+        assert (
+            path.read_bytes()
+            == (tmp_path / "selector-window" / "strategy-1" / path.name).read_bytes()
+        )
+
+
 def test_no_pick_does_not_require_a_missing_session_bar_through_batch(tmp_path, monkeypatch):
     build = env_builder(tmp_path, monkeypatch)
     _activate_selector_fixture(monkeypatch)
