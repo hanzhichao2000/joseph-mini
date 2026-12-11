@@ -13,7 +13,7 @@ import rfc8785
 from joseph_api.execution import ExecutionReport, LogicalOrder, OrderCommand, PhysicalOrder
 
 from .host import OrderOwnerError, validate_compatibility
-from .protocols import OrderOwner, PlanningState, PlanningTrigger, PlanResult
+from .protocols import OWNER_FEATURES, OrderOwner, PlanningState, PlanningTrigger, PlanResult
 
 
 def canonicalize(value: object) -> bytes:
@@ -47,6 +47,8 @@ def load_vector_suite(suite: Literal["baseline", "extensions"]) -> dict[str, Any
 
 def verify_vector_digests(vector: Mapping[str, Any]) -> None:
     try:
+        if not isinstance(vector, Mapping):
+            raise TypeError("suite root")
         if type(vector["schema"]) is not int or vector["schema"] != 1:
             raise ValueError("schema")
         if vector["suite"] not in ("baseline", "extensions"):
@@ -66,13 +68,24 @@ def verify_vector_digests(vector: Mapping[str, Any]) -> None:
             raise TypeError("digests")
         names: set[str] = set()
         for case in cases:
+            if not isinstance(case, Mapping):
+                raise TypeError("case")
             name = case["name"]
             if not isinstance(name, str) or not name or name in names:
                 raise ValueError("case name")
             names.add(name)
             if not isinstance(case["input"], dict) or not isinstance(case["expect"], dict):
                 raise TypeError(f"case {name}")
-            if digest({"input": case["input"], "expect": case["expect"]}) != digests[name]:
+            if case["kind"] not in ("scenario", "compatibility"):
+                raise ValueError(f"case {name} kind")
+            features = case["required_features"]
+            if not isinstance(features, list) or any(
+                not isinstance(feature, str) or feature not in OWNER_FEATURES
+                for feature in features
+            ):
+                raise ValueError(f"case {name} required_features")
+            payload = {key: case[key] for key in ("kind", "required_features", "input", "expect")}
+            if digest(payload) != digests[name]:
                 raise ValueError(f"case {name} digest")
         if set(digests) != names:
             raise ValueError("digest keys")
@@ -93,6 +106,8 @@ def run_owner_vectors(
             raise OrderOwnerError(f"cannot load vector suite {suite_or_path}") from exc
     else:
         suite = load_vector_suite(suite_or_path)
+    if not isinstance(suite, dict):
+        raise OrderOwnerError("invalid vector suite root")
     verify_vector_digests(suite)
     results = []
     tolerance = suite["float_tolerance"]
@@ -164,6 +179,8 @@ class _ScriptedPlanner:
         if trigger == "delta":
             self.delta_calls.append((order.order_id, remainder))
         item = self.scripts.get((*key, index), {})
+        if "expect_state" in item:
+            _compare(state, item["expect_state"], field="planner state", abs_tol=1e-9, rel_tol=1e-9)
         wakeup = item.get("next_wakeup")
         return PlanResult(
             orders=tuple(PhysicalOrder.model_validate(value) for value in item.get("orders", [])),
@@ -245,6 +262,14 @@ def _run_scenario_case(
             else:
                 raise OrderOwnerError(f"case {name}: unsupported feature {feature} accepted")
         return VectorResult(name, suite_name, skipped_unsupported=True)
+    if "planner" in config:
+        validate_compatibility(
+            owner=owner,
+            gateway_id=next(iter(owner.admitted_gateways), "vector-probe"),
+            algo_id=planner.algo_id,
+            algo_features=planner.features,
+            algo_owner_needs=planner.owner_needs,
+        )
     admissions: list[Any] = []
     actions: list[Any] = []
     remainders: list[Any] = []
@@ -306,6 +331,13 @@ def _run_scenario_case(
             check(
                 owner.logical_status(event["logical_order_id"]), event["expect"], "logical_status"
             )
+        elif op == "assert_logical_status_missing":
+            try:
+                owner.logical_status(event["logical_order_id"])
+            except (KeyError, OrderOwnerError):
+                pass
+            else:
+                raise OrderOwnerError(f"case {name}: logical status unexpectedly present")
         elif op == "assert_has_open_order":
             check(owner.has_open_order(event["symbol"]), event["expect"], "has_open_order")
         else:

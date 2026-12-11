@@ -337,7 +337,33 @@
               "estimated_long": 3
             }
           ]
-        }
+        },
+        "submitted_commands": [
+          {
+            "order_id": "c1",
+            "symbol": "IF2506",
+            "side": "SELL",
+            "offset": "CLOSE",
+            "type": "MARKET",
+            "quantity": 3,
+            "price": null,
+            "timing": "next_open",
+            "as_of": "2025-01-01T09:00:00",
+            "after": []
+          },
+          {
+            "order_id": "o1",
+            "symbol": "IF2506",
+            "side": "BUY",
+            "offset": "OPEN",
+            "type": "MARKET",
+            "quantity": 2,
+            "price": null,
+            "timing": "next_open",
+            "as_of": "2025-01-01T09:00:00",
+            "after": []
+          }
+        ]
       }
     },
     {
@@ -608,21 +634,44 @@
       "input": {
         "events": [
           {
+            "op": "assert_snapshot",
+            "expect": {
+              "positions": [
+                {
+                  "symbol": "IF2506",
+                  "current_long": 2,
+                  "current_short": 0,
+                  "estimated_long": 2,
+                  "estimated_short": 0
+                }
+              ],
+              "margins": [
+                {
+                  "account_id": "acct-1",
+                  "margin_current": 288000,
+                  "margin_max": 288000
+                }
+              ]
+            }
+          },
+          {
             "op": "checkpoint",
             "label": "day"
           },
           {
-            "op": "submit_physical",
+            "op": "submit_logical",
             "at": "2025-01-01T09:00:00",
             "order": {
-              "order_id": "p",
+              "order_id": "day-logical",
               "symbol": "IF2506",
               "side": "BUY",
               "offset": "OPEN",
               "type": "MARKET",
               "quantity": 2,
               "timing": "next_open",
-              "as_of": "2025-01-01T09:00:00"
+              "as_of": "2025-01-01T09:00:00",
+              "decision_id": "day-decision",
+              "leg": 0
             }
           },
           {
@@ -645,8 +694,39 @@
             "at": "2025-01-01T09:01:00"
           },
           {
+            "op": "assert_snapshot",
+            "expect": {
+              "positions": [
+                {
+                  "symbol": "IF2506",
+                  "current_long": 3,
+                  "estimated_long": 4
+                }
+              ],
+              "margins": [
+                {
+                  "margin_current": 432000,
+                  "margin_max": 576000
+                }
+              ]
+            }
+          },
+          {
+            "op": "assert_logical_status",
+            "logical_order_id": "day-logical",
+            "expect": {
+              "status": "PARTIAL",
+              "filled_quantity": 1,
+              "in_flight_quantity": 1
+            }
+          },
+          {
             "op": "restore",
             "label": "day"
+          },
+          {
+            "op": "assert_logical_status_missing",
+            "logical_order_id": "day-logical"
           }
         ],
         "policy": {
@@ -656,6 +736,27 @@
               "short": 0
             }
           }
+        },
+        "planner": {
+          "plans": [
+            {
+              "logical_order_id": "day-logical",
+              "trigger": "decision",
+              "orders": [
+                {
+                  "order_id": "p",
+                  "symbol": "IF2506",
+                  "side": "BUY",
+                  "offset": "OPEN",
+                  "type": "MARKET",
+                  "quantity": 2,
+                  "timing": "next_open",
+                  "as_of": "2025-01-01T09:00:00",
+                  "logical_order_id": "day-logical"
+                }
+              ]
+            }
+          ]
         }
       },
       "expect": {
@@ -664,7 +765,16 @@
             {
               "symbol": "IF2506",
               "current_long": 2,
-              "estimated_long": 2
+              "current_short": 0,
+              "estimated_long": 2,
+              "estimated_short": 0
+            }
+          ],
+          "margins": [
+            {
+              "account_id": "acct-1",
+              "margin_current": 288000,
+              "margin_max": 288000
             }
           ]
         },
@@ -935,6 +1045,10 @@
               ]
             }
           ]
+        },
+        "policy": {
+          "opening_fee_per_lot": 500.0,
+          "available_cash": 14500000.0
         }
       },
       "expect": {
@@ -985,8 +1099,8 @@
               {
                 "order_id": "unfunded",
                 "reason_contains": [
-                  "required",
-                  "available"
+                  "14450000.0",
+                  "14356000.0"
                 ]
               }
             ]
@@ -1377,17 +1491,17 @@
     }
   ],
   "digests": {
-    "book_six_quantities_larger_side": "06f7aa4a6d78741ca05c7656b4576767e8f956f2c38c567c9dcbc8db1d073f39",
-    "book_six_quantities_sum_both_sides": "4503bc5e64cecfba22f26715e9f880e89ddf7adde022beb773a07a445fbd769d",
-    "available_to_close_guard": "062749e4f521372afba0b93563ba38d62f57cfaec6eb9f96c88a5f6a6fc714b2",
-    "reports_partial_fill_cancel_and_duplicate": "73df7930036d9f6d48abbb2c771c43a2aaf148b14b526d6c82691bdbbe1534b8",
-    "report_fill_beyond_remainder": "44422b1cd4c7c4fe223e4daf6316689abcbe48bcc1b4d3c0c794c3c7bf936cc1",
-    "report_fill_after_cancel": "1c45216e922ccd54dbdebfdd75333c4f827fbbd2204fb7be776679d101d7d6c1",
-    "report_unknown_order": "5e4423193c994aaaec724301b13df178034b7cd67d08c39400abccb19c494fc4",
-    "replay_day_checkpoint_and_restore": "4afe166bf8f08aa96c6687172dda2a0f69c49e21d4631a08d5f4e8ec3c7f2efe",
-    "risk_recheck_cancels_latest_decision_first": "37f4bfb27384117e51e8141be10eb6dc3ab341ab350b4760d864a484928290b2",
-    "admission_refusals_and_allowance": "735bd6ded3b8443e2a9cc13c68aeaee6b36d2e060429e3015c41800f41f78da9",
-    "logical_status_and_direct_physical": "a7c1f9150d840d420cebb4288bdf519bda19b745ac93658d0cbf8916eaa022e0",
-    "risk_recheck_same_timestamp_reverse_submission": "b9f7241d8c7c043a131f054f4502082a1d02b5db8982a1d54c6cff691f11b30c"
+    "book_six_quantities_larger_side": "346084e9f8e22ea11ddfe2c1ce550d2da04baeddc82573cbd1db2400bf745121",
+    "book_six_quantities_sum_both_sides": "162c531238d9174b0988a3b80cb745c0232fae8f9f7949e4875caffbc0f680c9",
+    "available_to_close_guard": "2fd170412d3c68e62d0ce6ee4d1468db8c01f9584b5f8195a62b8cb30e60ca49",
+    "reports_partial_fill_cancel_and_duplicate": "77f40ee77558aedd0c87e8042b4743ce7d18fa181cffd710d711e832a03d2a2f",
+    "report_fill_beyond_remainder": "4d0e6de971a2104dda5c4d7201c34ace7e508da96b696640be61e6597829451a",
+    "report_fill_after_cancel": "9837daf3089212beea226974b6363563f81c509c1c7defdb860fc72e64e2b8f5",
+    "report_unknown_order": "2c99490170c23e11f34748b620889fd8505d9b6180c3da2482ea099cce4a3bae",
+    "replay_day_checkpoint_and_restore": "4758be68beffa3e379f736d1338bf65d14d82f320935b494c8db1062b71cae8e",
+    "risk_recheck_cancels_latest_decision_first": "7fc334b70c235a68557c58cf858bd0d7962dc99432b7f3417717d68138643fcb",
+    "admission_refusals_and_allowance": "49bd6ca8a1d6b3523cb67356aa1c0d6cbd921d659c6aaa8ba7a72fe70b922375",
+    "logical_status_and_direct_physical": "4e20b4b8f26df72c9e69c15a6d68fefe715866283fca65f2833d1e0509755ae5",
+    "risk_recheck_same_timestamp_reverse_submission": "ae934b62aad944863fbda41f72c86de148e156e66eb3f737f20f48cfb93d4c64"
   }
 }

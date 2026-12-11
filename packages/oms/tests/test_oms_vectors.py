@@ -152,7 +152,7 @@ from joseph_oms import digest, load_vector_suite
 result = {}
 for name in ("baseline", "extensions"):
     suite = load_vector_suite(name)
-    calculated = {c["name"]: digest({"input": c["input"], "expect": c["expect"]}) for c in suite["cases"]}
+    calculated = {c["name"]: digest({key: c[key] for key in ("kind", "required_features", "input", "expect")}) for c in suite["cases"]}
     assert calculated == suite["digests"]
     result[name] = calculated
 print(json.dumps(result, sort_keys=True))
@@ -164,3 +164,56 @@ print(json.dumps(result, sort_keys=True))
         env["PYTHONHASHSEED"] = seed
         outputs.append(json.loads(subprocess.check_output([sys.executable, "-c", code], env=env)))
     assert outputs[0] == outputs[1]
+
+
+@pytest.mark.parametrize(
+    "field,value", [("kind", "compatibility"), ("required_features", ["tick"])]
+)
+def test_metadata_tampering_is_rejected(field, value):
+    from joseph_oms import OrderOwnerError, load_vector_suite, verify_vector_digests
+
+    suite = load_vector_suite("baseline")
+    suite["cases"][0][field] = value
+    with pytest.raises(OrderOwnerError):
+        verify_vector_digests(suite)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        [],
+        {
+            "schema": 1,
+            "suite": "baseline",
+            "float_tolerance": {"abs_tol": 0, "rel_tol": 0},
+            "cases": [None],
+            "digests": {},
+        },
+    ],
+)
+def test_malformed_suite_raises_owner_error(value):
+    from joseph_oms import OrderOwnerError, verify_vector_digests
+
+    with pytest.raises(OrderOwnerError):
+        verify_vector_digests(value)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("kind", "unknown"),
+        ("required_features", "stepping"),
+        ("required_features", [42]),
+        ("required_features", ["unknown"]),
+        ("input", []),
+        ("expect", None),
+    ],
+)
+def test_invalid_case_structure_raises_owner_error(field, value):
+    from joseph_oms import OrderOwnerError, load_vector_suite, verify_vector_digests
+
+    suite = load_vector_suite("baseline")
+    suite["cases"][0][field] = value
+    with pytest.raises(OrderOwnerError):
+        verify_vector_digests(suite)
