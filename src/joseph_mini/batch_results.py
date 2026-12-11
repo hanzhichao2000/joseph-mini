@@ -17,11 +17,12 @@ from typing import Any, Literal, TextIO
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from joseph_mini.trading.day_engine import DayResult
 from joseph_mini.trading.ledger import EntryType
 
+_JSON_DICT = TypeAdapter(dict[str, Any])
 _INCOMPLETE = ".batch-incomplete"
 _MANIFEST = "manifest.json"
 _RUN = "run.json"
@@ -241,6 +242,8 @@ def _manifest_document(manifest: _Manifest) -> dict[str, Any]:
                     identity = id(receipt)
                     key = memo.get(identity) if isinstance(receipt, _WindowReceipt) else None
                     if key is None:
+                        if not isinstance(receipt, _WindowReceipt):
+                            receipt = _JSON_DICT.dump_python(receipt, mode="json")
                         key = _receipt_key(receipt, receipts_v3)
                         receipts_v3[key] = receipt
                         if isinstance(receipt, _WindowReceipt):
@@ -744,7 +747,7 @@ def read_results(path: Path) -> PublishedBatch:
             raise ValueError("v3 manifest requires receipts table")
         resolve_manifest_receipts(document)
     else:
-        if manifest.receipts is not None:
+        if "receipts" in manifest.model_fields_set:
             raise ValueError("receipts table requires format_version v3")
         if any("receipt_ref" in entry for entry in _receipt_entries(document)):
             raise ValueError("receipt_ref requires format_version v3")

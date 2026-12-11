@@ -336,6 +336,41 @@ def test_reader_rejects_invalid_receipt_references(tmp_path, instance, case):
         read_results(tmp_path)
 
 
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_legacy_reader_rejects_null_receipts(tmp_path, instance, version):
+    reserve_output(tmp_path)
+    write_results(tmp_path, START, END, [instance], date_source="cli" if version == "v2" else None)
+    path = tmp_path / "manifest.json"
+    document = json.loads(path.read_text())
+    document["format_version"] = version
+    document["receipts"] = None
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="receipts table requires"):
+        read_results(tmp_path)
+
+
+def test_traced_writer_serializes_plain_receipt_json_values(tmp_path, instance):
+    from pydantic import TypeAdapter
+
+    from joseph_mini.batch_results import resolve_manifest_receipts
+
+    receipt = {"day": date(2024, 1, 3), "timestamp": datetime(2024, 1, 3, 10, 30)}
+    expected = TypeAdapter(dict[str, object]).dump_python(receipt, mode="json")
+    reserve_output(tmp_path)
+    write_results(
+        tmp_path,
+        START,
+        END,
+        [replace(instance, provenance=[{"receipt": receipt}])],
+        date_source="cli",
+    )
+    manifest = read_results(tmp_path).manifest
+    assert manifest["format_version"] == "v3"
+    assert resolve_manifest_receipts(manifest)["instances"][0]["provenance"] == [
+        {"receipt": expected}
+    ]
+
+
 def test_traced_writer_deduplicates_source_and_revision_receipts(tmp_path, instance):
     from joseph_mini.batch_results import _WindowReceipt, resolve_manifest_receipts
 
