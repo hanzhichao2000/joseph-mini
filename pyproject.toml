@@ -11,20 +11,20 @@ requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
 dependencies = [
     "pydantic-settings>=2.13.1",
-    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@9d8f45f56d7483e098ce7de2b35e94aab6fe649c",
-    "joseph-exec @ git+https://github.com/hanzhichao2000/joseph-exec.git@1f16c84261f6ddcc37a35b0d6bf144926a7e9591",
-    "joseph-exec-immediate @ git+https://github.com/hanzhichao2000/joseph-exec.git@1f16c84261f6ddcc37a35b0d6bf144926a7e9591#subdirectory=plugins/immediate",
-    "joseph-trading-gw @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@f6a2340e1eff466afef2e5c8ff8d65266a34cf9a",
-    "joseph-trading-gw-bar @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@f6a2340e1eff466afef2e5c8ff8d65266a34cf9a#subdirectory=plugins/bar",
+    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@8531e9309d4a332e8bfa9eea144ec17734532f9c",
+    "joseph-exec @ git+https://github.com/hanzhichao2000/joseph-exec.git@7891788fd103f3874e9fd01cfb8e29132a48a510",
+    "joseph-exec-immediate @ git+https://github.com/hanzhichao2000/joseph-exec.git@7891788fd103f3874e9fd01cfb8e29132a48a510#subdirectory=plugins/immediate",
+    "joseph-trading-gw @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@ed8cd280bc3bd2e39e3d844c4b44c96dc95d56a8",
+    "joseph-trading-gw-bar @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@ed8cd280bc3bd2e39e3d844c4b44c96dc95d56a8#subdirectory=plugins/bar",
     "PyYAML>=6",
     "pyarrow>=14",
-    "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@a3e7c0a211e6edda1000b33282c20ce90742422f",
+    "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@d8d62b59fdae88456ca34804e0791f5ee248802b",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8", "ruff>=0.17.6", "mypy>=2.4.1", "pre-commit>=3", "pandas>=2", "types-PyYAML>=6",
-    "joseph-dal-universe-futures @ git+https://github.com/hanzhichao2000/joseph-dal.git@9d8f45f56d7483e098ce7de2b35e94aab6fe649c#subdirectory=providers/universe-futures",
+    "joseph-dal-universe-futures @ git+https://github.com/hanzhichao2000/joseph-dal.git@8531e9309d4a332e8bfa9eea144ec17734532f9c#subdirectory=providers/universe-futures",
 ]
 ux = ["rich>=14.3.3"]
 
