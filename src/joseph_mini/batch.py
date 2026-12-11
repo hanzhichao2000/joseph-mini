@@ -590,7 +590,7 @@ class _WindowAdmission:
             manifest = {
                 "revisions": [
                     {
-                        "record": item.revision.record.model_dump(mode="json"),
+                        "record": dict(self._receipt(item.revision)),
                         "scope": [
                             {
                                 "capability_id": cell.capability_id,
@@ -1788,6 +1788,25 @@ def _weight_decisions(
     return WeightDecision(stamp, weights)
 
 
+def _coalesce_scoped_revisions(
+    revisions: Sequence[ScopedRevision[AdmittedRevision]],
+) -> tuple[ScopedRevision[AdmittedRevision], ...]:
+    entries: list[tuple[AdmittedRevision, set[CoverageCell], Any]] = []
+    first_index: dict[tuple[int, int], int] = {}
+    for scoped in revisions:
+        key = (id(scoped.revision), id(scoped.provider))
+        index = first_index.get(key)
+        if index is not None and not entries[index][1] & scoped.scope:
+            entries[index][1].update(scoped.scope)
+        else:
+            first_index.setdefault(key, len(entries))
+            entries.append((scoped.revision, set(scoped.scope), scoped.provider))
+    return tuple(
+        ScopedRevision(revision, frozenset(scope), provider)
+        for revision, scope, provider in entries
+    )
+
+
 def _ordered_weight_days(
     strategy: _WeightStrategy,
     declaration: _WeightDecisionDeclaration,
@@ -1818,7 +1837,9 @@ def _ordered_weight_days(
                     for day in sorted({cell.day for cell in cells}, key=str):
                         _, result = window.select({cell for cell in cells if cell.day == day})
                         revisions.extend(result.revisions)
-                    admitted = PreflightResult(tuple(revisions), [], {"revisions": []})
+                    admitted = PreflightResult(
+                        _coalesce_scoped_revisions(revisions), [], {"revisions": []}
+                    )
                 from joseph_dal import verify as dal_verify
 
                 covers = getattr(dal_verify, "replay_verification_covers", None)

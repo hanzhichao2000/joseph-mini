@@ -50,6 +50,74 @@ def clock_data(tmp_path, monkeypatch):
     return admitted, grid, Provider, revision
 
 
+def test_coalesce_scoped_revisions_merges_disjoint_same_revision_and_preserves_distinct_or_overlapping(
+    clock_data,
+):
+    from joseph_mini.batch import _coalesce_scoped_revisions
+
+    _, grid, provider, revision = clock_data
+    first, second = sorted(grid, key=lambda cell: cell.day)
+    third = CoverageCell(first.capability_id, date(2025, 1, 4), first.symbol)
+    other_revision, other_provider = object(), object()
+    scopes = (
+        ScopedRevision(revision, frozenset({first}), provider),
+        ScopedRevision(other_revision, frozenset({first}), other_provider),
+        ScopedRevision(revision, frozenset({second}), provider),
+        ScopedRevision(revision, frozenset({third}), provider),
+    )
+    result = _coalesce_scoped_revisions(scopes)
+    assert len(result) == 2
+    assert result[0].revision is revision and result[0].provider is provider
+    assert result[0].scope == {first, second, third}
+    assert result[1] == scopes[1]
+    overlapping = (scopes[0], ScopedRevision(revision, frozenset({first, second}), provider))
+    assert len(_coalesce_scoped_revisions(overlapping)) == 2
+    with pytest.raises(ValueError, match="duplicate"):
+        _admit_incremental_clock(
+            first.capability_id,
+            PreflightResult(_coalesce_scoped_revisions(overlapping), [], {}),
+            grid,
+            {"close"},
+        )
+    distinct_provider = ScopedRevision(revision, frozenset({second}), other_provider)
+    assert len(_coalesce_scoped_revisions((scopes[0], distinct_provider))) == 2
+
+
+def test_window_clock_admission_coalesces_per_day_streams_for_single_revision(
+    clock_data, monkeypatch, tmp_path
+):
+    from types import SimpleNamespace
+
+    from joseph_mini import _clock_admission, batch
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+
+    admitted, grid, _, _ = clock_data
+    capability = next(iter(grid)).capability_id
+    monkeypatch.setattr(batch, "select_preflight", lambda *args, **kwargs: ("fixture", admitted))
+    window = batch._WindowAdmission(
+        capability, grid, ["fixture"], {}, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    inputs = batch._WeightInputs({}, {capability: set(grid)}, {}, (), {capability: window}, [])
+    strategy = SimpleNamespace(incremental_clock_request=lambda: (grid, {"close"}))
+    captured = []
+    original = _clock_admission._merged_events
+
+    def merged(capability, result, cells=None):
+        captured.append(result.revisions)
+        return original(capability, result, cells)
+
+    monkeypatch.setattr(_clock_admission, "_merged_events", merged)
+    days = tuple(sorted(cell.day for cell in grid))
+    ordered = batch._ordered_weight_days(
+        strategy, _WeightDecisionDeclaration(capability, 1), inputs, days, days
+    )
+    next(ordered)
+    assert len(captured) == 1
+    assert len(captured[0]) == 1
+    assert captured[0][0].scope == frozenset(grid)
+    ordered.close()
+
+
 def test_admits_complete_grid_and_binds_real_revision(clock_data):
     admitted, grid, _, revision = clock_data
     evidence = _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
