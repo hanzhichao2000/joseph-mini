@@ -11,7 +11,7 @@ from datetime import date
 from importlib.metadata import PackageNotFoundError, version
 from math import fsum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TextIO
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -297,9 +297,73 @@ def reserve_output(path: Path) -> None:
     (path / _INCOMPLETE).touch(exist_ok=False)
 
 
+def _contains_window_receipt(value: Any) -> bool:
+    seen: set[int] = set()
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, _WindowReceipt):
+            return True
+        if isinstance(current, (dict, list, tuple)) and id(current) not in seen:
+            seen.add(id(current))
+            pending.extend(current.values() if isinstance(current, dict) else current)
+    return False
+
+
+def _write_json_with_receipt_cache(
+    file: TextIO,
+    value: Any,
+    *,
+    indent: int,
+    cache: dict[tuple[int, int], str],
+    active: set[int],
+) -> None:
+    if isinstance(value, _WindowReceipt):
+        key = (id(value), indent)
+        if key not in cache:
+            raw = json.dumps(value, indent=2, allow_nan=False)
+            cache[key] = raw.replace("\n", "\n" + " " * indent)
+        file.write(cache[key])
+    elif isinstance(value, (dict, list, tuple)):
+        marker = id(value)
+        if marker in active:
+            raise ValueError("Circular reference detected")
+        active.add(marker)
+        try:
+            is_dict = isinstance(value, dict)
+            opening, closing = ("{", "}") if is_dict else ("[", "]")
+            file.write(opening)
+            if value:
+                entries = value.items() if isinstance(value, dict) else enumerate(value)
+                for index, (key, item) in enumerate(entries):
+                    file.write(("\n" if index == 0 else ",\n") + " " * (indent + 2))
+                    if is_dict:
+                        if isinstance(key, str):
+                            encoded_key = json.dumps(key, allow_nan=False)
+                        elif key is None or isinstance(key, (bool, int, float)):
+                            encoded_key = json.dumps(json.dumps(key, allow_nan=False))
+                        else:
+                            raise TypeError(
+                                f"keys must be str, int, float, bool or None, not {type(key).__name__}"
+                            )
+                        file.write(encoded_key + ": ")
+                    _write_json_with_receipt_cache(
+                        file, item, indent=indent + 2, cache=cache, active=active
+                    )
+                file.write("\n" + " " * indent)
+            file.write(closing)
+        finally:
+            active.remove(marker)
+    else:
+        file.write(json.dumps(value, allow_nan=False))
+
+
 def _write_json(path: Path, data: dict[str, Any]) -> None:
-    with path.open("x", encoding="utf-8") as file:
-        json.dump(data, file, indent=2, allow_nan=False)
+    with path.open("x", encoding="utf-8", buffering=1 << 20) as file:
+        if _contains_window_receipt(data):
+            _write_json_with_receipt_cache(file, data, indent=0, cache={}, active=set())
+        else:
+            json.dump(data, file, indent=2, allow_nan=False)
         file.write("\n")
 
 

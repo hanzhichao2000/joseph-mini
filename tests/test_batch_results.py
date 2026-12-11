@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
@@ -405,3 +406,74 @@ def test_v2_reader_rejects_missing_run_file(tmp_path, instance):
     (tmp_path / "out" / "run.json").unlink()
     with pytest.raises(Exception, match="missing or invalid batch result file"):
         read_results(tmp_path / "out")
+
+
+def test_write_json_caches_shared_window_receipts_with_byte_exact_output(tmp_path, monkeypatch):
+    from joseph_mini.batch_results import _WindowReceipt, _write_json
+
+    receipt = _WindowReceipt({"text": '雪 "quoted"', "items": [True, 2, 1.5, None, {}, []]})
+    other = _WindowReceipt({"nested": {"empty": []}})
+    doc = {
+        "receipts": [receipt] * 20,
+        "nested": {"items": [other, receipt, other]},
+        "literal": "__RECEIPT_SENTINEL_0__",
+        "keys": {True: "bool", 2: "int", 1.5: "float", None: "none"},
+        "tuple": ([], {}),
+    }
+    expected = (json.dumps(doc, indent=2, allow_nan=False) + "\n").encode()
+    original = json.dumps
+    calls = []
+
+    def spy(value, *args, **kwargs):
+        if value is receipt:
+            calls.append(value)
+        return original(value, *args, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", spy)
+    path = tmp_path / "fast.json"
+    _write_json(path, doc)
+    assert path.read_bytes() == expected
+    assert json.loads(path.read_text()) == json.loads(expected)
+    assert len(calls) == 2
+
+
+def test_write_json_rejects_nan_and_circular_references(tmp_path):
+    from joseph_mini.batch_results import _WindowReceipt, _write_json
+
+    for index, value in enumerate((float("nan"), float("inf"), -float("inf"))):
+        for inside in (False, True):
+            doc = {
+                "receipt": _WindowReceipt({"value": value} if inside else {}),
+                "value": None if inside else value,
+            }
+            with pytest.raises(ValueError):
+                _write_json(tmp_path / f"bad-{index}-{inside}.json", doc)
+    circular = {}
+    circular["self"] = circular
+    for index, doc in enumerate(
+        ({"cycle": circular}, {"receipt": _WindowReceipt(), "cycle": circular})
+    ):
+        with pytest.raises(ValueError, match="Circular reference detected"):
+            _write_json(tmp_path / f"cycle-{index}.json", doc)
+    with pytest.raises(TypeError):
+        _write_json(tmp_path / "key.json", {"receipt": _WindowReceipt(), "keys": {(1,): 1}})
+
+
+def test_manifest_document_round_trip_with_shared_window_receipts(tmp_path, instance):
+    from joseph_mini.batch_results import _Manifest, _manifest_document, _WindowReceipt
+
+    receipt = _WindowReceipt({"nested": ["雪", {}, []]})
+    provenance = [
+        {"capability": "bars", "provider": "fixture", "revisions": [{"receipt": receipt}]}
+        for _ in range(3)
+    ]
+    instance = replace(instance, provenance=provenance)
+    reserve_output(tmp_path)
+    write_results(tmp_path, START, END, [instance])
+    published = read_results(tmp_path)
+    manifest = _Manifest.model_validate_json(json.dumps(published.manifest))
+    for source in manifest.instances[0].provenance:
+        source["revisions"][0]["receipt"] = receipt
+    expected = (json.dumps(_manifest_document(manifest), indent=2, allow_nan=False) + "\n").encode()
+    assert (tmp_path / "manifest.json").read_bytes() == expected
+    assert published.manifest["instances"][0]["provenance"] == provenance
