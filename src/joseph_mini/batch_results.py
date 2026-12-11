@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import platform
 import re
@@ -196,7 +197,8 @@ class _ManifestInstance(BaseModel):
 class _Manifest(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    format_version: Literal["v1", "v2"]
+    format_version: Literal["v1", "v2", "v3"]
+    receipts: dict[str, dict[str, Any]] | None = None
     status: Literal["complete"]
     start: date
     end: date
@@ -230,7 +232,7 @@ def _manifest_document(manifest: _Manifest) -> dict[str, Any]:
                     entry = sources["provenance"].setdefault(source_index, {"revisions": {}})
                     entry["revisions"][revision_index] = {"receipt"}
 
-    document = manifest.model_dump(mode="json", exclude={"instances": exclusions})
+    document = manifest.model_dump(mode="json", exclude={"instances": exclusions, "receipts": True})
     for (instance_index, source_index, revision_index), receipt in receipts.items():
         source = document["instances"][instance_index]["provenance"][source_index]
         source["revisions"][revision_index]["receipt"] = receipt
@@ -648,12 +650,57 @@ def _required_file(path: Path) -> Path:
     return path
 
 
+def _receipt_entries(manifest: Mapping[str, Any]) -> Any:
+    for instance in manifest.get("instances", []):
+        for source in instance.get("provenance", []):
+            yield source
+            yield from source.get("revisions", [])
+
+
+def resolve_manifest_receipts(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy a manifest, expanding v3 references and omitting its receipts table.
+
+    The format version remains v3; earlier versions are copied unchanged.
+    """
+    resolved = copy.deepcopy(dict(manifest))
+    if resolved.get("format_version") != "v3":
+        return resolved
+    receipts = resolved.get("receipts")
+    if not isinstance(receipts, dict) or not all(
+        isinstance(value, dict) for value in receipts.values()
+    ):
+        raise ValueError("v3 manifest requires receipts table")
+    for entry in _receipt_entries(resolved):
+        if "receipt_ref" not in entry:
+            continue
+        ref = entry.pop("receipt_ref")
+        if not isinstance(ref, str) or ref not in receipts:
+            raise ValueError(f"unresolved receipt reference: {ref!r}")
+        if "receipt" in entry and entry["receipt"] != receipts[ref]:
+            raise ValueError("conflicting inline receipt and receipt_ref")
+        entry["receipt"] = copy.deepcopy(receipts[ref])
+    del resolved["receipts"]
+    return resolved
+
+
 def read_results(path: Path) -> PublishedBatch:
-    """Load a complete v1 or v2 manifest and all required files."""
+    """Load a complete v1, v2 or v3 manifest and all required files."""
     manifest = _Manifest.model_validate_json(_required_file(path / _MANIFEST).read_bytes())
     if manifest.start > manifest.end:
         raise ValueError("invalid batch result interval")
-    trace = manifest.format_version == "v2"
+    document = manifest.model_dump(
+        mode="json", exclude={"receipts"} if manifest.format_version != "v3" else set()
+    )
+    if manifest.format_version == "v3":
+        if manifest.receipts is None:
+            raise ValueError("v3 manifest requires receipts table")
+        resolve_manifest_receipts(document)
+    else:
+        if manifest.receipts is not None:
+            raise ValueError("receipts table requires format_version v3")
+        if any("receipt_ref" in entry for entry in _receipt_entries(document)):
+            raise ValueError("receipt_ref requires format_version v3")
+    trace = manifest.format_version in ("v2", "v3")
     if trace != (manifest.run == _RUN) or (manifest.date_source is None) != (not trace):
         raise ValueError("inconsistent result format version")
     run = json.loads(_required_file(path / manifest.run).read_bytes()) if manifest.run else None
@@ -680,4 +727,4 @@ def read_results(path: Path) -> PublishedBatch:
                 raise ValueError(f"incompatible schema for {instance_id}/{name}.parquet")
             tables[name] = table
         instances[instance_id] = PublishedInstance(summary.model_dump(), tables)
-    return PublishedBatch(manifest.model_dump(mode="json"), instances, run)
+    return PublishedBatch(document, instances, run)

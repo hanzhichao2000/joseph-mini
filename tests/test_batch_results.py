@@ -277,6 +277,65 @@ def test_orders_placement_clock_round_trip(tmp_path, instance):
     assert all(value is None for value in orders["placed_at"].to_pylist()[1:])
 
 
+def test_v3_reader_resolves_receipts_without_mutating_manifest(tmp_path, instance):
+    from copy import deepcopy
+
+    from joseph_mini.batch_results import resolve_manifest_receipts
+
+    reserve_output(tmp_path)
+    write_results(tmp_path, START, END, [_trace_instance(instance)], date_source="cli")
+    path = tmp_path / "manifest.json"
+    document = json.loads(path.read_text())
+    receipt = {"source": "fixture", "items": [1, 2]}
+    document["format_version"] = "v3"
+    document["receipts"] = {"key": receipt}
+    document["instances"][0]["provenance"] = [
+        {"receipt_ref": "key", "revisions": [{"receipt_ref": "key"}]}
+    ]
+    path.write_text(json.dumps(document))
+    result = read_results(tmp_path)
+    original = deepcopy(result.manifest)
+    resolved = resolve_manifest_receipts(result.manifest)
+    assert result.manifest == original
+    assert "receipts" not in resolved
+    assert resolved["format_version"] == "v3"
+    assert resolved["instances"][0]["provenance"] == [
+        {"receipt": receipt, "revisions": [{"receipt": receipt}]}
+    ]
+    resolved["instances"][0]["provenance"][0]["receipt"]["items"].append(3)
+    assert result.manifest == original
+
+
+@pytest.mark.parametrize(
+    "case", ["missing", "dangling", "conflict", "non_dict", "v2_table", "v2_ref"]
+)
+def test_reader_rejects_invalid_receipt_references(tmp_path, instance, case):
+    reserve_output(tmp_path)
+    write_results(tmp_path, START, END, [_trace_instance(instance)], date_source="cli")
+    path = tmp_path / "manifest.json"
+    document = json.loads(path.read_text())
+    document["format_version"] = "v3"
+    document["receipts"] = {"key": {"value": 1}}
+    source = document["instances"][0]["provenance"][0]
+    if case == "missing":
+        del document["receipts"]
+    elif case == "dangling":
+        source["revisions"] = [{"receipt_ref": "missing"}]
+    elif case == "conflict":
+        source.update(receipt_ref="key", receipt={"value": 2})
+    elif case == "non_dict":
+        document["receipts"] = {"key": 1}
+    elif case == "v2_table":
+        document["format_version"] = "v2"
+    else:
+        document["format_version"] = "v2"
+        del document["receipts"]
+        source["revisions"] = [{"receipt_ref": "key"}]
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError):
+        read_results(tmp_path)
+
+
 def test_v1_result_stays_readable_without_trace(tmp_path, instance):
     reserve_output(tmp_path / "out")
     write_results(tmp_path / "out", START, END, [instance])
