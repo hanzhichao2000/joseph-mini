@@ -13,6 +13,7 @@ from joseph_mini.oms.guards import owner_package_import_violations, owner_plugin
         "from joseph_mini import *",
         'importlib.import_module("joseph_oms.owners")',
         '__import__("joseph_oms.owners")',
+        'builtins.__import__("joseph_oms.owners")',
         "from joseph_mini.trading import oms",
         "from ..trading import oms",
         "from .. import batch",

@@ -26,7 +26,7 @@ def _names(text: str, package: str, *, constants: bool) -> list[str]:
                 isinstance(node.func, ast.Name)
                 and node.func.id in {"import_module", "__import__"}
                 or isinstance(node.func, ast.Attribute)
-                and node.func.attr == "import_module"
+                and node.func.attr in {"import_module", "__import__"}
             )
         ):
             for arg in (*node.args, *(keyword.value for keyword in node.keywords)):
