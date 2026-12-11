@@ -273,6 +273,7 @@ def _run_scenario_case(
     admissions: list[Any] = []
     actions: list[Any] = []
     remainders: list[Any] = []
+    fills: list[ExecutionReport] = []
     checkpoints: dict[str, object] = {}
 
     def check(actual: Any, expected: Any, field: str) -> None:
@@ -321,6 +322,7 @@ def _run_scenario_case(
                     raise OrderOwnerError(f"case {name}: step expected error {expected_error!r}")
                 actions.extend(step.actions)
                 remainders.extend(step.remainders)
+                fills.extend(step.fills)
         elif op == "checkpoint":
             checkpoints[event["label"]] = owner.checkpoint()
         elif op == "restore":
@@ -349,6 +351,7 @@ def _run_scenario_case(
         "admissions": admissions,
         "actions": actions,
         "remainders": remainders,
+        "fills": fills,
         "delta_calls": planner.delta_calls,
     }
     if "snapshot" in expected:

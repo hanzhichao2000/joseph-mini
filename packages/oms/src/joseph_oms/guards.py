@@ -39,6 +39,6 @@ def owner_plugin_import_violations(text: str, package: str) -> list[str]:
     hosts = tuple("joseph" + "_" + suffix for suffix in ("exec", "trading_gw"))
     return [
         name
-        for name in _names(text, package, constants=False)
+        for name in _names(text, package, constants=True)
         if name.split(".")[0] in hosts or name.startswith(tuple(host + "_" for host in hosts))
     ]

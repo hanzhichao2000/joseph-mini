@@ -490,7 +490,19 @@
             "remaining_quantity": 1,
             "in_flight_quantity": 0
           }
-        }
+        },
+        "fills": [
+          {
+            "report_id": "f",
+            "order_id": "p",
+            "kind": "fill",
+            "gateway_id": "gw-bar",
+            "venue_clock": "2025-01-01T09:00:00",
+            "quantity": 2,
+            "price": 100,
+            "trading_day": "2025-01-01"
+          }
+        ]
       }
     },
     {
@@ -780,7 +792,19 @@
         },
         "has_open_order": {
           "IF2506": false
-        }
+        },
+        "fills": [
+          {
+            "report_id": "f",
+            "order_id": "p",
+            "kind": "fill",
+            "gateway_id": "gw-bar",
+            "venue_clock": "2025-01-01T09:00:00",
+            "quantity": 1,
+            "price": 100,
+            "trading_day": "2025-01-01"
+          }
+        ]
       }
     },
     {
@@ -1335,7 +1359,39 @@
               "current_long": 3
             }
           ]
-        }
+        },
+        "fills": [
+          {
+            "report_id": "f1",
+            "order_id": "p",
+            "kind": "fill",
+            "gateway_id": "gw-bar",
+            "venue_clock": "2025-01-01T09:00:00",
+            "trading_day": "2025-01-01",
+            "quantity": 1,
+            "price": 100
+          },
+          {
+            "report_id": "f2",
+            "order_id": "p",
+            "kind": "fill",
+            "gateway_id": "gw-bar",
+            "venue_clock": "2025-01-01T09:00:00",
+            "trading_day": "2025-01-01",
+            "quantity": 1,
+            "price": 100
+          },
+          {
+            "report_id": "f3",
+            "order_id": "direct",
+            "kind": "fill",
+            "gateway_id": "gw-bar",
+            "venue_clock": "2025-01-01T09:00:00",
+            "trading_day": "2025-01-01",
+            "quantity": 1,
+            "price": 100
+          }
+        ]
       }
     },
     {
@@ -1494,14 +1550,14 @@
     "book_six_quantities_larger_side": "346084e9f8e22ea11ddfe2c1ce550d2da04baeddc82573cbd1db2400bf745121",
     "book_six_quantities_sum_both_sides": "162c531238d9174b0988a3b80cb745c0232fae8f9f7949e4875caffbc0f680c9",
     "available_to_close_guard": "2fd170412d3c68e62d0ce6ee4d1468db8c01f9584b5f8195a62b8cb30e60ca49",
-    "reports_partial_fill_cancel_and_duplicate": "77f40ee77558aedd0c87e8042b4743ce7d18fa181cffd710d711e832a03d2a2f",
+    "reports_partial_fill_cancel_and_duplicate": "bc2e0370cf3f89b1092ac7bf475965806a9b9b7789486d5c10e333aca68bd66f",
     "report_fill_beyond_remainder": "4d0e6de971a2104dda5c4d7201c34ace7e508da96b696640be61e6597829451a",
     "report_fill_after_cancel": "9837daf3089212beea226974b6363563f81c509c1c7defdb860fc72e64e2b8f5",
     "report_unknown_order": "2c99490170c23e11f34748b620889fd8505d9b6180c3da2482ea099cce4a3bae",
-    "replay_day_checkpoint_and_restore": "4758be68beffa3e379f736d1338bf65d14d82f320935b494c8db1062b71cae8e",
+    "replay_day_checkpoint_and_restore": "0ad96a27d6db629e164baa29b420613bb820d6e403286024cbacee3c1939377c",
     "risk_recheck_cancels_latest_decision_first": "7fc334b70c235a68557c58cf858bd0d7962dc99432b7f3417717d68138643fcb",
     "admission_refusals_and_allowance": "49bd6ca8a1d6b3523cb67356aa1c0d6cbd921d659c6aaa8ba7a72fe70b922375",
-    "logical_status_and_direct_physical": "4e20b4b8f26df72c9e69c15a6d68fefe715866283fca65f2833d1e0509755ae5",
+    "logical_status_and_direct_physical": "9e672333eb9f1d4a08979b36004cf930a7bc17e158385dff354a746196a1177c",
     "risk_recheck_same_timestamp_reverse_submission": "ae934b62aad944863fbda41f72c86de148e156e66eb3f737f20f48cfb93d4c64"
   }
 }

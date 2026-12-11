@@ -33,6 +33,13 @@ def test_forbidden_owner_imports(source):
         "import joseph_trading_gw",
         "from . import joseph_exec_immediate",
         "from joseph_api import joseph_trading_gw_bar",
+        'importlib.import_module("joseph_exec_immediate")',
+        'importlib.import_module("joseph_trading_gw_bar")',
+        '__import__("joseph_exec_plugin")',
+        'importlib.import_module("joseph_exec")',
+        'importlib.import_module("joseph_trading_gw")',
+        'x = "joseph_exec_immediate.algo"',
+        'x = "joseph_trading_gw_bar.fill_synthesis"',
     ],
 )
 def test_forbidden_plugin_imports(source):
@@ -57,3 +64,16 @@ def test_boundary():
     for path in root.rglob("*.py"):
         package = ".".join(("joseph_oms", *path.relative_to(root).parent.parts))
         assert not owner_package_import_violations(path.read_text(), package), path
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'x = "gw-bar"',
+        'x = "immediate"',
+        'x = "joseph_oms.owners"',
+        "from joseph_api.execution import OrderCommand",
+    ],
+)
+def test_allowed_plugin_imports(source):
+    assert not owner_plugin_import_violations(source, "joseph_oms_test")

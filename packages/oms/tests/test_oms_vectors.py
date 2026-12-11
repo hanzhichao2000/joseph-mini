@@ -94,6 +94,8 @@ def test_vector_digest_rejects_changed_expectation():
             "double_apply_fill",
             "skip_available_to_close",
             "wrong_logical_status",
+            "drop_returned_fill",
+            "duplicate_returned_fill",
         )
     ]
     + [(name, "extensions") for name in ("double_delta", "wrong_abandoned")],

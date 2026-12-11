@@ -433,6 +433,10 @@ class ContractTestOwner:
                 if not logical.stopped and logical.wakeup is not None and at >= logical.wakeup:
                     logical.wakeup = None
                     self._plan(lid, "wakeup", at)
+        if "drop_returned_fill" in self.mutations:
+            fills.clear()
+        if "duplicate_returned_fill" in self.mutations:
+            fills += fills
         return StepResult(tuple(actions), tuple(remainders), tuple(fills), self.snapshot())
 
     def logical_status(self, logical_order_id: str) -> LogicalOrderSummary:

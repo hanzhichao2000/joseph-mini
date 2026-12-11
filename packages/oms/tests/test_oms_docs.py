@@ -55,12 +55,17 @@ def test_contract_contents() -> None:
     ):
         assert term in text
     assert "available-to-close" in text.lower()
+    rows = re.findall(
+        r"^\|\s*`?([a-zA-Z0-9_]+)`?\s*\|\s*`?([0-9a-f]{64})`?\s*\|\s*$", text, re.MULTILINE
+    )
+    documented = dict(rows)
+    assert len(documented) == len(rows), "duplicate case names"
+    expected = {}
     for name in ("baseline", "extensions"):
         suite = load_vector_suite(name)
         verify_vector_digests(suite)
-        for case, digest in suite["digests"].items():
-            assert case in text
-            assert len(digest) == 64 and digest in text
+        expected.update(suite["digests"])
+    assert documented == expected
 
 
 @pytest.mark.parametrize("path", [README, CONTRACT])
