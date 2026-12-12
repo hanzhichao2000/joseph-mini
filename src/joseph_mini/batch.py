@@ -2039,7 +2039,6 @@ def _replay_weights(
     replay = WeightReplay(
         strategy.products,
         strategy.timezone,
-        None,
         policy,
         share,
         identity,
@@ -2063,7 +2062,6 @@ def _replay_weights(
     )
     results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()
-    previous = None
 
     def before_day(day: date, cutoff: datetime) -> DailySnapshot:
         primary = getattr(strategy, "primary_instrument", None)
@@ -2295,9 +2293,7 @@ def _replay_weights(
                 runtime_sizing_inputs = replay._sizing_inputs.copy()
                 try:
                     replay.retain_bar_window(day, declaration.lookback_sessions, calendar, bar_rows)
-                    plan, previous = replay.plan(
-                        day, decisions, positions, previous, unfinished_contracts=unfinished
-                    )
+                    plan = replay.plan(day, decisions, positions, unfinished_contracts=unfinished)
                 except WeightStrategyError as exc:
                     raise BatchError(str(exc)) from exc
                 multiplier.update(plan.multiplier)

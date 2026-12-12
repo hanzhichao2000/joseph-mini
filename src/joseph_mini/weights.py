@@ -1,4 +1,4 @@
-"""Weight strategies: framework data, as-of universe resolution and portfolio sizing."""
+"""Weight strategies: framework data, daily universe snapshots and portfolio sizing."""
 
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping, Sequence
@@ -10,17 +10,6 @@ from itertools import groupby
 from math import isclose, isfinite
 from typing import TYPE_CHECKING, Any, NamedTuple
 from zoneinfo import ZoneInfo
-
-from joseph_dal.universe import (
-    Bundle,
-    BundleBuilder,
-    Resolution,
-    RolloverState,
-    Rule,
-    UniverseDeclaration,
-    effective,
-    resolve,
-)
 
 from joseph_mini.as_of import _visible_row
 from joseph_mini.portfolio import Allocation
@@ -66,7 +55,7 @@ class WeightDecision:
 
 
 def _universe_evidence(
-    snapshot: DailySnapshot | None, legacy_rule: Rule | None
+    snapshot: DailySnapshot | None,
 ) -> tuple[dict[str, str] | None, dict[str, Any] | None]:
     if snapshot is not None:
         receipt = snapshot.receipt
@@ -84,9 +73,7 @@ def _universe_evidence(
             "cutoff": receipt.cutoff.isoformat(),
             "plugin_version": receipt.plugin_version,
         }
-    if legacy_rule is None:
-        return None, None
-    return {"name": legacy_rule.name, "version": legacy_rule.version}, None
+    return None, None
 
 
 class _BarInput(NamedTuple):
@@ -105,13 +92,11 @@ class WeightReplay:
 
     products: tuple[str, ...]
     timezone: str
-    rule: Rule | None
     allocation: Allocation
     share: float
     identity: str
     builder: "TargetBuilder"
     instance: str | None = None
-    state: tuple[RolloverState, ...] = ()
     calendar: tuple[date, ...] = ()
     zone: ZoneInfo = field(init=False)
     bars: dict[tuple[date, datetime, str], Bar] = field(default_factory=dict, init=False)
@@ -129,9 +114,6 @@ class WeightReplay:
     )
     _contract_rows: list[dict[str, Any]] = field(default_factory=list, init=False)
     _contract_ranges: dict[date, range] = field(default_factory=dict, init=False)
-    _contract_clocks: tuple[datetime, ...] = field(default=(), init=False)
-    _bundle_builder: BundleBuilder | None = field(default=None, init=False, repr=False)
-    _bundle_rows: int = field(default=0, init=False)
     _contract_indices: dict[str, list[tuple[date, int]]] = field(default_factory=dict, init=False)
     _economic_index: dict[tuple[date, str, str], tuple[list[datetime], list[Any]]] = field(
         default_factory=dict, init=False, repr=False
@@ -210,15 +192,12 @@ class WeightReplay:
     ) -> dict[date, list[_BarInput]]:
         """Index contract-day rows and snapshot host bar inputs for replay."""
         self.calendar = tuple(calendar)
-        self._bundle_builder = BundleBuilder(self.calendar, self.state)
-        self._bundle_rows = 0
         bar_rows = self.load_bars(events.get(CONTRACT_BARS, ()), bar_arrivals)
         ordered_rows = sorted(events.get(CONTRACT_DAY, ()), key=self._row_day)
         self._contract_rows.clear()
         self._contract_ranges.clear()
         self._contract_indices.clear()
         self._economic_index.clear()
-        clocks = set()
         for day, day_rows in groupby(ordered_rows, key=self._row_day):
             start = len(self._contract_rows)
             for event in day_rows:
@@ -227,11 +206,7 @@ class WeightReplay:
                     (day, len(self._contract_rows))
                 )
                 self._contract_rows.append(row)
-                for value in (row.get("known_at"), *(row.get("availability") or {}).values()):
-                    if (stamp := self._clock(value)) is not None:
-                        clocks.add(stamp)
             self._contract_ranges[day] = range(start, len(self._contract_rows))
-        self._contract_clocks = tuple(sorted(clocks))
         return bar_rows
 
     def load_bars(
@@ -375,51 +350,15 @@ class WeightReplay:
             return None
         return stamp if isinstance(stamp, datetime) and stamp.utcoffset() is not None else None
 
-    def _bundle_at(self, day: date, cutoff: datetime) -> Bundle:
-        stop = self._contract_ranges[day].stop
-        if self._bundle_builder is None or stop < self._bundle_rows:
-            self._bundle_builder = BundleBuilder(self.calendar, self.state)
-            self._bundle_rows = 0
-        self._bundle_builder.add_rows(self._contract_rows[self._bundle_rows : stop])
-        self._bundle_rows = stop
-        return self._bundle_builder.bundle(cutoff=cutoff, identity=self.identity)
-
-    def prior(self, day: date, as_of: datetime) -> Resolution | None:
-        """Resolve the trading day before `day` so the first decision has a current contract."""
-        earlier = [value for value in self.calendar if value < day]
-        span = self._contract_ranges.get(earlier[-1]) if earlier else None
-        if span is None:
-            return None
-        rows = self._contract_rows[: span.stop]
-        clocks = [
-            stamp
-            for row in rows
-            for value in (row.get("known_at"), *(row.get("availability") or {}).values())
-            if (stamp := self._clock(value)) is not None and stamp <= as_of
-        ]
-        if not clocks:
-            return None
-        cutoff = max(clocks)
-        bundle = self._bundle_at(earlier[-1], cutoff)
-        if self.rule is None:
-            raise WeightStrategyError("prior resolution requires a legacy rule")
-        return resolve(
-            UniverseDeclaration(products=list(self.products), rule=self.rule),
-            bundle,
-            cutoff=cutoff,
-            trading_day=earlier[-1],
-        )
-
     def plan(
         self,
         day: date,
         decisions: Sequence[WeightDecision],
         positions: tuple[Position, ...],
-        previous: Resolution | None,
         *,
         unfinished_contracts: Iterable[str] = (),
-    ) -> tuple["ReplayDay", Resolution | None]:
-        """Build the engine's day using a prepared snapshot when one is available."""
+    ) -> "ReplayDay":
+        """Build the engine's day using its prepared daily snapshot."""
         self.target_counts[day] = sum(len(decision.weights) for decision in decisions)
         span = self._contract_ranges.get(day)
         snapshot = self._daily_snapshots.get(day)
@@ -431,17 +370,11 @@ class WeightReplay:
             snapshot is None or snapshot.contract is not None or positions or unfinished_contracts
         ):
             raise WeightStrategyError(f"missing contract-day rows for {day}")
-        resolution = previous
+        if snapshot is None and decisions:
+            raise WeightStrategyError("missing daily snapshot")
         held = {position.symbol for position in positions}
         opportunities: list[tuple[str, float, set[str], dict[str, Bar]]] = []
         consumed = 0
-        bundle = None
-        previous_boundary = -1
-        declaration = None
-        if snapshot is None and decisions:
-            if self.rule is None:
-                raise WeightStrategyError("legacy resolution requires a rule")
-            declaration = UniverseDeclaration(products=list(self.products), rule=self.rule)
         if snapshot is not None and snapshot.contract is None:
             known = (
                 {snapshot.selector}
@@ -452,7 +385,7 @@ class WeightReplay:
                     if item.selector == snapshot.selector and item.contract is not None
                 }
             )
-            rule, receipt = _universe_evidence(snapshot, self.rule)
+            rule, receipt = _universe_evidence(snapshot)
             self.universe.append(
                 {
                     "day": day.isoformat(),
@@ -488,16 +421,7 @@ class WeightReplay:
                 raise WeightStrategyError("decision precedes daily snapshot cutoff")
             if not weights:
                 continue
-            if snapshot is None:
-                boundary = bisect_right(self._contract_clocks, as_of)
-                if bundle is None or boundary != previous_boundary:
-                    bundle = self._bundle_at(day, as_of)
-                    previous_boundary = boundary
-                assert declaration is not None
-                resolution = resolve(
-                    declaration, bundle, cutoff=as_of, previous=resolution, trading_day=day
-                )
-            context = _Context(self, day, resolution, as_of, snapshot)
+            context = _Context(self, day, as_of, snapshot)
             # A resolved contract with no bar at the decision time cannot be priced; its
             # weight stays visible as a gap instead of reaching the builder.
             unpriced = {
@@ -548,22 +472,17 @@ class WeightReplay:
                         raise WeightStrategyError(
                             "a target's quantity must come from the injected allocation"
                         )
-                decision = (
-                    next(d for d in resolution.decisions if d.product == product)
-                    if snapshot is None and resolution is not None
-                    else None
-                )
-                rule, receipt = _universe_evidence(snapshot, self.rule)
+                rule, receipt = _universe_evidence(snapshot)
                 self.universe.append(
                     {
                         "day": day.isoformat(),
                         "index": index,
                         "product": product,
-                        "decision_id": decision.decision_id if decision else None,
-                        "version": decision.version if decision else None,
-                        "status": decision.status if decision else "resolved",
+                        "decision_id": None,
+                        "version": None,
+                        "status": "resolved",
                         "contract": contract,
-                        "gaps": [gap.reason for gap in decision.gaps] if decision else [],
+                        "gaps": [],
                         "rule": rule,
                         "receipt": receipt,
                     }
@@ -590,14 +509,12 @@ class WeightReplay:
                     "notional": episode_share * abs(weight),
                     "decision_id": f"{day.isoformat()}#{index}",
                 }
-                if snapshot is not None:
-                    known = {
-                        item.contract
-                        for item in self._daily_snapshots.values()
-                        if item.selector == snapshot.selector and item.contract is not None
-                    }
-                else:
-                    known = self._product_symbols(product, resolution) if resolution else set()
+                assert snapshot is not None
+                known = {
+                    item.contract
+                    for item in self._daily_snapshots.values()
+                    if item.selector == snapshot.selector and item.contract is not None
+                }
                 managed = {contract} | (held & known)
                 opportunities.append(
                     (contract, quantity, managed, self._opportunity(day, stamp, managed))
@@ -654,18 +571,7 @@ class WeightReplay:
                 for name in required
             },
         )
-        return replay, resolution
-
-    def _product_symbols(self, product: str, resolution: Resolution) -> set[str]:
-        """Contracts a product has been mapped to, so a target manages only its own positions."""
-        symbols = {sym for (name, _), sym in resolution.mapping.items() if name == product}
-        for state in self.state:
-            if state.product == product and state.current:
-                symbols.add(state.current)
-            symbols.update(
-                sym for state in self.state if state.product == product for _, sym in state.history
-            )
-        return symbols
+        return replay
 
     def _opportunity(self, day: date, timestamp: datetime, managed: set[str]) -> dict[str, Bar]:
         return {name: self._bar(day, timestamp, name) for name in sorted(managed)}
@@ -799,7 +705,6 @@ class _Context:
 
     _replay: WeightReplay
     _day: date
-    _resolution: Resolution | None
     _as_of: datetime
     _snapshot: DailySnapshot | None = None
 
@@ -825,9 +730,7 @@ class _Context:
             ):
                 return None
             return self._snapshot.contract
-        if self._resolution is None:
-            return None
-        return effective(self._resolution, product, self._as_of, trading_day=self._day)
+        return None
 
     def price(self, contract: str, as_of: datetime) -> float:
         self._require_cutoff(as_of)

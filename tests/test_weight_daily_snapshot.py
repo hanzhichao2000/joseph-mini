@@ -1,7 +1,6 @@
 from datetime import UTC, date, datetime
 
 import pytest
-from joseph_dal.universe import Rule
 from joseph_dal.universe_filter import DataError, NormalNull, Receipt, Resolved
 from test_clock_admission import clock_data  # noqa: F401
 
@@ -17,7 +16,6 @@ def replay():
     return WeightReplay(
         ("CFFEX.IF",),
         "Asia/Shanghai",
-        Rule("oi", "1", None, None, None, "open_interest", None),
         EqualNotionalAllocation(1),
         1,
         "instance",
@@ -101,7 +99,7 @@ def test_unfinished_order_keeps_execution_economics():
     bars = instance.load(events, [day])
     instance.retain_bar_window(day, 0, [day], bars)
     symbol = "CFFEX.IF2502"
-    result, _ = instance.plan(day, [], (), None, unfinished_contracts={symbol})
+    result = instance.plan(day, [], (), unfinished_contracts={symbol})
     assert result.settlement_price[symbol] == 3000
     assert result.multiplier[symbol] == 300
     assert any(symbol in group for group in result.bars)
@@ -128,7 +126,7 @@ def test_normal_null_plan_suppresses_strategy_target():
             return NormalNull("empty", null_receipt)
 
     instance.prepare_snapshot(day, previous, cutoff, "CFFEX.IF%1", NullPlugin(), {}, {})
-    result, _ = instance.plan(day, [WeightDecision(cutoff, (("CFFEX.IF", 1.0),))], (), None)
+    result = instance.plan(day, [WeightDecision(cutoff, (("CFFEX.IF", 1.0),))], ())
     assert result.opportunities == []
     assert instance.gaps == []
 
@@ -140,7 +138,7 @@ def test_context_allocation_release_uses_the_instance_episode():
     instance.allocation.account_capital = 9_000_000
     instance.allocation.share(2)
     snapshot = instance.prepare_snapshot(DAY, PREVIOUS, CUTOFF, "CFFEX.IF2502", None, {}, {})
-    context = _Context(instance, DAY, None, CUTOFF, snapshot)
+    context = _Context(instance, DAY, CUTOFF, snapshot)
     target = lambda: context.allocation.target("CFFEX.IF", "CFFEX.IF2502", 0.6, 3000, 300)
     assert target() == 3
     instance.allocation.release("instance")
@@ -164,11 +162,11 @@ def test_unchanged_episode_target_keeps_locked_share_when_valid_count_changes():
     instance.retain_bar_window(day, 0, [previous, day], bars)
     instance.prepare_snapshot(day, previous, cutoff, "CFFEX.IF2502", None, {}, {})
     decision = WeightDecision(cutoff, (("CFFEX.IF", 0.6),))
-    instance.plan(day, [decision], (), None)
+    instance.plan(day, [decision], ())
     instance.allocation.account_capital = 6_000_000
     instance.allocation.share(1)
     instance.share = 6_000_000
-    result, _ = instance.plan(day, [decision], (), None)
+    result = instance.plan(day, [decision], ())
     assert result.opportunities[0][1] == 2
 
 
@@ -178,7 +176,7 @@ def test_snapshot_does_not_map_other_products():
     instance = replay()
     instance.products = ("CFFEX.IF", "CFFEX.IM")
     snapshot = instance.prepare_snapshot(DAY, PREVIOUS, CUTOFF, "CFFEX.IF2402", None, {}, {})
-    context = _Context(instance, DAY, None, CUTOFF, snapshot)
+    context = _Context(instance, DAY, CUTOFF, snapshot)
     assert context.main("CFFEX.IF", CUTOFF) == "CFFEX.IF2402"
     assert context.main("CFFEX.IM", CUTOFF) is None
 
@@ -195,7 +193,7 @@ def test_decision_cannot_precede_snapshot_cutoff():
     instance.retain_bar_window(day, 0, [day], bars)
     instance.prepare_snapshot(day, date(2024, 12, 31), cutoff, "CFFEX.IF2502", None, {}, {})
     with pytest.raises(WeightStrategyError, match="cutoff"):
-        instance.plan(day, [WeightDecision(datetime(2025, 1, 2, 0, tzinfo=UTC), ())], (), None)
+        instance.plan(day, [WeightDecision(datetime(2025, 1, 2, 0, tzinfo=UTC), ())], ())
 
 
 def _instance_without_contract_rows_for(day):
@@ -225,7 +223,7 @@ def test_null_day_without_contract_rows_plans_no_targets():
             return NormalNull("empty", null_receipt)
 
     instance.prepare_snapshot(day, previous, cutoff, "CFFEX.IF%1", NullPlugin(), {}, {})
-    result, _ = instance.plan(day, [WeightDecision(cutoff, (("CFFEX.IF", 1.0),))], (), None)
+    result = instance.plan(day, [WeightDecision(cutoff, (("CFFEX.IF", 1.0),))], ())
     assert result.opportunities == []
     assert instance.gaps == []
     assert instance.universe[-1]["status"] == "null"
@@ -241,7 +239,7 @@ def test_resolved_contract_without_contract_rows_fails_closed():
 
     instance.prepare_snapshot(day, previous, cutoff, "CFFEX.IF%1", ResolvedPlugin(), {}, {})
     with pytest.raises(WeightStrategyError, match="missing contract-day rows"):
-        instance.plan(day, [], (), None)
+        instance.plan(day, [], ())
 
 
 def test_empty_clock_prefix_composes_with_null_then_resolved_planning(request):
@@ -284,18 +282,14 @@ def test_empty_clock_prefix_composes_with_null_then_resolved_planning(request):
     instance.prepare_snapshot(
         first_day, date(2024, 12, 31), cutoff1, "CFFEX.IF%1", Plugin(), {}, {}
     )
-    first_plan, previous = instance.plan(
-        first_day, [WeightDecision(cutoff1, (("CFFEX.IF", 0.6),))], (), None
-    )
+    first_plan = instance.plan(first_day, [WeightDecision(cutoff1, (("CFFEX.IF", 0.6),))], ())
     assert first_plan.opportunities == []
     assert instance.universe[-1]["status"] == "null"
 
     bars = instance.load_bars(events["contract-bars-5m"])
     instance.retain_bar_window(second_day, 0, [first_day, second_day], bars)
     instance.prepare_snapshot(second_day, first_day, cutoff2, "CFFEX.IF%1", Plugin(), {}, {})
-    second_plan, _ = instance.plan(
-        second_day, [WeightDecision(cutoff2, (("CFFEX.IF", 0.6),))], (), previous
-    )
+    second_plan = instance.plan(second_day, [WeightDecision(cutoff2, (("CFFEX.IF", 0.6),))], ())
     assert second_plan.opportunities[0][0] == "CFFEX.IF2502"
     assert second_plan.opportunities[0][1] > 0
     assert instance.universe[-1]["status"] == "resolved"
@@ -311,7 +305,7 @@ def test_unfinished_order_without_contract_rows_fails_closed():
 
     instance.prepare_snapshot(day, previous, cutoff, "CFFEX.IF%1", NullPlugin(), {}, {})
     with pytest.raises(WeightStrategyError, match="missing contract-day rows"):
-        instance.plan(day, [], (), None, unfinished_contracts={"CFFEX.IF2502"})
+        instance.plan(day, [], (), unfinished_contracts={"CFFEX.IF2502"})
 
 
 def test_held_position_without_contract_rows_fails_closed():
@@ -337,4 +331,4 @@ def test_held_position_without_contract_rows_fails_closed():
         ),
     )
     with pytest.raises(WeightStrategyError, match="missing contract-day rows"):
-        instance.plan(day, [], held, None)
+        instance.plan(day, [], held)
