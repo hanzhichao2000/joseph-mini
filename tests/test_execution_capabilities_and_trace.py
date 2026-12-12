@@ -67,14 +67,31 @@ def test_default_trace_and_run_record(tmp_path, monkeypatch):
 
 
 def test_split_trace_round_trip(tmp_path, results_instance):  # noqa: F811
+    from datetime import datetime
+
+    from joseph_mini.trading.day_context import OrderAction
+
     traced = _trace_instance(results_instance)
     first_day, first = traced.days[0]
     order = first.orders[0]
     child = replace(order, order_id="child-10")
     decision_id = f"{START}#0"
+    action = OrderAction(
+        first_day,
+        datetime(2025, 1, 2, 10, 0),
+        "child-10",
+        "stale-decision",
+        "cancel",
+        "cancel",
+        0.0,
+        0.0,
+    )
     traced = replace(
         traced,
-        days=((first_day, replace(first, orders=(*first.orders, child))), *traced.days[1:]),
+        days=(
+            (first_day, replace(first, orders=(*first.orders, child), actions=(action,))),
+            *traced.days[1:],
+        ),
         split_trace=True,
         logical_orders=(
             LogicalOrderSummary("ord-1", decision_id, 1, 1, 0, 0, 100, "FILLED", None, 1),
@@ -88,11 +105,13 @@ def test_split_trace_round_trip(tmp_path, results_instance):  # noqa: F811
     tables = read_results(tmp_path).instances[traced.instance_id].tables
     logical = {row["logical_order_id"]: row for row in tables["logical_orders"].to_pylist()}
     orders = {row["order_id"]: row for row in tables["orders"].to_pylist()}
+    actions = {row["order_id"]: row for row in tables["actions"].to_pylist()}
     decisions = {row["decision_id"]: row for row in tables["decisions"].to_pylist()}
     assert logical["ord-10"]["average_fill_price"] is None
     assert orders["child-10"]["logical_order_id"] == "ord-10"
     assert orders["child-10"]["decision_id"] == decision_id
     assert orders["child-10"]["kind"] == "decision"
+    assert actions["child-10"]["decision_id"] == decision_id
     assert tables["remainders"].to_pylist()[0]["logical_order_id"] == "ord-10"
     for fill in tables["fills"].to_pylist():
         parent = orders[fill["order_id"]]["logical_order_id"]

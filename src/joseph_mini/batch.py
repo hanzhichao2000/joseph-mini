@@ -1341,6 +1341,11 @@ def run_batch(
                         )
                     except ConfigError as exc:
                         raise BatchError(str(exc)) from None
+                    if "split" in execution.features and execution.capabilities:
+                        raise BatchError(
+                            f"batch replay does not supply later-clock views for splitting "
+                            f"algorithm {execution.algo_id!r}"
+                        )
                     try:
                         joseph_exec.check_capabilities(execution, strategy_cells.keys())
                     except joseph_exec.ExecutionError:
