@@ -99,7 +99,7 @@ class _ExecutionPlanningPort:
     ) -> PlanResult:
         command = OrderCommand.model_validate(order.model_dump(exclude={"decision_id", "leg"}))
         planned = joseph_exec.PlannedOrder(command, order.decision_id, order.leg)
-        view = self._views.get(order.as_of)
+        view = self._views.get(order.as_of if trigger == "decision" else at)
         batch_plan = getattr(self._execution, "plan_batch", None)
         if batch_plan is not None and "split" in self.features:
             from dataclasses import asdict
@@ -355,7 +355,6 @@ def replay_day(
     accounting = FuturesFillAccounting(ledger=ledger, position_manager=positions)
     planner = _planner or (_ExecutionPlanningPort(_execution) if _execution is not None else None)
     if planner is not None:
-        planner.orders.clear()
         planner.features = getattr(_execution, "features", ("single-physical",))
         planner.owner_needs = getattr(_execution, "owner_needs", ())
         planner.set_views(_decision_views or {})
@@ -536,6 +535,13 @@ def replay_day(
                     average_fill_price=(value + report.price * report.quantity) / quantity,
                     status="FILLED" if quantity >= snapshot.quantity - 1e-9 else "PARTIAL",
                     filled_at=report.venue_clock,
+                )
+        for refusal in result.refused:
+            observed_order(refusal.order_id, "REJECTED", refusal.reason)
+            refusal_snapshot = external_orders.get(refusal.order_id)
+            if refusal_snapshot is not None:
+                external_orders[refusal.order_id] = replace(
+                    refusal_snapshot, status="REJECTED", reason=refusal.reason
                 )
         for remainder in result.remainders:
             observed_order(remainder.physical_order_id, "CANCELLED", remainder.reason)
@@ -933,7 +939,12 @@ def replay_day(
                 elif last_pushed is not None:
                     advance(last_pushed)
         multipliers.update(final_multipliers)
-        advance(settlement_timestamp, window_end=True)
+        advance(settlement_timestamp, window_end=_finalize)
+        if not _finalize and begin_day is not None:
+            recheck = getattr(owner, "recheck", None)
+            drain = getattr(owner, "drain", None)
+            if recheck is not None and drain is not None and recheck(settlement_timestamp):
+                drain()
         if _finalize:
             _feed.close()
             advance(settlement_timestamp)
@@ -944,7 +955,12 @@ def replay_day(
                 end_day()
         finally:
             if planner is not None:
-                planner.orders.clear()
+                if begin_day is not None:
+                    planner.orders.clear()
+                else:
+                    for order_id, snapshot in external_orders.items():
+                        if snapshot.status in ("FILLED", "CANCELLED", "REJECTED"):
+                            planner.orders.pop(order_id, None)
 
     snapshots.extend(external_orders.values())
     settlement_pnl = settle_day(
@@ -1179,6 +1195,7 @@ class TradingDayEngine:
         used_ids = set(self._order_ids)
         self._require_usable()
         owner_before = self._owner.checkpoint()
+        planner_orders_before = dict(self._planner.orders) if self._planner is not None else None
         held_before = self.unfinished_contracts
         calls_before, reports_before = (
             self._session_counter.calls,
@@ -1226,6 +1243,9 @@ class TradingDayEngine:
                 or (self._external_owner and owner_touched[0])
             )
             self._owner.restore(owner_before)
+            if self._planner is not None and planner_orders_before is not None:
+                self._planner.orders.clear()
+                self._planner.orders.update(planner_orders_before)
             self._failed = self._failed or reached_gateway
             raise
         self._ledger, self._positions = ledger, positions

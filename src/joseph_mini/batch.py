@@ -1175,8 +1175,9 @@ def run_batch(
     runtime: RuntimeContext | None = None,
 ) -> None:
     """Validate registrations, plan sessions, resolve demands, then replay and publish a batch."""
+    owners = discover_order_owners()
     try:
-        validate_execution_config(config, owners=discover_order_owners())
+        validate_execution_config(config, owners=owners)
     except ConfigError as exc:
         raise BatchError(str(exc)) from None
     start, end = _window(config)
@@ -1233,6 +1234,32 @@ def run_batch(
             except Exception as exc:
                 raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
         validated.append((entry.klass, strategy, declaration))
+
+    timings = list(
+        dict.fromkeys(
+            strategy.decision_timing
+            for _, strategy, declaration in validated
+            if declaration is not None
+        )
+    )
+    probe_execution: Any = None
+    if timings:
+        algo_factory = joseph_exec.discover_execution_algos().get(config.execution)
+        if getattr(algo_factory, "features", None) is None:
+            try:
+                probe_execution = joseph_exec.open_execution(config.execution)
+            except joseph_exec.ExecutionError as exc:
+                raise BatchError(str(exc)) from None
+        for timing in timings:
+            try:
+                validate_execution_config(
+                    config,
+                    decision_timing=timing,
+                    owners=owners,
+                    execution=probe_execution,
+                )
+            except ConfigError as exc:
+                raise BatchError(str(exc)) from None
 
     manifests: dict[str, Mapping[str, Any]] = {}
     for capability, path in config.dal.replay_manifests.items():
@@ -1301,13 +1328,24 @@ def run_batch(
                 execution = None
                 if declaration is not None:
                     declaration.require_clock_demand(strategy_cells.keys())
-                    execution = joseph_exec.open_execution(config.execution)
+                    if probe_execution is not None:
+                        execution, probe_execution = probe_execution, None
+                    else:
+                        execution = joseph_exec.open_execution(config.execution)
                     try:
                         validate_execution_config(
-                            config, decision_timing=strategy.decision_timing, execution=execution
+                            config,
+                            decision_timing=strategy.decision_timing,
+                            owners=owners,
+                            execution=execution,
                         )
                     except ConfigError as exc:
                         raise BatchError(str(exc)) from None
+                    if "split" in execution.features and execution.capabilities:
+                        raise BatchError(
+                            f"batch replay does not supply later-clock views for splitting "
+                            f"algorithm {execution.algo_id!r}"
+                        )
                     try:
                         joseph_exec.check_capabilities(execution, strategy_cells.keys())
                     except joseph_exec.ExecutionError:

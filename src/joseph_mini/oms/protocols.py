@@ -114,6 +114,7 @@ class StepResult:
     remainders: tuple[RemainderRecord, ...] = ()
     fills: tuple[ExecutionReport, ...] = ()
     snapshot: OrderBookSnapshot | None = None
+    refused: tuple[PhysicalRefusal, ...] = ()
 
 
 @runtime_checkable
