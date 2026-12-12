@@ -20,6 +20,7 @@ from pydantic import (
 )
 
 from joseph_mini.oms import (
+    BATCH_OWNER_FEATURES,
     OrderOwnerError,
     discover_order_owners,
     open_order_owner,
@@ -92,14 +93,28 @@ def validate_execution_config(
         factory = owners[config.order_owner]
         features = getattr(factory, "features", None)
         gateways = getattr(factory, "admitted_gateways", None)
+        batch_features = getattr(factory, "batch_features", ())
+        if (
+            type(batch_features) is not tuple
+            or any(item not in BATCH_OWNER_FEATURES for item in batch_features)
+            or len(set(batch_features)) != len(batch_features)
+        ):
+            raise ConfigError(f"order owner {config.order_owner!r} has invalid batch features")
         if features is None or gateways is None:
             owner = open_order_owner(config.order_owner, session=_ProbeSession(), planner=None)
         else:
             owner = cast(
                 Any,
                 SimpleNamespace(
-                    owner_id=config.order_owner, features=features, admitted_gateways=gateways
+                    owner_id=config.order_owner,
+                    features=features,
+                    admitted_gateways=gateways,
+                    batch_features=getattr(factory, "batch_features", ()),
                 ),
+            )
+        if batch_features != getattr(owner, "batch_features", ()):
+            raise ConfigError(
+                f"order owner {config.order_owner!r} batch features must be declared on its factory"
             )
         validate_compatibility(
             owner=owner,
@@ -110,11 +125,13 @@ def validate_execution_config(
             required_features=tuple(required),
             decision_timing=decision_timing,
         )
-        if not callable(getattr(factory, "begin_day", None)):
+        if "direct-quantity" not in getattr(owner, "batch_features", ()) and not callable(
+            getattr(factory, "begin_day", None)
+        ):
             if isinstance(factory, type):
                 raise ConfigError(
                     f"joseph batch does not yet support account economics for order owner "
-                    f"{config.order_owner!r}; use mini-reference"
+                    f"{config.order_owner!r}; use mini-reference or a batch-account owner"
                 )
             probe = (
                 factory(session=_ProbeSession(), planner=None)
@@ -124,7 +141,7 @@ def validate_execution_config(
             if not callable(getattr(probe, "begin_day", None)):
                 raise ConfigError(
                     f"joseph batch does not yet support account economics for order owner "
-                    f"{config.order_owner!r}; use mini-reference"
+                    f"{config.order_owner!r}; use mini-reference or a batch-account owner"
                 )
     except (joseph_exec.ExecutionError, OrderOwnerError) as exc:
         raise ConfigError(str(exc)) from None

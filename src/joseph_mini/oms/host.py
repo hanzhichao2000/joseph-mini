@@ -4,6 +4,7 @@ from typing import Any, cast
 
 from .protocols import (
     ALGO_FEATURES,
+    BATCH_OWNER_FEATURES,
     OWNER_ENTRY_POINT_GROUP,
     OWNER_FEATURES,
     CheckedSessionPort,
@@ -58,6 +59,13 @@ def open_order_owner(
         or len(set(owner.features)) != len(owner.features)
     ):
         raise OrderOwnerError(f"owner {name!r} has invalid features")
+    batch_features = getattr(owner, "batch_features", ())
+    if (
+        type(batch_features) is not tuple
+        or any(type(x) is not str or x not in BATCH_OWNER_FEATURES for x in batch_features)
+        or len(set(batch_features)) != len(batch_features)
+    ):
+        raise OrderOwnerError(f"owner {name!r} has invalid batch features")
     if (
         type(owner.admitted_gateways) is not tuple
         or any(type(x) is not str or not x for x in owner.admitted_gateways)

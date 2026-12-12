@@ -29,6 +29,7 @@ from joseph_mini.oms.protocols import (
     RemainderRecord,
 )
 from joseph_mini.trading.accounting import FuturesFillAccounting
+from joseph_mini.trading.batch_account import MiniBatchAccountView
 from joseph_mini.trading.day_context import (
     AllocationRequest,
     MiniDayContext,
@@ -383,6 +384,9 @@ def replay_day(
     begin_day = getattr(owner, "begin_day", None)
     if begin_day is not None:
         begin_day(context)
+    bind_batch_account = getattr(owner, "bind_batch_account", None)
+    if bind_batch_account is not None:
+        bind_batch_account(MiniBatchAccountView(context))
     last_pushed: datetime | None = None
     fills = context.fills
     snapshots = context.snapshots
@@ -959,7 +963,10 @@ def replay_day(
             advance(settlement_timestamp)
     finally:
         end_day = getattr(owner, "end_day", None)
+        unbind_batch_account = getattr(owner, "unbind_batch_account", None)
         try:
+            if unbind_batch_account is not None:
+                unbind_batch_account()
             if end_day is not None:
                 end_day()
         finally:

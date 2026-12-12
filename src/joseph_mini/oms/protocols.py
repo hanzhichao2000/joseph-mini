@@ -13,6 +13,7 @@ from joseph_api.execution import (
 
 OWNER_ENTRY_POINT_GROUP = "joseph_oms.owners"
 OWNER_FEATURES = frozenset({"stepping", "deadline-cancel", "bar", "tick"})
+BATCH_OWNER_FEATURES = frozenset({"direct-quantity"})
 ALGO_FEATURES = frozenset({"single-physical", "split", "gap-fill"})
 LogicalOrderStatus = Literal["PENDING", "ACCEPTED", "PARTIAL", "FILLED", "CANCELLED", "REJECTED"]
 PlanningTrigger = Literal["decision", "wakeup", "delta"]
@@ -115,6 +116,33 @@ class StepResult:
     fills: tuple[ExecutionReport, ...] = ()
     snapshot: OrderBookSnapshot | None = None
     refused: tuple[PhysicalRefusal, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class BatchPosition:
+    symbol: str
+    long_quantity: float
+    short_quantity: float
+
+
+@dataclass(frozen=True, slots=True)
+class BatchContractEconomics:
+    multiplier: float
+    margin_rate: float
+    opening_fee_rate: float
+    opening_fee_fixed_per_lot: float
+
+
+@dataclass(frozen=True, slots=True)
+class BatchAccountSnapshot:
+    cash_balance: float
+    positions: tuple[BatchPosition, ...]
+    economics: Mapping[str, BatchContractEconomics]
+
+
+@runtime_checkable
+class BatchAccountView(Protocol):
+    def snapshot(self, at: datetime) -> BatchAccountSnapshot: ...
 
 
 @runtime_checkable

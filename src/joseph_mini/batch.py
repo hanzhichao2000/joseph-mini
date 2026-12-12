@@ -1235,6 +1235,15 @@ def run_batch(
                 raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
         validated.append((entry.klass, strategy, declaration))
 
+    owner_factory = owners[config.order_owner]
+    if any(
+        declaration is not None for _, _, declaration in validated
+    ) and "direct-quantity" in getattr(owner_factory, "batch_features", ()):
+        raise BatchError(
+            f"order owner {config.order_owner!r} supports direct-quantity batches only; "
+            "weight strategies require mini-reference"
+        )
+
     timings = list(
         dict.fromkeys(
             strategy.decision_timing
