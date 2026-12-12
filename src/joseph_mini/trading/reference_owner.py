@@ -397,13 +397,7 @@ class MiniReferenceOrderOwner:
             status = "ACCEPTED"
         elif inflight:
             status = "PENDING"
-        elif items and (
-            filled > 0
-            or any(
-                item.terminal != "reject" or any(report.kind == "placed" for report in item.reports)
-                for item in items
-            )
-        ):
+        elif items and (filled > 0 or any(item.terminal != "reject" for item in items)):
             status = "CANCELLED"
         else:
             status = "REJECTED"

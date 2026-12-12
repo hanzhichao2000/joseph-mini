@@ -120,7 +120,7 @@ def _report(at, report_id, order_id, kind, **kwargs):
 
 @pytest.mark.parametrize(
     ("placed", "kind", "expected"),
-    [(False, "reject", "REJECTED"), (True, "reject", "CANCELLED"), (True, "cancel", "CANCELLED")],
+    [(False, "reject", "REJECTED"), (True, "reject", "REJECTED"), (True, "cancel", "CANCELLED")],
 )
 def test_gateway_terminal_status_and_reason(placed, kind, expected):
     from datetime import datetime
@@ -162,3 +162,26 @@ def test_failed_report_batch_rolls_back_and_fill_can_be_replayed():
     result = owner.step(at=at, marks={})
     assert result.fills == (fill,)
     assert owner.logical_status("logical").filled_quantity == 1
+
+
+@pytest.mark.parametrize("kind", ["reject", "cancel"])
+def test_partially_filled_terminal_order_is_cancelled(kind):
+    from datetime import datetime
+
+    at = datetime.fromisoformat("2025-01-01T09:00:00")
+    session = _RecordingSession()
+    owner = make_ref_owner(session=session, planner=None, policy={})
+    logical, physical = _orders(at)
+    owner.submit_logical(logical, marks={}, at=at)
+    owner.submit_physical(physical, marks={}, at=at)
+    session.batches.append(
+        [
+            _report(at, "fill", "physical", "fill", quantity=1, price=100, trading_day=at.date()),
+            _report(at, "terminal", "physical", kind, reason="venue reason"),
+        ]
+    )
+    owner.step(at=at, marks={})
+    summary = owner.logical_status("logical")
+    assert summary.status == "CANCELLED"
+    assert summary.filled_quantity == 1
+    assert summary.terminal_reason == "venue reason"
