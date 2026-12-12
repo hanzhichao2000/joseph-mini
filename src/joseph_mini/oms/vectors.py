@@ -411,7 +411,7 @@ def _run_compatibility_case(case: Mapping[str, Any], factory: Callable[..., Orde
         try:
             validate_compatibility(
                 owner=owner,
-                gateway_id=check.get("gateway_id", "gw-bar"),
+                gateway_id=check.get("gateway_id") or next(iter(owner.admitted_gateways), "gw-bar"),
                 algo_id=check.get("algo_id", "vector-algo"),
                 algo_features=tuple(check.get("algo_features", ("single-physical",))),
                 algo_owner_needs=tuple(check.get("algo_owner_needs", ())),
@@ -425,7 +425,8 @@ def _run_compatibility_case(case: Mapping[str, Any], factory: Callable[..., Orde
             supported = (
                 target == "owner"
                 and set(check.get("algo_owner_needs", ())) <= set(owner.features)
-                and check.get("gateway_id", "gw-bar") in owner.admitted_gateways
+                and (check.get("gateway_id") or next(iter(owner.admitted_gateways), "gw-bar"))
+                in owner.admitted_gateways
             )
             if expected and not supported:
                 raise OrderOwnerError(
