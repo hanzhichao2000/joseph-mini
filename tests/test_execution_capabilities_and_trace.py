@@ -225,6 +225,57 @@ def test_split_same_close_rejected_before_market_data(tmp_path, monkeypatch):
     assert admissions == []
 
 
+def test_split_views_refused_before_calendar_admission(tmp_path, monkeypatch):
+    from joseph_exec_immediate import Immediate
+    from test_batch_weights import env_builder, rows
+    from weight_stub import WeightStub
+
+    from joseph_mini import batch, batch_config
+    from joseph_mini.batch import BatchError, run_batch
+    from joseph_mini.trading.reference_owner import MiniReferenceOrderOwner
+
+    monkeypatch.setattr(WeightStub, "decision_timing", "next_open")
+
+    class Split(Immediate):
+        algo_id = "split-views"
+        features = ("split",)
+        owner_needs = ("stepping",)
+        capabilities = ("bars",)
+
+    class CapableOwner(MiniReferenceOrderOwner):
+        features = ("bar", "stepping", "deadline-cancel")
+        admitted_gateways = ("gw-bar",)
+
+    algorithms = joseph_exec.discover_execution_algos
+    monkeypatch.setattr(
+        joseph_exec, "discover_execution_algos", lambda: {**algorithms(), "split-views": Split}
+    )
+    for module in (batch, batch_config):
+        owners = module.discover_order_owners
+        monkeypatch.setattr(
+            module,
+            "discover_order_owners",
+            lambda owners=owners: {**owners(), "capable": CapableOwner},
+        )
+    monkeypatch.setattr(joseph_exec, "open_execution", lambda _: joseph_exec.Execution(Split()))
+    admissions = []
+    admit = batch._admit
+
+    def spy(config, capability, *args, **kwargs):
+        admissions.append(capability)
+        return admit(config, capability, *args, **kwargs)
+
+    monkeypatch.setattr(batch, "_admit", spy)
+    path = env_builder(tmp_path, monkeypatch)(rows())
+    data = yaml.safe_load(path.read_text())
+    data.update(execution="split-views", order_owner="capable")
+    path.write_text(yaml.safe_dump(data))
+    config = load_config(path, start="2025-01-02", end="2025-01-03")
+    with pytest.raises(BatchError, match="later-clock views"):
+        run_batch(config, base_dir=tmp_path / "work", output=tmp_path / "out")
+    assert admissions == []
+
+
 def test_capable_split_owner_refuses_dependent_roll_before_submission(monkeypatch):
     from test_batch_next_open import engine_bar
     from test_execution_routing import CountingExecution, make_recording_engine, replay_target
@@ -708,7 +759,9 @@ def test_batch_rejects_external_owner_without_account_binding(tmp_path, monkeypa
         lambda: {**original(), "unbound-bar": UnboundBarOwner},
     )
     path = config_path(tmp_path, "unbound-bar")
-    with pytest.raises(ConfigError, match="unbound-bar.*Mini batch day binding"):
+    with pytest.raises(
+        ConfigError, match="joseph batch.*account economics.*unbound-bar.*mini-reference"
+    ):
         load_config(path, start="2025-01-02", end="2025-01-03")
 
 
