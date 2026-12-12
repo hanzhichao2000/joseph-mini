@@ -1,0 +1,392 @@
+import ast
+import inspect
+from pathlib import Path
+
+import pytest
+from cost_stub import Costs
+
+from joseph_mini.oms.guards import owner_plugin_import_violations
+from joseph_mini.trading.day_engine import TradingDayEngine
+
+ROOT = Path(__file__).parents[1]
+ENGINE = ROOT / "src/joseph_mini/trading/day_engine.py"
+FORBIDDEN = {
+    "_oms",
+    "_held_orders",
+    "_known_orders",
+    "_cancel_reasons",
+    "_reserved_margins",
+    "held_orders",
+    "known_orders",
+    "cancel_reasons",
+    "waiting_margins",
+}
+
+
+def engine_violations(source):
+    tree = ast.parse(source)
+    violations = []
+
+    def visit(node, counting=False):
+        if isinstance(node, ast.ClassDef) and node.name == "_CountingSession":
+            counting = True
+        if isinstance(node, ast.Name) and node.id in FORBIDDEN:
+            violations.append(node.id)
+        if isinstance(node, ast.Attribute) and node.attr in FORBIDDEN:
+            violations.append(node.attr)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and not counting:
+            obj = node.func.value
+            if (
+                isinstance(obj, ast.Name)
+                and obj.id in {"_gateway", "session"}
+                and node.func.attr in {"submit", "cancel", "reports"}
+            ):
+                violations.append(node.func.attr)
+        for child in ast.iter_child_nodes(node):
+            visit(child, counting)
+
+    visit(tree)
+    return violations
+
+
+def host_import_violations(source):
+    violations = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names = [node.module or "", *(alias.name for alias in node.names)]
+        else:
+            continue
+        if any(
+            "reference_owner" in name
+            or "MiniReferenceOrderOwner" in name
+            or any(part.startswith("joseph_oms_") for part in name.split("."))
+            for name in names
+        ):
+            violations.append(node.lineno)
+    return violations
+
+
+def test_engine_order_state_boundary_and_mutations():
+    source = ENGINE.read_text()
+    assert not engine_violations(source)
+    for name in FORBIDDEN:
+        assert engine_violations(source + f"\n{name} = None\n")
+        assert engine_violations(source + f"\nengine.{name} = None\n")
+    for obj in ("_gateway", "session"):
+        for method in ("submit", "cancel", "reports"):
+            assert engine_violations(source + f"\n{obj}.{method}()\n")
+    engine = TradingDayEngine(
+        initial_capital=10000, multiplier=1, margin_rate=0.1, cost_inputs=Costs()
+    )
+    assert not FORBIDDEN.intersection(vars(engine))
+
+
+@pytest.mark.parametrize("relative", ["trading/day_engine.py", "batch.py", "batch_config.py"])
+def test_host_import_boundary_and_mutations(relative):
+    source = (ROOT / "src/joseph_mini" / relative).read_text()
+    assert not host_import_violations(source)
+    for mutation in (
+        "import reference_owner",
+        "from x import MiniReferenceOrderOwner",
+        "import joseph_oms_example",
+    ):
+        assert host_import_violations(source + "\n" + mutation)
+
+
+def test_owner_import_guard_and_mutations():
+    source = (ROOT / "src/joseph_mini/trading/reference_owner.py").read_text()
+    assert not owner_plugin_import_violations(source, "joseph_mini.trading")
+    for mutation in (
+        "import joseph_exec_immediate",
+        "import joseph_trading_gw_bar",
+        'importlib.import_module("joseph_exec_immediate")',
+    ):
+        assert owner_plugin_import_violations(source + "\n" + mutation, "joseph_mini.trading")
+
+
+def test_target_day_signature():
+    signature = inspect.signature(TradingDayEngine.replay_target_day)
+    expected = {
+        "self": inspect.Parameter.empty,
+        "trading_date": inspect.Parameter.empty,
+        "symbol": None,
+        "target_quantity": None,
+        "managed_symbols": None,
+        "bars": None,
+        "opportunities": None,
+        "settlement_price": inspect.Parameter.empty,
+        "settlement_timestamp": inspect.Parameter.empty,
+        "margin_rates": None,
+        "finalize": False,
+        "next_open": False,
+        "contract_bars": None,
+        "economic_updates": None,
+        "portfolio_transfer": 0.0,
+        "funding_timestamp": None,
+        "resize_target": None,
+    }
+    assert list(signature.parameters) == list(expected)
+    for name, default in expected.items():
+        parameter = signature.parameters[name]
+        assert parameter.default == default
+        assert parameter.kind == (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD
+            if name == "self"
+            else inspect.Parameter.KEYWORD_ONLY
+        )
+
+
+def test_target_signature_annotations_unchanged():
+    import collections.abc
+    from collections.abc import Callable, Mapping, Sequence
+    from datetime import date, datetime
+
+    from joseph_mini.trading.day_engine import DayResult
+    from joseph_mini.trading.models import Bar
+
+    expected = {
+        "trading_date": date,
+        "symbol": str | None,
+        "target_quantity": float | None,
+        "managed_symbols": set[str] | None,
+        "bars": Sequence[Mapping[str, Bar]] | None,
+        "opportunities": Sequence[tuple[str, float, set[str], Mapping[str, Bar]]] | None,
+        "settlement_price": float | Mapping[str, float],
+        "settlement_timestamp": datetime,
+        "margin_rates": Mapping[str, float] | None,
+        "finalize": bool,
+        "next_open": bool,
+        "contract_bars": Sequence[Mapping[str, Bar]] | None,
+        "economic_updates": Mapping[datetime, Mapping[str, float]] | None,
+        "portfolio_transfer": float,
+        "funding_timestamp": datetime | None,
+        "resize_target": Callable[[int, str, float, bool, bool], float] | None,
+        "return": DayResult,
+    }
+    assert inspect.get_annotations(TradingDayEngine.replay_target_day) == expected
+    assert collections.abc.Callable
+
+
+class OwnerSpy:
+    def __init__(self, owner):
+        self.owner = owner
+        self.logical = []
+        self.physical = []
+        self.snapshots = []
+
+    def __getattr__(self, name):
+        return getattr(self.owner, name)
+
+    def submit_logical(self, order, **kwargs):
+        self.logical.append(order)
+        result = self.owner.submit_logical(order, **kwargs)
+        self.snapshots.append(self.owner.snapshot())
+        return result
+
+    def submit_physical(self, order, **kwargs):
+        self.physical.append(order)
+        return self.owner.submit_physical(order, **kwargs)
+
+
+def spy_engine(route=True):
+    import joseph_exec
+    from gateway_stub import bar_session
+
+    from joseph_mini.oms import open_order_owner
+    from joseph_mini.trading.day_engine import _CountingSession, _ExecutionPlanningPort
+
+    costs = Costs()
+    session, feed = bar_session(cost_inputs=costs)
+    counter = _CountingSession(session)
+    planner = _ExecutionPlanningPort(joseph_exec.open_execution("immediate")) if route else None
+    spy = OwnerSpy(open_order_owner("mini-reference", session=counter, planner=planner))
+    engine = TradingDayEngine(
+        initial_capital=10000,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=costs,
+        gateway=counter,
+        feed=feed,
+        owner=spy,
+        route=route,
+    )
+    return engine, spy
+
+
+def test_owner_receives_logical_decisions_and_physical_finalization():
+    from datetime import date, datetime
+
+    from joseph_api.execution import LogicalOrder, PhysicalOrder
+    from test_batch_next_open import engine_bar
+
+    engine, spy = spy_engine()
+    symbol = "CFFEX.IF2502"
+    bar = engine_bar(2, "15:00", symbol)
+    engine.replay_target_day(
+        trading_date=date(2025, 1, 2),
+        symbol=symbol,
+        target_quantity=1,
+        managed_symbols={symbol},
+        bars=[{symbol: bar}],
+        settlement_price=100,
+        margin_rates={symbol: 0.1},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        finalize=True,
+    )
+    assert len(spy.logical) == 1 and isinstance(spy.logical[0], LogicalOrder)
+    assert len(spy.physical) == 1 and isinstance(spy.physical[0], PhysicalOrder)
+    assert spy.physical[0].order_id.startswith("backtest-finalize-")
+    assert spy.physical[0].logical_order_id is None
+
+
+def test_direct_and_unrouted_orders_are_physical():
+    from datetime import date, datetime
+
+    from joseph_api.execution import PhysicalOrder
+    from test_batch_next_open import engine_bar
+
+    from joseph_mini.trading.models import Order
+
+    symbol = "CFFEX.IF2502"
+    bar = engine_bar(2, "10:00", symbol)
+    for route in (True, False):
+        engine, spy = spy_engine(route=route)
+        order = Order(
+            order_id="direct",
+            timestamp=bar.timestamp,
+            symbol=symbol,
+            side="BUY",
+            offset="OPEN",
+            quantity=1,
+        )
+        engine.replay_day(
+            trading_date=date(2025, 1, 2),
+            events=[(order, bar)],
+            settlement_price=100,
+            margin_rates={symbol: 0.1},
+            settlement_timestamp=datetime(2025, 1, 2, 15),
+        )
+        assert not spy.logical
+        assert len(spy.physical) == 1 and isinstance(spy.physical[0], PhysicalOrder)
+        assert spy.physical[0].logical_order_id is None
+    engine, spy = spy_engine(route=False)
+    engine.replay_target_day(
+        trading_date=date(2025, 1, 2),
+        symbol=symbol,
+        target_quantity=1,
+        managed_symbols={symbol},
+        bars=[{symbol: bar}],
+        settlement_price=100,
+        margin_rates={symbol: 0.1},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+    )
+    assert not spy.logical and len(spy.physical) == 1 and spy.physical[0].logical_order_id is None
+
+
+def test_release_quantities_during_and_after_next_open():
+    from datetime import date, datetime
+
+    from test_batch_next_open import engine_bar
+
+    symbol = "CFFEX.IF2502"
+    first = engine_bar(2, "10:00", symbol)
+    second = engine_bar(2, "11:00", symbol)
+    engine, spy = spy_engine()
+    engine.replay_target_day(
+        trading_date=date(2025, 1, 2),
+        symbol=symbol,
+        target_quantity=1,
+        managed_symbols={symbol},
+        bars=[{symbol: first}],
+        contract_bars=[{symbol: second}],
+        settlement_price=100,
+        margin_rates={symbol: 0.1},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        next_open=True,
+    )
+    before = spy.snapshots[0]
+    assert before.positions[0].current_long == 0.0
+    assert before.positions[0].estimated_long == 1.0
+    assert before.positions[0].current_short == before.positions[0].estimated_short == 0.0
+    assert before.margins[0].margin_current == 0.0 < before.margins[0].margin_max
+    after = engine.order_owner.snapshot()
+    assert after.positions[0].current_long == after.positions[0].estimated_long == 1.0
+    assert after.margins[0].margin_current == after.margins[0].margin_max
+
+
+def test_available_close_excludes_pending_openings():
+    from datetime import date, datetime
+
+    from joseph_api.execution import LogicalOrder, PhysicalOrder
+    from test_batch_next_open import engine_bar
+
+    symbol = "CFFEX.IF2502"
+    engine, spy = spy_engine()
+    first = engine_bar(1, "10:00", symbol)
+    engine.replay_target_day(
+        trading_date=date(2025, 1, 1),
+        symbol=symbol,
+        target_quantity=4,
+        managed_symbols={symbol},
+        bars=[{symbol: first}],
+        settlement_price=100,
+        margin_rates={symbol: 0.1},
+        settlement_timestamp=datetime(2025, 1, 1, 15),
+    )
+    second = engine_bar(2, "10:00", symbol)
+    original = spy.submit_logical
+    captured = []
+
+    def intercept(order, **kwargs):
+        result = original(order, **kwargs)
+        opening = LogicalOrder.model_validate(
+            {
+                "order_id": "pending-open",
+                "symbol": symbol,
+                "side": "BUY",
+                "offset": "OPEN",
+                "type": "MARKET",
+                "quantity": 2,
+                "timing": "next_open",
+                "as_of": second.timestamp,
+                "decision_id": "2025-01-02#99",
+                "leg": 0,
+            }
+        )
+        assert spy.owner.submit_logical(opening, **kwargs).admitted
+        snapshot = spy.owner.snapshot()
+        assert snapshot.positions[0].current_long == 4
+        assert snapshot.positions[0].estimated_long == 3
+        close = PhysicalOrder.model_validate(
+            {
+                "order_id": "too-many",
+                "symbol": symbol,
+                "side": "SELL",
+                "offset": "CLOSE",
+                "type": "MARKET",
+                "quantity": 2,
+                "timing": "next_open",
+                "as_of": second.timestamp,
+                "logical_order_id": None,
+            }
+        )
+        captured.append(spy.owner.submit_physical(close, **kwargs))
+        return result
+
+    spy.submit_logical = intercept
+    engine.replay_target_day(
+        trading_date=date(2025, 1, 2),
+        symbol=symbol,
+        target_quantity=1,
+        managed_symbols={symbol},
+        bars=[{symbol: second}],
+        settlement_price=100,
+        margin_rates={symbol: 0.1},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        next_open=True,
+    )
+    assert len(captured) == 1 and len(captured[0].refused) == 1
+    assert "available-to-close" in captured[0].refused[0].reason
+    assert "held lots" in captured[0].refused[0].reason

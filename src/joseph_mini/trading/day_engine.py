@@ -2,25 +2,45 @@ import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime
 from itertools import groupby
-from math import fsum, isfinite, nextafter
+from math import isfinite
 from typing import Any, Protocol
 
 import joseph_exec
-from joseph_api.execution import ExecutionReport, ExecutionReportKind, OrderCommand
+from joseph_api.execution import ExecutionReport, LogicalOrder, OrderCommand, PhysicalOrder
 from joseph_trading_gw import GatewaySession
 
+from joseph_mini.oms import open_order_owner
+from joseph_mini.oms.protocols import OrderOwner, PlanningState, PlanningTrigger, PlanResult
 from joseph_mini.trading.accounting import FuturesFillAccounting
+from joseph_mini.trading.day_context import (
+    AllocationRequest,
+    MiniDayContext,
+    OrderAction,
+    opening_margin,
+)
 from joseph_mini.trading.economics import account_collateral_margin
 from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.hard_risk import SimpleMarginChecker
 from joseph_mini.trading.ledger import EntryType, LedgerEntry, LedgerStore
-from joseph_mini.trading.models import Bar, Fill, Order, PhysicalAccount, Position
-from joseph_mini.trading.oms import OrderManager, OrderSnapshot
+from joseph_mini.trading.models import Bar, Fill, Order, Position
+from joseph_mini.trading.oms import OrderSnapshot
 from joseph_mini.trading.position import PositionManager
 from joseph_mini.trading.settlement import settle_day
 from joseph_mini.trading.target_execution import plan_target_execution, plan_target_legs
+
+__all__ = [
+    "AllocationRequest",
+    "CostInputs",
+    "CostRecord",
+    "DayResult",
+    "OrderAction",
+    "SimpleMarginChecker",
+    "TradingDayEngine",
+    "opening_margin",
+    "replay_day",
+]
 
 
 class CostRecord(Protocol):
@@ -38,27 +58,45 @@ class CostInputs(Protocol):
     def cost(self, symbol: str, trading_day: date, at: datetime) -> CostRecord: ...
 
 
-@dataclass(frozen=True, slots=True)
-class AllocationRequest:
-    """One target opportunity as requested by the strategy and as admitted for execution."""
+class _ExecutionPlanningPort:
+    features: tuple[str, ...] = ("single-physical",)
+    owner_needs: tuple[str, ...] = ()
 
-    opportunity_index: int
-    symbol: str
-    requested_quantity: float
-    admitted_quantity: float | None
-    reason: str | None
+    def __init__(self, execution: Any) -> None:
+        self._execution = execution
+        self.algo_id = getattr(execution, "algo_id", "immediate")
+        self._views: Mapping[datetime, joseph_exec.AsOfView] = {}
 
+    def set_views(self, views: Mapping[datetime, joseph_exec.AsOfView]) -> None:
+        self._views = dict(views)
 
-@dataclass(frozen=True, slots=True)
-class OrderAction:
-    trading_date: date
-    timestamp: datetime
-    order_id: str
-    decision_id: str
-    action: str
-    reason: str
-    required_margin: float
-    available_margin: float
+    def plan(
+        self,
+        order: LogicalOrder,
+        *,
+        trigger: PlanningTrigger,
+        at: datetime,
+        state: PlanningState | None = None,
+        remainder: float | None = None,
+    ) -> PlanResult:
+        command = OrderCommand.model_validate(order.model_dump(exclude={"decision_id", "leg"}))
+        planned = joseph_exec.PlannedOrder(command, order.decision_id, order.leg)
+        view = self._views.get(at)
+        plan = getattr(self._execution, "plan", None)
+        if plan is None:
+            commands: list[OrderCommand] = []
+            self._execution.execute(planned, data=view, submit=commands.append)
+            children = [
+                PhysicalOrder.model_validate({**c.model_dump(), "logical_order_id": order.order_id})
+                for c in commands
+            ]
+        else:
+            from dataclasses import asdict
+
+            children = [
+                PhysicalOrder.model_validate(asdict(child)) for child in plan(planned, data=view)
+            ]
+        return PlanResult(tuple(children))
 
 
 class _CountingSession:
@@ -106,30 +144,6 @@ class _Submit:
 
 
 @dataclass(frozen=True, slots=True)
-class OpeningMargin:
-    order_id: str
-    reserved_margin: float
-    required_margin: float
-    available_margin: float
-
-
-def opening_margin(
-    order: Order,
-    decision_price: float,
-    check_price: float,
-    multiplier: float,
-    rate: float,
-    account: PhysicalAccount,
-) -> OpeningMargin:
-    return OpeningMargin(
-        order.order_id,
-        decision_price * order.quantity * multiplier * rate,
-        check_price * order.quantity * multiplier * rate,
-        account.available_cash,
-    )
-
-
-@dataclass(frozen=True, slots=True)
 class DayResult:
     orders: tuple[OrderSnapshot, ...]
     fills: tuple[Fill, ...]
@@ -158,11 +172,7 @@ def replay_day(
     _positions: PositionManager | None = None,
     _gateway: _CountingSession,
     _feed: GatewayFeed,
-    _oms: OrderManager | None = None,
-    _reserved_margins: dict[str, OpeningMargin] | None = None,
-    _held_orders: dict[str, tuple[Order, Bar, tuple[date, int]]] | None = None,
-    _known_orders: dict[str, Order] | None = None,
-    _cancel_reasons: dict[str, str] | None = None,
+    _owner: OrderOwner | None = None,
     _session_admission: bool = False,
     _finalize: bool = False,
     _target: tuple[Sequence[tuple[str, float, set[str], Mapping[str, Bar]]], set[str]]
@@ -188,7 +198,8 @@ def replay_day(
         symbols.update(symbol for _, _, _, bars in _target[0] for symbol in bars)
     if _positions is not None:
         symbols.update(position.symbol for position in _positions.get_all_positions())
-    symbols.update(order.symbol for order, _, _ in (_held_orders or {}).values())
+    if _owner is not None:
+        symbols.update(getattr(_owner, "open_symbols", lambda: frozenset())())
     multipliers: dict[str, float] = {}
     fill_rates: dict[str, float] = {}
     for symbol in symbols:
@@ -272,139 +283,39 @@ def replay_day(
     )
     positions = _positions if _positions is not None else PositionManager()
     accounting = FuturesFillAccounting(ledger=ledger, position_manager=positions)
-    oms = _oms if _oms is not None else OrderManager()
-    held_orders = _held_orders if _held_orders is not None else {}
-    known_orders = _known_orders if _known_orders is not None else {}
-    cancel_reasons = _cancel_reasons if _cancel_reasons is not None else {}
-    published: set[str] = set()
-    waiting_margins = _reserved_margins if _reserved_margins is not None else {}
+    planner = _ExecutionPlanningPort(_execution) if _execution is not None else None
+    if planner is not None:
+        planner.set_views(_decision_views or {})
+    owner = (
+        _owner
+        if _owner is not None
+        else open_order_owner(
+            "mini-reference",
+            session=_gateway,
+            planner=planner,
+        )
+    )
+    context = MiniDayContext(
+        trading_date,
+        ledger,
+        positions,
+        accounting,
+        multipliers,
+        fill_rates,
+        cost_inputs,
+        _next_open,
+        _session_admission,
+        _target is not None,
+    )
+    begin_day = getattr(owner, "begin_day", None)
+    if begin_day is not None:
+        begin_day(context)
     last_pushed: datetime | None = None
-    admitted_record: OpeningMargin | None = None
-    fills: list[Fill] = []
-    snapshots: list[OrderSnapshot] = []
-    allocations: list[AllocationRequest] = []
-    actions: list[OrderAction] = []
-    latest: dict[str, Bar] = {}
-
-    def margin_state(
-        exclude: str | None = None,
-        pending_released: bool = False,
-    ) -> tuple[list[Position], float, float, float, float]:
-        held = positions.get_all_positions()
-        long_hold = short_hold = 0.0
-        for candidate, _, _ in held_orders.values():
-            # An order the owner asked to cancel keeps its reservation until the gateway confirms
-            # or it fills, so a later admission cannot spend it; the re-check that asked treats it
-            # as released while it decides about the other orders of the same pass.
-            if (
-                candidate.offset == "OPEN"
-                and candidate.order_id != exclude
-                and not (pending_released and candidate.order_id in cancel_reasons)
-            ):
-                value = waiting_margins[candidate.order_id].reserved_margin
-                if candidate.side == "BUY":
-                    long_hold += value
-                else:
-                    short_hold += value
-        long_margin = fsum((fsum(p.margin for p in held if p.direction == "LONG"), long_hold))
-        short_margin = fsum((fsum(p.margin for p in held if p.direction == "SHORT"), short_hold))
-        return held, long_hold, short_hold, long_margin, short_margin
-
-    def estimate_fee(config: Any, at: datetime, price: float, quantity: float) -> float:
-        raw = price * quantity * config.multiplier * config.rate + quantity * config.fixed_per_lot
-        estimator = getattr(_gateway, "estimate_opening_fee", None)
-        value = (
-            estimator(
-                symbol=config.symbol,
-                trading_day=config.trading_date,
-                at=at,
-                price=price,
-                quantity=quantity,
-            )
-            if estimator is not None
-            else raw
-        )
-        if value is None:
-            value = raw
-        if not isfinite(value) or value < 0:
-            raise ValueError("fee estimate requires finite non-negative economics")
-        return float(value)
-
-    def observe(bar: Bar) -> None:
-        previous_bar = latest.get(bar.symbol)
-        if previous_bar is None or previous_bar.timestamp <= bar.timestamp:
-            latest[bar.symbol] = bar
-
-    def forget(order_id: str) -> None:
-        held_orders.pop(order_id, None)
-        waiting_margins.pop(order_id, None)
-
-    def refresh_margins() -> None:
-        for order, decision_bar, _ in held_orders.values():
-            if order.offset == "OPEN" and order.order_id not in cancel_reasons:
-                price = latest.get(order.symbol, decision_bar).close
-                _, _, _, long_margin, short_margin = margin_state(
-                    order.order_id, pending_released=True
-                )
-                account = PhysicalAccount(
-                    balance=ledger.balance(),
-                    frozen_margin=max(long_margin, short_margin),
-                    frozen_cash=0.0,
-                )
-                waiting_margins[order.order_id] = opening_margin(
-                    order,
-                    decision_bar.close,
-                    price,
-                    multipliers[order.symbol],
-                    fill_rates[order.symbol],
-                    account,
-                )
-
-    def recheck(stamp: datetime) -> bool:
-        """Ask the gateway to cancel, in reverse decision order, a held opening order that the
-        account can no longer fund. The order stays open until the gateway confirms, so a fill
-        that happened before the cancellation took effect is still applied."""
-        refresh_margins()
-        cancelled = False
-        marked = sorted(
-            (
-                key
-                for key, (order, _, _) in held_orders.items()
-                if order.offset == "OPEN" and key not in cancel_reasons
-            ),
-            key=lambda key: held_orders[key][2],
-            reverse=True,
-        )
-        for order_id in marked:
-            order, decision_bar, decision = held_orders[order_id]
-            record = waiting_margins[order_id]
-            reason, _ = admit_opening(
-                order,
-                decision_bar.close,
-                latest.get(order.symbol, decision_bar).close,
-                exclude=order_id,
-                record=record,
-                pending_released=True,
-            )
-            if reason is not None:
-                _gateway.cancel(order_id)
-                cancel_reasons[order_id] = reason
-                refresh_margins()
-                cancelled = True
-                day, index = decision
-                actions.append(
-                    OrderAction(
-                        day,
-                        stamp,
-                        order_id,
-                        f"{day.isoformat()}#{index}",
-                        "cancel",
-                        reason,
-                        record.required_margin,
-                        record.available_margin,
-                    )
-                )
-        return cancelled
+    fills = context.fills
+    snapshots = context.snapshots
+    allocations = context.allocations
+    actions = context.actions
+    latest = context.latest_bars
 
     def execution_events() -> Iterator[str | _Submit]:
         """Push each moment's bars, then yield its submissions in decision-time order."""
@@ -414,7 +325,9 @@ def replay_day(
                 same_time = list(grouped)
                 for observed in {bar.symbol: bar for _, bar in same_time}.values():
                     _feed.push(observed)
-                    observe(observed)
+                    getattr(owner, "observe_bar", lambda bar: latest.update({bar.symbol: bar}))(
+                        observed
+                    )
                     last_pushed = observed.timestamp
                 yield "drain"
                 for order, bar in same_time:
@@ -442,136 +355,27 @@ def replay_day(
                         moment[bar.symbol] = bar
             for observed in moment.values():
                 _feed.push(observed)
-                observe(observed)
+                getattr(owner, "observe_bar", lambda bar: latest.update({bar.symbol: bar}))(
+                    observed
+                )
                 last_pushed = observed.timestamp
             yield "drain"
             batch = decisions.get(batch_stamp)
             if not batch:
                 continue
-            timestamp = batch_stamp.time()
-            if _session_admission and (
-                time(11, 25) <= timestamp <= time(11, 30)
-                or time(14, 55) <= timestamp <= time(15, 0)
-            ):
-                allocations.extend(
-                    AllocationRequest(index, symbol, quantity, None, "session admission window")
-                    for index, (symbol, quantity, _, _) in batch
-                )
-                continue
-            waiting_symbols = {order.symbol for order, _, _ in held_orders.values()}
-            held, _, _, long_margin, short_margin = margin_state()
-            balance = ledger.balance()
-            capital = max(0.0, balance - max(long_margin, short_margin))
-            margin = max(0.0, balance - max(long_margin, short_margin))
-            admitted = []
-            seen: set[str] = set()
-            admitted_scopes: list[set[str]] = []
-            for index, (symbol, quantity, managed, opportunity) in sorted(
-                batch, key=lambda row: (row[1][0][6:-4], row[1][0])
-            ):
-                if _resize_target is not None:
-                    active = bool(held)
-                    pending = bool(waiting_symbols) or any(
-                        oms.snapshot(order_id).status not in {"FILLED", "CANCELLED", "REJECTED"}
-                        for order_id in known_orders
-                    )
-                    quantity = _resize_target(index, symbol, quantity, active, pending)
-                requested = quantity
-                if symbol in seen or any(managed & other for other in admitted_scopes):
-                    raise ValueError("overlapping targets in allocation batch")
-                seen.add(symbol)
-                admitted_scopes.append(managed)
-                if managed & waiting_symbols:
-                    allocations.append(
-                        AllocationRequest(index, symbol, quantity, None, "order pending")
-                    )
-                    continue
-                if symbol not in opportunity:
-                    raise ValueError(f"missing bar for {symbol}")
-                direction = "LONG" if quantity > 0 else "SHORT"
-                covered = fsum(
-                    p.quantity for p in held if p.symbol == symbol and p.direction == direction
-                )
-                unit_margin = opportunity[symbol].close * multipliers[symbol] * fill_rates[symbol]
-                config = cost_inputs.cost(symbol, trading_date, opportunity[symbol].timestamp)
-                unit_fee = estimate_fee(
-                    config, opportunity[symbol].timestamp, opportunity[symbol].close, 1
-                )
-                if not all(
-                    isfinite(value) for value in (unit_margin, unit_fee, unit_margin + unit_fee)
-                ):
-                    raise ValueError("allocation requires finite economics")
-                same, opposite = (
-                    (long_margin, short_margin) if quantity > 0 else (short_margin, long_margin)
-                )
-                offset = max(0.0, opposite - same)
-                if quantity and unit_margin <= 0:
-                    raise ValueError("allocation requires positive opening margin")
-                if quantity:
-                    free = offset / unit_margin
-                    opening = (
-                        capital / unit_fee
-                        if unit_fee > 0 and capital < free * unit_fee
-                        else (capital + offset) / (unit_margin + unit_fee)
-                    )
-                    opening = min(opening, (margin + offset) / unit_margin)
-                    if opening > 0:
-                        opening_fee = estimate_fee(
-                            config,
-                            opportunity[symbol].timestamp,
-                            opportunity[symbol].close,
-                            opening,
+            admit = getattr(owner, "admit_target_batch", None)
+            if admit is not None:
+                admitted = admit(batch, batch_stamp, resize_target=_resize_target)
+            else:
+                admitted = []
+                for index, (symbol, quantity, managed, opportunity) in batch:
+                    if any(owner.has_open_order(item) for item in managed):
+                        allocations.append(
+                            AllocationRequest(index, symbol, quantity, None, "order pending")
                         )
-                        opening = min(
-                            opening, max(0.0, (capital + offset - opening_fee) / unit_margin)
-                        )
-                    if balance < max(same, opposite):
-                        opening = 0.0
-                    target = min(abs(quantity), covered + opening)
-                    for _ in range(8):
-                        if target <= covered:
-                            break
-                        new = target - covered
-                        debit = max(0.0, new * unit_margin - offset)
-                        gross = opportunity[symbol].close * new * multipliers[symbol]
-                        gross_margin = gross * fill_rates[symbol]
-                        fee = estimate_fee(
-                            config, opportunity[symbol].timestamp, opportunity[symbol].close, new
-                        )
-                        side_after = fsum((same, gross_margin))
-                        collateral_after = max(side_after, opposite)
-                        if (
-                            debit + new * unit_fee <= capital
-                            and debit <= margin
-                            and balance - fee >= collateral_after
-                        ):
-                            break
-                        target = nextafter(target, 0.0)
-                    else:
-                        raise ValueError("allocation cannot safely represent finite economics")
-                    new = max(0.0, target - covered)
-                    fee = estimate_fee(
-                        config, opportunity[symbol].timestamp, opportunity[symbol].close, new
-                    )
-                    debit = max(0.0, new * unit_margin - offset)
-                    balance -= fee
-                    capital = max(0.0, capital - debit - fee)
-                    margin = max(0.0, margin - debit)
-                    if quantity > 0:
-                        long_margin = fsum((long_margin, new * unit_margin))
-                    else:
-                        short_margin = fsum((short_margin, new * unit_margin))
-                    quantity = target if quantity > 0 else -target
-                admitted.append((index, symbol, quantity, managed, opportunity))
-                allocations.append(
-                    AllocationRequest(
-                        index,
-                        symbol,
-                        requested,
-                        quantity,
-                        None if quantity == requested else "capital, fee or margin allocation",
-                    )
-                )
+                        continue
+                    admitted.append((index, symbol, quantity, managed, opportunity))
+                    allocations.append(AllocationRequest(index, symbol, quantity, quantity, None))
             for opportunity_index, symbol, quantity, managed, opportunity in (
                 sorted(admitted) if _next_open else admitted
             ):
@@ -579,7 +383,7 @@ def replay_day(
                     plan = plan_target_legs(
                         symbol=symbol,
                         target_quantity=quantity,
-                        positions=positions.get_all_positions(),
+                        positions=getattr(owner, "held_positions", positions.get_all_positions)(),
                         managed_symbols=managed,
                     )
                     closing_ids: list[str] = []
@@ -623,22 +427,10 @@ def replay_day(
                                 f"{trading_date.isoformat()}#{opportunity_index}",
                                 attempt,
                             )
-                            try:
-                                accepted = oms.snapshot(candidate.order_id).status == "ACCEPTED"
-                            except KeyError:
-                                accepted = False
-                            if accepted:
-                                held_orders[candidate.order_id] = (
-                                    candidate,
-                                    current,
-                                    (trading_date, opportunity_index),
-                                )
-                                if candidate.offset == "OPEN":
-                                    assert admitted_record is not None
-                                    waiting_margins[candidate.order_id] = admitted_record
-                                else:
-                                    closing_ids.append(candidate.order_id)
-                            elif leg.offset != "OPEN":
+                            accepted = owner.has_open_order(candidate.symbol) or len(fills) > 0
+                            if accepted and candidate.offset != "OPEN":
+                                closing_ids.append(candidate.order_id)
+                            elif not accepted and leg.offset != "OPEN":
                                 closes_placed = False
                     continue
                 attempt = 0
@@ -646,7 +438,7 @@ def replay_day(
                     plan = plan_target_execution(
                         symbol=symbol,
                         target_quantity=quantity,
-                        positions=positions.get_all_positions(),
+                        positions=getattr(owner, "held_positions", positions.get_all_positions)(),
                         managed_symbols=managed,
                     )
                     if not plan:
@@ -705,214 +497,75 @@ def replay_day(
                     last_bars[position.symbol],
                 )
 
-    def admit_opening(
-        order: Order,
-        decision_price: float,
-        price: float,
-        exclude: str | None = None,
-        record: OpeningMargin | None = None,
-        pending_released: bool = False,
-    ) -> tuple[str | None, OpeningMargin]:
-        held, long_hold, short_hold, long_margin, short_margin = margin_state(
-            exclude, pending_released=pending_released
-        )
-        margin_checker = SimpleMarginChecker(
-            margin_basis="cffex_index_larger_side",
-            reserved_open_long_margin=long_hold,
-            reserved_open_short_margin=short_hold,
-        )
-        account = PhysicalAccount(
-            balance=ledger.balance(),
-            frozen_margin=max(long_margin, short_margin),
-            frozen_cash=0.0,
-        )
-        if record is None:
-            record = opening_margin(
-                order,
-                decision_price,
-                price,
-                multipliers[order.symbol],
-                fill_rates[order.symbol],
-                account,
-            )
-        decision = margin_checker.check_margin(
-            order.model_copy(update={"price": price}),
-            account,
-            multipliers[order.symbol],
-            fill_rates[order.symbol],
-            held,
-        )
-        config = cost_inputs.cost(order.symbol, trading_date, order.timestamp)
-        fee = estimate_fee(config, order.timestamp, price, order.quantity)
-        collateral_after = account.frozen_margin + decision.required_margin
-        if not isfinite(fee) or not isfinite(collateral_after):
-            raise ValueError("opening requires finite economics")
-        if (
-            not decision.approved
-            or record.available_margin < decision.required_margin
-            or (account.balance - fee < collateral_after)
-        ):
-            return decision.reason or "Insufficient funds for opening fee", record
-        return None, record
-
-    def land(order: Order, fill: Fill) -> None:
-        positions.validate_fill_batch([fill], target_leg=order.target_leg)
-        oms.apply_fill(fill)
-        accounting.apply(
-            fill,
-            multiplier=multipliers[fill.symbol],
-            margin_rate=fill_rates[fill.symbol],
-        )
-        fills.append(fill)
-
-    def drain() -> bool:
-        """Apply the gateway's reports in order. The order manager refuses a fill beyond the
-        remaining quantity and a fill for a cancelled order; the same fill twice changes nothing."""
-        landed = False
-        ended: list[str] = []
-        for report in _gateway.reports():
-            if report.kind is ExecutionReportKind.RECEIVED:
-                continue
-            order = known_orders.get(report.order_id)
-            if order is None:
-                raise ValueError(f"report for an unknown order: {report.order_id}")
-            if report.kind is ExecutionReportKind.PLACED:
-                oms.mark_placed(report.order_id, report.venue_clock)
-                continue
-            if report.kind is ExecutionReportKind.FILL:
-                if report.trading_day != trading_date:
-                    raise ValueError("fill trading date differs from the replayed day")
-                assert report.price is not None and report.quantity is not None
-                fee = getattr(report, "fee", None)
-                if fee is None:
-                    raise ValueError("fill fee is required")
-                fill = Fill(
-                    fill_id=report.report_id,
-                    order_id=report.order_id,
-                    timestamp=report.venue_clock,
-                    trading_date=report.trading_day,
-                    symbol=order.symbol,
-                    side=order.side,
-                    offset=order.offset,
-                    fill_price=report.price,
-                    fill_quantity=report.quantity,
-                    fee=fee,
-                    reference_bar_open=None,
-                )
-                if oms.has_fill(report.report_id):
-                    oms.apply_fill(fill)
+    try:
+        for event in execution_events():
+            if isinstance(event, _Submit):
+                order, bar = event.order, event.bar
+                if should_submit is not None and not should_submit(
+                    order.model_copy(deep=True),
+                    bar.model_copy(deep=True),
+                    tuple(fill.model_copy(deep=True) for fill in fills),
+                ):
                     continue
-                land(order, fill)
-                landed = True
-            elif report.kind is ExecutionReportKind.CANCEL:
-                if oms.snapshot(report.order_id).status in ("ACCEPTED", "PARTIAL"):
-                    oms.cancel(report.order_id, cancel_reasons.get(report.order_id, report.reason))
+                values = {
+                    "order_id": order.order_id,
+                    "symbol": order.symbol,
+                    "side": order.side,
+                    "offset": order.offset,
+                    "type": order.order_type,
+                    "quantity": order.quantity,
+                    "price": order.price,
+                    "timing": "next_open"
+                    if _next_open and order.intent_source != "BACKTEST_FINALIZE"
+                    else "same_close",
+                    "as_of": bar.timestamp,
+                    "after": event.after,
+                }
+                marks = {symbol: item.close for symbol, item in latest.items()}
+                marks[order.symbol] = bar.close
+                if event.decision_id is not None and _execution is not None:
+                    owner.submit_logical(
+                        LogicalOrder.model_validate(
+                            {**values, "decision_id": event.decision_id, "leg": event.leg}
+                        ),
+                        marks=marks,
+                        at=bar.timestamp,
+                    )
+                else:
+                    owner.submit_physical(
+                        PhysicalOrder.model_validate(
+                            {**values, "logical_order_id": None, "deadline": None}
+                        ),
+                        marks=marks,
+                        at=bar.timestamp,
+                    )
             else:
-                oms.reject(report.order_id, report.reason or "rejected")
-            if oms.snapshot(report.order_id).status in ("FILLED", "CANCELLED", "REJECTED"):
-                ended.append(report.order_id)
-        for order_id in dict.fromkeys(ended):
-            forget(order_id)
-            cancel_reasons.pop(order_id, None)
-            if order_id not in published:
-                published.add(order_id)
-                snapshots.append(oms.snapshot(order_id))
-        return landed
-
-    def submit(event: _Submit) -> None:
-        nonlocal admitted_record
-        order, bar = event.order, event.bar
-        if should_submit is not None and not should_submit(
-            order.model_copy(deep=True),
-            bar.model_copy(deep=True),
-            tuple(fill.model_copy(deep=True) for fill in fills),
-        ):
-            return
-        if event.decision_id is not None and _execution is not None:
-            command = OrderCommand(
-                order_id=order.order_id,
-                symbol=order.symbol,
-                side=order.side,
-                offset=order.offset,
-                type=order.order_type,
-                quantity=order.quantity,
-                price=order.price,
-                timing="next_open" if _next_open else "same_close",
-                as_of=bar.timestamp,
-                after=event.after,
+                drain = getattr(owner, "drain", None)
+                recheck = getattr(owner, "recheck", None)
+                if drain is not None and recheck is not None:
+                    if drain():
+                        assert last_pushed is not None
+                        if recheck(last_pushed):
+                            drain()
+                elif last_pushed is not None:
+                    owner.step(
+                        at=last_pushed, marks={symbol: bar.close for symbol, bar in latest.items()}
+                    )
+        multipliers.update(final_multipliers)
+        owner.step(
+            at=settlement_timestamp,
+            marks={symbol: bar.close for symbol, bar in latest.items()},
+            window_end=True,
+        )
+        if _finalize:
+            _feed.close()
+            owner.step(
+                at=settlement_timestamp, marks={symbol: bar.close for symbol, bar in latest.items()}
             )
-
-            def admitted(command: OrderCommand) -> None:
-                child = Order(
-                    order_id=command.order_id,
-                    timestamp=command.as_of,
-                    symbol=command.symbol,
-                    side=command.side,
-                    offset=command.offset,
-                    order_type=command.type,
-                    quantity=command.quantity,
-                    price=command.price,
-                )
-                place(child, bar, command)
-
-            _execution.execute(
-                joseph_exec.PlannedOrder(command, event.decision_id, event.leg),
-                data=_decision_views.get(bar.timestamp) if _decision_views is not None else None,
-                submit=admitted,
-            )
-        else:
-            place(order, bar)
-
-    def place(order: Order, bar: Bar, command: OrderCommand | None = None) -> None:
-        nonlocal admitted_record
-        oms.submit(order)
-        if order.offset == "OPEN":
-            reason, admitted_record = admit_opening(order, bar.close, bar.close)
-            if reason is not None:
-                published.add(order.order_id)
-                snapshots.append(oms.reject(order.order_id, reason))
-                return
-        oms.accept(order.order_id)
-        forced = order.intent_source == "BACKTEST_FINALIZE"
-        if command is None:
-            command = OrderCommand(
-                order_id=order.order_id,
-                symbol=order.symbol,
-                side=order.side,
-                offset=order.offset,
-                type=order.order_type,
-                quantity=order.quantity,
-                price=order.price,
-                timing="same_close" if forced or not _next_open else "next_open",
-                as_of=bar.timestamp,
-            )
-        known_orders[order.order_id] = order
-        _gateway.submit(command)
-        if drain() and recheck(bar.timestamp):
-            drain()
-        snapshot = oms.snapshot(order.order_id)
-        if forced and snapshot.status != "FILLED":
-            raise ValueError(f"forced close returned no fill for {order.symbol}")
-        if (
-            _target is not None
-            and snapshot.status != "FILLED"
-            and 0 < snapshot.filled_quantity < order.quantity
-        ):
-            raise ValueError("partial target order cannot be safely replanned")
-
-    for event in execution_events():
-        if isinstance(event, _Submit):
-            submit(event)
-        elif drain():
-            assert last_pushed is not None
-            if recheck(last_pushed):
-                drain()
-    multipliers.update(final_multipliers)
-    if recheck(settlement_timestamp):
-        drain()
-    if _finalize:
-        _feed.close()
-        drain()
+    finally:
+        end_day = getattr(owner, "end_day", None)
+        if end_day is not None:
+            end_day()
 
     settlement_pnl = settle_day(
         positions,
@@ -959,6 +612,7 @@ class TradingDayEngine:
         feed: GatewayFeed | None = None,
         execution: joseph_exec.Execution | None = None,
         route: bool = True,
+        owner: OrderOwner | None = None,
     ) -> None:
         """Carry settled state between day replays. Without a session, the bar gateway `gw-bar`
         is opened on a fresh feed."""
@@ -976,10 +630,18 @@ class TradingDayEngine:
             session = joseph_trading_gw.open_session(
                 "gw-bar", feed=self._feed, cost_inputs=cost_inputs
             )
-        self._gateway = _CountingSession(session)
-        self._held_orders: dict[str, tuple[Order, Bar, tuple[date, int]]] = {}
-        self._known_orders: dict[str, Order] = {}
-        self._cancel_reasons: dict[str, str] = {}
+        self._session_counter = _CountingSession(session)
+        self._decision_views: dict[datetime, joseph_exec.AsOfView] = {}
+        self._planner = (
+            _ExecutionPlanningPort(self._execution) if self._execution is not None else None
+        )
+        self._owner = (
+            owner
+            if owner is not None
+            else open_order_owner(
+                "mini-reference", session=self._session_counter, planner=self._planner
+            )
+        )
         self._failed = False
         self._initial_capital = initial_capital
         self._multiplier = multiplier
@@ -987,23 +649,26 @@ class TradingDayEngine:
         self._cost_inputs = cost_inputs
         self._ledger: LedgerStore | None = None
         self._positions = PositionManager()
-        self._oms = OrderManager()
-        self._reserved_margins: dict[str, OpeningMargin] = {}
         self._date: date | None = None
         self._settlement_timestamp: datetime | None = None
         self._order_ids: set[str] = set()
-        self._decision_views: Mapping[datetime, joseph_exec.AsOfView] = {}
+        self._symbols: set[str] = set()
 
     def set_decision_views(self, views: Mapping[datetime, joseph_exec.AsOfView]) -> None:
         self._decision_views = dict(views)
+        if self._planner is not None:
+            self._planner.set_views(self._decision_views)
+
+    @property
+    def order_owner(self) -> OrderOwner:
+        return self._owner
 
     @property
     def unfinished_contracts(self) -> frozenset[str]:
-        return frozenset(
-            order.symbol
-            for order_id, order in self._known_orders.items()
-            if self._oms.snapshot(order_id).status not in {"FILLED", "CANCELLED", "REJECTED"}
-        ) | frozenset(order.symbol for order, _, _ in self._held_orders.values())
+        open_symbols = getattr(self._owner, "open_symbols", None)
+        if open_symbols is not None:
+            return frozenset(open_symbols())
+        return frozenset(symbol for symbol in self._symbols if self._owner.has_open_order(symbol))
 
     def replay_target_day(
         self,
@@ -1093,7 +758,7 @@ class TradingDayEngine:
         day_start = min((bar.timestamp for _, bar in events), default=settlement_timestamp)
         funding_at = funding_timestamp if funding_timestamp is not None else day_start
         if self._ledger is None or portfolio_transfer:
-            pending = self.unfinished_contracts if self._held_orders else set()
+            pending = self.unfinished_contracts
             if pending:
                 pending_start = min(
                     (
@@ -1122,13 +787,19 @@ class TradingDayEngine:
                 ledger.append(
                     EntryType.PORTFOLIO_TRANSFER, portfolio_transfer, timestamp=funding_at
                 )
+        self._symbols.update(
+            key
+            for _, _, managed, opportunity in opportunities
+            for key in managed | set(opportunity)
+        )
         used_ids = set(self._order_ids)
-        oms = self._oms._fork()
-        reserved_margins = self._reserved_margins.copy()
         self._require_usable()
-        held_before, known_before = self._held_orders.copy(), self._known_orders.copy()
-        reasons_before = self._cancel_reasons.copy()
-        calls_before, reports_before = self._gateway.calls, self._gateway.reports_seen
+        owner_before = self._owner.checkpoint()
+        held_before = self.unfinished_contracts
+        calls_before, reports_before = (
+            self._session_counter.calls,
+            self._session_counter.reports_seen,
+        )
         pushed_before = self._feed.pushed
         try:
             result = replay_day(
@@ -1143,13 +814,9 @@ class TradingDayEngine:
                 margin_rates=margin_rates,
                 _ledger=ledger,
                 _positions=positions,
-                _gateway=self._gateway,
+                _gateway=self._session_counter,
                 _feed=self._feed,
-                _oms=oms,
-                _reserved_margins=reserved_margins,
-                _held_orders=self._held_orders,
-                _known_orders=self._known_orders,
-                _cancel_reasons=self._cancel_reasons,
+                _owner=self._owner,
                 _session_admission=self._session_admission,
                 _finalize=finalize,
                 _target=(opportunities, used_ids),
@@ -1165,16 +832,14 @@ class TradingDayEngine:
             # bar while an order was held (the gateway may have filled it before failing) cannot
             # be replayed on this session; bars alone leave nothing to diverge on.
             reached_gateway = (
-                self._gateway.calls > calls_before
-                or self._gateway.reports_seen > reports_before
+                self._session_counter.calls > calls_before
+                or self._session_counter.reports_seen > reports_before
                 or (bool(held_before) and self._feed.pushed > pushed_before)
             )
-            self._held_orders, self._known_orders = held_before, known_before
-            self._cancel_reasons = reasons_before
+            self._owner.restore(owner_before)
             self._failed = self._failed or reached_gateway
             raise
         self._ledger, self._positions = ledger, positions
-        self._oms, self._reserved_margins = oms, reserved_margins
         self._date, self._settlement_timestamp = trading_date, settlement_timestamp
         self._order_ids = used_ids
         return result
@@ -1189,6 +854,7 @@ class TradingDayEngine:
         margin_rates: Mapping[str, float] | None = None,
         should_submit: Callable[[Order, Bar, tuple[Fill, ...]], bool] | None = None,
     ) -> DayResult:
+        self._symbols.update(order.symbol for order, _ in events)
         if any(order.order_id in self._order_ids for order, _ in events):
             raise ValueError("order id already used")
         if self._date is not None and trading_date <= self._date:
@@ -1206,12 +872,13 @@ class TradingDayEngine:
         positions.reset_daily_pnl()
         if ledger is None and events:
             ledger = LedgerStore(self._initial_capital, init_timestamp=events[0][1].timestamp)
-        oms = self._oms._fork()
-        reserved_margins = self._reserved_margins.copy()
         self._require_usable()
-        held_before, known_before = self._held_orders.copy(), self._known_orders.copy()
-        reasons_before = self._cancel_reasons.copy()
-        calls_before, reports_before = self._gateway.calls, self._gateway.reports_seen
+        owner_before = self._owner.checkpoint()
+        held_before = self.unfinished_contracts
+        calls_before, reports_before = (
+            self._session_counter.calls,
+            self._session_counter.reports_seen,
+        )
         pushed_before = self._feed.pushed
         try:
             result = replay_day(
@@ -1227,30 +894,24 @@ class TradingDayEngine:
                 should_submit=should_submit,
                 _ledger=ledger,
                 _positions=positions,
-                _gateway=self._gateway,
+                _gateway=self._session_counter,
                 _feed=self._feed,
-                _oms=oms,
-                _reserved_margins=reserved_margins,
-                _held_orders=self._held_orders,
-                _known_orders=self._known_orders,
-                _cancel_reasons=self._cancel_reasons,
+                _owner=self._owner,
             )
         except BaseException:
             # A day that asked something of the gateway, applied one of its reports, or pushed a
             # bar while an order was held (the gateway may have filled it before failing) cannot
             # be replayed on this session; bars alone leave nothing to diverge on.
             reached_gateway = (
-                self._gateway.calls > calls_before
-                or self._gateway.reports_seen > reports_before
+                self._session_counter.calls > calls_before
+                or self._session_counter.reports_seen > reports_before
                 or (bool(held_before) and self._feed.pushed > pushed_before)
             )
-            self._held_orders, self._known_orders = held_before, known_before
-            self._cancel_reasons = reasons_before
+            self._owner.restore(owner_before)
             self._failed = self._failed or reached_gateway
             raise
         self._ledger = ledger
         self._positions = positions
-        self._oms, self._reserved_margins = oms, reserved_margins
         self._date = trading_date
         self._settlement_timestamp = settlement_timestamp
         self._order_ids.update(order.order_id for order, _ in events)

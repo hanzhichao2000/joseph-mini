@@ -43,11 +43,11 @@ def carried_state(engine):
     return (
         engine._positions.get_all_positions(),
         None if engine._ledger is None else engine._ledger.entries(),
-        engine._oms._orders.copy(),
-        engine._oms._fills.copy(),
-        engine._reserved_margins.copy(),
-        engine._held_orders.copy(),
-        engine._known_orders.copy(),
+        engine.order_owner._oms._orders.copy(),
+        engine.order_owner._oms._fills.copy(),
+        engine.order_owner._reserved_margins.copy(),
+        engine.order_owner._held_orders.copy(),
+        engine.order_owner._known_orders.copy(),
     )
 
 
@@ -618,6 +618,16 @@ def test_failed_day_does_not_change_carried_state() -> None:
         )
     assert carried_state(engine) == before
     good_close = bad_close.model_copy(update={"offset": "CLOSE_YESTERDAY"})
+    short_open = order("c", "SELL", "OPEN").model_copy(update={"timestamp": next_time})
+    with pytest.raises(ValueError, match="deficit"):
+        engine.replay_day(
+            trading_date=next_day,
+            events=[(good_close, next_bar), (short_open, next_bar)],
+            settlement_price=2000,
+            settlement_timestamp=datetime(2025, 1, 3, 15),
+            margin_rates={SYMBOL: 0.1},
+        )
+    assert carried_state(engine) == before
     with pytest.raises(ValueError, match="open a new engine"):
         engine.replay_day(
             trading_date=next_day,
