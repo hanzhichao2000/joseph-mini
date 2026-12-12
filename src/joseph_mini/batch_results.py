@@ -533,18 +533,16 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
                     if instance.split_trace
                     else None
                 )
-                key_id = logical_id or snapshot.order_id
-                submission = _submission(key_id)
-                linked = (
-                    instance.allocation_context.get(submission, {})
-                    if submission is not None
-                    else {}
-                )
-                decision_id = (
-                    linked.get("decision_id")
-                    or (logical_decisions.get(logical_id) if logical_id is not None else None)
-                    or _decision_id(key_id)
-                )
+                if logical_id is not None:
+                    decision_id = logical_decisions.get(logical_id)
+                else:
+                    submission = _submission(snapshot.order_id)
+                    linked = (
+                        instance.allocation_context.get(submission, {})
+                        if submission is not None
+                        else {}
+                    )
+                    decision_id = linked.get("decision_id") or _decision_id(snapshot.order_id)
                 kind = (
                     "finalization"
                     if snapshot.order_id.startswith("backtest-finalize-")
@@ -580,24 +578,18 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
                     if instance.split_trace
                     else None
                 )
-                key_id = logical_id or action.order_id
-                submission = _submission(key_id)
-                linked = instance.allocation_context.get(submission, {}) if submission else {}
+                if logical_id is not None and logical_id in logical_decisions:
+                    action_decision_id = logical_decisions[logical_id]
+                else:
+                    submission = _submission(action.order_id)
+                    linked = instance.allocation_context.get(submission, {}) if submission else {}
+                    action_decision_id = linked.get("decision_id") or action.decision_id
                 rows["actions"].append(
                     {
                         "trading_date": action.trading_date,
                         "timestamp": action.timestamp.isoformat(),
                         "order_id": action.order_id,
-                        "decision_id": (
-                            linked.get("decision_id")
-                            or action.decision_id
-                            or (
-                                logical_decisions.get(logical_id)
-                                if logical_id is not None
-                                else None
-                            )
-                            or ""
-                        ),
+                        "decision_id": action_decision_id,
                         "action": action.action,
                         "reason": action.reason,
                         "required_margin": action.required_margin,

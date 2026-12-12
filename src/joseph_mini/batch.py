@@ -1235,11 +1235,28 @@ def run_batch(
                 raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
         validated.append((entry.klass, strategy, declaration))
 
-    for _, strategy, declaration in validated:
-        if declaration is not None:
+    timings = list(
+        dict.fromkeys(
+            strategy.decision_timing
+            for _, strategy, declaration in validated
+            if declaration is not None
+        )
+    )
+    probe_execution: Any = None
+    if timings:
+        algo_factory = joseph_exec.discover_execution_algos().get(config.execution)
+        if getattr(algo_factory, "features", None) is None:
+            try:
+                probe_execution = joseph_exec.open_execution(config.execution)
+            except joseph_exec.ExecutionError as exc:
+                raise BatchError(str(exc)) from None
+        for timing in timings:
             try:
                 validate_execution_config(
-                    config, decision_timing=strategy.decision_timing, owners=owners
+                    config,
+                    decision_timing=timing,
+                    owners=owners,
+                    execution=probe_execution,
                 )
             except ConfigError as exc:
                 raise BatchError(str(exc)) from None
@@ -1311,7 +1328,10 @@ def run_batch(
                 execution = None
                 if declaration is not None:
                     declaration.require_clock_demand(strategy_cells.keys())
-                    execution = joseph_exec.open_execution(config.execution)
+                    if probe_execution is not None:
+                        execution, probe_execution = probe_execution, None
+                    else:
+                        execution = joseph_exec.open_execution(config.execution)
                     try:
                         validate_execution_config(
                             config,

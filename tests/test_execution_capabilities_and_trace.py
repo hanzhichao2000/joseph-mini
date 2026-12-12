@@ -91,6 +91,8 @@ def test_split_trace_round_trip(tmp_path, results_instance):  # noqa: F811
     decisions = {row["decision_id"]: row for row in tables["decisions"].to_pylist()}
     assert logical["ord-10"]["average_fill_price"] is None
     assert orders["child-10"]["logical_order_id"] == "ord-10"
+    assert orders["child-10"]["decision_id"] == decision_id
+    assert orders["child-10"]["kind"] == "decision"
     assert tables["remainders"].to_pylist()[0]["logical_order_id"] == "ord-10"
     for fill in tables["fills"].to_pylist():
         parent = orders[fill["order_id"]]["logical_order_id"]
@@ -687,7 +689,7 @@ def test_batch_rejects_external_owner_without_account_binding(tmp_path, monkeypa
         lambda: {**original(), "unbound-bar": UnboundBarOwner},
     )
     path = config_path(tmp_path, "unbound-bar")
-    with pytest.raises(ConfigError, match="unbound-bar.*batch account binding"):
+    with pytest.raises(ConfigError, match="unbound-bar.*Mini batch day binding"):
         load_config(path, start="2025-01-02", end="2025-01-03")
 
 

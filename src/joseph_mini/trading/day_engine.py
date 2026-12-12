@@ -939,7 +939,12 @@ def replay_day(
                 elif last_pushed is not None:
                     advance(last_pushed)
         multipliers.update(final_multipliers)
-        advance(settlement_timestamp, window_end=_finalize or begin_day is not None)
+        advance(settlement_timestamp, window_end=_finalize)
+        if not _finalize and begin_day is not None:
+            recheck = getattr(owner, "recheck", None)
+            drain = getattr(owner, "drain", None)
+            if recheck is not None and drain is not None and recheck(settlement_timestamp):
+                drain()
         if _finalize:
             _feed.close()
             advance(settlement_timestamp)
