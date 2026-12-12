@@ -508,17 +508,22 @@ def replay_day(
             accounting.apply(fill, multiplier=multipliers[symbol], margin_rate=fill_rates[symbol])
             fills.append(fill)
             published_reports.add(report.report_id)
-            observed_order(report.order_id, "ACCEPTED")
+            physical = planner.orders.get(report.order_id) if planner is not None else None
             if report.order_id not in external_orders:
                 external_orders[report.order_id] = OrderSnapshot(
                     fill.order_id,
                     fill.symbol,
                     fill.side,
                     fill.offset,
-                    fill.fill_quantity,
-                    "FILLED",
+                    physical.quantity if physical is not None else fill.fill_quantity,
+                    (
+                        "FILLED"
+                        if physical is None or fill.fill_quantity >= physical.quantity - 1e-9
+                        else "PARTIAL"
+                    ),
                     filled_quantity=fill.fill_quantity,
                     average_fill_price=fill.fill_price,
+                    submitted_at=physical.as_of if physical is not None else None,
                     filled_at=fill.timestamp,
                 )
             else:
