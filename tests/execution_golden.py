@@ -300,6 +300,7 @@ def digest(result_dir):
                 if isinstance(document.get("configuration"), dict):
                     document["configuration"].pop("execution", None)
                     document["configuration"].pop("order_owner", None)
+                    document["configuration"].pop("required_execution_features", None)
                 if isinstance(document.get("versions"), dict):
                     document["versions"].pop("python", None)
                 content = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()

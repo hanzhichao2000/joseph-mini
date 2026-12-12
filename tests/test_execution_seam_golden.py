@@ -30,6 +30,7 @@ def test_run_record_hash_ignores_attached_algorithm_owner_and_interpreter(tmp_pa
     baseline = record()
     assert record(**{"configuration.execution": "another"}) == baseline
     assert record(**{"configuration.order_owner": "another"}) == baseline
+    assert record(**{"configuration.required_execution_features": ["split"]}) == baseline
     assert record(**{"versions.python": "3.12.16"}) == baseline
     assert record(**{"versions.joseph-mini": "0.6.2"}) != baseline
     assert record(**{"configuration.gateway": "another"}) != baseline

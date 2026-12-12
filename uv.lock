@@ -170,7 +170,7 @@ dependencies = [
 [[package]]
 name = "joseph-exec"
 version = "0.1.0"
-source = { git = "https://github.com/hanzhichao2000/joseph-exec.git?rev=7891788fd103f3874e9fd01cfb8e29132a48a510#7891788fd103f3874e9fd01cfb8e29132a48a510" }
+source = { git = "https://github.com/hanzhichao2000/joseph-exec.git?rev=0a997c06cb0ad5e25cc8403a58f872a0182cc43a#0a997c06cb0ad5e25cc8403a58f872a0182cc43a" }
 dependencies = [
     { name = "joseph-api" },
     { name = "rfc8785" },
@@ -179,7 +179,7 @@ dependencies = [
 [[package]]
 name = "joseph-exec-immediate"
 version = "0.1.0"
-source = { git = "https://github.com/hanzhichao2000/joseph-exec.git?subdirectory=plugins%2Fimmediate&rev=7891788fd103f3874e9fd01cfb8e29132a48a510#7891788fd103f3874e9fd01cfb8e29132a48a510" }
+source = { git = "https://github.com/hanzhichao2000/joseph-exec.git?subdirectory=plugins%2Fimmediate&rev=0a997c06cb0ad5e25cc8403a58f872a0182cc43a#0a997c06cb0ad5e25cc8403a58f872a0182cc43a" }
 dependencies = [
     { name = "joseph-exec" },
 ]
@@ -220,8 +220,8 @@ requires-dist = [
     { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=d8d62b59fdae88456ca34804e0791f5ee248802b" },
     { name = "joseph-dal", git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=05a7a71940923864207ec80ee9089aaca68184e4" },
     { name = "joseph-dal-universe-futures", marker = "extra == 'dev'", git = "https://github.com/hanzhichao2000/joseph-dal.git?subdirectory=providers%2Funiverse-futures&rev=05a7a71940923864207ec80ee9089aaca68184e4" },
-    { name = "joseph-exec", git = "https://github.com/hanzhichao2000/joseph-exec.git?rev=7891788fd103f3874e9fd01cfb8e29132a48a510" },
-    { name = "joseph-exec-immediate", git = "https://github.com/hanzhichao2000/joseph-exec.git?subdirectory=plugins%2Fimmediate&rev=7891788fd103f3874e9fd01cfb8e29132a48a510" },
+    { name = "joseph-exec", git = "https://github.com/hanzhichao2000/joseph-exec.git?rev=0a997c06cb0ad5e25cc8403a58f872a0182cc43a" },
+    { name = "joseph-exec-immediate", git = "https://github.com/hanzhichao2000/joseph-exec.git?subdirectory=plugins%2Fimmediate&rev=0a997c06cb0ad5e25cc8403a58f872a0182cc43a" },
     { name = "joseph-trading-gw", git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?rev=ed8cd280bc3bd2e39e3d844c4b44c96dc95d56a8" },
     { name = "joseph-trading-gw-bar", git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?subdirectory=plugins%2Fbar&rev=ed8cd280bc3bd2e39e3d844c4b44c96dc95d56a8" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=2.4.1" },
