@@ -9,6 +9,8 @@ from joseph_api.execution import (
     ExecutionReportKind,
     LogicalOrder,
     OrderBookSnapshot,
+    OrderOffset,
+    OrderSide,
     PhysicalOrder,
 )
 
@@ -747,12 +749,12 @@ class MiniReferenceOrderOwner:
         if self.drain() and self.recheck(order.as_of):
             self.drain()
         state = self._oms.snapshot(order.order_id)
+        if forced and state.status != "FILLED":
+            raise ValueError(f"forced close returned no fill for {order.symbol}")
         if state.status == "REJECTED":
             return AdmissionResult(
                 refused=(PhysicalRefusal(order.order_id, state.reason or "rejected"),)
             )
-        if forced and state.status != "FILLED":
-            raise ValueError(f"forced close returned no fill for {order.symbol}")
         if state.status in ("ACCEPTED", "PARTIAL"):
             if decision is None:
                 decision = (day.trading_date, self._day_counter)
@@ -768,6 +770,15 @@ class MiniReferenceOrderOwner:
         ):
             raise ValueError("partial target order cannot be safely replanned")
         return AdmissionResult(admitted=(order,))
+
+    def describe_order(self, order_id: str) -> tuple[str, OrderSide, OrderOffset] | None:
+        order = self._known_orders.get(order_id)
+        if order is not None:
+            return order.symbol, order.side, order.offset
+        item = self.physical.get(order_id)
+        if item is None:
+            return None
+        return item.order.symbol, item.order.side, item.order.offset
 
     def submit_logical(
         self, order: LogicalOrder, *, marks: Mapping[str, float], at: datetime

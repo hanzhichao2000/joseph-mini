@@ -970,3 +970,176 @@ def test_contract_owner_carries_overnight_open_and_full_close(vanish):
     day3 = replay(3, 0)
     assert len(day3.fills) == 1 and day3.fills[0].offset == "CLOSE"
     assert not day3.positions and day3.capital == pytest.approx(99.8)
+
+
+def test_gateway_rejected_forced_finalization_raises():
+    from datetime import date, datetime
+
+    from joseph_api.execution import ExecutionReport
+    from test_batch_next_open import engine_bar
+
+    engine, spy = spy_engine()
+    counter = spy.owner.session
+    submit, reports = counter.submit, counter.reports
+    queued = []
+
+    def reject_final(command):
+        if command.order_id.startswith("backtest-finalize-"):
+            queued.append(
+                ExecutionReport.model_validate(
+                    {
+                        "report_id": "forced-rejected",
+                        "order_id": command.order_id,
+                        "kind": "reject",
+                        "gateway_id": "gw-bar",
+                        "venue_clock": command.as_of,
+                        "reason": "rejected",
+                    }
+                )
+            )
+        else:
+            submit(command)
+
+    def drain():
+        yield from reports()
+        while queued:
+            yield queued.pop(0)
+
+    counter.submit, counter.reports = reject_final, drain
+    symbol = "CFFEX.IF2502"
+    bar = engine_bar(2, "15:00", symbol)
+    with pytest.raises(ValueError, match="forced close returned no fill for CFFEX.IF2502"):
+        engine.replay_target_day(
+            trading_date=date(2025, 1, 2),
+            symbol=symbol,
+            target_quantity=1,
+            managed_symbols={symbol},
+            bars=[{symbol: bar}],
+            settlement_price=100,
+            margin_rates={symbol: 0.1},
+            settlement_timestamp=datetime(2025, 1, 2, 15),
+            finalize=True,
+        )
+
+
+def test_contract_owner_carries_multi_symbol_fill_batch():
+    from datetime import date, datetime
+
+    from joseph_api.execution import ExecutionReport, OrderBookSnapshot, PhysicalOrder
+    from test_batch_next_open import engine_bar
+
+    from joseph_mini.oms.protocols import AdmissionResult, StepResult
+
+    class ContractOwner:
+        owner_id = "contract"
+        features = ()
+        admitted_gateways = ()
+
+        def __init__(self):
+            self.pending = []
+            self.positions = {}
+
+        def submit_logical(self, order, *, marks, at):
+            physical = PhysicalOrder.model_validate(
+                {
+                    **order.model_dump(exclude={"decision_id", "leg"}),
+                    "logical_order_id": order.order_id,
+                }
+            )
+            self.pending.append(physical)
+            return AdmissionResult(admitted=(physical,))
+
+        def submit_physical(self, order, *, marks, at):
+            raise AssertionError("unexpected submission")
+
+        def cancel_order(self, order_id, *, reason, at):
+            raise AssertionError("unexpected cancellation")
+
+        def step(self, *, at, marks, window_end=False):
+            if not self.pending or at.date() <= self.pending[0].as_of.date():
+                return StepResult()
+            pending, self.pending = self.pending, []
+            result = []
+            for order in pending:
+                self.positions[order.symbol] = order.quantity
+                result.append(
+                    ExecutionReport.model_validate(
+                        {
+                            "report_id": "fill-" + order.order_id,
+                            "order_id": order.order_id,
+                            "kind": "fill",
+                            "gateway_id": "gw-bar",
+                            "venue_clock": at,
+                            "trading_day": at.date(),
+                            "price": 100,
+                            "quantity": order.quantity,
+                            "fee": order.quantity * 0.1,
+                        }
+                    )
+                )
+            return StepResult(fills=tuple(result))
+
+        def snapshot(self):
+            return OrderBookSnapshot.model_validate(
+                {
+                    "positions": [
+                        {
+                            "symbol": symbol,
+                            "current_long": quantity,
+                            "current_short": 0,
+                            "estimated_long": quantity,
+                            "estimated_short": 0,
+                        }
+                        for symbol, quantity in self.positions.items()
+                    ]
+                }
+            )
+
+        def logical_status(self, logical_order_id):
+            raise AssertionError("unexpected status")
+
+        def has_open_order(self, symbol):
+            return any(order.symbol == symbol for order in self.pending)
+
+        def checkpoint(self):
+            return list(self.pending), dict(self.positions)
+
+        def restore(self, checkpoint):
+            self.pending, self.positions = checkpoint
+
+    symbols = ("CFFEX.IF2502", "CFFEX.IH2502")
+    owner = ContractOwner()
+    engine = TradingDayEngine(
+        initial_capital=1000,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=Costs(fixed_per_lot=0.1),
+        owner=owner,
+    )
+    bars = {symbol: engine_bar(1, "10:00", symbol) for symbol in symbols}
+    common = {
+        "settlement_price": dict.fromkeys(symbols, 100),
+        "margin_rates": dict.fromkeys(symbols, 0.1),
+        "next_open": True,
+    }
+    day1 = engine.replay_target_day(
+        trading_date=date(2025, 1, 1),
+        opportunities=[
+            (symbol, quantity, {symbol}, bars) for symbol, quantity in zip(symbols, (1, 2))
+        ],
+        settlement_timestamp=datetime(2025, 1, 1, 15),
+        **common,
+    )
+    assert not day1.fills and len(owner.pending) == 2
+    bars = {symbol: engine_bar(2, "10:00", symbol) for symbol in symbols}
+    day2 = engine.replay_target_day(
+        trading_date=date(2025, 1, 2),
+        opportunities=[
+            (symbol, quantity, {symbol}, bars) for symbol, quantity in zip(symbols, (1, 2))
+        ],
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        **common,
+    )
+    assert {(f.symbol, f.fill_quantity) for f in day2.fills} == set(zip(symbols, (1, 2)))
+    assert {(p.symbol, p.quantity) for p in day2.positions} == set(zip(symbols, (1, 2)))
+    assert day2.capital == pytest.approx(999.7)
