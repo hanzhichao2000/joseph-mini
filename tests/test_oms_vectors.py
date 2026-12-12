@@ -219,3 +219,23 @@ def test_invalid_case_structure_raises_owner_error(field, value):
     suite["cases"][0][field] = value
     with pytest.raises(OrderOwnerError):
         verify_vector_digests(suite)
+
+
+def test_extension_vectors_accept_capable_non_bar_gateway_owner():
+    from oms_test_owner import ContractTestOwner
+
+    from joseph_mini.oms import run_owner_vectors
+
+    def make_tick_owner(*, session, planner, policy):
+        return ContractTestOwner(
+            owner_id="tick-capable",
+            features=("tick", "stepping", "deadline-cancel"),
+            admitted_gateways=("gw-native",),
+            session=session,
+            planner=planner,
+            policy=policy,
+        )
+
+    results = run_owner_vectors("extensions", make_tick_owner, require_extensions=True)
+    assert len(results) == 11
+    assert not any(result.skipped_unsupported for result in results)
