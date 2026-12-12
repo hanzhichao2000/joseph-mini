@@ -40,7 +40,7 @@ from joseph_mini.as_of import (
     _WeightDecisionDeclaration,
     _WeightDeclarationError,
 )
-from joseph_mini.batch_config import BatchConfig
+from joseph_mini.batch_config import BatchConfig, ConfigError, validate_execution_config
 from joseph_mini.batch_results import (
     BatchInstanceResult,
     _WindowReceipt,
@@ -1175,8 +1175,10 @@ def run_batch(
     runtime: RuntimeContext | None = None,
 ) -> None:
     """Validate registrations, plan sessions, resolve demands, then replay and publish a batch."""
-    if not isinstance(config.order_owner, str) or config.order_owner not in discover_order_owners():
-        raise BatchError("unknown order owner")
+    try:
+        validate_execution_config(config, owners=discover_order_owners())
+    except ConfigError as exc:
+        raise BatchError(str(exc)) from None
     start, end = _window(config)
     account = config.portfolio.accounts[0]
     share = EqualNotionalAllocation(account.initial_capital).share(len(config.strategies))
@@ -1300,6 +1302,12 @@ def run_batch(
                 if declaration is not None:
                     declaration.require_clock_demand(strategy_cells.keys())
                     execution = joseph_exec.open_execution(config.execution)
+                    try:
+                        validate_execution_config(
+                            config, decision_timing=strategy.decision_timing, execution=execution
+                        )
+                    except ConfigError as exc:
+                        raise BatchError(str(exc)) from None
                     try:
                         joseph_exec.check_capabilities(execution, strategy_cells.keys())
                     except joseph_exec.ExecutionError:
@@ -1523,6 +1531,8 @@ def run_batch(
                     identity=describe() if callable(describe) else {},
                     decisions=list(strategy.decisions) if hasattr(strategy, "decisions") else [],
                     decisions_recorded=hasattr(strategy, "decisions"),
+                    split_trace=instance.execution is not None
+                    and "split" in instance.execution.features,
                     **extra,
                 )
             )
@@ -1540,6 +1550,19 @@ def run_batch(
                 published[index] = replace(
                     published[index],
                     days=days,
+                    logical_orders=tuple(
+                        {
+                            item.logical_order_id: item
+                            for _, result in days
+                            for item in result.logical_orders
+                        }.values()
+                    ),
+                    remainders=tuple(item for _, result in days for item in result.remainders),
+                    physical_logical_ids={
+                        key: value
+                        for _, result in days
+                        for key, value in result.physical_logical_ids.items()
+                    },
                     universe=replay.universe,
                     allocation_context=replay.context,
                     universe_gaps=replay.gaps,

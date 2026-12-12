@@ -38,6 +38,10 @@ def test_direct_batch_never_constructs_algorithm_and_matches_immediate(tmp_path,
         return joseph_exec.Execution(Probe()) if name == "probe" else original(name)
 
     monkeypatch.setattr(joseph_exec, "open_execution", open_execution)
+    discover = joseph_exec.discover_execution_algos
+    monkeypatch.setattr(
+        joseph_exec, "discover_execution_algos", lambda: {**discover(), "probe": Probe}
+    )
     outputs = []
     for name in ("immediate", "probe"):
         output = tmp_path / name

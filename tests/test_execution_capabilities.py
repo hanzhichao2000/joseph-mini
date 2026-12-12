@@ -13,6 +13,8 @@ def test_unadmitted_execution_capability_stops_before_market_data(tmp_path, monk
     class Algo:
         algo_id = "sample"
         capabilities = ("missing-bars",)
+        features = ("single-physical",)
+        owner_needs = ()
 
     execution = joseph_exec.Execution(Algo())
     calls = []

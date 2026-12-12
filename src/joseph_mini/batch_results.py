@@ -8,7 +8,7 @@ import json
 import platform
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import date
 from importlib.metadata import PackageNotFoundError, version
 from math import fsum
@@ -19,6 +19,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
+from joseph_mini.oms import LogicalOrderSummary, RemainderRecord
 from joseph_mini.trading.day_engine import DayResult
 from joseph_mini.trading.ledger import EntryType
 
@@ -144,6 +145,35 @@ _SCHEMAS = {
 }
 
 
+_SPLIT_ORDERS_SCHEMA = _SCHEMAS["orders"].append(pa.field("logical_order_id", pa.string()))
+_SPLIT_SCHEMAS = {
+    "logical_orders": pa.schema(
+        [
+            pa.field("logical_order_id", pa.string(), nullable=False),
+            pa.field("decision_id", pa.string(), nullable=False),
+            pa.field("requested_quantity", pa.float64(), nullable=False),
+            pa.field("filled_quantity", pa.float64(), nullable=False),
+            pa.field("remaining_quantity", pa.float64(), nullable=False),
+            pa.field("in_flight_quantity", pa.float64(), nullable=False),
+            pa.field("average_fill_price", pa.float64()),
+            pa.field("status", pa.string(), nullable=False),
+            pa.field("terminal_reason", pa.string()),
+            pa.field("physical_order_count", pa.int64(), nullable=False),
+        ]
+    ),
+    "remainders": pa.schema(
+        [
+            pa.field("logical_order_id", pa.string(), nullable=False),
+            pa.field("physical_order_id", pa.string(), nullable=False),
+            pa.field("ended_quantity", pa.float64(), nullable=False),
+            pa.field("chased_quantity", pa.float64(), nullable=False),
+            pa.field("abandoned_quantity", pa.float64(), nullable=False),
+            pa.field("reason", pa.string(), nullable=False),
+        ]
+    ),
+}
+
+
 @dataclass(frozen=True)
 class BatchInstanceResult:
     instance_id: str
@@ -161,6 +191,10 @@ class BatchInstanceResult:
     allocation_context: Mapping[tuple[date, int], dict[str, Any]] = field(default_factory=dict)
     universe_gaps: list[dict[str, Any]] = field(default_factory=list)
     input_bounds: Mapping[str, Any] = field(default_factory=lambda: {"bounded": False})
+    split_trace: bool = False
+    logical_orders: tuple[LogicalOrderSummary, ...] = ()
+    remainders: tuple[RemainderRecord, ...] = ()
+    physical_logical_ids: Mapping[str, str | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -301,12 +335,14 @@ def _submission(order_id: str) -> tuple[date, int] | None:
     return (date.fromisoformat(match[1]), int(match[2])) if match else None
 
 
-def _files(instance_id: str, trace: bool) -> dict[str, str]:
+def _files(instance_id: str, trace: bool, split_trace: bool = False) -> dict[str, str]:
     return {
         "summary": f"{instance_id}/summary.json",
         **{
             name: f"{instance_id}/{name}.parquet"
-            for name in _TABLES + (_TRACE_TABLES if trace else ())
+            for name in _TABLES
+            + (_TRACE_TABLES if trace else ())
+            + (tuple(_SPLIT_SCHEMAS) if split_trace else ())
         },
     }
 
@@ -423,6 +459,9 @@ def _write_json(path: Path, data: dict[str, Any]) -> None:
 def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list[dict[str, Any]]]:
     names = _TABLES + (_TRACE_TABLES if trace else ())
     rows: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
+    if instance.split_trace:
+        rows["logical_orders"] = [asdict(item) for item in instance.logical_orders]
+        rows["remainders"] = [asdict(item) for item in instance.remainders]
     seen_entries: set[str] = set()
     for day, result in instance.days:
         fees: dict[str, float] = {}
@@ -504,6 +543,15 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
                     {
                         "trading_date": day,
                         "order_id": snapshot.order_id,
+                        **(
+                            {
+                                "logical_order_id": instance.physical_logical_ids.get(
+                                    snapshot.order_id
+                                )
+                            }
+                            if instance.split_trace
+                            else {}
+                        ),
                         "decision_id": decision_id,
                         "kind": kind,
                         "symbol": snapshot.symbol,
@@ -654,7 +702,7 @@ def write_results(
                     "provenance": instance.provenance,
                     "decision_timing": instance.decision_timing,
                     "look_ahead_sensitive": instance.decision_timing == "same_close",
-                    "files": _files(instance.instance_id, trace),
+                    "files": _files(instance.instance_id, trace, instance.split_trace),
                     "decisions_recorded": instance.decisions_recorded if trace else None,
                 }
             )
@@ -675,7 +723,10 @@ def write_results(
             fill_count=len(rows["fills"]),
         )
         _write_json(path / registration.files["summary"], summary.model_dump())
-        for name, schema in _SCHEMAS.items():
+        schemas = {**_SCHEMAS, **_SPLIT_SCHEMAS} if instance.split_trace else _SCHEMAS
+        for name, schema in schemas.items():
+            if name == "orders" and instance.split_trace:
+                schema = _SPLIT_ORDERS_SCHEMA
             if name not in registration.files:
                 continue
             table = pa.Table.from_pylist(rows[name], schema=schema)
@@ -758,7 +809,10 @@ def read_results(path: Path) -> PublishedBatch:
     instances = {}
     for index, instance in enumerate(manifest.instances, start=1):
         instance_id = f"strategy-{index}"
-        if instance.instance_id != instance_id or instance.files != _files(instance_id, trace):
+        split_trace = "logical_orders" in instance.files or "remainders" in instance.files
+        if instance.instance_id != instance_id or instance.files != _files(
+            instance_id, trace, split_trace
+        ):
             raise ValueError("invalid batch instance ID or result paths")
         if (path / instance_id).is_symlink():
             raise ValueError(f"invalid batch instance directory: {instance_id}")
@@ -769,7 +823,10 @@ def read_results(path: Path) -> PublishedBatch:
         summary_file = _required_file(path / instance.files["summary"])
         summary = _Summary.model_validate_json(summary_file.read_bytes())
         tables = {}
-        for name, schema in _SCHEMAS.items():
+        schemas = {**_SCHEMAS, **_SPLIT_SCHEMAS} if split_trace else _SCHEMAS
+        for name, schema in schemas.items():
+            if name == "orders" and split_trace:
+                schema = _SPLIT_ORDERS_SCHEMA
             if name not in instance.files:
                 continue
             with pq.ParquetFile(_required_file(path / instance.files[name])) as file:

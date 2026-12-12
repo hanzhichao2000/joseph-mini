@@ -3,7 +3,8 @@
 import json
 from datetime import date
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self
+from types import SimpleNamespace
+from typing import Annotated, Any, Literal, Self, cast
 
 import joseph_exec
 import joseph_trading_gw
@@ -18,7 +19,12 @@ from pydantic import (
     model_validator,
 )
 
-from joseph_mini.oms import discover_order_owners
+from joseph_mini.oms import (
+    OrderOwnerError,
+    discover_order_owners,
+    open_order_owner,
+    validate_compatibility,
+)
 
 Name = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", strict=True)]
 
@@ -31,6 +37,81 @@ ModuleName = Annotated[
 
 class ConfigError(ValueError):
     """A configuration error whose message is safe to show at the command boundary."""
+
+
+class _ProbeSession:
+    def submit(self, command: Any) -> None:
+        raise RuntimeError("probe session cannot submit")
+
+    def cancel(self, order_id: str) -> None:
+        raise RuntimeError("probe session cannot cancel")
+
+    def reports(self) -> Any:
+        return iter(())
+
+
+def validate_execution_config(
+    config: Any, *, decision_timing: str | None = None, owners: Any = None, execution: Any = None
+) -> None:
+    if owners is None:
+        owners = discover_order_owners()
+    algorithms = joseph_exec.discover_execution_algos()
+    if not isinstance(config.order_owner, str) or config.order_owner not in owners:
+        raise ConfigError("unknown order owner")
+    if not isinstance(config.execution, str) or config.execution not in algorithms:
+        raise ConfigError("unknown execution algorithm")
+    if (
+        not isinstance(config.gateway, str)
+        or config.gateway not in joseph_trading_gw.discover_gateways()
+    ):
+        raise ConfigError("unknown gateway")
+    required = config.required_execution_features
+    if not isinstance(required, (tuple, list)):
+        raise ConfigError("invalid required execution features")
+    seen: set[str] = set()
+    for feature in required:
+        if not isinstance(feature, str) or feature not in joseph_exec.ALGO_FEATURES:
+            raise ConfigError(f"unknown required execution feature {feature!r}")
+        if feature in seen:
+            raise ConfigError(f"duplicate required execution feature {feature!r}")
+        seen.add(feature)
+    try:
+        algo_factory = algorithms[config.execution]
+        declared = getattr(algo_factory, "features", None)
+        if execution is None:
+            execution = (
+                joseph_exec.open_execution(config.execution)
+                if declared is None
+                else SimpleNamespace(
+                    algo_id=getattr(algo_factory, "algo_id", config.execution),
+                    features=declared,
+                    owner_needs=getattr(algo_factory, "owner_needs", ()),
+                )
+            )
+        joseph_exec.validate_declaration(cast(Any, execution))
+        factory = owners[config.order_owner]
+        features = getattr(factory, "features", None)
+        gateways = getattr(factory, "admitted_gateways", None)
+        if features is None or gateways is None:
+            owner = open_order_owner(config.order_owner, session=_ProbeSession(), planner=None)
+        else:
+            owner = cast(
+                Any,
+                SimpleNamespace(
+                    owner_id=config.order_owner, features=features, admitted_gateways=gateways
+                ),
+            )
+        validate_compatibility(
+            owner=owner,
+            gateway_id=config.gateway,
+            algo_id=execution.algo_id,
+            algo_features=execution.features,
+            algo_owner_needs=execution.owner_needs,
+            required_features=tuple(required),
+            decision_timing=decision_timing,
+        )
+    except (joseph_exec.ExecutionError, OrderOwnerError) as exc:
+        raise ConfigError(str(exc)) from None
 
 
 class StrategyConfig(BaseModel):
@@ -154,6 +235,7 @@ class BatchConfig(BaseModel):
     gateway: str = "gw-bar"
     execution: str = "immediate"
     order_owner: str = "mini-reference"
+    required_execution_features: tuple[str, ...] = ()
 
     @field_validator("start", "end", mode="before")
     @classmethod
@@ -168,12 +250,7 @@ class BatchConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_window(self) -> Self:
-        if self.order_owner not in discover_order_owners():
-            raise ConfigError("unknown order owner")
-        if self.execution not in joseph_exec.discover_execution_algos():
-            raise ConfigError("unknown execution algorithm")
-        if self.gateway not in joseph_trading_gw.discover_gateways():
-            raise ConfigError("unknown gateway")
+        validate_execution_config(self)
         if len(self.plugins) != len(set(self.plugins)):
             raise ValueError("plugins contains a duplicate module name")
         for strategy in self.strategies:

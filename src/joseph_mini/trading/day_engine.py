@@ -1,7 +1,7 @@
 import re
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
 from itertools import groupby
 from math import isfinite
@@ -21,10 +21,12 @@ from joseph_trading_gw import GatewaySession
 from joseph_mini.oms import open_order_owner
 from joseph_mini.oms.protocols import (
     AdmissionResult,
+    LogicalOrderSummary,
     OrderOwner,
     PlanningState,
     PlanningTrigger,
     PlanResult,
+    RemainderRecord,
 )
 from joseph_mini.trading.accounting import FuturesFillAccounting
 from joseph_mini.trading.day_context import (
@@ -38,7 +40,7 @@ from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.hard_risk import SimpleMarginChecker
 from joseph_mini.trading.ledger import EntryType, LedgerEntry, LedgerStore
 from joseph_mini.trading.models import Bar, Fill, Order, Position
-from joseph_mini.trading.oms import OrderSnapshot
+from joseph_mini.trading.oms import OrderSnapshot, OrderStatus
 from joseph_mini.trading.position import PositionManager
 from joseph_mini.trading.settlement import settle_day
 from joseph_mini.trading.target_execution import plan_target_execution, plan_target_legs
@@ -78,7 +80,10 @@ class _ExecutionPlanningPort:
     def __init__(self, execution: Any) -> None:
         self._execution = execution
         self.algo_id = getattr(execution, "algo_id", "immediate")
+        self.features = getattr(execution, "features", ("single-physical",))
+        self.owner_needs = getattr(execution, "owner_needs", ())
         self._views: Mapping[datetime, joseph_exec.AsOfView] = {}
+        self.orders: dict[str, PhysicalOrder] = {}
 
     def set_views(self, views: Mapping[datetime, joseph_exec.AsOfView]) -> None:
         self._views = dict(views)
@@ -95,6 +100,33 @@ class _ExecutionPlanningPort:
         command = OrderCommand.model_validate(order.model_dump(exclude={"decision_id", "leg"}))
         planned = joseph_exec.PlannedOrder(command, order.decision_id, order.leg)
         view = self._views.get(order.as_of)
+        batch_plan = getattr(self._execution, "plan_batch", None)
+        if batch_plan is not None and "split" in self.features:
+            from dataclasses import asdict
+
+            if trigger == "decision":
+                batch = batch_plan(planned, data=view)
+            else:
+                if state is None:
+                    raise ValueError("later planning requires state")
+                later_state = joseph_exec.LaterCallState(
+                    state.logical_order_id,
+                    state.requested_quantity,
+                    state.filled_quantity,
+                    state.remaining_quantity,
+                    state.in_flight_orders,
+                    state.admitted_reports,
+                    remainder,
+                )
+                batch = self._execution.plan_later(
+                    planned, state=later_state, trigger=trigger, clock=at, data=view
+                )
+            result = PlanResult(
+                tuple(PhysicalOrder.model_validate(asdict(child)) for child in batch.children),
+                batch.next_wakeup,
+            )
+            self.orders.update((child.order_id, child) for child in result.orders)
+            return result
         plan = getattr(self._execution, "plan", None)
         if plan is None:
             commands: list[OrderCommand] = []
@@ -127,6 +159,7 @@ class _ExecutionPlanningPort:
             children = [
                 PhysicalOrder.model_validate(asdict(child)) for child in plan(planned, data=view)
             ]
+        self.orders.update((child.order_id, child) for child in children)
         return PlanResult(tuple(children))
 
 
@@ -185,6 +218,9 @@ class DayResult:
     account_margin: float
     allocations: tuple[AllocationRequest, ...] = ()
     actions: tuple[OrderAction, ...] = ()
+    logical_orders: tuple[LogicalOrderSummary, ...] = ()
+    remainders: tuple[RemainderRecord, ...] = ()
+    physical_logical_ids: Mapping[str, str | None] = field(default_factory=dict)
 
 
 def replay_day(
@@ -215,6 +251,8 @@ def replay_day(
     _execution: joseph_exec.Execution | None = None,
     _decision_views: Mapping[datetime, joseph_exec.AsOfView] | None = None,
     _owner_touched: list[bool] | None = None,
+    _logical_ids: list[str] | None = None,
+    _planner: _ExecutionPlanningPort | None = None,
 ) -> DayResult:
     """Replay index futures with scalar or per-contract fill economics."""
     if not isfinite(initial_capital) or initial_capital < 0:
@@ -315,8 +353,11 @@ def replay_day(
     )
     positions = _positions if _positions is not None else PositionManager()
     accounting = FuturesFillAccounting(ledger=ledger, position_manager=positions)
-    planner = _ExecutionPlanningPort(_execution) if _execution is not None else None
+    planner = _planner or (_ExecutionPlanningPort(_execution) if _execution is not None else None)
     if planner is not None:
+        planner.orders.clear()
+        planner.features = getattr(_execution, "features", ("single-physical",))
+        planner.owner_needs = getattr(_execution, "owner_needs", ())
         planner.set_views(_decision_views or {})
     owner = (
         _owner
@@ -350,6 +391,34 @@ def replay_day(
     latest = context.latest_bars
     admitted_meta: dict[str, tuple[str, OrderSide, OrderOffset]] = {}
     published_reports: set[str] = set()
+    is_split = planner is not None and "split" in planner.features
+    logical_ids = list(_logical_ids or ())
+    remainders: list[RemainderRecord] = []
+    physical_logical_ids: dict[str, str | None] = {}
+    external_orders: dict[str, OrderSnapshot] = {}
+
+    def collect_planned(at: datetime) -> None:
+        if planner is None:
+            return
+        for physical in planner.orders.values():
+            if is_split:
+                physical_logical_ids[physical.order_id] = physical.logical_order_id
+            if begin_day is None:
+                admitted_meta[physical.order_id] = (physical.symbol, physical.side, physical.offset)
+
+    def observed_order(order_id: str, status: OrderStatus, reason: str | None = None) -> None:
+        physical = planner.orders.get(order_id) if planner is not None else None
+        if physical is not None and order_id not in external_orders:
+            external_orders[order_id] = OrderSnapshot(
+                order_id,
+                physical.symbol,
+                physical.side,
+                physical.offset,
+                physical.quantity,
+                status,
+                reason=reason,
+                submitted_at=physical.as_of,
+            )
 
     def advance(at: datetime, *, window_end: bool = False) -> None:
         if _owner_touched is not None:
@@ -359,6 +428,13 @@ def replay_day(
             marks={symbol: bar.close for symbol, bar in latest.items()},
             window_end=window_end,
         )
+        collect_planned(at)
+        if is_split:
+            remainders.extend(result.remainders)
+            physical_logical_ids.update(
+                (item.physical_order_id, item.logical_order_id) for item in result.remainders
+            )
+            physical_logical_ids.update(getattr(owner, "physical_logical_ids", None) or {})
         if begin_day is not None:
             return
         describe = getattr(owner, "describe_order", None)
@@ -432,7 +508,48 @@ def replay_day(
             accounting.apply(fill, multiplier=multipliers[symbol], margin_rate=fill_rates[symbol])
             fills.append(fill)
             published_reports.add(report.report_id)
+            observed_order(report.order_id, "ACCEPTED")
+            if report.order_id not in external_orders:
+                external_orders[report.order_id] = OrderSnapshot(
+                    fill.order_id,
+                    fill.symbol,
+                    fill.side,
+                    fill.offset,
+                    fill.fill_quantity,
+                    "FILLED",
+                    filled_quantity=fill.fill_quantity,
+                    average_fill_price=fill.fill_price,
+                    filled_at=fill.timestamp,
+                )
+            else:
+                snapshot = external_orders[report.order_id]
+                quantity = snapshot.filled_quantity + report.quantity
+                value = (snapshot.average_fill_price or 0) * snapshot.filled_quantity
+                external_orders[report.order_id] = replace(
+                    snapshot,
+                    filled_quantity=quantity,
+                    average_fill_price=(value + report.price * report.quantity) / quantity,
+                    status="FILLED" if quantity >= snapshot.quantity - 1e-9 else "PARTIAL",
+                    filled_at=report.venue_clock,
+                )
+        for remainder in result.remainders:
+            observed_order(remainder.physical_order_id, "CANCELLED", remainder.reason)
+            remainder_snapshot = external_orders.get(remainder.physical_order_id)
+            if remainder_snapshot is not None:
+                external_orders[remainder.physical_order_id] = replace(
+                    remainder_snapshot, status="CANCELLED", reason=remainder.reason
+                )
         for action in result.actions:
+            observed_order(
+                action.order_id,
+                "CANCELLED" if action.action == "cancel" else "ACCEPTED",
+                action.reason,
+            )
+            action_snapshot = external_orders.get(action.order_id)
+            if action_snapshot is not None and action.action == "cancel":
+                external_orders[action.order_id] = replace(
+                    action_snapshot, status="CANCELLED", reason=action.reason
+                )
             actions.append(
                 OrderAction(
                     action.trading_date,
@@ -571,6 +688,17 @@ def replay_day(
                         positions=getattr(owner, "held_positions", positions.get_all_positions)(),
                         managed_symbols=managed,
                     )
+                    if (
+                        planner is not None
+                        and "split" in planner.features
+                        and any(leg.offset != "OPEN" for leg in plan)
+                        and any(leg.offset == "OPEN" for leg in plan)
+                    ):
+                        decision_id = f"{trading_date.isoformat()}#{opportunity_index}"
+                        raise ValueError(
+                            f"splitting algorithm {planner.algo_id!r} cannot execute "
+                            f"dependent legs for decision {decision_id}"
+                        )
                     closing_ids: list[str] = []
                     request = next(
                         a for a in allocations if a.opportunity_index == opportunity_index
@@ -754,6 +882,33 @@ def replay_day(
                         marks=marks,
                         at=bar.timestamp,
                     )
+                collect_planned(bar.timestamp)
+                if begin_day is None:
+                    for physical in admission.admitted:
+                        if physical.order_id not in external_orders:
+                            external_orders[physical.order_id] = OrderSnapshot(
+                                physical.order_id,
+                                physical.symbol,
+                                physical.side,
+                                physical.offset,
+                                physical.quantity,
+                                "ACCEPTED",
+                                submitted_at=bar.timestamp,
+                            )
+                    for refusal in admission.refused:
+                        observed_order(refusal.order_id, "REJECTED", refusal.reason)
+                        snapshot = external_orders.get(refusal.order_id)
+                        if snapshot is not None:
+                            external_orders[refusal.order_id] = replace(
+                                snapshot, status="REJECTED", reason=refusal.reason
+                            )
+                if is_split:
+                    if event.decision_id is not None and _execution is not None:
+                        logical_ids.append(order.order_id)
+                    physical_logical_ids.update(
+                        (physical.order_id, physical.logical_order_id)
+                        for physical in admission.admitted
+                    )
                 if begin_day is None:
                     for physical in admission.admitted:
                         admitted_meta[physical.order_id] = (
@@ -779,9 +934,14 @@ def replay_day(
             advance(settlement_timestamp)
     finally:
         end_day = getattr(owner, "end_day", None)
-        if end_day is not None:
-            end_day()
+        try:
+            if end_day is not None:
+                end_day()
+        finally:
+            if planner is not None:
+                planner.orders.clear()
 
+    snapshots.extend(external_orders.values())
     settlement_pnl = settle_day(
         positions,
         ledger,
@@ -805,6 +965,9 @@ def replay_day(
         account_margin,
         tuple(allocations),
         tuple(actions),
+        tuple(owner.logical_status(logical_id) for logical_id in logical_ids),
+        tuple(remainders),
+        physical_logical_ids,
     )
 
 
@@ -867,6 +1030,7 @@ class TradingDayEngine:
         self._date: date | None = None
         self._settlement_timestamp: datetime | None = None
         self._order_ids: set[str] = set()
+        self._logical_ids: list[str] = []
         self._symbols: set[str] = set()
 
     def set_decision_views(self, views: Mapping[datetime, joseph_exec.AsOfView]) -> None:
@@ -1042,7 +1206,9 @@ class TradingDayEngine:
                 _economic_updates=economic_updates,
                 _resize_target=resize_target,
                 _execution=self._execution,
+                _planner=self._planner,
                 _decision_views=self._decision_views,
+                _logical_ids=self._logical_ids,
             )
         except BaseException:
             # A day that asked something of the gateway, applied one of its reports, or pushed a
@@ -1060,6 +1226,7 @@ class TradingDayEngine:
         self._ledger, self._positions = ledger, positions
         self._date, self._settlement_timestamp = trading_date, settlement_timestamp
         self._order_ids = used_ids
+        self._logical_ids = [item.logical_order_id for item in result.logical_orders]
         return result
 
     def replay_day(
