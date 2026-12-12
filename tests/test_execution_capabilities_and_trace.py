@@ -225,7 +225,8 @@ def test_split_same_close_rejected_before_market_data(tmp_path, monkeypatch):
     assert admissions == []
 
 
-def test_split_views_refused_before_calendar_admission(tmp_path, monkeypatch):
+@pytest.mark.parametrize("declared", [True, False], ids=["declared", "probe"])
+def test_split_views_refused_before_calendar_admission(tmp_path, monkeypatch, declared):
     from joseph_exec_immediate import Immediate
     from test_batch_weights import env_builder, rows
     from weight_stub import WeightStub
@@ -246,9 +247,14 @@ def test_split_views_refused_before_calendar_admission(tmp_path, monkeypatch):
         features = ("bar", "stepping", "deadline-cancel")
         admitted_gateways = ("gw-bar",)
 
+    def factory():
+        return Split()
+
     algorithms = joseph_exec.discover_execution_algos
     monkeypatch.setattr(
-        joseph_exec, "discover_execution_algos", lambda: {**algorithms(), "split-views": Split}
+        joseph_exec,
+        "discover_execution_algos",
+        lambda: {**algorithms(), "split-views": Split if declared else factory},
     )
     for module in (batch, batch_config):
         owners = module.discover_order_owners
@@ -257,7 +263,21 @@ def test_split_views_refused_before_calendar_admission(tmp_path, monkeypatch):
             "discover_order_owners",
             lambda owners=owners: {**owners(), "capable": CapableOwner},
         )
-    monkeypatch.setattr(joseph_exec, "open_execution", lambda _: joseph_exec.Execution(Split()))
+    opened = []
+    validated_executions = []
+    validate = batch.validate_execution_config
+
+    def open_execution(name):
+        execution = joseph_exec.Execution(Split())
+        opened.append((name, execution))
+        return execution
+
+    def validate_spy(*args, **kwargs):
+        validated_executions.append(kwargs.get("execution"))
+        return validate(*args, **kwargs)
+
+    monkeypatch.setattr(joseph_exec, "open_execution", open_execution)
+    monkeypatch.setattr(batch, "validate_execution_config", validate_spy)
     admissions = []
     admit = batch._admit
 
@@ -271,8 +291,11 @@ def test_split_views_refused_before_calendar_admission(tmp_path, monkeypatch):
     data.update(execution="split-views", order_owner="capable")
     path.write_text(yaml.safe_dump(data))
     config = load_config(path, start="2025-01-02", end="2025-01-03")
+    opened.clear()
     with pytest.raises(BatchError, match="later-clock views"):
         run_batch(config, base_dir=tmp_path / "work", output=tmp_path / "out")
+    assert [name for name, _ in opened] == ([] if declared else ["split-views"] * 2)
+    assert validated_executions == ([None, None] if declared else [None, opened[1][1]])
     assert admissions == []
 
 

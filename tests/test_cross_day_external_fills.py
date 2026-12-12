@@ -1,6 +1,8 @@
+from copy import deepcopy
 from datetime import datetime
 
 import joseph_exec
+import pytest
 from joseph_api.execution import ExecutionReport
 from oms_test_owner import ContractTestOwner
 from test_batch_next_open import engine_bar
@@ -10,7 +12,11 @@ from joseph_mini.oms.protocols import StepResult
 from joseph_mini.trading import day_engine
 
 
-def test_external_order_accumulates_fills_across_days(monkeypatch):
+@pytest.fixture
+def carried_engine(monkeypatch):
+    symbol = "CFFEX.IF2502"
+    processed = []
+
     class Split:
         algo_id = "overnight"
         capabilities = ()
@@ -40,6 +46,7 @@ def test_external_order_accumulates_fills_across_days(monkeypatch):
             if "carried" in self.physical and at.day not in getattr(self, "filled_days", set()):
                 self.filled_days = getattr(self, "filled_days", set()) | {at.day}
                 quantity, price = (2, 100) if at.day == 2 else (3, 110)
+                processed.append((at.day, quantity))
                 self.physical["carried"].filled += quantity
                 self.positions[symbol] = {"long": float(2 if at.day == 2 else 5), "short": 0.0}
                 report = ExecutionReport(
@@ -64,21 +71,27 @@ def test_external_order_accumulates_fills_across_days(monkeypatch):
         ),
     )
     engine, _ = make_recording_engine(joseph_exec.Execution(Split()))
-    symbol = "CFFEX.IF2502"
+    return engine, symbol, processed
+
+
+def replay_target(engine, symbol, bar):
+    return engine.replay_target_day(
+        trading_date=bar.trading_date,
+        opportunities=[(symbol, 5, {symbol}, {symbol: bar})],
+        contract_bars=[{symbol: bar}],
+        settlement_price={symbol: 100},
+        margin_rates={symbol: 1},
+        settlement_timestamp=datetime(2025, 1, bar.trading_date.day, 15),
+        next_open=True,
+    )
+
+
+def test_external_order_accumulates_fills_across_days(carried_engine):
+    engine, symbol, _ = carried_engine
     first, second = engine_bar(2, "10:00", symbol), engine_bar(3, "10:00", symbol)
 
-    def replay(bar):
-        return engine.replay_target_day(
-            trading_date=bar.trading_date,
-            opportunities=[(symbol, 5, {symbol}, {symbol: bar})],
-            contract_bars=[{symbol: bar}],
-            settlement_price={symbol: 100},
-            margin_rates={symbol: 1},
-            settlement_timestamp=datetime(2025, 1, bar.trading_date.day, 15),
-            next_open=True,
-        )
-
-    first_result, second_result = replay(first), replay(second)
+    first_result = replay_target(engine, symbol, first)
+    second_result = replay_target(engine, symbol, second)
     first_order = next(o for o in first_result.orders if o.order_id == "carried")
     order = next(o for o in second_result.orders if o.order_id == "carried")
     assert (first_order.quantity, first_order.filled_quantity, first_order.status) == (
@@ -90,3 +103,45 @@ def test_external_order_accumulates_fills_across_days(monkeypatch):
     assert order.average_fill_price == 106
     assert order.submitted_at == first.timestamp
     assert "carried" not in engine._planner.orders
+
+
+@pytest.mark.parametrize("direct", [False, True], ids=["target", "direct"])
+def test_failed_day_restores_carried_fill_history(carried_engine, monkeypatch, direct):
+    from joseph_mini.trading.models import Order
+
+    engine, symbol, processed = carried_engine
+    first, second = engine_bar(2, "10:00", symbol), engine_bar(3, "10:00", symbol)
+    replay_target(engine, symbol, first)
+    history_before = deepcopy(engine._fill_history)
+    planner_before = dict(engine._planner.orders)
+    owner_before = engine.order_owner.checkpoint()
+    assert history_before["carried"].filled_quantity == 2
+    assert "carried" in planner_before
+
+    def fail_settlement(*args, **kwargs):
+        assert (3, 3) in processed
+        raise RuntimeError("settlement failed")
+
+    monkeypatch.setattr(day_engine, "settle_day", fail_settlement)
+    with pytest.raises(RuntimeError, match="settlement failed"):
+        if direct:
+            order = Order(
+                order_id="other",
+                timestamp=second.timestamp,
+                symbol=symbol,
+                side="BUY",
+                offset="OPEN",
+                quantity=1,
+            )
+            engine.replay_day(
+                trading_date=second.trading_date,
+                events=[(order, second)],
+                settlement_price={symbol: 100},
+                margin_rates={symbol: 1},
+                settlement_timestamp=datetime(2025, 1, 3, 15),
+            )
+        else:
+            replay_target(engine, symbol, second)
+    assert engine._fill_history == history_before
+    assert engine._planner.orders == planner_before
+    assert engine.order_owner.checkpoint() == owner_before
