@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
 dependencies = [
     "pydantic-settings>=2.13.1",
+    "rfc8785>=0.1.4",
     "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@05a7a71940923864207ec80ee9089aaca68184e4",
     "joseph-exec @ git+https://github.com/hanzhichao2000/joseph-exec.git@7891788fd103f3874e9fd01cfb8e29132a48a510",
     "joseph-exec-immediate @ git+https://github.com/hanzhichao2000/joseph-exec.git@7891788fd103f3874e9fd01cfb8e29132a48a510#subdirectory=plugins/immediate",
@@ -38,6 +39,9 @@ where = ["src"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.setuptools.package-data]
+"joseph_mini.oms" = ["vectors/*.json"]
 
 [tool.mypy]
 strict = true
