@@ -113,7 +113,8 @@ def validate_execution_config(
         if not callable(getattr(factory, "begin_day", None)):
             if isinstance(factory, type):
                 raise ConfigError(
-                    f"order owner {config.order_owner!r} does not support Mini batch day binding"
+                    f"joseph batch does not yet support account economics for order owner "
+                    f"{config.order_owner!r}; use mini-reference"
                 )
             probe = (
                 factory(session=_ProbeSession(), planner=None)
@@ -122,7 +123,8 @@ def validate_execution_config(
             )
             if not callable(getattr(probe, "begin_day", None)):
                 raise ConfigError(
-                    f"order owner {config.order_owner!r} does not support Mini batch day binding"
+                    f"joseph batch does not yet support account economics for order owner "
+                    f"{config.order_owner!r}; use mini-reference"
                 )
     except (joseph_exec.ExecutionError, OrderOwnerError) as exc:
         raise ConfigError(str(exc)) from None

@@ -253,6 +253,7 @@ def replay_day(
     _owner_touched: list[bool] | None = None,
     _logical_ids: list[str] | None = None,
     _planner: _ExecutionPlanningPort | None = None,
+    _fill_history: dict[str, OrderSnapshot] | None = None,
 ) -> DayResult:
     """Replay index futures with scalar or per-contract fill economics."""
     if not isfinite(initial_capital) or initial_capital < 0:
@@ -407,6 +408,10 @@ def replay_day(
 
     def observed_order(order_id: str, status: OrderStatus, reason: str | None = None) -> None:
         physical = planner.orders.get(order_id) if planner is not None else None
+        if order_id not in external_orders and _fill_history is not None:
+            previous_snapshot = _fill_history.get(order_id)
+            if previous_snapshot is not None:
+                external_orders[order_id] = previous_snapshot
         if physical is not None and order_id not in external_orders:
             external_orders[order_id] = OrderSnapshot(
                 order_id,
@@ -508,6 +513,10 @@ def replay_day(
             fills.append(fill)
             published_reports.add(report.report_id)
             physical = planner.orders.get(report.order_id) if planner is not None else None
+            if report.order_id not in external_orders and _fill_history is not None:
+                previous_snapshot = _fill_history.get(report.order_id)
+                if previous_snapshot is not None:
+                    external_orders[report.order_id] = previous_snapshot
             if report.order_id not in external_orders:
                 external_orders[report.order_id] = OrderSnapshot(
                     fill.order_id,
@@ -976,6 +985,12 @@ def replay_day(
     )
     if ledger.balance() < account_margin:
         raise ValueError("settlement would create an account deficit")
+    if _fill_history is not None:
+        for order_id, snapshot in external_orders.items():
+            if snapshot.status in ("FILLED", "CANCELLED", "REJECTED"):
+                _fill_history.pop(order_id, None)
+            elif snapshot.filled_quantity:
+                _fill_history[order_id] = snapshot
     return DayResult(
         tuple(snapshots),
         tuple(fills),
@@ -1052,6 +1067,7 @@ class TradingDayEngine:
         self._settlement_timestamp: datetime | None = None
         self._order_ids: set[str] = set()
         self._logical_ids: list[str] = []
+        self._fill_history: dict[str, OrderSnapshot] = {}
         self._symbols: set[str] = set()
 
     def set_decision_views(self, views: Mapping[datetime, joseph_exec.AsOfView]) -> None:
@@ -1203,6 +1219,7 @@ class TradingDayEngine:
         )
         pushed_before = self._feed.pushed
         owner_touched = [False]
+        fill_history = dict(self._fill_history)
         try:
             result = replay_day(
                 trading_date=trading_date,
@@ -1220,6 +1237,7 @@ class TradingDayEngine:
                 _feed=self._feed,
                 _owner=self._owner,
                 _owner_touched=owner_touched,
+                _fill_history=fill_history,
                 _session_admission=self._session_admission,
                 _finalize=finalize,
                 _target=(opportunities, used_ids),
@@ -1249,6 +1267,7 @@ class TradingDayEngine:
             self._failed = self._failed or reached_gateway
             raise
         self._ledger, self._positions = ledger, positions
+        self._fill_history = fill_history
         self._date, self._settlement_timestamp = trading_date, settlement_timestamp
         self._order_ids = used_ids
         self._logical_ids = [item.logical_order_id for item in result.logical_orders]
@@ -1291,6 +1310,7 @@ class TradingDayEngine:
         )
         pushed_before = self._feed.pushed
         owner_touched = [False]
+        fill_history = dict(self._fill_history)
         try:
             result = replay_day(
                 trading_date=trading_date,
@@ -1309,6 +1329,7 @@ class TradingDayEngine:
                 _feed=self._feed,
                 _owner=self._owner,
                 _owner_touched=owner_touched,
+                _fill_history=fill_history,
             )
         except BaseException:
             # A day that asked something of the gateway, applied one of its reports, or pushed a
@@ -1325,6 +1346,7 @@ class TradingDayEngine:
             raise
         self._ledger = ledger
         self._positions = positions
+        self._fill_history = fill_history
         self._date = trading_date
         self._settlement_timestamp = settlement_timestamp
         self._order_ids.update(order.order_id for order, _ in events)

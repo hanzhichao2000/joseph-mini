@@ -1245,7 +1245,10 @@ def run_batch(
     probe_execution: Any = None
     if timings:
         algo_factory = joseph_exec.discover_execution_algos().get(config.execution)
-        if getattr(algo_factory, "features", None) is None:
+        if (
+            getattr(algo_factory, "features", None) is None
+            or getattr(algo_factory, "capabilities", None) is None
+        ):
             try:
                 probe_execution = joseph_exec.open_execution(config.execution)
             except joseph_exec.ExecutionError as exc:
@@ -1260,6 +1263,12 @@ def run_batch(
                 )
             except ConfigError as exc:
                 raise BatchError(str(exc)) from None
+        declared_execution: Any = probe_execution if probe_execution is not None else algo_factory
+        if "split" in declared_execution.features and declared_execution.capabilities:
+            raise BatchError(
+                f"batch replay does not supply later-clock views for splitting "
+                f"algorithm {getattr(declared_execution, 'algo_id', config.execution)!r}"
+            )
 
     manifests: dict[str, Mapping[str, Any]] = {}
     for capability, path in config.dal.replay_manifests.items():
@@ -1341,11 +1350,6 @@ def run_batch(
                         )
                     except ConfigError as exc:
                         raise BatchError(str(exc)) from None
-                    if "split" in execution.features and execution.capabilities:
-                        raise BatchError(
-                            f"batch replay does not supply later-clock views for splitting "
-                            f"algorithm {execution.algo_id!r}"
-                        )
                     try:
                         joseph_exec.check_capabilities(execution, strategy_cells.keys())
                     except joseph_exec.ExecutionError:
