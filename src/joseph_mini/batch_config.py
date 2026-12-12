@@ -226,5 +226,5 @@ def load_config(path: Path, *, start: str | None = None, end: str | None = None)
         for error in exc.errors():
             cause = error.get("ctx", {}).get("error")
             if isinstance(cause, ConfigError):
-                raise cause from exc
+                raise cause from None
         raise

@@ -1175,7 +1175,7 @@ def run_batch(
     runtime: RuntimeContext | None = None,
 ) -> None:
     """Validate registrations, plan sessions, resolve demands, then replay and publish a batch."""
-    if config.order_owner not in discover_order_owners():
+    if not isinstance(config.order_owner, str) or config.order_owner not in discover_order_owners():
         raise BatchError("unknown order owner")
     start, end = _window(config)
     account = config.portfolio.accounts[0]

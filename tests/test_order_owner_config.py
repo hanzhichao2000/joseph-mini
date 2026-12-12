@@ -1,4 +1,5 @@
 import json
+import traceback
 from pathlib import Path
 
 import pytest
@@ -40,15 +41,17 @@ def test_explicit_order_owner(tmp_path):
 
 def test_unknown_order_owner_fails_before_data_access(tmp_path, monkeypatch):
     monkeypatch.setattr("joseph_mini.batch.run_batch", lambda *a, **k: pytest.fail("data accessed"))
+    path = config_path(tmp_path, "/private/password")
     with pytest.raises(ConfigError, match="^unknown order owner$") as exc:
-        load_config(
-            config_path(tmp_path, "/private/password"), start="2025-01-02", end="2025-01-03"
-        )
+        load_config(path, start="2025-01-02", end="2025-01-03")
     assert "/private/password" not in str(exc.value)
+    assert "/private/password" not in "".join(traceback.format_exception(exc.value))
+    assert exc.value.__cause__ is None
 
 
+@pytest.mark.parametrize("order_owner", ["/private/secret", ["/private/secret"]])
 def test_run_batch_unknown_order_owner_via_model_copy_fails_before_data_access(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, order_owner
 ):
     config = load_config(config_path(tmp_path), start="2025-01-02", end="2025-01-03")
     monkeypatch.setattr(
@@ -56,11 +59,12 @@ def test_run_batch_unknown_order_owner_via_model_copy_fails_before_data_access(
     )
     with pytest.raises(BatchError, match="^unknown order owner$") as exc:
         run_batch(
-            config.model_copy(update={"order_owner": "/private/secret"}),
+            config.model_copy(update={"order_owner": order_owner}),
             base_dir=tmp_path,
             output=tmp_path / "out",
         )
     assert "/private/secret" not in str(exc.value)
+    assert "/private/secret" not in "".join(traceback.format_exception(exc.value))
     assert not (tmp_path / "out").exists()
 
 
