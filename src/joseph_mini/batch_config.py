@@ -18,6 +18,8 @@ from pydantic import (
     model_validator,
 )
 
+from joseph_mini.oms import discover_order_owners
+
 Name = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", strict=True)]
 
 
@@ -151,6 +153,7 @@ class BatchConfig(BaseModel):
     universe: UniverseConfig | None = None
     gateway: str = "gw-bar"
     execution: str = "immediate"
+    order_owner: str = "mini-reference"
 
     @field_validator("start", "end", mode="before")
     @classmethod
@@ -165,6 +168,8 @@ class BatchConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_window(self) -> Self:
+        if self.order_owner not in discover_order_owners():
+            raise ConfigError("unknown order owner")
         if self.execution not in joseph_exec.discover_execution_algos():
             raise ConfigError("unknown execution algorithm")
         if self.gateway not in joseph_trading_gw.discover_gateways():
@@ -215,11 +220,15 @@ def load_config(path: Path, *, start: str | None = None, end: str | None = None)
         raise ValueError("start and end must be supplied together")
     if start is not None and isinstance(data, dict):
         data = {**data, "start": start, "end": end}
+    config_error: ConfigError | None = None
     try:
         return BatchConfig.model_validate(data)
     except ValidationError as exc:
         for error in exc.errors():
             cause = error.get("ctx", {}).get("error")
             if isinstance(cause, ConfigError):
-                raise cause from exc
-        raise
+                config_error = cause
+                break
+        if config_error is None:
+            raise
+    raise ConfigError(str(config_error))

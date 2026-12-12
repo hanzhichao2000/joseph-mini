@@ -3,7 +3,7 @@ from cost_stub import Costs
 from gateway_stub import gateway_engine
 from test_batch_next_open import engine_bar
 
-from joseph_mini.trading import day_engine
+from joseph_mini.trading import day_engine, reference_owner
 
 A, B, C = "CFFEX.IF2502", "CFFEX.IH2502", "CFFEX.IC2502"
 
@@ -102,7 +102,7 @@ def test_margin_records_for_marks_and_admission(monkeypatch):
         records.append(record)
         return record
 
-    monkeypatch.setattr(day_engine, "opening_margin", capture)
+    monkeypatch.setattr(reference_owner, "opening_margin", capture)
     a, b = engine_bar(2, "09:30", A), engine_bar(2, "09:30", B)
     mark = engine_bar(2, "09:30", A, 150)
     engine_day(
@@ -156,14 +156,16 @@ def test_waiting_margin_records_follow_order_lifecycle():
     engine = make_engine(300)
     a, b = engine_bar(2, "09:30", A), engine_bar(2, "09:30", B)
     engine_day(engine, 2, [(A, 1, {A}, {A: a}), (B, 1, {B}, {B: b})], [{A: None}])
-    assert sorted(record.reserved_margin for record in engine._reserved_margins.values()) == [
+    assert sorted(
+        record.reserved_margin for record in engine.order_owner._reserved_margins.values()
+    ) == [
         100,
         100,
     ]
     next_a = engine_bar(3, "10:00", A, 150)
     engine_day(engine, 3, [(A, 1, {A}, {A: next_a})], [{A: None}])
-    assert len(engine._reserved_margins) == 1
-    assert next(iter(engine._reserved_margins.values())).reserved_margin == 100
+    assert len(engine.order_owner._reserved_margins) == 1
+    assert next(iter(engine.order_owner._reserved_margins.values())).reserved_margin == 100
 
 
 def test_cancellation_refreshes_remaining_record(monkeypatch):
@@ -192,7 +194,7 @@ def test_held_opening_reservation_survives_day_end():
     a = engine_bar(1, "10:00", A)
     first = engine_day(engine, 1, [(A, 1, {A}, {A: a})], [{A: None}])
     assert not first.fills
-    assert len(engine._reserved_margins) == 1
+    assert len(engine.order_owner._reserved_margins) == 1
     b = engine_bar(2, "10:00", B)
     second = engine_day(engine, 2, [(B, 1, {B}, {B: b})], [{B: None}])
     assert second.allocations[0].admitted_quantity == 0.5

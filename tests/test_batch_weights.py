@@ -1707,20 +1707,20 @@ def test_immediate_batch_never_retains_decision_views(tmp_path, env, monkeypatch
     from joseph_mini.trading.day_engine import TradingDayEngine
 
     original_open = joseph_exec.open_execution
-    original_execute = joseph_exec.Execution.execute
+    original_plan = joseph_exec.Execution.plan
     original_set = TradingDayEngine.set_decision_views
     data_seen, mappings = [], []
 
-    def execute(execution, order, *, data, submit):
+    def plan(execution, order, *, data):
         data_seen.append(data)
-        return original_execute(execution, order, data=data, submit=submit)
+        return original_plan(execution, order, data=data)
 
     def set_views(engine, views):
         mappings.append(dict(views))
         original_set(engine, views)
 
     monkeypatch.setattr(joseph_exec, "open_execution", original_open)
-    monkeypatch.setattr(joseph_exec.Execution, "execute", execute)
+    monkeypatch.setattr(joseph_exec.Execution, "plan", plan)
     monkeypatch.setattr(TradingDayEngine, "set_decision_views", set_views)
     run(tmp_path, env(rows()))
     assert data_seen and all(data is None for data in data_seen)

@@ -72,10 +72,10 @@ def test_reverse_decision_order_and_reserved_decision_price():
     assert action.order_id == "target-2025-01-02-1-0"
     assert (action.required_margin, action.available_margin) == (130, 100)
     assert [(o.order_id, o.reason) for o in result.orders] == [(action.order_id, action.reason)]
-    remaining = engine._oms.snapshot("target-2025-01-02-0-0")
+    remaining = engine.order_owner._oms.snapshot("target-2025-01-02-0-0")
     assert remaining.status == "ACCEPTED"
     assert remaining.reason is None
-    assert engine._reserved_margins[remaining.order_id].reserved_margin == 100
+    assert engine.order_owner._reserved_margins[remaining.order_id].reserved_margin == 100
 
 
 def test_recheck_leaves_closing_order_alone():
@@ -86,9 +86,9 @@ def test_recheck_leaves_closing_order_alone():
     result = engine_day(engine, 2, [(A, 0, {A}, {A: engine_bar(2, "10:00", A)})], [{A: None}])
     assert not result.actions
     assert not result.fills
-    assert [(order.offset, order.symbol) for order, _, _ in engine._held_orders.values()] == [
-        ("CLOSE", A)
-    ]
+    assert [
+        (order.offset, order.symbol) for order, _, _ in engine.order_owner._held_orders.values()
+    ] == [("CLOSE", A)]
 
 
 def test_cancelled_order_rejects_fill():

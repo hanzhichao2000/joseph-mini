@@ -1,8 +1,7 @@
 """Hash all published files as raw bytes, except canonical run.json.
 
-The run record is hashed without ``configuration.execution``, the field this change adds, and
-without ``versions.python``, which names the interpreter the batch ran on rather than its
-behaviour: the fixture was frozen on another interpreter.
+The run record excludes ``configuration.execution`` and ``configuration.order_owner``
+metadata and ``versions.python``, since the fixture was frozen on another interpreter.
 """
 
 import argparse
@@ -300,6 +299,7 @@ def digest(result_dir):
                 document = json.loads(content)
                 if isinstance(document.get("configuration"), dict):
                     document["configuration"].pop("execution", None)
+                    document["configuration"].pop("order_owner", None)
                 if isinstance(document.get("versions"), dict):
                     document["versions"].pop("python", None)
                 content = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
