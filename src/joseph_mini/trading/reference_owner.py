@@ -261,50 +261,57 @@ class MiniReferenceOrderOwner:
         actions: list[OrderOwnerAction] = []
         remainders: list[RemainderRecord] = []
         fills: list[ExecutionReport] = []
-        for report in self.session.reports():
-            if report.order_id not in self.physical:
-                raise OrderOwnerError(f"unknown order {report.order_id}")
-            if report.report_id in self.reports:
-                if self.reports[report.report_id] != report:
-                    raise OrderOwnerError(f"conflicting report {report.report_id}")
-                continue
-            item = self.physical[report.order_id]
-            if report.kind == "fill":
-                if (
-                    item.terminal is not None
-                    or report.quantity is None
-                    or report.quantity > item.remaining + 1e-9
-                ):
-                    raise OrderOwnerError(f"invalid fill for {report.order_id}")
-                qty = report.quantity
-                item = replace(
-                    item, filled=item.filled + qty, value=item.value + qty * (report.price or 0)
-                )
-                pos = self.positions.setdefault(item.order.symbol, {"long": 0.0, "short": 0.0})
-                side = self._side(item.order)
-                pos[side] = pos.get(side, 0.0) + qty * (1 if item.order.offset == "OPEN" else -1)
-                fills.append(report)
-            elif report.kind in ("cancel", "reject"):
-                if item.terminal is not None:
-                    raise OrderOwnerError(f"conflicting terminal report for {report.order_id}")
-                unfilled = item.remaining
-                item = replace(item, terminal=report.kind)
-                lid = item.order.logical_order_id
-                if lid is not None and unfilled:
-                    logical = self.logical[lid]
-                    self.logical[lid] = replace(logical, abandoned=logical.abandoned + unfilled)
-                    remainders.append(
-                        RemainderRecord(
-                            lid,
-                            item.order.order_id,
-                            unfilled,
-                            0,
-                            unfilled,
-                            item.cancel_reason or report.kind,
-                        )
+        before = self.checkpoint()
+        try:
+            for report in self.session.reports():
+                if report.order_id not in self.physical:
+                    raise OrderOwnerError(f"unknown order {report.order_id}")
+                if report.report_id in self.reports:
+                    if self.reports[report.report_id] != report:
+                        raise OrderOwnerError(f"conflicting report {report.report_id}")
+                    continue
+                item = self.physical[report.order_id]
+                if report.kind == "fill":
+                    if (
+                        item.terminal is not None
+                        or report.quantity is None
+                        or report.quantity > item.remaining + 1e-9
+                    ):
+                        raise OrderOwnerError(f"invalid fill for {report.order_id}")
+                    qty = report.quantity
+                    item = replace(
+                        item, filled=item.filled + qty, value=item.value + qty * (report.price or 0)
                     )
-            self.physical[report.order_id] = replace(item, reports=(*item.reports, report))
-            self.reports[report.report_id] = report
+                    pos = self.positions.setdefault(item.order.symbol, {"long": 0.0, "short": 0.0})
+                    side = self._side(item.order)
+                    pos[side] = pos.get(side, 0.0) + qty * (
+                        1 if item.order.offset == "OPEN" else -1
+                    )
+                    fills.append(report)
+                elif report.kind in ("cancel", "reject"):
+                    if item.terminal is not None:
+                        raise OrderOwnerError(f"conflicting terminal report for {report.order_id}")
+                    unfilled = item.remaining
+                    item = replace(item, terminal=report.kind)
+                    lid = item.order.logical_order_id
+                    if lid is not None and unfilled:
+                        logical = self.logical[lid]
+                        self.logical[lid] = replace(logical, abandoned=logical.abandoned + unfilled)
+                        remainders.append(
+                            RemainderRecord(
+                                lid,
+                                item.order.order_id,
+                                unfilled,
+                                0,
+                                unfilled,
+                                item.cancel_reason or report.kind,
+                            )
+                        )
+                self.physical[report.order_id] = replace(item, reports=(*item.reports, report))
+                self.reports[report.report_id] = report
+        except Exception:
+            self.restore(before)
+            raise
         self.marks.update(marks)
 
         def request(
@@ -390,10 +397,27 @@ class MiniReferenceOrderOwner:
             status = "ACCEPTED"
         elif inflight:
             status = "PENDING"
-        elif items:
+        elif items and (
+            filled > 0
+            or any(
+                item.terminal != "reject" or any(report.kind == "placed" for report in item.reports)
+                for item in items
+            )
+        ):
             status = "CANCELLED"
         else:
             status = "REJECTED"
+        terminal_reason = logical.reason
+        if status in ("REJECTED", "CANCELLED"):
+            for report in self.reports.values():
+                if (
+                    report.kind in ("reject", "cancel")
+                    and self.physical[report.order_id].order.logical_order_id == logical_order_id
+                ):
+                    terminal_reason = (
+                        report.reason or self.physical[report.order_id].cancel_reason or report.kind
+                    )
+                    break
         return LogicalOrderSummary(
             logical_order_id,
             logical.order.decision_id,
@@ -403,7 +427,7 @@ class MiniReferenceOrderOwner:
             inflight,
             sum(item.value for item in items) / filled if filled else None,
             status,
-            logical.reason,
+            terminal_reason,
             len(items),
         )
 

@@ -80,3 +80,85 @@ def test_checkpoint_restore_isolates_subsequent_mutations():
     owner.restore(admitted)
     owner.cancel_order("physical-1", reason="test again", at=at)
     assert len(session.cancelled) == 2
+
+
+def _orders(at):
+    from joseph_api.execution import LogicalOrder, PhysicalOrder
+
+    fields = {
+        "symbol": "IF2506",
+        "side": "BUY",
+        "offset": "OPEN",
+        "type": "MARKET",
+        "quantity": 2,
+        "timing": "next_open",
+        "as_of": at,
+    }
+    logical = LogicalOrder.model_validate(
+        {**fields, "order_id": "logical", "decision_id": "decision", "leg": 0}
+    )
+    physical = PhysicalOrder.model_validate(
+        {**fields, "order_id": "physical", "logical_order_id": "logical"}
+    )
+    return logical, physical
+
+
+def _report(at, report_id, order_id, kind, **kwargs):
+    from joseph_api.execution import ExecutionReport
+
+    return ExecutionReport.model_validate(
+        {
+            "report_id": report_id,
+            "order_id": order_id,
+            "kind": kind,
+            "gateway_id": "gw-bar",
+            "venue_clock": at,
+            **kwargs,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("placed", "kind", "expected"),
+    [(False, "reject", "REJECTED"), (True, "reject", "CANCELLED"), (True, "cancel", "CANCELLED")],
+)
+def test_gateway_terminal_status_and_reason(placed, kind, expected):
+    from datetime import datetime
+
+    at = datetime.fromisoformat("2025-01-01T09:00:00")
+    session = _RecordingSession()
+    owner = make_ref_owner(session=session, planner=None, policy={})
+    logical, physical = _orders(at)
+    owner.submit_logical(logical, marks={}, at=at)
+    owner.submit_physical(physical, marks={}, at=at)
+    reports = [_report(at, "placed", "physical", "placed")] if placed else []
+    reports.append(_report(at, "terminal", "physical", kind, reason="venue reason"))
+    session.batches.append(reports)
+    owner.step(at=at, marks={})
+    summary = owner.logical_status("logical")
+    assert summary.status == expected
+    assert summary.terminal_reason == "venue reason"
+
+
+def test_failed_report_batch_rolls_back_and_fill_can_be_replayed():
+    from datetime import datetime
+
+    at = datetime.fromisoformat("2025-01-01T09:00:00")
+    session = _RecordingSession()
+    owner = make_ref_owner(session=session, planner=None, policy={})
+    logical, physical = _orders(at)
+    owner.submit_logical(logical, marks={}, at=at)
+    owner.submit_physical(physical, marks={}, at=at)
+    before = owner.snapshot()
+    status = owner.logical_status("logical")
+    fill = _report(at, "fill", "physical", "fill", quantity=1, price=100, trading_day=at.date())
+    invalid = _report(at, "unknown", "missing", "placed")
+    session.batches.append([fill, invalid])
+    with pytest.raises(OrderOwnerError, match="unknown order"):
+        owner.step(at=at, marks={})
+    assert owner.snapshot() == before
+    assert owner.logical_status("logical") == status
+    session.batches.append([fill])
+    result = owner.step(at=at, marks={})
+    assert result.fills == (fill,)
+    assert owner.logical_status("logical").filled_quantity == 1
