@@ -1292,7 +1292,7 @@ def test_contract_owner_rejects_mixed_known_and_carried_fill_batch(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "case", ["oversize", "wrong-parent", "duplicate", "split", "altered", "renamed"]
+    "case", ["oversize", "wrong-parent", "duplicate", "split", "altered", "renamed", "deadline"]
 )
 def test_logical_batch_preflight_refuses_all_before_gateway(case):
     from datetime import datetime
@@ -1338,17 +1338,22 @@ def test_logical_batch_preflight_refuses_all_before_gateway(case):
         second = second.model_copy(update={"logical_order_id": "wrong"})
     elif case == "duplicate":
         second = second.model_copy(update={"order_id": "child"})
-    elif case in ("altered", "renamed"):
+    elif case in ("altered", "renamed", "deadline"):
         child = child.model_copy(update={"order_id": "logical", "quantity": 2})
-        child = child.model_copy(
-            update={"side": "SELL"} if case == "altered" else {"order_id": "renamed"}
-        )
+        updates = {
+            "altered": {"side": "SELL"},
+            "renamed": {"order_id": "renamed"},
+            "deadline": {"deadline": at},
+        }
+        child = child.model_copy(update=updates[case])
 
     class Planner:
-        features = ("single-physical",) if case in ("altered", "renamed") else ()
+        features = ("single-physical",) if case in ("altered", "renamed", "deadline") else ()
 
         def plan(self, *args, **kwargs):
-            return PlanResult((child,) if case in ("altered", "renamed") else (child, second))
+            return PlanResult(
+                (child,) if case in ("altered", "renamed", "deadline") else (child, second)
+            )
 
     session = _RecordingSession()
     ledger, positions = LedgerStore(1000, init_timestamp=at), PositionManager()
@@ -1369,9 +1374,11 @@ def test_logical_batch_preflight_refuses_all_before_gateway(case):
     owner.begin_day(context)
     result = owner.submit_logical(order, marks={symbol: 100}, at=at)
     assert not result.admitted and len(result.refused) == (
-        1 if case in ("altered", "renamed") else 2
+        1 if case in ("altered", "renamed", "deadline") else 2
     )
     assert not session.submitted
+    if case == "deadline":
+        assert result.refused[0].reason == "deadline-cancel is unsupported"
     assert owner.logical_status(order.order_id).terminal_reason == result.refused[0].reason
 
 
@@ -1515,3 +1522,89 @@ def test_contract_owner_failure_safety(case):
         if case == "retry":
             with pytest.raises(ValueError, match="open a new engine"):
                 engine.replay_day(events=[(order, bar)], **common)
+
+
+@pytest.mark.parametrize("mini_day", [False, True])
+def test_physical_deadline_refused_before_submission(mini_day):
+    from datetime import datetime
+
+    from joseph_api.execution import PhysicalOrder
+
+    from joseph_mini.oms.vectors import _RecordingSession
+    from joseph_mini.trading.accounting import FuturesFillAccounting
+    from joseph_mini.trading.day_context import MiniDayContext
+    from joseph_mini.trading.ledger import LedgerStore
+    from joseph_mini.trading.position import PositionManager
+    from joseph_mini.trading.reference_owner import MiniReferenceOrderOwner
+
+    symbol, at = "CFFEX.IF2502", datetime(2025, 1, 2, 10)
+    order = PhysicalOrder.model_validate(
+        {
+            "order_id": "deadline",
+            "symbol": symbol,
+            "side": "BUY",
+            "offset": "OPEN",
+            "type": "MARKET",
+            "quantity": 1,
+            "timing": "next_open",
+            "as_of": at,
+            "deadline": at,
+        }
+    )
+    session = _RecordingSession()
+    owner = MiniReferenceOrderOwner(session=session)
+    if mini_day:
+        ledger, positions = LedgerStore(1000, init_timestamp=at), PositionManager()
+        owner.begin_day(
+            MiniDayContext(
+                at.date(),
+                ledger,
+                positions,
+                FuturesFillAccounting(ledger=ledger, position_manager=positions),
+                {symbol: 1},
+                {symbol: 0.1},
+                Costs(),
+                True,
+                False,
+                True,
+            )
+        )
+    result = owner.submit_physical(order, marks={symbol: 100}, at=at)
+    assert not result.admitted
+    assert [(r.order_id, r.reason) for r in result.refused] == [
+        ("deadline", "deadline-cancel is unsupported")
+    ]
+    assert not session.submitted
+
+
+def test_standalone_deadline_preflight_refuses_entire_batch():
+    from datetime import datetime
+
+    from joseph_api.execution import PhysicalOrder
+
+    from joseph_mini.oms.vectors import _RecordingSession
+    from joseph_mini.trading.reference_owner import MiniReferenceOrderOwner
+
+    at = datetime(2025, 1, 2, 10)
+    order = PhysicalOrder.model_validate(
+        {
+            "order_id": "first",
+            "symbol": "CFFEX.IF2502",
+            "side": "BUY",
+            "offset": "OPEN",
+            "type": "MARKET",
+            "quantity": 1,
+            "timing": "next_open",
+            "as_of": at,
+        }
+    )
+    deadline_order = order.model_copy(update={"order_id": "second", "deadline": at})
+    session = _RecordingSession()
+    owner = MiniReferenceOrderOwner(session=session)
+    result = owner._admit((order, deadline_order))
+    assert not result.admitted
+    assert [(r.order_id, r.reason) for r in result.refused] == [
+        ("first", "deadline-cancel is unsupported"),
+        ("second", "deadline-cancel is unsupported"),
+    ]
+    assert not session.submitted

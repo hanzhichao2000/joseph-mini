@@ -639,6 +639,9 @@ class MiniReferenceOrderOwner:
         proposed: dict[str, float] = {}
         reason = None
         for order in orders:
+            if order.deadline is not None:
+                reason = "deadline-cancel is unsupported"
+                break
             lid = order.logical_order_id
             if lid is not None and lid not in self.logical:
                 reason = f"physical {order.order_id}: unknown logical order {lid}"
@@ -808,7 +811,9 @@ class MiniReferenceOrderOwner:
                 )
             ids = [child.order_id for child in orders]
             reason = None
-            if any(child.logical_order_id != order.order_id for child in orders):
+            if any(child.deadline is not None for child in orders):
+                reason = "deadline-cancel is unsupported"
+            elif any(child.logical_order_id != order.order_id for child in orders):
                 reason = "physical order has incorrect logical order id"
             elif len(ids) != len(set(ids)) or any(oid in self._known_orders for oid in ids):
                 reason = "duplicate physical order id"
@@ -880,6 +885,10 @@ class MiniReferenceOrderOwner:
     def submit_physical(
         self, order: PhysicalOrder, *, marks: Mapping[str, float], at: datetime
     ) -> AdmissionResult:
+        if order.deadline is not None:
+            return AdmissionResult(
+                refused=(PhysicalRefusal(order.order_id, "deadline-cancel is unsupported"),)
+            )
         self.marks.update(marks)
         if self._day is not None:
             return self._place_day_physical(
