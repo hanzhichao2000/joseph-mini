@@ -73,7 +73,7 @@ def build(session, planner=None, **inputs): return FakeOwner(session, planner)
 
 def test_discover_and_open(plugin):
     session = FakeSession()
-    assert set(discover_order_owners()) == {"fake"}
+    assert {"fake", "mini-reference"} <= set(discover_order_owners())
     owner = open_order_owner("fake", session=session)
     assert isinstance(owner, OrderOwner)
     assert owner.session is session and owner.planner is None
