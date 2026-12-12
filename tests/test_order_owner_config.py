@@ -47,6 +47,7 @@ def test_unknown_order_owner_fails_before_data_access(tmp_path, monkeypatch):
     assert "/private/password" not in str(exc.value)
     assert "/private/password" not in "".join(traceback.format_exception(exc.value))
     assert exc.value.__cause__ is None
+    assert exc.value.__context__ is None
 
 
 @pytest.mark.parametrize("order_owner", ["/private/secret", ["/private/secret"]])

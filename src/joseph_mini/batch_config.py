@@ -220,11 +220,15 @@ def load_config(path: Path, *, start: str | None = None, end: str | None = None)
         raise ValueError("start and end must be supplied together")
     if start is not None and isinstance(data, dict):
         data = {**data, "start": start, "end": end}
+    config_error: ConfigError | None = None
     try:
         return BatchConfig.model_validate(data)
     except ValidationError as exc:
         for error in exc.errors():
             cause = error.get("ctx", {}).get("error")
             if isinstance(cause, ConfigError):
-                raise cause from None
-        raise
+                config_error = cause
+                break
+        if config_error is None:
+            raise
+    raise ConfigError(str(config_error))
