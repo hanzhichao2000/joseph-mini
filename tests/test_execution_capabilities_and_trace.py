@@ -305,3 +305,152 @@ def test_split_trace_full_bidirectional_joins(tmp_path, results_instance):  # no
             orders[remainder["physical_order_id"]]["logical_order_id"]
             == remainder["logical_order_id"]
         )
+
+
+def test_opened_instance_declaration_rejected_before_market_data(tmp_path, monkeypatch):
+    from joseph_exec_immediate import Immediate
+    from test_batch_weights import env_builder, rows
+
+    from joseph_mini import batch
+    from joseph_mini.batch import BatchError, run_batch
+
+    class Mutable(Immediate):
+        algo_id = "mutable"
+        features = ("single-physical",)
+
+        def __init__(self):
+            self.features = ("split",)
+            self.owner_needs = ()
+
+    discover = joseph_exec.discover_execution_algos
+    monkeypatch.setattr(
+        joseph_exec, "discover_execution_algos", lambda: {**discover(), "mutable": Mutable}
+    )
+    monkeypatch.setattr(joseph_exec, "open_execution", lambda _: joseph_exec.Execution(Mutable()))
+    admissions = []
+    original = batch._admit
+
+    def admit(config, capability, *args, **kwargs):
+        admissions.append(capability)
+        return original(config, capability, *args, **kwargs)
+
+    monkeypatch.setattr(batch, "_admit", admit)
+    path = env_builder(tmp_path, monkeypatch)(rows())
+    data = yaml.safe_load(path.read_text())
+    data["execution"] = "mutable"
+    path.write_text(yaml.safe_dump(data))
+    config = load_config(path, start="2025-01-02", end="2025-01-03")
+    with pytest.raises(BatchError, match="mutable.*stepping"):
+        run_batch(config, base_dir=tmp_path / "work", output=tmp_path / "out")
+    assert admissions == ["trading_calendar"]
+
+
+def test_external_split_owner_stepped_trace_round_trip(tmp_path, monkeypatch, results_instance):  # noqa: F811
+    from datetime import datetime, timedelta
+
+    from oms_test_owner import ContractTestOwner
+    from test_batch_next_open import engine_bar
+    from test_execution_routing import make_recording_engine
+
+    from joseph_mini.trading import day_engine
+
+    class Split:
+        algo_id = "stepped"
+        capabilities = ()
+        features = ("split",)
+        owner_needs = ("stepping", "deadline-cancel")
+
+        def child(self, order, at, name):
+            command = order.command
+            return joseph_exec.ChildOrder(
+                symbol=command.symbol,
+                side=command.side,
+                offset=command.offset,
+                type="LIMIT" if name == "wakeup" else command.type,
+                quantity=1,
+                price=1 if name == "wakeup" else command.price,
+                timing=command.timing,
+                deadline=at + timedelta(hours=1) if name == "wakeup" else None,
+                as_of=at,
+                after=command.after,
+                order_id=name,
+                logical_order_id=command.order_id,
+            )
+
+        def on_order(self, order, context):
+            context.sink.submit(self.child(order, order.command.as_of, "initial"))
+            context.sink.schedule_wakeup(order.command.as_of + timedelta(hours=1))
+
+        def on_later(self, order, context):
+            context.sink.submit(self.child(order, context.clock, "wakeup"))
+
+    monkeypatch.setattr(
+        day_engine,
+        "open_order_owner",
+        lambda name, **kwargs: ContractTestOwner(
+            **kwargs,
+            policy={"margin_per_lot": 1},
+            features=("bar", "stepping", "deadline-cancel"),
+        ),
+    )
+    engine, _ = make_recording_engine(joseph_exec.Execution(Split()))
+    symbol = "CFFEX.IF2502"
+    bars = [engine_bar(2, hour, symbol) for hour in ("10:00", "11:00", "12:00")]
+    result = engine.replay_target_day(
+        trading_date=bars[0].trading_date,
+        opportunities=[(symbol, 3, {symbol}, {symbol: bars[0]})],
+        contract_bars=[{symbol: bar} for bar in bars],
+        settlement_price={symbol: 100},
+        margin_rates={symbol: 1},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        next_open=True,
+    )
+    traced = _trace_instance(results_instance)
+    day = bars[0].trading_date
+    decision_id = f"{day}#0"
+    traced = replace(
+        traced,
+        days=((day, result),),
+        split_trace=True,
+        logical_orders=result.logical_orders,
+        remainders=result.remainders,
+        physical_logical_ids=result.physical_logical_ids,
+        decisions=[
+            {
+                "decision_id": decision_id,
+                "trading_date": day,
+                "timestamp": bars[0].timestamp,
+                "symbol": symbol,
+                "target_quantity": 3.0,
+                "weight": 1.0,
+                "inputs": {},
+            }
+        ],
+        sessions=(day,),
+    )
+    reserve_output(tmp_path)
+    write_results(tmp_path, day, day, [traced], date_source="cli")
+    tables = read_results(tmp_path).instances[traced.instance_id].tables
+    decisions = {row["decision_id"]: row for row in tables["decisions"].to_pylist()}
+    logical = {row["logical_order_id"]: row for row in tables["logical_orders"].to_pylist()}
+    orders = {row["order_id"]: row for row in tables["orders"].to_pylist()}
+    fills = tables["fills"].to_pylist()
+    remainders = tables["remainders"].to_pylist()
+    assert set(orders) == {"initial", "wakeup"}
+    assert len(logical) == 1 and set(decisions) == {decision_id}
+    lid = next(iter(logical))
+    assert logical[lid]["decision_id"] == decision_id
+    assert {row["logical_order_id"] for row in orders.values()} == {lid}
+    assert {row["order_id"] for row in fills} == {"initial"}
+    assert {row["physical_order_id"] for row in remainders} == {"wakeup"}
+    assert orders["initial"]["status"] == "FILLED"
+    assert orders["wakeup"]["status"] == "CANCELLED"
+    for fill in fills:
+        assert decisions[logical[orders[fill["order_id"]]["logical_order_id"]]["decision_id"]]
+    assert remainders
+    for remainder in remainders:
+        assert (
+            orders[remainder["physical_order_id"]]["logical_order_id"]
+            == remainder["logical_order_id"]
+            == lid
+        )

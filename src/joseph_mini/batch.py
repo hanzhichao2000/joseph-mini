@@ -1303,7 +1303,9 @@ def run_batch(
                     declaration.require_clock_demand(strategy_cells.keys())
                     execution = joseph_exec.open_execution(config.execution)
                     try:
-                        validate_execution_config(config, decision_timing=strategy.decision_timing)
+                        validate_execution_config(
+                            config, decision_timing=strategy.decision_timing, execution=execution
+                        )
                     except ConfigError as exc:
                         raise BatchError(str(exc)) from None
                     try:

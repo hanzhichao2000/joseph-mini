@@ -51,7 +51,7 @@ class _ProbeSession:
 
 
 def validate_execution_config(
-    config: Any, *, decision_timing: str | None = None, owners: Any = None
+    config: Any, *, decision_timing: str | None = None, owners: Any = None, execution: Any = None
 ) -> None:
     if owners is None:
         owners = discover_order_owners()
@@ -78,15 +78,16 @@ def validate_execution_config(
     try:
         algo_factory = algorithms[config.execution]
         declared = getattr(algo_factory, "features", None)
-        execution = (
-            joseph_exec.open_execution(config.execution)
-            if declared is None
-            else SimpleNamespace(
-                algo_id=getattr(algo_factory, "algo_id", config.execution),
-                features=declared,
-                owner_needs=getattr(algo_factory, "owner_needs", ()),
+        if execution is None:
+            execution = (
+                joseph_exec.open_execution(config.execution)
+                if declared is None
+                else SimpleNamespace(
+                    algo_id=getattr(algo_factory, "algo_id", config.execution),
+                    features=declared,
+                    owner_needs=getattr(algo_factory, "owner_needs", ()),
+                )
             )
-        )
         joseph_exec.validate_declaration(cast(Any, execution))
         factory = owners[config.order_owner]
         features = getattr(factory, "features", None)
