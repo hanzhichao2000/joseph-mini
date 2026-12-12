@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
+from joseph_api.execution import ExecutionReport
+
 from joseph_mini.trading.accounting import FuturesFillAccounting
 from joseph_mini.trading.ledger import LedgerStore
 from joseph_mini.trading.models import Bar, Fill, Order, PhysicalAccount
@@ -75,3 +77,6 @@ class MiniDayContext:
     actions: list[OrderAction] = field(default_factory=list)
     latest_bars: dict[str, Bar] = field(default_factory=dict)
     published: set[str] = field(default_factory=set)
+    reports: list[ExecutionReport] = field(default_factory=list)
+    report_cursor: int = 0
+    action_cursor: int = 0

@@ -345,8 +345,42 @@ def replay_day(
                 continue
             if report.trading_day != trading_date:
                 raise ValueError("fill trading date differs from the replayed day")
-            symbol, side, offset = admitted_meta[report.order_id]
             assert report.price is not None and report.quantity is not None
+            metadata = admitted_meta.get(report.order_id)
+            if metadata is None:
+                if len(result.fills) != 1:
+                    raise ValueError(f"cannot uniquely resolve carried fill {report.order_id}")
+                current: dict[tuple[str, str], float] = {
+                    (p.symbol, p.direction): p.quantity for p in positions.get_all_positions()
+                }
+                candidates: list[tuple[str, OrderSide, OrderOffset]] = []
+                rows = {row.symbol: row for row in owner.snapshot().positions}
+                for symbol in {key[0] for key in current} | rows.keys():
+                    row = rows.get(symbol)
+                    for direction, value in (
+                        ("LONG", row.current_long if row else 0.0),
+                        ("SHORT", row.current_short if row else 0.0),
+                    ):
+                        if not isfinite(value):
+                            continue
+                        delta = value - current.get((symbol, direction), 0.0)
+                        if abs(abs(delta) - report.quantity) <= 1e-9:
+                            if direction == "LONG":
+                                candidates.append(
+                                    (symbol, "BUY", "OPEN")
+                                    if delta > 0
+                                    else (symbol, "SELL", "CLOSE")
+                                )
+                            else:
+                                candidates.append(
+                                    (symbol, "SELL", "OPEN")
+                                    if delta > 0
+                                    else (symbol, "BUY", "CLOSE")
+                                )
+                if len(candidates) != 1:
+                    raise ValueError(f"cannot uniquely resolve carried fill {report.order_id}")
+                metadata = candidates[0]
+            symbol, side, offset = metadata
             fill = Fill(
                 fill_id=report.report_id,
                 order_id=report.order_id,
@@ -544,9 +578,12 @@ def replay_day(
                                 f"{trading_date.isoformat()}#{opportunity_index}",
                                 attempt,
                             )
-                            accepted = bool(admission and admission.admitted)
+                            accepted = bool(
+                                admission and admission.admitted and not admission.refused
+                            )
                             if accepted and candidate.offset != "OPEN":
-                                closing_ids.append(candidate.order_id)
+                                assert admission is not None
+                                closing_ids.extend(item.order_id for item in admission.admitted)
                             elif not accepted and leg.offset != "OPEN":
                                 closes_placed = False
                     continue

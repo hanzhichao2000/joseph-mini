@@ -371,8 +371,12 @@ class MiniReferenceOrderOwner:
                     frozen_margin=max(long_margin, short_margin),
                     frozen_cash=0.0,
                 )
+                state = self._oms.snapshot(order.order_id)
+                remaining = order.model_copy(
+                    update={"quantity": state.quantity - state.filled_quantity}
+                )
                 self._reserved_margins[order.order_id] = opening_margin(
-                    order,
+                    remaining,
                     bar.close,
                     price,
                     day.multipliers[order.symbol],
@@ -398,8 +402,12 @@ class MiniReferenceOrderOwner:
         for order_id in marked:
             order, bar, decision = self._held_orders[order_id]
             record = self._reserved_margins[order_id]
+            state = self._oms.snapshot(order_id)
+            remaining = order.model_copy(
+                update={"quantity": state.quantity - state.filled_quantity}
+            )
             reason, _ = self.admit_opening(
-                order,
+                remaining,
                 bar.close,
                 day.latest_bars.get(order.symbol, bar).close,
                 exclude=order_id,
@@ -426,7 +434,7 @@ class MiniReferenceOrderOwner:
                 )
         return cancelled
 
-    def drain(self, fills: list[ExecutionReport] | None = None) -> bool:
+    def drain(self) -> bool:
         if self._day is None:
             raise OrderOwnerError("no Mini day is bound")
         day = self._day
@@ -472,8 +480,7 @@ class MiniReferenceOrderOwner:
                     margin_rate=day.fill_rates[fill.symbol],
                 )
                 day.fills.append(fill)
-                if fills is not None:
-                    fills.append(report)
+                day.reports.append(report)
                 landed = True
             elif report.kind is ExecutionReportKind.CANCEL:
                 if self._oms.snapshot(report.order_id).status in ("ACCEPTED", "PARTIAL"):
@@ -740,6 +747,10 @@ class MiniReferenceOrderOwner:
         if self.drain() and self.recheck(order.as_of):
             self.drain()
         state = self._oms.snapshot(order.order_id)
+        if state.status == "REJECTED":
+            return AdmissionResult(
+                refused=(PhysicalRefusal(order.order_id, state.reason or "rejected"),)
+            )
         if forced and state.status != "FILLED":
             raise ValueError(f"forced close returned no fill for {order.symbol}")
         if state.status in ("ACCEPTED", "PARTIAL"):
@@ -749,6 +760,7 @@ class MiniReferenceOrderOwner:
             self._held_orders[order.order_id] = (mini, bar, decision)
             if record is not None:
                 self._reserved_margins[order.order_id] = record
+                self.refresh_margins()
         if (
             day.has_target
             and state.status != "FILLED"
@@ -851,11 +863,10 @@ class MiniReferenceOrderOwner:
     ) -> StepResult:
         if self._day is not None:
             self.marks.update(marks)
-            day_fills: list[ExecutionReport] = []
-            action_start = len(self._day.actions)
-            landed = self.drain(day_fills)
+            day = self._day
+            landed = self.drain()
             if (landed or window_end) and self.recheck(at):
-                self.drain(day_fills)
+                self.drain()
             day_actions = tuple(
                 OrderOwnerAction(
                     action.trading_date,
@@ -867,9 +878,12 @@ class MiniReferenceOrderOwner:
                     action.required_margin,
                     action.available_margin,
                 )
-                for action in self._day.actions[action_start:]
+                for action in day.actions[day.action_cursor :]
             )
-            return StepResult(actions=day_actions, fills=tuple(day_fills))
+            day_fills = tuple(day.reports[day.report_cursor :])
+            day.action_cursor = len(day.actions)
+            day.report_cursor = len(day.reports)
+            return StepResult(actions=day_actions, fills=day_fills)
         actions: list[OrderOwnerAction] = []
         remainders: list[RemainderRecord] = []
         fills: list[ExecutionReport] = []
