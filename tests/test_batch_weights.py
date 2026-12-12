@@ -1005,7 +1005,7 @@ def test_weight_cold_and_warm_cache_results_match(tmp_path, env):
 
 def test_weights_become_engine_days_sized_by_the_portfolio(tmp_path, env):
     result = run(tmp_path, env(rows()))
-    assert result.manifest["format_version"] == "v2"
+    assert result.manifest["format_version"] == "v3"
     capabilities = [entry["capability"] for entry in result.manifest["instances"][0]["provenance"]]
     assert set(capabilities) == set(CAPABILITIES)
     tables = result.instances["strategy-1"].tables

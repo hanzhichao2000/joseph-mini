@@ -277,6 +277,117 @@ def test_orders_placement_clock_round_trip(tmp_path, instance):
     assert all(value is None for value in orders["placed_at"].to_pylist()[1:])
 
 
+def test_v3_reader_resolves_receipts_without_mutating_manifest(tmp_path, instance):
+    from copy import deepcopy
+
+    from joseph_mini.batch_results import resolve_manifest_receipts
+
+    reserve_output(tmp_path)
+    write_results(tmp_path, START, END, [_trace_instance(instance)], date_source="cli")
+    path = tmp_path / "manifest.json"
+    document = json.loads(path.read_text())
+    receipt = {"source": "fixture", "items": [1, 2]}
+    document["format_version"] = "v3"
+    document["receipts"] = {"key": receipt}
+    document["instances"][0]["provenance"] = [
+        {"receipt_ref": "key", "revisions": [{"receipt_ref": "key"}]}
+    ]
+    path.write_text(json.dumps(document))
+    result = read_results(tmp_path)
+    original = deepcopy(result.manifest)
+    resolved = resolve_manifest_receipts(result.manifest)
+    assert result.manifest == original
+    assert "receipts" not in resolved
+    assert resolved["format_version"] == "v3"
+    assert resolved["instances"][0]["provenance"] == [
+        {"receipt": receipt, "revisions": [{"receipt": receipt}]}
+    ]
+    resolved["instances"][0]["provenance"][0]["receipt"]["items"].append(3)
+    assert result.manifest == original
+
+
+@pytest.mark.parametrize(
+    "case", ["missing", "dangling", "conflict", "non_dict", "v2_table", "v2_ref"]
+)
+def test_reader_rejects_invalid_receipt_references(tmp_path, instance, case):
+    reserve_output(tmp_path)
+    write_results(tmp_path, START, END, [_trace_instance(instance)], date_source="cli")
+    path = tmp_path / "manifest.json"
+    document = json.loads(path.read_text())
+    document["format_version"] = "v3"
+    document["receipts"] = {"key": {"value": 1}}
+    source = document["instances"][0]["provenance"][0]
+    if case == "missing":
+        del document["receipts"]
+    elif case == "dangling":
+        source["revisions"] = [{"receipt_ref": "missing"}]
+    elif case == "conflict":
+        source.update(receipt_ref="key", receipt={"value": 2})
+    elif case == "non_dict":
+        document["receipts"] = {"key": 1}
+    elif case == "v2_table":
+        document["format_version"] = "v2"
+    else:
+        document["format_version"] = "v2"
+        del document["receipts"]
+        source["revisions"] = [{"receipt_ref": "key"}]
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError):
+        read_results(tmp_path)
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_legacy_reader_rejects_null_receipts(tmp_path, instance, version):
+    reserve_output(tmp_path)
+    write_results(tmp_path, START, END, [instance], date_source="cli" if version == "v2" else None)
+    path = tmp_path / "manifest.json"
+    document = json.loads(path.read_text())
+    document["format_version"] = version
+    document["receipts"] = None
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="receipts table requires"):
+        read_results(tmp_path)
+
+
+def test_traced_writer_serializes_plain_receipt_json_values(tmp_path, instance):
+    from pydantic import TypeAdapter
+
+    from joseph_mini.batch_results import resolve_manifest_receipts
+
+    receipt = {"day": date(2024, 1, 3), "timestamp": datetime(2024, 1, 3, 10, 30)}
+    expected = TypeAdapter(dict[str, object]).dump_python(receipt, mode="json")
+    reserve_output(tmp_path)
+    write_results(
+        tmp_path,
+        START,
+        END,
+        [replace(instance, provenance=[{"receipt": receipt}])],
+        date_source="cli",
+    )
+    manifest = read_results(tmp_path).manifest
+    assert manifest["format_version"] == "v3"
+    assert resolve_manifest_receipts(manifest)["instances"][0]["provenance"] == [
+        {"receipt": expected}
+    ]
+
+
+def test_traced_writer_deduplicates_source_and_revision_receipts(tmp_path, instance):
+    from joseph_mini.batch_results import _WindowReceipt, resolve_manifest_receipts
+
+    receipt = _WindowReceipt({"source": "fixture", "revision_id": "r1", "content_digest": "abc"})
+    provenance = [{"receipt": {}, "revisions": [{"receipt": receipt}, {"receipt": receipt}]}]
+    reserve_output(tmp_path)
+    write_results(
+        tmp_path, START, END, [replace(instance, provenance=provenance)], date_source="cli"
+    )
+    manifest = read_results(tmp_path).manifest
+    assert manifest["format_version"] == "v3"
+    assert len(manifest["receipts"]) == 2
+    source = manifest["instances"][0]["provenance"][0]
+    assert source["revisions"][0]["receipt_ref"] == source["revisions"][1]["receipt_ref"]
+    assert resolve_manifest_receipts(manifest)["instances"][0]["provenance"] == provenance
+
+
 def test_v1_result_stays_readable_without_trace(tmp_path, instance):
     reserve_output(tmp_path / "out")
     write_results(tmp_path / "out", START, END, [instance])
@@ -291,7 +402,7 @@ def test_v1_result_stays_readable_without_trace(tmp_path, instance):
     assert not (tmp_path / "out" / "run.json").exists()
 
 
-def test_v2_publishes_trace_and_run_metadata(tmp_path, instance):
+def test_v3_publishes_trace_and_run_metadata(tmp_path, instance):
     from joseph_mini.batch_results import _project
 
     configuration = {
@@ -311,7 +422,7 @@ def test_v2_publishes_trace_and_run_metadata(tmp_path, instance):
         base_dir=tmp_path,
     )
     result = read_results(tmp_path / "out")
-    assert result.manifest["format_version"] == "v2"
+    assert result.manifest["format_version"] == "v3"
     assert result.manifest["date_source"] == "cli" and result.manifest["run"] == "run.json"
     entry = result.manifest["instances"][0]
     assert entry["decisions_recorded"] is True
@@ -370,6 +481,11 @@ def test_run_metadata_records_optional_installed_distributions(tmp_path, instanc
 def test_v2_reader_accepts_legacy_run_metadata_without_input_bounds(tmp_path, instance):
     reserve_output(tmp_path)
     write_results(tmp_path, START, END, [_trace_instance(instance)], date_source="cli")
+    manifest_path = tmp_path / "manifest.json"
+    legacy_manifest = json.loads(manifest_path.read_text())
+    legacy_manifest["format_version"] = "v2"
+    del legacy_manifest["receipts"]
+    manifest_path.write_text(json.dumps(legacy_manifest))
     legacy_run = {
         "format_version": 1,
         "start": START.isoformat(),
@@ -394,6 +510,7 @@ def test_v2_reader_accepts_legacy_run_metadata_without_input_bounds(tmp_path, in
     result = read_results(tmp_path)
 
     assert result.manifest["format_version"] == "v2"
+    assert "receipts" not in result.manifest
     assert result.run == legacy_run
     published = result.instances["strategy-1"]
     assert published.tables["daily"]["trading_date"].to_pylist() == [START, END]
