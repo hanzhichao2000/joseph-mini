@@ -806,6 +806,19 @@ class MiniReferenceOrderOwner:
                         }
                     ),
                 )
+            ids = [child.order_id for child in orders]
+            reason = None
+            if any(child.logical_order_id != order.order_id for child in orders):
+                reason = "physical order has incorrect logical order id"
+            elif len(ids) != len(set(ids)) or any(oid in self._known_orders for oid in ids):
+                reason = "duplicate physical order id"
+            elif sum(child.quantity for child in orders) > order.quantity + 1e-9:
+                reason = "physical quantity exceeds logical quantity"
+            if reason is not None:
+                self._day_logical_refusals[order.order_id] = reason
+                return AdmissionResult(
+                    refused=tuple(PhysicalRefusal(c.order_id, reason) for c in orders)
+                )
             try:
                 day_text, index_text = order.decision_id.rsplit("#", 1)
                 decision = (date.fromisoformat(day_text), int(index_text))

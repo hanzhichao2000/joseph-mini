@@ -99,3 +99,37 @@ def test_configured_custom_order_owner_attached_via_discovery(tmp_path, monkeypa
     assert opened and all(call["session"] is not None for call in opened)
     record = json.loads((tmp_path / "out" / "run.json").read_text())
     assert record["configuration"]["order_owner"] == "custom-probe"
+
+
+def test_custom_owner_discovery_regular_batch(tmp_path, monkeypatch):
+    discover = host.discover_order_owners
+    opened = []
+
+    def custom(**kwargs):
+        opened.append(kwargs)
+        return discover()["mini-reference"](**kwargs)
+
+    def discover_custom():
+        return {**discover(), "custom-probe": custom}
+
+    monkeypatch.setattr(host, "discover_order_owners", discover_custom)
+    monkeypatch.setattr("joseph_mini.batch_config.discover_order_owners", discover_custom)
+    monkeypatch.setattr("joseph_mini.batch.discover_order_owners", discover_custom)
+    example = ROOT / "examples/batch-fixture"
+    monkeypatch.syspath_prepend(str(example))
+    monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_DATA", str(example / "rows.json"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    credentials = tmp_path / "xdg/joseph/.env"
+    credentials.parent.mkdir(parents=True)
+    credentials.write_text("JOSEPH_FIXTURE_MARKER=local-sample\n")
+    credentials.chmod(0o600)
+    config = load_config(
+        config_path(tmp_path, "custom-probe"), start="2025-01-02", end="2025-01-03"
+    )
+    output = tmp_path / "out"
+    run_batch(config, base_dir=tmp_path / "work", output=output, date_source="cli")
+    assert opened and all(call["session"] is not None for call in opened)
+    assert (
+        json.loads((output / "run.json").read_text())["configuration"]["order_owner"]
+        == "custom-probe"
+    )

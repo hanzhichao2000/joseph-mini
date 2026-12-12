@@ -99,6 +99,23 @@ class _ExecutionPlanningPort:
         if plan is None:
             commands: list[OrderCommand] = []
             self._execution.execute(planned, data=view, submit=commands.append)
+            fields = (
+                "symbol",
+                "side",
+                "offset",
+                "type",
+                "quantity",
+                "price",
+                "timing",
+                "as_of",
+                "after",
+            )
+            if len(commands) != 1 or any(
+                getattr(commands[0], field) != getattr(command, field) for field in fields
+            ):
+                raise joseph_exec.ExecutionRefused(
+                    "legacy execution must emit one unchanged command"
+                )
             children = [
                 PhysicalOrder.model_validate({**c.model_dump(), "logical_order_id": order.order_id})
                 for c in commands
@@ -196,6 +213,7 @@ def replay_day(
     _resize_target: Callable[[int, str, float, bool, bool], float] | None = None,
     _execution: joseph_exec.Execution | None = None,
     _decision_views: Mapping[datetime, joseph_exec.AsOfView] | None = None,
+    _owner_touched: list[bool] | None = None,
 ) -> DayResult:
     """Replay index futures with scalar or per-contract fill economics."""
     if not isfinite(initial_capital) or initial_capital < 0:
@@ -333,6 +351,8 @@ def replay_day(
     published_reports: set[str] = set()
 
     def advance(at: datetime, *, window_end: bool = False) -> None:
+        if _owner_touched is not None:
+            _owner_touched[0] = True
         result = owner.step(
             at=at,
             marks={symbol: bar.close for symbol, bar in latest.items()},
@@ -392,6 +412,8 @@ def replay_day(
                     raise ValueError("cannot attribute carried fill without owner.describe_order")
                 metadata = next(iter(deltas))
             symbol, side, offset = metadata
+            if report.fee is None:
+                raise ValueError("fill fee is required")
             fill = Fill(
                 fill_id=report.report_id,
                 order_id=report.order_id,
@@ -402,7 +424,7 @@ def replay_day(
                 offset=offset,
                 fill_price=report.price,
                 fill_quantity=report.quantity,
-                fee=report.fee if report.fee is not None else 0.0,
+                fee=report.fee,
                 reference_bar_open=None,
             )
             positions.validate_fill_batch([fill], target_leg=None)
@@ -663,6 +685,14 @@ def replay_day(
                         ),
                         last_bars[position.symbol],
                     )
+                    if begin_day is None:
+                        remaining = sum(
+                            p.quantity
+                            for p in positions.get_all_positions()
+                            if p.symbol == position.symbol and p.direction == position.direction
+                        )
+                        if remaining > 1e-9:
+                            raise ValueError(f"forced close returned no fill for {position.symbol}")
                     if (
                         not final_admission
                         or not final_admission.admitted
@@ -705,6 +735,8 @@ def replay_day(
                 }
                 marks = {symbol: item.close for symbol, item in latest.items()}
                 marks[order.symbol] = bar.close
+                if _owner_touched is not None:
+                    _owner_touched[0] = True
                 if event.decision_id is not None and _execution is not None:
                     admission = owner.submit_logical(
                         LogicalOrder.model_validate(
@@ -818,6 +850,7 @@ class TradingDayEngine:
         self._planner = (
             _ExecutionPlanningPort(self._execution) if self._execution is not None else None
         )
+        self._external_owner = owner is not None
         self._owner = (
             owner
             if owner is not None
@@ -982,6 +1015,7 @@ class TradingDayEngine:
             self._session_counter.reports_seen,
         )
         pushed_before = self._feed.pushed
+        owner_touched = [False]
         try:
             result = replay_day(
                 trading_date=trading_date,
@@ -998,6 +1032,7 @@ class TradingDayEngine:
                 _gateway=self._session_counter,
                 _feed=self._feed,
                 _owner=self._owner,
+                _owner_touched=owner_touched,
                 _session_admission=self._session_admission,
                 _finalize=finalize,
                 _target=(opportunities, used_ids),
@@ -1016,6 +1051,7 @@ class TradingDayEngine:
                 self._session_counter.calls > calls_before
                 or self._session_counter.reports_seen > reports_before
                 or (bool(held_before) and self._feed.pushed > pushed_before)
+                or (self._external_owner and owner_touched[0])
             )
             self._owner.restore(owner_before)
             self._failed = self._failed or reached_gateway
@@ -1061,6 +1097,7 @@ class TradingDayEngine:
             self._session_counter.reports_seen,
         )
         pushed_before = self._feed.pushed
+        owner_touched = [False]
         try:
             result = replay_day(
                 trading_date=trading_date,
@@ -1078,6 +1115,7 @@ class TradingDayEngine:
                 _gateway=self._session_counter,
                 _feed=self._feed,
                 _owner=self._owner,
+                _owner_touched=owner_touched,
             )
         except BaseException:
             # A day that asked something of the gateway, applied one of its reports, or pushed a
@@ -1087,6 +1125,7 @@ class TradingDayEngine:
                 self._session_counter.calls > calls_before
                 or self._session_counter.reports_seen > reports_before
                 or (bool(held_before) and self._feed.pushed > pushed_before)
+                or (self._external_owner and owner_touched[0])
             )
             self._owner.restore(owner_before)
             self._failed = self._failed or reached_gateway

@@ -1288,3 +1288,214 @@ def test_contract_owner_rejects_mixed_known_and_carried_fill_batch(monkeypatch):
             settlement_timestamp=datetime(2025, 1, 2, 15),
         )
     assert not applied
+
+
+@pytest.mark.parametrize("case", ["oversize", "wrong-parent", "duplicate"])
+def test_logical_batch_preflight_refuses_all_before_gateway(case):
+    from datetime import datetime
+
+    from joseph_api.execution import LogicalOrder, PhysicalOrder
+    from test_batch_next_open import engine_bar
+
+    from joseph_mini.oms.protocols import PlanResult
+    from joseph_mini.oms.vectors import _RecordingSession
+    from joseph_mini.trading.accounting import FuturesFillAccounting
+    from joseph_mini.trading.day_context import MiniDayContext
+    from joseph_mini.trading.ledger import LedgerStore
+    from joseph_mini.trading.position import PositionManager
+    from joseph_mini.trading.reference_owner import MiniReferenceOrderOwner
+
+    symbol, at = "CFFEX.IF2502", datetime(2025, 1, 2, 10)
+    order = LogicalOrder.model_validate(
+        {
+            "order_id": "logical",
+            "symbol": symbol,
+            "side": "BUY",
+            "offset": "OPEN",
+            "type": "MARKET",
+            "quantity": 2,
+            "timing": "next_open",
+            "as_of": at,
+            "decision_id": "2025-01-02#0",
+            "leg": 0,
+        }
+    )
+    child = PhysicalOrder.model_validate(
+        {
+            **order.model_dump(exclude={"decision_id", "leg"}),
+            "order_id": "child",
+            "quantity": 1,
+            "logical_order_id": "logical",
+        }
+    )
+    second = child.model_copy(update={"order_id": "other"})
+    if case == "oversize":
+        second = second.model_copy(update={"quantity": 2})
+    elif case == "wrong-parent":
+        second = second.model_copy(update={"logical_order_id": "wrong"})
+    else:
+        second = second.model_copy(update={"order_id": "child"})
+
+    class Planner:
+        def plan(self, *args, **kwargs):
+            return PlanResult((child, second))
+
+    session = _RecordingSession()
+    ledger, positions = LedgerStore(1000, init_timestamp=at), PositionManager()
+    context = MiniDayContext(
+        at.date(),
+        ledger,
+        positions,
+        FuturesFillAccounting(ledger=ledger, position_manager=positions),
+        {symbol: 1},
+        {symbol: 0.1},
+        Costs(),
+        True,
+        False,
+        True,
+    )
+    context.latest_bars[symbol] = engine_bar(2, "10:00", symbol)
+    owner = MiniReferenceOrderOwner(session=session, planner=Planner())
+    owner.begin_day(context)
+    result = owner.submit_logical(order, marks={symbol: 100}, at=at)
+    assert not result.admitted and len(result.refused) == 2
+    assert not session.submitted
+    assert owner.logical_status(order.order_id).terminal_reason == result.refused[0].reason
+
+
+def test_legacy_execution_rejects_multiple_children():
+    from datetime import datetime
+
+    import joseph_exec
+    from joseph_api.execution import LogicalOrder
+
+    from joseph_mini.trading.day_engine import _ExecutionPlanningPort
+
+    class Legacy:
+        def execute(self, planned, *, data, submit):
+            submit(planned.command)
+            submit(planned.command)
+
+    at = datetime(2025, 1, 2, 10)
+    order = LogicalOrder.model_validate(
+        {
+            "order_id": "logical",
+            "symbol": "CFFEX.IF2502",
+            "side": "BUY",
+            "offset": "OPEN",
+            "type": "MARKET",
+            "quantity": 1,
+            "timing": "same_close",
+            "as_of": at,
+            "decision_id": "2025-01-02#0",
+            "leg": 0,
+        }
+    )
+    with pytest.raises(joseph_exec.ExecutionRefused):
+        _ExecutionPlanningPort(Legacy()).plan(order, trigger="decision", at=at)
+
+
+@pytest.mark.parametrize("case", ["fee", "finalize", "retry"])
+def test_contract_owner_failure_safety(case):
+    from datetime import date, datetime
+
+    from joseph_api.execution import ExecutionReport, OrderBookSnapshot, PhysicalOrder
+    from test_batch_next_open import engine_bar
+
+    from joseph_mini.oms.protocols import AdmissionResult, StepResult
+    from joseph_mini.trading.models import Order
+
+    class ContractOwner:
+        def __init__(self):
+            self.pending = None
+            self.submissions = 0
+
+        def checkpoint(self):
+            return self.pending, self.submissions
+
+        def restore(self, state):
+            self.pending, self.submissions = state
+
+        def snapshot(self):
+            return OrderBookSnapshot()
+
+        def has_open_order(self, symbol):
+            return False
+
+        def submit_logical(self, order, *, marks, at):
+            return self.submit_physical(
+                PhysicalOrder.model_validate(
+                    {
+                        **order.model_dump(exclude={"decision_id", "leg"}),
+                        "logical_order_id": order.order_id,
+                    }
+                ),
+                marks=marks,
+                at=at,
+            )
+
+        def submit_physical(self, order, *, marks, at):
+            self.pending = order
+            self.submissions += 1
+            return AdmissionResult(admitted=(order,))
+
+        def step(self, *, at, marks, window_end=False):
+            if self.pending is None or (case == "finalize" and self.pending.offset == "CLOSE"):
+                return StepResult()
+            order, self.pending = self.pending, None
+            if case == "retry":
+                raise ValueError("external failure")
+            report = ExecutionReport.model_validate(
+                {
+                    "report_id": "fill",
+                    "order_id": order.order_id,
+                    "kind": "fill",
+                    "gateway_id": "gw-bar",
+                    "venue_clock": at,
+                    "trading_day": at.date(),
+                    "price": 100,
+                    "quantity": order.quantity,
+                    "fee": None if case == "fee" else 0.0,
+                }
+            )
+            return StepResult(fills=(report,))
+
+    symbol = "CFFEX.IF2502"
+    owner = ContractOwner()
+    engine = TradingDayEngine(
+        initial_capital=1000, multiplier=1, margin_rate=0.1, cost_inputs=Costs(), owner=owner
+    )
+    bar = engine_bar(2, "15:00", symbol)
+    common = {
+        "trading_date": date(2025, 1, 2),
+        "settlement_price": 100,
+        "margin_rates": {symbol: 0.1},
+        "settlement_timestamp": datetime(2025, 1, 2, 15),
+    }
+    if case == "finalize":
+        with pytest.raises(ValueError, match="forced close returned no fill"):
+            engine.replay_target_day(
+                symbol=symbol,
+                target_quantity=1,
+                managed_symbols={symbol},
+                bars=[{symbol: bar}],
+                finalize=True,
+                **common,
+            )
+    else:
+        order = Order(
+            order_id="direct",
+            timestamp=bar.timestamp,
+            symbol=symbol,
+            side="BUY",
+            offset="OPEN",
+            quantity=1,
+        )
+        with pytest.raises(
+            ValueError, match="fill fee is required" if case == "fee" else "external failure"
+        ):
+            engine.replay_day(events=[(order, bar)], **common)
+        assert owner.pending is None and owner.submissions == 0
+        if case == "retry":
+            with pytest.raises(ValueError, match="open a new engine"):
+                engine.replay_day(events=[(order, bar)], **common)
