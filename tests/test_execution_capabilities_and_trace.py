@@ -456,6 +456,92 @@ def test_external_split_owner_stepped_trace_round_trip(tmp_path, monkeypatch, re
         )
 
 
+def test_external_split_partial_fill_cancel_round_trip(tmp_path, monkeypatch, results_instance):  # noqa: F811
+    from datetime import datetime
+
+    from oms_test_owner import ContractTestOwner
+    from test_batch_next_open import engine_bar
+    from test_execution_routing import make_recording_engine
+
+    from joseph_mini.oms.protocols import OrderOwnerAction
+    from joseph_mini.trading import day_engine
+
+    class Split:
+        algo_id = "partial"
+        capabilities = ()
+        features = ("split",)
+        owner_needs = ("stepping",)
+
+        def on_order(self, order, context):
+            command = order.command
+            context.sink.submit(
+                joseph_exec.ChildOrder(
+                    symbol=command.symbol,
+                    side=command.side,
+                    offset=command.offset,
+                    type=command.type,
+                    quantity=3,
+                    price=command.price,
+                    timing=command.timing,
+                    as_of=command.as_of,
+                    after=command.after,
+                    order_id="child",
+                    logical_order_id=command.order_id,
+                )
+            )
+
+    class Owner(ContractTestOwner):
+        def step(self, *, at, marks, window_end=False):
+            result = super().step(at=at, marks=marks, window_end=window_end)
+            if not result.fills:
+                return result
+            report = result.fills[0].model_copy(update={"quantity": 1.0})
+            item = self.physical[report.order_id]
+            item.filled = 1.0
+            item.value = report.price
+            item.terminal = "cancel"
+            self.positions[item.order.symbol][self._side(item.order)] = 1.0
+            action = OrderOwnerAction(at.date(), at, report.order_id, None, "cancel", "test")
+            return replace(result, fills=(report,), actions=(*result.actions, action))
+
+    monkeypatch.setattr(
+        day_engine,
+        "open_order_owner",
+        lambda name, **kwargs: Owner(
+            **kwargs, policy={"margin_per_lot": 1}, features=("bar", "stepping")
+        ),
+    )
+    engine, _ = make_recording_engine(joseph_exec.Execution(Split()))
+    symbol = "CFFEX.IF2502"
+    bars = [engine_bar(2, hour, symbol) for hour in ("10:00", "11:00")]
+    day = bars[0].trading_date
+    result = engine.replay_target_day(
+        trading_date=day,
+        opportunities=[(symbol, 3, {symbol}, {symbol: bars[0]})],
+        contract_bars=[{symbol: bar} for bar in bars],
+        settlement_price={symbol: 100},
+        margin_rates={symbol: 1},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        next_open=True,
+    )
+    traced = replace(
+        _trace_instance(results_instance),
+        days=((day, result),),
+        split_trace=True,
+        logical_orders=result.logical_orders,
+        remainders=result.remainders,
+        physical_logical_ids=result.physical_logical_ids,
+        decisions=[],
+        sessions=(day,),
+    )
+    reserve_output(tmp_path)
+    write_results(tmp_path, day, day, [traced], date_source="cli")
+    rows = read_results(tmp_path).instances[traced.instance_id].tables["orders"].to_pylist()
+    child = next(row for row in rows if row["order_id"] == "child")
+    assert (child["quantity"], child["filled_quantity"], child["status"]) == (3.0, 1.0, "CANCELLED")
+    assert child["logical_order_id"] == result.physical_logical_ids["child"]
+
+
 def test_unconfirmed_stepped_child_and_overnight_fill_round_trip(
     tmp_path,
     monkeypatch,
