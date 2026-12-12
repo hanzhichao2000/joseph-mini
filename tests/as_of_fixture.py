@@ -29,6 +29,8 @@ def fixture_events():
                     CALENDAR[0],
                     CUTS[0],
                     known_at=CUTS[0].isoformat(),
+                    symbol="CFFEX.IF2601",
+                    product="IF",
                     price=1,
                     settlement=2,
                     availability={"price": CUTS[0].isoformat(), "settlement": CUTS[-1].isoformat()},

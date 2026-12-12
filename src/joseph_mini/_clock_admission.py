@@ -129,16 +129,27 @@ def _admit_incremental_clock(
             known = _instant(row.get("known_at"))
             if known is None or known > clock:
                 raise ValueError("clock row is missing or late")
-            availability = row.get("availability", {})
+            availability = row.get("availability")
+            if availability is None:
+                availability = {}
             if not isinstance(availability, Mapping):
                 raise TypeError("invalid field availability")
             for name in fields:
                 if name not in row or row[name] is None:
                     raise ValueError("required signal field missing")
-                if name in availability:
-                    visible = _instant(availability[name])
+                if "availability" in row:
+                    visible = _instant(availability.get(name))
                     if visible is None or visible > clock:
-                        raise ValueError("required signal field is late")
+                        raise ValueError(
+                            "required signal field is missing a published clock or is late"
+                        )
+            if "subject" in availability:
+                visible = _instant(availability["subject"])
+                if visible is None or visible > clock:
+                    raise ValueError("required signal field subject is late")
+            from joseph_mini.batch import _validate_decision_rows
+
+            _validate_decision_rows(capability, (row,))
             seen.add(coordinate)
             if keep_history:
                 available = tuple((key, _instant(value)) for key, value in availability.items())

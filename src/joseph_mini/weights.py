@@ -616,8 +616,12 @@ class WeightReplay:
         return values[index]
 
     def _field_clock(self, row: Mapping[str, Any], name: str) -> datetime | None:
-        availability = row.get("availability") or {}
-        return self._clock(availability.get(name, row.get("known_at", row.get("timestamp"))))
+        if "availability" in row:
+            availability = row.get("availability")
+            return (
+                self._clock(availability.get(name)) if isinstance(availability, Mapping) else None
+            )
+        return self._clock(row.get("known_at", row.get("timestamp")))
 
     def _settlement_prices(
         self,
