@@ -1175,8 +1175,9 @@ def run_batch(
     runtime: RuntimeContext | None = None,
 ) -> None:
     """Validate registrations, plan sessions, resolve demands, then replay and publish a batch."""
+    owners = discover_order_owners()
     try:
-        validate_execution_config(config, owners=discover_order_owners())
+        validate_execution_config(config, owners=owners)
     except ConfigError as exc:
         raise BatchError(str(exc)) from None
     start, end = _window(config)
@@ -1233,6 +1234,15 @@ def run_batch(
             except Exception as exc:
                 raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
         validated.append((entry.klass, strategy, declaration))
+
+    for _, strategy, declaration in validated:
+        if declaration is not None:
+            try:
+                validate_execution_config(
+                    config, decision_timing=strategy.decision_timing, owners=owners
+                )
+            except ConfigError as exc:
+                raise BatchError(str(exc)) from None
 
     manifests: dict[str, Mapping[str, Any]] = {}
     for capability, path in config.dal.replay_manifests.items():
@@ -1304,7 +1314,10 @@ def run_batch(
                     execution = joseph_exec.open_execution(config.execution)
                     try:
                         validate_execution_config(
-                            config, decision_timing=strategy.decision_timing, execution=execution
+                            config,
+                            decision_timing=strategy.decision_timing,
+                            owners=owners,
+                            execution=execution,
                         )
                     except ConfigError as exc:
                         raise BatchError(str(exc)) from None

@@ -462,6 +462,9 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
     if instance.split_trace:
         rows["logical_orders"] = [asdict(item) for item in instance.logical_orders]
         rows["remainders"] = [asdict(item) for item in instance.remainders]
+    logical_decisions = {
+        item.logical_order_id: item.decision_id for item in instance.logical_orders
+    }
     seen_entries: set[str] = set()
     for day, result in instance.days:
         fees: dict[str, float] = {}
@@ -525,13 +528,23 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
             )
         if trace:
             for snapshot in result.orders:
-                submission = _submission(snapshot.order_id)
+                logical_id = (
+                    instance.physical_logical_ids.get(snapshot.order_id)
+                    if instance.split_trace
+                    else None
+                )
+                key_id = logical_id or snapshot.order_id
+                submission = _submission(key_id)
                 linked = (
                     instance.allocation_context.get(submission, {})
                     if submission is not None
                     else {}
                 )
-                decision_id = linked.get("decision_id") or _decision_id(snapshot.order_id)
+                decision_id = (
+                    linked.get("decision_id")
+                    or (logical_decisions.get(logical_id) if logical_id is not None else None)
+                    or _decision_id(key_id)
+                )
                 kind = (
                     "finalization"
                     if snapshot.order_id.startswith("backtest-finalize-")
@@ -543,15 +556,7 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
                     {
                         "trading_date": day,
                         "order_id": snapshot.order_id,
-                        **(
-                            {
-                                "logical_order_id": instance.physical_logical_ids.get(
-                                    snapshot.order_id
-                                )
-                            }
-                            if instance.split_trace
-                            else {}
-                        ),
+                        **({"logical_order_id": logical_id} if instance.split_trace else {}),
                         "decision_id": decision_id,
                         "kind": kind,
                         "symbol": snapshot.symbol,
@@ -570,14 +575,29 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
                     }
                 )
             for action in result.actions:
-                submission = _submission(action.order_id)
+                logical_id = (
+                    instance.physical_logical_ids.get(action.order_id)
+                    if instance.split_trace
+                    else None
+                )
+                key_id = logical_id or action.order_id
+                submission = _submission(key_id)
                 linked = instance.allocation_context.get(submission, {}) if submission else {}
                 rows["actions"].append(
                     {
                         "trading_date": action.trading_date,
                         "timestamp": action.timestamp.isoformat(),
                         "order_id": action.order_id,
-                        "decision_id": linked.get("decision_id") or action.decision_id,
+                        "decision_id": (
+                            linked.get("decision_id")
+                            or action.decision_id
+                            or (
+                                logical_decisions.get(logical_id)
+                                if logical_id is not None
+                                else None
+                            )
+                            or ""
+                        ),
                         "action": action.action,
                         "reason": action.reason,
                         "required_margin": action.required_margin,

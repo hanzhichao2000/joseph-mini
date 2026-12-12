@@ -110,6 +110,20 @@ def validate_execution_config(
             required_features=tuple(required),
             decision_timing=decision_timing,
         )
+        if not callable(getattr(factory, "begin_day", None)):
+            if isinstance(factory, type):
+                raise ConfigError(
+                    f"order owner {config.order_owner!r} does not support batch account binding"
+                )
+            probe = (
+                factory(session=_ProbeSession(), planner=None)
+                if isinstance(owner, SimpleNamespace)
+                else owner
+            )
+            if not callable(getattr(probe, "begin_day", None)):
+                raise ConfigError(
+                    f"order owner {config.order_owner!r} does not support batch account binding"
+                )
     except (joseph_exec.ExecutionError, OrderOwnerError) as exc:
         raise ConfigError(str(exc)) from None
 
