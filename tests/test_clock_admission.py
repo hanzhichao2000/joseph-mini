@@ -181,7 +181,13 @@ def test_ordered_incremental_decisions_keep_strategy_views(clock_data, monkeypat
 def test_optional_late_field_keeps_the_general_visibility_path(clock_data):
     admitted, grid, provider, _ = clock_data
     provider.mutate = staticmethod(
-        lambda row: [dict(row, extra=3, availability={"extra": "2030-01-01T00:00:00Z"})]
+        lambda row: [
+            dict(
+                row,
+                extra=3,
+                availability={"close": row["timestamp"], "extra": "2030-01-01T00:00:00Z"},
+            )
+        ]
     )
     evidence = _admit_incremental_clock(
         "index-bars-5m", admitted, grid, {"close"}, keep_history=True
@@ -338,7 +344,13 @@ def test_ordered_weight_days_window_fallback_does_not_duplicate_provenance(
         clock_data, monkeypatch, tmp_path
     )
     provider.mutate = staticmethod(
-        lambda row: [dict(row, extra=3, availability={"extra": "2030-01-01T00:00:00Z"})]
+        lambda row: [
+            dict(
+                row,
+                extra=3,
+                availability={"close": row["timestamp"], "extra": "2030-01-01T00:00:00Z"},
+            )
+        ]
     )
     calls = []
     original = batch._weight_events
@@ -383,3 +395,106 @@ def test_ordered_weight_days_multi_capability_window_stays_on_parsed_window(
         )
     )
     assert observed == [False]
+
+
+@pytest.mark.parametrize("keep_history", [False, True])
+@pytest.mark.parametrize("availability", [None, {}, {"close": None}])
+def test_required_field_needs_explicit_clock_when_availability_present(
+    clock_data, keep_history, availability
+):
+    admitted, grid, provider, _ = clock_data
+    provider.mutate = staticmethod(lambda row: [dict(row, availability=availability)])
+    with pytest.raises(ValueError, match="required signal field"):
+        _admit_incremental_clock(
+            "index-bars-5m", admitted, grid, {"close"}, keep_history=keep_history
+        )
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+@pytest.mark.parametrize("keep_history", [False, True])
+def test_ordered_null_availability_fails_required_incremental_or_hides_values(
+    clock_data, monkeypatch, incremental, keep_history
+):
+    from types import SimpleNamespace
+
+    from joseph_dal import verify
+
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+    from joseph_mini.batch import BatchError, _ordered_weight_days, _WeightInputs
+
+    admitted, grid, provider, _ = clock_data
+    provider.mutate = staticmethod(lambda row: [dict(row, availability=None)])
+    monkeypatch.setattr(verify, "replay_verification_covers", lambda revisions: keep_history)
+    seen = []
+    strategy = SimpleNamespace(decide=lambda stamp, view: seen.append(view) or ())
+    if incremental:
+        strategy.incremental_clock_request = lambda: (grid, {"close"})
+    days = tuple(sorted(cell.day for cell in grid))
+    inputs = _WeightInputs({"index-bars-5m": admitted}, {"index-bars-5m": set(grid)}, {}, ())
+    ordered = _ordered_weight_days(
+        strategy, _WeightDecisionDeclaration("index-bars-5m", 1), inputs, days, days
+    )
+    if incremental:
+        with pytest.raises(BatchError, match="required signal field"):
+            list(ordered)
+    else:
+        list(ordered)
+        assert all("close" not in row for view in seen for row in view.rows("index-bars-5m"))
+
+
+@pytest.mark.parametrize("keep_history", [False, True])
+def test_subject_identity_survives_decision_view(clock_data, monkeypatch, keep_history):
+    from types import SimpleNamespace
+
+    from joseph_dal import verify
+
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+    from joseph_mini.batch import _ordered_weight_days, _WeightInputs
+
+    admitted, grid, provider, _ = clock_data
+    provider.mutate = staticmethod(
+        lambda row: [dict(row, availability={"close": row["timestamp"]})]
+    )
+    monkeypatch.setattr(verify, "replay_verification_covers", lambda revisions: keep_history)
+    seen = []
+    strategy = SimpleNamespace(
+        incremental_clock_request=lambda: (grid, {"close"}),
+        decide=lambda stamp, view: seen.append(view) or (),
+    )
+    days = tuple(sorted(cell.day for cell in grid))
+    inputs = _WeightInputs({"index-bars-5m": admitted}, {"index-bars-5m": set(grid)}, {}, ())
+    list(
+        _ordered_weight_days(
+            strategy, _WeightDecisionDeclaration("index-bars-5m", 1), inputs, days, days
+        )
+    )
+    assert all(row["subject"] == "IF" for view in seen for row in view.rows("index-bars-5m"))
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+def test_mismatched_unclocked_subject_cannot_reach_strategy(clock_data, monkeypatch, incremental):
+    from types import SimpleNamespace
+
+    from joseph_dal import verify
+
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+    from joseph_mini.batch import _ordered_weight_days, _WeightInputs
+
+    admitted, grid, provider, _ = clock_data
+    provider.mutate = staticmethod(
+        lambda row: [dict(row, subject="IH", availability={"close": row["timestamp"]})]
+    )
+    monkeypatch.setattr(verify, "replay_verification_covers", lambda revisions: True)
+    seen = []
+    strategy = SimpleNamespace(decide=lambda stamp, view: seen.append(view) or ())
+    if incremental:
+        strategy.incremental_clock_request = lambda: (grid, {"close"})
+    days = tuple(sorted(cell.day for cell in grid))
+    inputs = _WeightInputs({"index-bars-5m": admitted}, {"index-bars-5m": set(grid)}, {}, ())
+    with pytest.raises(ValueError):
+        list(
+            _ordered_weight_days(
+                strategy, _WeightDecisionDeclaration("index-bars-5m", 1), inputs, days, days
+            )
+        )
+    assert not seen

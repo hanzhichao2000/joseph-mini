@@ -83,9 +83,11 @@ def rows(prior=True):
             contract_day.append(
                 {
                     "day": day,
-                    "availability": (
-                        {"multiplier": shanghai(day, "09:00")} if day >= "2025-01-02" else {}
-                    ),
+                    "availability": {
+                        "settle": shanghai(day, "09:00" if day >= "2025-01-02" else "15:00"),
+                        "margin_rate": shanghai(day, "09:00" if day >= "2025-01-02" else "15:00"),
+                        "multiplier": shanghai(day, "09:00" if day >= "2025-01-02" else "15:00"),
+                    },
                     "subject": "IF",
                     "product": "IF",
                     "symbol": symbol,
@@ -370,6 +372,39 @@ def test_weight_decide_uses_admitted_clock_and_bounded_strategy_rows(tmp_path, e
     assert calls == [(early, [1.0]), (early, [1.0]), (late, [1.0, 2.0, 3000.0])]
     tables = result.instances["strategy-1"].tables
     assert tables["daily"]["trading_date"].to_pylist() == [first, second]
+
+
+@pytest.mark.parametrize("clock", ["missing", "null", "known"])
+def test_strategy_decision_ignores_unknown_contract_day_field(tmp_path, env, monkeypatch, clock):
+    from joseph_dal.coverage import CoverageCell
+    from weight_stub import WeightStub
+
+    original_demands = WeightStub.demands
+    original_decide = WeightStub.decide
+    observed = []
+
+    def demands(self, start, end):
+        return [
+            *original_demands(self, start, end),
+            *(CoverageCell("contract-day", day, "IF") for day in self.sessions),
+        ]
+
+    def decide(self, as_of, view):
+        values = [row.get("signal", 0) for row in view.rows("contract-day")]
+        weight = 0.6 if max(values, default=0) > 100 else 0.0
+        observed.append(weight)
+        self.weight = weight
+        return original_decide(self, as_of, view)
+
+    monkeypatch.setattr(WeightStub, "demands", demands)
+    monkeypatch.setattr(WeightStub, "decide", decide)
+    data = rows()
+    for row in data["contract-day"]:
+        row["signal"] = 999
+        if clock != "missing":
+            row["availability"]["signal"] = row["known_at"] if clock == "known" else None
+    run(tmp_path, env(data))
+    assert observed and (0.6 in observed if clock == "known" else set(observed) == {0.0})
 
 
 def test_shared_clock_uses_dal_stamp_and_only_strategy_owned_cells(tmp_path, env, monkeypatch):
@@ -1176,9 +1211,8 @@ def test_target_context_uses_only_economics_published_by_the_decision(tmp_path, 
     late = rows()
     for row in late["contract-day"]:
         if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2502":
-            row.update(
-                multiplier=600.0, availability={"multiplier": shanghai("2025-01-02", "15:00")}
-            )
+            row["multiplier"] = 600.0
+            row["availability"]["multiplier"] = shanghai("2025-01-02", "15:00")
     baseline = run(tmp_path, env(early), output="early")
     actual = run(tmp_path, env(late), output="late")
     assert _decision_rows(baseline, "2025-01-02#0")[1][0]["requested_quantity"] == 2.0
@@ -1210,7 +1244,7 @@ def test_late_multiplier_does_not_change_morning_admission(tmp_path, env, monkey
     for row in late["contract-day"]:
         if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2502":
             row["multiplier"] = 600.0
-            row["availability"] = {"multiplier": shanghai("2025-01-02", "15:00")}
+            row["availability"]["multiplier"] = shanghai("2025-01-02", "15:00")
 
     def limited_capital(config):
         content = yaml.safe_load(config.read_text())
@@ -1236,7 +1270,7 @@ def test_unrelated_new_contract_needs_no_early_multiplier(tmp_path, env):
     ]
     for row in data["contract-day"]:
         if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2503":
-            row["availability"] = {"multiplier": shanghai("2025-01-02", "15:00")}
+            row["availability"]["multiplier"] = shanghai("2025-01-02", "15:00")
     result = run(tmp_path, env(data))
     assert _decision_rows(result, "2025-01-02#0")[1][0]["requested_quantity"] == 2.0
 
@@ -1609,8 +1643,10 @@ def test_batch_releases_day_views_before_next_day(tmp_path, env, monkeypatch, in
         history_calls.append(True)
         return WeakView(history_view(*args, **kwargs))
 
+    original_boundary = batch._decision_view
     monkeypatch.setattr(batch._ParsedWindow, "view_at", standard)
     monkeypatch.setattr(_ClockHistory, "view", fast)
+    monkeypatch.setattr(batch, "_decision_view", lambda view: WeakView(original_boundary(view)))
     decisions = {}
     original_decide = weight_stub.WeightStub.decide
 

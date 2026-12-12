@@ -1723,6 +1723,7 @@ class _ParsedWindow:
             for ordinal, (arrival, row) in enumerate(rows):
                 if not isinstance(row, Mapping):
                     raise BatchError(f"capability {capability!r} requires named observation rows")
+                _validate_decision_rows(capability, (row,))
                 day = _trading_day(row.get("day"), capability)
                 availability = row.get("availability")
                 clocks = (
@@ -1791,6 +1792,8 @@ class _ParsedWindow:
                 if row is None:
                     self._visible[cap].pop(index, None)
                 else:
+                    if "subject" in records[index].row and "subject" not in row:
+                        raise ValueError("required subject is not published")
                     self._visible[cap][index] = row
         self._last_cutoff = cutoff
         self._dated = dated
@@ -1826,6 +1829,63 @@ class _ParsedWindow:
         }
 
 
+class _DecisionView(AsOfView):
+    __slots__ = ("__weakref__",)
+
+
+def _validate_decision_rows(capability: str, rows: Iterable[Mapping[str, object]]) -> None:
+    if capability != CONTRACT_DAY:
+        return
+    from joseph_api.symbol_utils import extract_variety_and_date, validate_symbol_contract
+
+    for row in rows:
+        if "availability" not in row:
+            continue
+        symbol, product = row.get("symbol"), row.get("product")
+        if not isinstance(symbol, str) or not isinstance(product, str):
+            raise ValueError("invalid contract-day identity")  # noqa: TRY004
+        try:
+            exchange, exchange_symbol = validate_symbol_contract(symbol)
+            variety, month = extract_variety_and_date(exchange_symbol)
+            if not 1 <= int(month[-2:]) <= 12:
+                raise ValueError
+            if product not in (variety, f"{exchange.value}.{variety}"):
+                raise ValueError
+            if "subject" in row and row["subject"] != product:
+                raise ValueError
+        except ValueError:
+            raise ValueError("invalid contract-day identity") from None
+
+
+def _decision_view(view: AsOfView) -> AsOfView:
+    rows = {}
+    for capability, records in view._rows.items():
+        filtered = []
+        for row in records:
+            if "availability" not in row:
+                filtered.append(row)
+                continue
+            availability = row.get("availability")
+            known = availability if isinstance(availability, Mapping) else {}
+            identity = {"day", "timestamp", "known_at", "availability", "subject"}
+            if capability == CONTRACT_DAY:
+                _validate_decision_rows(capability, (row,))
+                identity.update(("symbol", "product"))
+            filtered.append(
+                MappingProxyType(
+                    {key: value for key, value in row.items() if key in identity or key in known}
+                )
+            )
+        rows[capability] = tuple(filtered)
+    result = object.__new__(_DecisionView)
+    object.__setattr__(result, "as_of", view.as_of)
+    object.__setattr__(result, "verified_clock", view.verified_clock)
+    object.__setattr__(result, "_ordered_clock", view._ordered_clock)
+    object.__setattr__(result, "_rows", MappingProxyType(rows))
+    object.__setattr__(result, "_timestamps", view._timestamps)
+    return result
+
+
 def _weight_decisions(
     strategy: _WeightStrategy,
     declaration: _WeightDecisionDeclaration,
@@ -1842,11 +1902,19 @@ def _weight_decisions(
         cache.clear()
         events: dict[str, list[tuple[datetime, Any]]] = {}
         for capability, cells in inputs.strategy_cells.items():
-            with closing(stream := _weight_events(inputs, capability, _cells_on(cells, window))):
+            selected = _cells_on(cells, window)
+            with closing(stream := _weight_events(inputs, capability, selected)):
                 events[capability] = list(stream)
+            for _, row in events[capability]:
+                if "availability" in row and "subject" in row:
+                    cell = CoverageCell(
+                        capability, _trading_day(row.get("day"), capability), row["subject"]
+                    )
+                    if cell not in selected:
+                        raise ValueError("subject does not match an admitted cell")
         cache[day] = _ParsedWindow(events, window)
-    view = cache[day].view_at(
-        stamp, dated_capabilities={CONTRACT_DAY}, verified_clock=verified_clock
+    view = _decision_view(
+        cache[day].view_at(stamp, dated_capabilities={CONTRACT_DAY}, verified_clock=verified_clock)
     )
     try:
         weights = tuple(strategy.decide(stamp, view))
@@ -1946,7 +2014,7 @@ def _ordered_weight_days(
             try:
                 for index in range(first_index, stop):
                     stamp = history.timestamps[index]
-                    view = history.view(clock, stamp, start, stop)
+                    view = _decision_view(history.view(clock, stamp, start, stop))
                     try:
                         weights = tuple(strategy.decide(stamp, view))
                     except Exception as exc:

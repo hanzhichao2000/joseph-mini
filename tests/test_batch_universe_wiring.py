@@ -204,6 +204,46 @@ def test_all_selectors_reach_batch_replay(tmp_path, monkeypatch, selector, winne
     assert result.instances["strategy-1"].tables["fills"].num_rows > 0
 
 
+@pytest.mark.parametrize("kind", ["catalog_missing", "catalog_late", "observation_late"])
+def test_futures_selector_rejects_invalid_field_clocks(tmp_path, monkeypatch, kind):
+    import joseph_dal.universe as legacy
+    from joseph_dal_universe_futures import FuturesUniverseFilter
+
+    build = env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    data = _selector_data_with_null_on(None)
+    if kind.startswith("catalog"):
+        row = data["contract-catalog"][0]
+        if kind == "catalog_missing":
+            del row["field_known_at"]["maturity_date"]
+        else:
+            row["field_known_at"]["maturity_date"] = "2025-01-02T15:00:00+00:00"
+    else:
+        data["contract-observation"][0]["open_interest"]["known_at"] = "2025-01-02T15:00:00+00:00"
+    calls = []
+    demand = FuturesUniverseFilter.observation_demand
+    resolve = FuturesUniverseFilter.resolve
+
+    def track_demand(self, *args, **kwargs):
+        calls.append("demand")
+        return demand(self, *args, **kwargs)
+
+    def track_resolve(self, *args, **kwargs):
+        calls.append("resolve")
+        return resolve(self, *args, **kwargs)
+
+    def retired(*args, **kwargs):
+        raise AssertionError("retired resolver was called")
+
+    monkeypatch.setattr(legacy, "_parse_bundle_row", retired)
+    monkeypatch.setattr(FuturesUniverseFilter, "observation_demand", track_demand)
+    monkeypatch.setattr(FuturesUniverseFilter, "resolve", track_resolve)
+    with pytest.raises(BatchError):
+        run(tmp_path, _selector_config(build, data))
+    assert "demand" in calls
+    assert ("resolve" in calls) == (kind == "observation_late")
+
+
 def test_null_day_without_clock_events_still_exits_holdings(tmp_path, monkeypatch):
     build = env_builder(tmp_path, monkeypatch)
     _activate_selector_fixture(monkeypatch)

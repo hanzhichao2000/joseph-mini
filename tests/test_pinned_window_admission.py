@@ -197,7 +197,10 @@ def _rows(calendar_first="2024-12-10", expired=False):
     contract_day = [
         {
             "day": day,
-            "availability": {"multiplier": shanghai(day, "09:00")} if day >= START else {},
+            "availability": {
+                name: shanghai(day, "09:00" if day >= START else "15:00")
+                for name in ("settle", "margin_rate", "multiplier")
+            },
             "subject": "IF",
             "product": "IF",
             "symbol": symbol,
