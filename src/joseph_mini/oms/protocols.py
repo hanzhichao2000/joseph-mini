@@ -1,6 +1,7 @@
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
+from types import MappingProxyType
 from typing import Literal, Protocol, runtime_checkable
 
 from joseph_api.execution import (
@@ -138,6 +139,9 @@ class BatchAccountSnapshot:
     cash_balance: float
     positions: tuple[BatchPosition, ...]
     economics: Mapping[str, BatchContractEconomics]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "economics", MappingProxyType(dict(self.economics)))
 
 
 @runtime_checkable

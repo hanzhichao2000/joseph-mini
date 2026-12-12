@@ -1,5 +1,4 @@
 from datetime import datetime
-from types import MappingProxyType
 
 from joseph_mini.oms.protocols import (
     BatchAccountSnapshot,
@@ -35,5 +34,5 @@ class MiniBatchAccountView:
                 BatchPosition(symbol, values[0], values[1])
                 for symbol, values in sorted(quantities.items())
             ),
-            economics=MappingProxyType(economics),
+            economics=economics,
         )

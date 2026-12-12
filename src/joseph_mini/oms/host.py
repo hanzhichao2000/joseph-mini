@@ -48,7 +48,8 @@ def open_order_owner(
     factories = discover_order_owners()
     if name not in factories:
         raise OrderOwnerError(f"unknown order owner {name!r}; installed ids: {sorted(factories)}")
-    owner = factories[name](session=session, planner=planner, **inputs)
+    factory = factories[name]
+    owner = factory(session=session, planner=planner, **inputs)
     if not isinstance(owner, OrderOwner):
         raise OrderOwnerError(f"owner {name!r} does not implement OrderOwner")
     if type(owner.owner_id) is not str or not owner.owner_id:
@@ -66,6 +67,16 @@ def open_order_owner(
         or len(set(batch_features)) != len(batch_features)
     ):
         raise OrderOwnerError(f"owner {name!r} has invalid batch features")
+    if batch_features != getattr(factory, "batch_features", ()):
+        raise OrderOwnerError(f"owner {name!r} batch features differ from its factory")
+    if "direct-quantity" in batch_features and (
+        not callable(getattr(owner, "bind_batch_account", None))
+        or not callable(getattr(owner, "unbind_batch_account", None))
+    ):
+        raise OrderOwnerError(
+            f"owner {name!r} direct-quantity binding requires bind_batch_account "
+            "and unbind_batch_account"
+        )
     if (
         type(owner.admitted_gateways) is not tuple
         or any(type(x) is not str or not x for x in owner.admitted_gateways)

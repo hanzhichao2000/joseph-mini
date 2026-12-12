@@ -382,11 +382,7 @@ def replay_day(
         _target is not None,
     )
     begin_day = getattr(owner, "begin_day", None)
-    if begin_day is not None:
-        begin_day(context)
     bind_batch_account = getattr(owner, "bind_batch_account", None)
-    if bind_batch_account is not None:
-        bind_batch_account(MiniBatchAccountView(context))
     last_pushed: datetime | None = None
     fills = context.fills
     snapshots = context.snapshots
@@ -856,6 +852,10 @@ def replay_day(
                 context.finalizing = False
 
     try:
+        if begin_day is not None:
+            begin_day(context)
+        if bind_batch_account is not None:
+            bind_batch_account(MiniBatchAccountView(context))
         event_stream = execution_events()
         admission: AdmissionResult | None = None
         while True:
@@ -965,10 +965,12 @@ def replay_day(
         end_day = getattr(owner, "end_day", None)
         unbind_batch_account = getattr(owner, "unbind_batch_account", None)
         try:
-            if unbind_batch_account is not None:
-                unbind_batch_account()
-            if end_day is not None:
-                end_day()
+            try:
+                if unbind_batch_account is not None:
+                    unbind_batch_account()
+            finally:
+                if end_day is not None:
+                    end_day()
         finally:
             if planner is not None:
                 if begin_day is not None:

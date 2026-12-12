@@ -116,6 +116,23 @@ def validate_execution_config(
             raise ConfigError(
                 f"order owner {config.order_owner!r} batch features must be declared on its factory"
             )
+        if "direct-quantity" in batch_features:
+            probe = (
+                factory(session=_ProbeSession(), planner=None)
+                if isinstance(owner, SimpleNamespace)
+                else owner
+            )
+            if batch_features != getattr(probe, "batch_features", ()):
+                raise ConfigError(
+                    f"order owner {config.order_owner!r} batch features differ on its instance"
+                )
+            if not callable(getattr(probe, "bind_batch_account", None)) or not callable(
+                getattr(probe, "unbind_batch_account", None)
+            ):
+                raise ConfigError(
+                    f"order owner {config.order_owner!r} direct-quantity binding requires "
+                    "bind_batch_account and unbind_batch_account"
+                )
         validate_compatibility(
             owner=owner,
             gateway_id=config.gateway,

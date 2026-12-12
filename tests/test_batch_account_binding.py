@@ -1,6 +1,7 @@
 from datetime import date, datetime
 from types import SimpleNamespace
 
+import pytest
 import yaml
 from test_order_owner_config import config_path
 
@@ -76,6 +77,16 @@ def test_external_owner_with_batch_capability_passes_config(monkeypatch, tmp_pat
         batch_features = ("direct-quantity",)
         admitted_gateways = ("gw-bar",)
 
+        def __init__(self, *, session, planner=None):
+            self.session = session
+            self.planner = planner
+
+        def bind_batch_account(self, view):
+            self.view = view
+
+        def unbind_batch_account(self):
+            self.view = None
+
     from joseph_mini import batch_config
 
     original = batch_config.discover_order_owners
@@ -99,6 +110,16 @@ def test_weight_batch_rejects_direct_only_external_owner_before_data(monkeypatch
         features = ("bar",)
         batch_features = ("direct-quantity",)
         admitted_gateways = ("gw-bar",)
+
+        def __init__(self, *, session, planner=None):
+            self.session = session
+            self.planner = planner
+
+        def bind_batch_account(self, view):
+            self.view = view
+
+        def unbind_batch_account(self):
+            self.view = None
 
     for module in (batch, batch_config):
         original = module.discover_order_owners
@@ -124,3 +145,96 @@ def test_weight_batch_rejects_direct_only_external_owner_before_data(monkeypatch
         assert "bound" in str(exc)
     else:
         raise AssertionError("weight batch accepted a direct-only owner")
+
+
+def test_direct_declaration_without_binding_hooks_fails_during_config(monkeypatch, tmp_path):
+    class MissingHooks:
+        features = ("bar",)
+        batch_features = ("direct-quantity",)
+        admitted_gateways = ("gw-bar",)
+
+        def __init__(self, *, session, planner=None):
+            pass
+
+    from joseph_mini import batch_config
+    from joseph_mini.batch_config import ConfigError
+
+    original = batch_config.discover_order_owners
+    monkeypatch.setattr(
+        batch_config,
+        "discover_order_owners",
+        lambda: {**original(), "missing-hooks": MissingHooks},
+    )
+    with pytest.raises(ConfigError, match="bind_batch_account"):
+        load_config(config_path(tmp_path, "missing-hooks"), start="2025-01-02", end="2025-01-03")
+
+
+def test_open_owner_rejects_factory_and_instance_declaration_mismatch(monkeypatch):
+    from joseph_mini.batch_config import _ProbeSession
+    from joseph_mini.oms import host
+    from joseph_mini.trading.reference_owner import MiniReferenceOrderOwner
+
+    def mismatched(*, session, planner=None):
+        return MiniReferenceOrderOwner(session=session, planner=planner)
+
+    mismatched.batch_features = ("direct-quantity",)
+    monkeypatch.setattr(host, "discover_order_owners", lambda: {"mismatched": mismatched})
+    with pytest.raises(host.OrderOwnerError, match="batch features"):
+        host.open_order_owner("mismatched", session=_ProbeSession())
+
+
+def test_bind_failure_still_unbinds_and_runs_end_day_cleanup():
+    from gateway_stub import bar_session
+    from test_batch_next_open import Costs, engine_bar
+
+    from joseph_mini.trading.day_engine import _CountingSession, replay_day
+    from joseph_mini.trading.models import Order
+
+    class FailingBind:
+        def __init__(self):
+            self.unbound = 0
+            self.ended = 0
+
+        def bind_batch_account(self, view):
+            self.view = view
+            raise RuntimeError("bind failed")
+
+        def unbind_batch_account(self):
+            self.unbound += 1
+            self.view = None
+
+        def end_day(self):
+            self.ended += 1
+
+    symbol = "CFFEX.IF2501"
+    bar = engine_bar(2, "10:00", symbol)
+    order = Order(
+        order_id="one",
+        timestamp=bar.timestamp,
+        symbol=symbol,
+        side="BUY",
+        offset="OPEN",
+        type="MARKET",
+        quantity=1,
+    )
+    costs = Costs()
+    session, feed = bar_session(cost_inputs=costs)
+    owner = FailingBind()
+    with pytest.raises(RuntimeError, match="bind failed"):
+        replay_day(
+            trading_date=bar.trading_date,
+            events=[(order, bar)],
+            initial_capital=10000,
+            multiplier=1,
+            margin_rate=0.1,
+            cost_inputs=costs,
+            settlement_price=100,
+            settlement_timestamp=datetime(2025, 1, 2, 15),
+            margin_rates={symbol: 0.1},
+            _gateway=_CountingSession(session),
+            _feed=feed,
+            _owner=owner,
+        )
+    assert owner.unbound == 1
+    assert owner.ended == 1
+    assert owner.view is None
