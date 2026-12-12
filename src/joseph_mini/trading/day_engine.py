@@ -100,6 +100,7 @@ class _ExecutionPlanningPort:
             commands: list[OrderCommand] = []
             self._execution.execute(planned, data=view, submit=commands.append)
             fields = (
+                "order_id",
                 "symbol",
                 "side",
                 "offset",

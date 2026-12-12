@@ -814,6 +814,28 @@ class MiniReferenceOrderOwner:
                 reason = "duplicate physical order id"
             elif sum(child.quantity for child in orders) > order.quantity + 1e-9:
                 reason = "physical quantity exceeds logical quantity"
+            elif len(orders) != 1:
+                reason = "mini-day owner requires one physical order"
+            elif (
+                self.planner is not None
+                and "single-physical" in self.planner.features
+                and any(
+                    getattr(orders[0], field) != getattr(order, field)
+                    for field in (
+                        "order_id",
+                        "symbol",
+                        "side",
+                        "offset",
+                        "type",
+                        "quantity",
+                        "price",
+                        "timing",
+                        "as_of",
+                        "after",
+                    )
+                )
+            ):
+                reason = "single physical order differs from logical order"
             if reason is not None:
                 self._day_logical_refusals[order.order_id] = reason
                 return AdmissionResult(

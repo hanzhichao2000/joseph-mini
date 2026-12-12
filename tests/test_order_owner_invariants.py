@@ -825,6 +825,7 @@ def test_next_open_dependency_uses_planned_physical_id():
         settlement_timestamp=datetime(2025, 1, 1, 15),
     )
     planner = spy.owner.planner
+    planner.features = ()
     original_plan = planner.plan
 
     def plan(order, **kwargs):
@@ -1290,7 +1291,9 @@ def test_contract_owner_rejects_mixed_known_and_carried_fill_batch(monkeypatch):
     assert not applied
 
 
-@pytest.mark.parametrize("case", ["oversize", "wrong-parent", "duplicate"])
+@pytest.mark.parametrize(
+    "case", ["oversize", "wrong-parent", "duplicate", "split", "altered", "renamed"]
+)
 def test_logical_batch_preflight_refuses_all_before_gateway(case):
     from datetime import datetime
 
@@ -1333,12 +1336,19 @@ def test_logical_batch_preflight_refuses_all_before_gateway(case):
         second = second.model_copy(update={"quantity": 2})
     elif case == "wrong-parent":
         second = second.model_copy(update={"logical_order_id": "wrong"})
-    else:
+    elif case == "duplicate":
         second = second.model_copy(update={"order_id": "child"})
+    elif case in ("altered", "renamed"):
+        child = child.model_copy(update={"order_id": "logical", "quantity": 2})
+        child = child.model_copy(
+            update={"side": "SELL"} if case == "altered" else {"order_id": "renamed"}
+        )
 
     class Planner:
+        features = ("single-physical",) if case in ("altered", "renamed") else ()
+
         def plan(self, *args, **kwargs):
-            return PlanResult((child, second))
+            return PlanResult((child,) if case in ("altered", "renamed") else (child, second))
 
     session = _RecordingSession()
     ledger, positions = LedgerStore(1000, init_timestamp=at), PositionManager()
@@ -1358,12 +1368,15 @@ def test_logical_batch_preflight_refuses_all_before_gateway(case):
     owner = MiniReferenceOrderOwner(session=session, planner=Planner())
     owner.begin_day(context)
     result = owner.submit_logical(order, marks={symbol: 100}, at=at)
-    assert not result.admitted and len(result.refused) == 2
+    assert not result.admitted and len(result.refused) == (
+        1 if case in ("altered", "renamed") else 2
+    )
     assert not session.submitted
     assert owner.logical_status(order.order_id).terminal_reason == result.refused[0].reason
 
 
-def test_legacy_execution_rejects_multiple_children():
+@pytest.mark.parametrize("case", ["multiple", "renamed"])
+def test_legacy_execution_rejects_invalid_children(case):
     from datetime import datetime
 
     import joseph_exec
@@ -1373,8 +1386,11 @@ def test_legacy_execution_rejects_multiple_children():
 
     class Legacy:
         def execute(self, planned, *, data, submit):
-            submit(planned.command)
-            submit(planned.command)
+            if case == "renamed":
+                submit(planned.command.model_copy(update={"order_id": "altered"}))
+            else:
+                submit(planned.command)
+                submit(planned.command)
 
     at = datetime(2025, 1, 2, 10)
     order = LogicalOrder.model_validate(
