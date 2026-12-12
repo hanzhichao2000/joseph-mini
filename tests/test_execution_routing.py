@@ -134,6 +134,36 @@ def test_decision_views_are_isolated_between_engines():
     assert second.orders[0][1] is view_b
 
 
+def test_planning_selects_view_at_order_time_not_planning_time():
+    from joseph_api.execution import LogicalOrder
+
+    from joseph_mini.trading.day_engine import _ExecutionPlanningPort
+
+    execution = CountingExecution()
+    planner = _ExecutionPlanningPort(execution)
+    order_time = datetime(2025, 1, 2, 10)
+    planning_time = datetime(2025, 1, 2, 11)
+    order_view, planning_view = object(), object()
+    planner.set_views({order_time: order_view, planning_time: planning_view})
+    order = LogicalOrder.model_validate(
+        {
+            "order_id": "view-test",
+            "symbol": "CFFEX.IF2502",
+            "side": "BUY",
+            "offset": "OPEN",
+            "type": "MARKET",
+            "quantity": 1,
+            "price": None,
+            "timing": "same_close",
+            "as_of": order_time,
+            "decision_id": "2025-01-02#0",
+            "leg": 0,
+        }
+    )
+    planner.plan(order, trigger="decision", at=planning_time)
+    assert execution.orders[0][1] is order_view
+
+
 def test_missing_decision_view_fails_before_submission():
     import joseph_exec
     from joseph_exec_immediate import Immediate

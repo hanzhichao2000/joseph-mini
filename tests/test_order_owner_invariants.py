@@ -361,7 +361,7 @@ def test_available_close_excludes_pending_openings():
         assert snapshot.positions[0].estimated_long == 3
         close = PhysicalOrder.model_validate(
             {
-                "order_id": "too-many",
+                "order_id": "backtest-finalize-spoof",
                 "symbol": symbol,
                 "side": "SELL",
                 "offset": "CLOSE",
@@ -390,3 +390,307 @@ def test_available_close_excludes_pending_openings():
     assert len(captured) == 1 and len(captured[0].refused) == 1
     assert "available-to-close" in captured[0].refused[0].reason
     assert "held lots" in captured[0].refused[0].reason
+
+
+def test_refused_next_open_close_never_submits_dependent_open():
+    from datetime import date, datetime
+
+    from test_batch_next_open import engine_bar
+
+    from joseph_mini.oms.protocols import AdmissionResult, PhysicalRefusal
+
+    old, new = "CFFEX.IF2502", "CFFEX.IH2502"
+    engine, spy = spy_engine()
+    first = engine_bar(1, "10:00", old)
+    engine.replay_target_day(
+        trading_date=date(2025, 1, 1),
+        symbol=old,
+        target_quantity=1,
+        managed_symbols={old},
+        bars=[{old: first}],
+        settlement_price=100,
+        margin_rates={old: 0.1},
+        settlement_timestamp=datetime(2025, 1, 1, 15),
+    )
+    original = spy.submit_logical
+    attempted = []
+
+    def refuse_close(order, **kwargs):
+        attempted.append(order)
+        if order.offset != "OPEN":
+            spy.has_open_order = lambda symbol: True
+            return AdmissionResult(refused=(PhysicalRefusal(order.order_id, "refused"),))
+        return original(order, **kwargs)
+
+    spy.submit_logical = refuse_close
+    bars = {symbol: engine_bar(2, "10:00", symbol) for symbol in (old, new)}
+    result = engine.replay_target_day(
+        trading_date=date(2025, 1, 2),
+        opportunities=[(new, 1, {old, new}, bars)],
+        settlement_price={old: 100, new: 100},
+        margin_rates={old: 0.1, new: 0.1},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        next_open=True,
+    )
+    assert len(attempted) == 1 and attempted[0].offset == "CLOSE"
+    assert any(
+        item.reason == "not submitted: a closing leg was not placed" for item in result.allocations
+    )
+
+
+def test_unrouted_resting_physical_orders_reserve_margin_and_close_quantity():
+    from datetime import date, datetime
+
+    from test_batch_next_open import engine_bar
+
+    symbol = "CFFEX.IF2502"
+    engine, spy = spy_engine(route=False)
+    first = engine_bar(1, "10:00", symbol)
+    second = engine_bar(1, "11:00", symbol)
+    observed = []
+    original = spy.submit_physical
+
+    def capture(order, **kwargs):
+        result = original(order, **kwargs)
+        snapshot = spy.owner.snapshot()
+        observed.append(
+            (
+                order,
+                snapshot,
+                spy.owner.available_to_close(symbol, "SELL", "CLOSE"),
+                dict(spy.owner._reserved_margins),
+            )
+        )
+        return result
+
+    spy.submit_physical = capture
+    engine.replay_target_day(
+        trading_date=date(2025, 1, 1),
+        symbol=symbol,
+        target_quantity=4,
+        managed_symbols={symbol},
+        bars=[{symbol: first}],
+        contract_bars=[{symbol: second}],
+        settlement_price=100,
+        margin_rates={symbol: 0.1},
+        settlement_timestamp=datetime(2025, 1, 1, 15),
+        next_open=True,
+    )
+    order, snapshot, _, reservations = observed[0]
+    assert order.order_id in reservations
+    assert snapshot.positions[0].estimated_long == 4
+    assert snapshot.margins[0].margin_max > snapshot.margins[0].margin_current
+    observed.clear()
+    third = engine_bar(2, "10:00", symbol)
+    engine.replay_target_day(
+        trading_date=date(2025, 1, 2),
+        symbol=symbol,
+        target_quantity=1,
+        managed_symbols={symbol},
+        bars=[{symbol: third}],
+        settlement_price=100,
+        margin_rates={symbol: 0.1},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        next_open=True,
+    )
+    assert observed[0][0].offset == "CLOSE"
+    assert observed[0][2] == 1
+
+
+def test_mini_day_logical_status_cancel_and_step_fills():
+    from datetime import datetime
+
+    from joseph_api.execution import ExecutionReport, LogicalOrder
+    from test_batch_next_open import engine_bar
+
+    from joseph_mini.oms.vectors import _RecordingSession
+    from joseph_mini.trading.accounting import FuturesFillAccounting
+    from joseph_mini.trading.day_context import MiniDayContext
+    from joseph_mini.trading.ledger import LedgerStore
+    from joseph_mini.trading.position import PositionManager
+    from joseph_mini.trading.reference_owner import MiniReferenceOrderOwner
+
+    symbol = "CFFEX.IF2502"
+    at = datetime(2025, 1, 2, 10)
+    session = _RecordingSession()
+    ledger, positions = LedgerStore(1000, init_timestamp=at), PositionManager()
+    context = MiniDayContext(
+        at.date(),
+        ledger,
+        positions,
+        FuturesFillAccounting(ledger=ledger, position_manager=positions),
+        {symbol: 1},
+        {symbol: 0.1},
+        Costs(),
+        True,
+        False,
+        True,
+    )
+    context.latest_bars[symbol] = engine_bar(2, "10:00", symbol)
+    owner = MiniReferenceOrderOwner(session=session)
+    owner.begin_day(context)
+
+    def submit(oid, quantity):
+        order = LogicalOrder.model_validate(
+            {
+                "order_id": oid,
+                "symbol": symbol,
+                "side": "BUY",
+                "offset": "OPEN",
+                "type": "MARKET",
+                "quantity": quantity,
+                "timing": "next_open",
+                "as_of": at,
+                "decision_id": "2025-01-02#1",
+                "leg": 0,
+            }
+        )
+        return owner.submit_logical(order, marks={symbol: 100}, at=at)
+
+    assert submit("filled", 1).admitted
+    assert owner.logical_status("filled").status == "ACCEPTED"
+    fill = ExecutionReport.model_validate(
+        {
+            "report_id": "fill",
+            "order_id": "filled",
+            "kind": "fill",
+            "gateway_id": "gw-bar",
+            "venue_clock": at,
+            "trading_day": at.date(),
+            "price": 100,
+            "quantity": 1,
+            "fee": 0,
+        }
+    )
+    session.batches.append([fill])
+    assert owner.step(at=at, marks={symbol: 100}).fills == (fill,)
+    assert owner.step(at=at, marks={symbol: 100}).fills == ()
+    assert owner.logical_status("filled").status == "FILLED"
+    assert submit("rejected", 1000).refused
+    assert owner.logical_status("rejected").status == "REJECTED"
+    assert submit("cancelled", 1).admitted
+    owner.cancel_order("cancelled", reason="manual", at=at)
+    assert session.cancelled == ["cancelled"]
+    assert owner._cancel_reasons["cancelled"] == "manual"
+    cancel = ExecutionReport.model_validate(
+        {
+            "report_id": "cancel",
+            "order_id": "cancelled",
+            "kind": "cancel",
+            "gateway_id": "gw-bar",
+            "venue_clock": at,
+            "reason": "venue",
+        }
+    )
+    session.batches.append([cancel])
+    owner.step(at=at, marks={symbol: 100})
+    assert owner.logical_status("cancelled").status == "CANCELLED"
+    assert owner.logical_status("cancelled").terminal_reason == "manual"
+
+
+def test_contract_only_injected_owner_replays_target_day():
+    from datetime import date, datetime
+
+    from joseph_api.execution import ExecutionReport, OrderBookSnapshot, PhysicalOrder
+    from test_batch_next_open import engine_bar
+
+    from joseph_mini.oms.protocols import AdmissionResult, StepResult
+
+    class ContractOwner:
+        owner_id = "contract"
+        features = ()
+        admitted_gateways = ()
+
+        def __init__(self):
+            self.calls = set()
+            self.order = None
+
+        def submit_logical(self, order, *, marks, at):
+            self.calls.add("submit_logical")
+            self.order = PhysicalOrder.model_validate(
+                {
+                    **order.model_dump(exclude={"decision_id", "leg"}),
+                    "logical_order_id": order.order_id,
+                }
+            )
+            return AdmissionResult(admitted=(self.order,))
+
+        def submit_physical(self, order, *, marks, at):
+            raise AssertionError("unexpected physical submission")
+
+        def cancel_order(self, order_id, *, reason, at):
+            raise AssertionError("unexpected cancellation")
+
+        def step(self, *, at, marks, window_end=False):
+            self.calls.add("step")
+            if self.order is None:
+                return StepResult()
+            order, self.order = self.order, None
+            return StepResult(
+                fills=(
+                    ExecutionReport.model_validate(
+                        {
+                            "report_id": "fill-1",
+                            "order_id": order.order_id,
+                            "kind": "fill",
+                            "gateway_id": "gw-bar",
+                            "venue_clock": at,
+                            "trading_day": at.date(),
+                            "price": 100,
+                            "quantity": order.quantity,
+                            "fee": order.quantity * 0.1,
+                        }
+                    ),
+                )
+            )
+
+        def snapshot(self):
+            self.calls.add("snapshot")
+            return OrderBookSnapshot()
+
+        def logical_status(self, logical_order_id):
+            raise AssertionError("unexpected status")
+
+        def has_open_order(self, symbol):
+            self.calls.add("has_open_order")
+            return False
+
+        def checkpoint(self):
+            self.calls.add("checkpoint")
+
+        def restore(self, checkpoint):
+            pass
+
+    owner = ContractOwner()
+    engine = TradingDayEngine(
+        initial_capital=100,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=Costs(fixed_per_lot=0.1),
+        owner=owner,
+    )
+    symbol = "CFFEX.IF2502"
+    bar = engine_bar(2, "10:00", symbol)
+    resized = []
+
+    def resize(index, symbol, quantity, active, pending):
+        resized.append((index, symbol, quantity, active, pending))
+        return 20
+
+    result = engine.replay_target_day(
+        trading_date=date(2025, 1, 2),
+        symbol=symbol,
+        target_quantity=100,
+        managed_symbols={symbol},
+        bars=[{symbol: bar}],
+        settlement_price=100,
+        margin_rates={symbol: 0.1},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        resize_target=resize,
+    )
+    assert owner.calls >= {"submit_logical", "step", "snapshot", "has_open_order", "checkpoint"}
+    assert resized == [(0, symbol, 100, False, False)]
+    assert result.allocations[0].admitted_quantity == pytest.approx(100 / 10.1)
+    assert len(result.fills) == 1 and result.fills[0].fill_quantity == pytest.approx(100 / 10.1)
+    assert result.positions[0].quantity == pytest.approx(100 / 10.1)
+    assert result.capital == pytest.approx(100 - 10 / 10.1)

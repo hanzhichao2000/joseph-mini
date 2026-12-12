@@ -1,18 +1,31 @@
 import re
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time
 from itertools import groupby
 from math import isfinite
 from typing import Any, Protocol
 
 import joseph_exec
-from joseph_api.execution import ExecutionReport, LogicalOrder, OrderCommand, PhysicalOrder
+from joseph_api.execution import (
+    ExecutionReport,
+    LogicalOrder,
+    OrderCommand,
+    OrderOffset,
+    OrderSide,
+    PhysicalOrder,
+)
 from joseph_trading_gw import GatewaySession
 
 from joseph_mini.oms import open_order_owner
-from joseph_mini.oms.protocols import OrderOwner, PlanningState, PlanningTrigger, PlanResult
+from joseph_mini.oms.protocols import (
+    AdmissionResult,
+    OrderOwner,
+    PlanningState,
+    PlanningTrigger,
+    PlanResult,
+)
 from joseph_mini.trading.accounting import FuturesFillAccounting
 from joseph_mini.trading.day_context import (
     AllocationRequest,
@@ -81,7 +94,7 @@ class _ExecutionPlanningPort:
     ) -> PlanResult:
         command = OrderCommand.model_validate(order.model_dump(exclude={"decision_id", "leg"}))
         planned = joseph_exec.PlannedOrder(command, order.decision_id, order.leg)
-        view = self._views.get(at)
+        view = self._views.get(order.as_of)
         plan = getattr(self._execution, "plan", None)
         if plan is None:
             commands: list[OrderCommand] = []
@@ -316,8 +329,56 @@ def replay_day(
     allocations = context.allocations
     actions = context.actions
     latest = context.latest_bars
+    admitted_meta: dict[str, tuple[str, OrderSide, OrderOffset]] = {}
+    published_reports: set[str] = set()
 
-    def execution_events() -> Iterator[str | _Submit]:
+    def advance(at: datetime, *, window_end: bool = False) -> None:
+        result = owner.step(
+            at=at,
+            marks={symbol: bar.close for symbol, bar in latest.items()},
+            window_end=window_end,
+        )
+        if begin_day is not None:
+            return
+        for report in result.fills:
+            if report.report_id in published_reports:
+                continue
+            if report.trading_day != trading_date:
+                raise ValueError("fill trading date differs from the replayed day")
+            symbol, side, offset = admitted_meta[report.order_id]
+            assert report.price is not None and report.quantity is not None
+            fill = Fill(
+                fill_id=report.report_id,
+                order_id=report.order_id,
+                timestamp=report.venue_clock,
+                trading_date=report.trading_day,
+                symbol=symbol,
+                side=side,
+                offset=offset,
+                fill_price=report.price,
+                fill_quantity=report.quantity,
+                fee=report.fee if report.fee is not None else 0.0,
+                reference_bar_open=None,
+            )
+            positions.validate_fill_batch([fill], target_leg=None)
+            accounting.apply(fill, multiplier=multipliers[symbol], margin_rate=fill_rates[symbol])
+            fills.append(fill)
+            published_reports.add(report.report_id)
+        for action in result.actions:
+            actions.append(
+                OrderAction(
+                    action.trading_date,
+                    action.timestamp,
+                    action.order_id,
+                    action.decision_id or "",
+                    action.action,
+                    action.reason,
+                    action.required_margin or 0.0,
+                    action.available_margin or 0.0,
+                )
+            )
+
+    def execution_events() -> Generator[str | _Submit, AdmissionResult | None, None]:
         """Push each moment's bars, then yield its submissions in decision-time order."""
         nonlocal last_pushed
         if _target is None:
@@ -368,14 +429,70 @@ def replay_day(
                 admitted = admit(batch, batch_stamp, resize_target=_resize_target)
             else:
                 admitted = []
+                snap = owner.snapshot()
+                used_margin = sum(
+                    item.margin_max
+                    for item in snap.margins
+                    if item.margin_max is not None and isfinite(item.margin_max)
+                )
+                available = max(0.0, ledger.balance() - used_margin)
+                active = any(p.current_long > 0 or p.current_short > 0 for p in snap.positions)
                 for index, (symbol, quantity, managed, opportunity) in batch:
+                    stamp = batch_stamp.time()
+                    if _session_admission and (
+                        time(11, 25) <= stamp <= time(11, 30)
+                        or time(14, 55) <= stamp <= time(15, 0)
+                    ):
+                        allocations.append(
+                            AllocationRequest(
+                                index, symbol, quantity, None, "session admission window"
+                            )
+                        )
+                        continue
                     if any(owner.has_open_order(item) for item in managed):
                         allocations.append(
                             AllocationRequest(index, symbol, quantity, None, "order pending")
                         )
                         continue
+                    if _resize_target is not None:
+                        pending = any(owner.has_open_order(item) for item in symbols)
+                        quantity = _resize_target(index, symbol, quantity, active, pending)
+                    requested = quantity
+                    if symbol not in opportunity:
+                        raise ValueError(f"missing bar for {symbol}")
+                    covered = sum(
+                        value
+                        for p in snap.positions
+                        if p.symbol == symbol
+                        for value in (p.current_long if quantity > 0 else p.current_short,)
+                        if isfinite(value)
+                    )
+                    bar = opportunity[symbol]
+                    unit_margin = bar.close * multipliers[symbol] * fill_rates[symbol]
+                    config = cost_inputs.cost(symbol, trading_date, bar.timestamp)
+                    unit_fee = bar.close * config.multiplier * config.rate + config.fixed_per_lot
+                    if not isfinite(unit_margin) or not isfinite(unit_fee) or unit_fee < 0:
+                        raise ValueError("allocation requires finite economics")
+                    if quantity and unit_margin <= 0:
+                        raise ValueError("allocation requires positive opening margin")
+                    opening = (
+                        min(max(0.0, abs(quantity) - covered), available / (unit_margin + unit_fee))
+                        if quantity
+                        else 0.0
+                    )
+                    target = min(abs(quantity), covered + opening)
+                    quantity = target if quantity > 0 else -target
+                    available = max(0.0, available - opening * (unit_margin + unit_fee))
                     admitted.append((index, symbol, quantity, managed, opportunity))
-                    allocations.append(AllocationRequest(index, symbol, quantity, quantity, None))
+                    allocations.append(
+                        AllocationRequest(
+                            index,
+                            symbol,
+                            requested,
+                            quantity,
+                            None if quantity == requested else "capital, fee or margin allocation",
+                        )
+                    )
             for opportunity_index, symbol, quantity, managed, opportunity in (
                 sorted(admitted) if _next_open else admitted
             ):
@@ -420,14 +537,14 @@ def replay_day(
                                 )
                             )
                         else:
-                            yield _Submit(
+                            admission = yield _Submit(
                                 candidate,
                                 current,
                                 tuple(closing_ids),
                                 f"{trading_date.isoformat()}#{opportunity_index}",
                                 attempt,
                             )
-                            accepted = owner.has_open_order(candidate.symbol) or len(fills) > 0
+                            accepted = bool(admission and admission.admitted)
                             if accepted and candidate.offset != "OPEN":
                                 closing_ids.append(candidate.order_id)
                             elif not accepted and leg.offset != "OPEN":
@@ -471,34 +588,45 @@ def replay_day(
                         break
                     attempt += 1
         if _finalize:
-            last_bars = {
-                symbol: bar
-                for symbol, bar in latest.items()
-                if bar.timestamp == settlement_timestamp
-            }
-            for index, position in enumerate(positions.get_all_positions()):
-                if position.symbol not in last_bars:
-                    raise ValueError(f"missing final bar for {position.symbol}")
-                order_id = f"backtest-finalize-{trading_date.isoformat()}-{index}"
-                if order_id in used_ids:
-                    raise ValueError("order id already used")
-                used_ids.add(order_id)
-                yield _Submit(
-                    Order(
-                        order_id=order_id,
-                        timestamp=settlement_timestamp,
-                        symbol=position.symbol,
-                        side="SELL" if position.direction == "LONG" else "BUY",
-                        offset="CLOSE",
-                        quantity=position.quantity,
-                        intent_kind="FORCED_CLOSE",
-                        intent_source="BACKTEST_FINALIZE",
-                    ),
-                    last_bars[position.symbol],
-                )
+            context.finalizing = True
+            try:
+                last_bars = {
+                    symbol: bar
+                    for symbol, bar in latest.items()
+                    if bar.timestamp == settlement_timestamp
+                }
+                for index, position in enumerate(positions.get_all_positions()):
+                    if position.symbol not in last_bars:
+                        raise ValueError(f"missing final bar for {position.symbol}")
+                    order_id = f"backtest-finalize-{trading_date.isoformat()}-{index}"
+                    if order_id in used_ids:
+                        raise ValueError("order id already used")
+                    used_ids.add(order_id)
+                    yield _Submit(
+                        Order(
+                            order_id=order_id,
+                            timestamp=settlement_timestamp,
+                            symbol=position.symbol,
+                            side="SELL" if position.direction == "LONG" else "BUY",
+                            offset="CLOSE",
+                            quantity=position.quantity,
+                            intent_kind="FORCED_CLOSE",
+                            intent_source="BACKTEST_FINALIZE",
+                        ),
+                        last_bars[position.symbol],
+                    )
+            finally:
+                context.finalizing = False
 
     try:
-        for event in execution_events():
+        event_stream = execution_events()
+        admission: AdmissionResult | None = None
+        while True:
+            try:
+                event = event_stream.send(admission)
+            except StopIteration:
+                break
+            admission = None
             if isinstance(event, _Submit):
                 order, bar = event.order, event.bar
                 if should_submit is not None and not should_submit(
@@ -524,7 +652,7 @@ def replay_day(
                 marks = {symbol: item.close for symbol, item in latest.items()}
                 marks[order.symbol] = bar.close
                 if event.decision_id is not None and _execution is not None:
-                    owner.submit_logical(
+                    admission = owner.submit_logical(
                         LogicalOrder.model_validate(
                             {**values, "decision_id": event.decision_id, "leg": event.leg}
                         ),
@@ -532,13 +660,21 @@ def replay_day(
                         at=bar.timestamp,
                     )
                 else:
-                    owner.submit_physical(
+                    admission = owner.submit_physical(
                         PhysicalOrder.model_validate(
                             {**values, "logical_order_id": None, "deadline": None}
                         ),
                         marks=marks,
                         at=bar.timestamp,
                     )
+                if begin_day is None:
+                    for physical in admission.admitted:
+                        admitted_meta[physical.order_id] = (
+                            physical.symbol,
+                            physical.side,
+                            physical.offset,
+                        )
+                    advance(bar.timestamp)
             else:
                 drain = getattr(owner, "drain", None)
                 recheck = getattr(owner, "recheck", None)
@@ -548,20 +684,12 @@ def replay_day(
                         if recheck(last_pushed):
                             drain()
                 elif last_pushed is not None:
-                    owner.step(
-                        at=last_pushed, marks={symbol: bar.close for symbol, bar in latest.items()}
-                    )
+                    advance(last_pushed)
         multipliers.update(final_multipliers)
-        owner.step(
-            at=settlement_timestamp,
-            marks={symbol: bar.close for symbol, bar in latest.items()},
-            window_end=True,
-        )
+        advance(settlement_timestamp, window_end=True)
         if _finalize:
             _feed.close()
-            owner.step(
-                at=settlement_timestamp, marks={symbol: bar.close for symbol, bar in latest.items()}
-            )
+            advance(settlement_timestamp)
     finally:
         end_day = getattr(owner, "end_day", None)
         if end_day is not None:

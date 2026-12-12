@@ -67,6 +67,7 @@ class MiniDayContext:
     next_open: bool
     session_admission: bool
     has_target: bool
+    finalizing: bool = False
     decision_order_ids: set[str] = field(default_factory=set)
     fills: list[Fill] = field(default_factory=list)
     snapshots: list[OrderSnapshot] = field(default_factory=list)

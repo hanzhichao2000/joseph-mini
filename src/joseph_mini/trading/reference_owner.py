@@ -90,6 +90,9 @@ class MiniReferenceOrderOwner:
         self._day: MiniDayContext | None = None
         self._last_positions: PositionManager | None = None
         self._day_counter = 0
+        self._day_logical: dict[str, LogicalOrder] = {}
+        self._day_logical_physicals: dict[str, list[str]] = {}
+        self._day_logical_refusals: dict[str, str] = {}
 
     def begin_day(self, context: MiniDayContext) -> None:
         if self._day is not None:
@@ -423,7 +426,7 @@ class MiniReferenceOrderOwner:
                 )
         return cancelled
 
-    def drain(self) -> bool:
+    def drain(self, fills: list[ExecutionReport] | None = None) -> bool:
         if self._day is None:
             raise OrderOwnerError("no Mini day is bound")
         day = self._day
@@ -469,6 +472,8 @@ class MiniReferenceOrderOwner:
                     margin_rate=day.fill_rates[fill.symbol],
                 )
                 day.fills.append(fill)
+                if fills is not None:
+                    fills.append(report)
                 landed = True
             elif report.kind is ExecutionReportKind.CANCEL:
                 if self._oms.snapshot(report.order_id).status in ("ACCEPTED", "PARTIAL"):
@@ -737,22 +742,29 @@ class MiniReferenceOrderOwner:
         state = self._oms.snapshot(order.order_id)
         if forced and state.status != "FILLED":
             raise ValueError(f"forced close returned no fill for {order.symbol}")
+        if state.status in ("ACCEPTED", "PARTIAL"):
+            if decision is None:
+                decision = (day.trading_date, self._day_counter)
+                self._day_counter += 1
+            self._held_orders[order.order_id] = (mini, bar, decision)
+            if record is not None:
+                self._reserved_margins[order.order_id] = record
         if (
             day.has_target
             and state.status != "FILLED"
             and 0 < state.filled_quantity < order.quantity
         ):
             raise ValueError("partial target order cannot be safely replanned")
-        if day.next_open and decision is not None and state.status == "ACCEPTED":
-            self._held_orders[order.order_id] = (mini, bar, decision)
-            if record is not None:
-                self._reserved_margins[order.order_id] = record
         return AdmissionResult(admitted=(order,))
 
     def submit_logical(
         self, order: LogicalOrder, *, marks: Mapping[str, float], at: datetime
     ) -> AdmissionResult:
         if self._day is not None:
+            if order.order_id in self._day_logical:
+                raise OrderOwnerError(f"duplicate logical order {order.order_id}")
+            self._day_logical[order.order_id] = order
+            self._day_logical_physicals[order.order_id] = []
             self.marks.update(marks)
             if self.planner is not None:
                 state = PlanningState(order.order_id, order.quantity, 0, order.quantity, (), ())
@@ -776,15 +788,18 @@ class MiniReferenceOrderOwner:
                 decision = (date.fromisoformat(day_text), int(index_text))
             except ValueError:
                 decision = (self._day.trading_date, self._day_counter)
-            self._day_counter += 1
+            self._day_counter = max(self._day_counter + 1, decision[1] + 1)
             admitted: list[PhysicalOrder] = []
             refused: list[PhysicalRefusal] = []
             for child in orders:
                 result = self._place_day_physical(
                     child, decision=decision, forced=False, mark=marks[child.symbol]
                 )
+                self._day_logical_physicals[order.order_id].append(child.order_id)
                 admitted.extend(result.admitted)
                 refused.extend(result.refused)
+            if refused:
+                self._day_logical_refusals[order.order_id] = refused[0].reason
             return AdmissionResult(tuple(admitted), tuple(refused))
         if order.order_id in self.logical:
             raise OrderOwnerError(f"duplicate logical order {order.order_id}")
@@ -812,12 +827,20 @@ class MiniReferenceOrderOwner:
             return self._place_day_physical(
                 order,
                 decision=None,
-                forced=order.order_id.startswith("backtest-finalize-"),
+                forced=self._day.finalizing,
                 mark=marks[order.symbol],
             )
         return self._admit((order,))
 
     def cancel_order(self, order_id: str, *, reason: str, at: datetime) -> None:
+        if order_id in self._known_orders:
+            if (
+                self._oms.snapshot(order_id).status in ("ACCEPTED", "PARTIAL")
+                and order_id not in self._cancel_reasons
+            ):
+                self.session.cancel(order_id)
+                self._cancel_reasons[order_id] = reason
+            return
         item = self.physical[order_id]
         if item.terminal is None and item.cancel_reason is None:
             self.session.cancel(order_id)
@@ -828,10 +851,25 @@ class MiniReferenceOrderOwner:
     ) -> StepResult:
         if self._day is not None:
             self.marks.update(marks)
-            landed = self.drain()
+            day_fills: list[ExecutionReport] = []
+            action_start = len(self._day.actions)
+            landed = self.drain(day_fills)
             if (landed or window_end) and self.recheck(at):
-                self.drain()
-            return StepResult()
+                self.drain(day_fills)
+            day_actions = tuple(
+                OrderOwnerAction(
+                    action.trading_date,
+                    action.timestamp,
+                    action.order_id,
+                    action.decision_id,
+                    action.action,
+                    action.reason,
+                    action.required_margin,
+                    action.available_margin,
+                )
+                for action in self._day.actions[action_start:]
+            )
+            return StepResult(actions=day_actions, fills=tuple(day_fills))
         actions: list[OrderOwnerAction] = []
         remainders: list[RemainderRecord] = []
         fills: list[ExecutionReport] = []
@@ -952,6 +990,44 @@ class MiniReferenceOrderOwner:
         return StepResult(tuple(actions), tuple(remainders), tuple(fills), self.snapshot())
 
     def logical_status(self, logical_order_id: str) -> LogicalOrderSummary:
+        if logical_order_id in self._day_logical:
+            order = self._day_logical[logical_order_id]
+            states = [
+                self._oms.snapshot(key) for key in self._day_logical_physicals[logical_order_id]
+            ]
+            filled = sum(state.filled_quantity for state in states)
+            working = [
+                state for state in states if state.status in ("PENDING", "ACCEPTED", "PARTIAL")
+            ]
+            inflight = sum(state.quantity - state.filled_quantity for state in working)
+            refusal = self._day_logical_refusals.get(logical_order_id)
+            status: LogicalOrderStatus
+            if filled >= order.quantity:
+                status = "FILLED"
+            elif working and filled:
+                status = "PARTIAL"
+            elif any(state.status in ("ACCEPTED", "PARTIAL") for state in working):
+                status = "ACCEPTED"
+            elif working or not states and not refusal:
+                status = "PENDING"
+            elif any(state.status == "CANCELLED" for state in states) or filled:
+                status = "CANCELLED"
+            else:
+                status = "REJECTED"
+            reason = next((state.reason for state in states if state.reason), refusal)
+            value = sum((state.average_fill_price or 0) * state.filled_quantity for state in states)
+            return LogicalOrderSummary(
+                logical_order_id,
+                order.decision_id,
+                order.quantity,
+                filled,
+                order.quantity - filled,
+                inflight,
+                value / filled if filled else None,
+                status,
+                reason,
+                len(states),
+            )
         logical = self.logical[logical_order_id]
         items = [
             item
@@ -960,7 +1036,6 @@ class MiniReferenceOrderOwner:
         ]
         filled = sum(item.filled for item in items)
         inflight = sum(item.remaining for item in items)
-        status: LogicalOrderStatus
         if filled >= logical.order.quantity:
             status = "FILLED"
         elif filled > 0 and inflight:
@@ -1029,6 +1104,9 @@ class MiniReferenceOrderOwner:
             self._reserved_margins.copy(),
             self._last_positions,
             self._day_counter,
+            self._day_logical.copy(),
+            {key: value.copy() for key, value in self._day_logical_physicals.items()},
+            self._day_logical_refusals.copy(),
         )
 
     def restore(self, checkpoint: object) -> None:
@@ -1045,6 +1123,9 @@ class MiniReferenceOrderOwner:
             margins,
             last_positions,
             counter,
+            day_logical,
+            day_physicals,
+            day_refusals,
         ) = cast(
             tuple[
                 dict[str, dict[str, float]],
@@ -1059,6 +1140,9 @@ class MiniReferenceOrderOwner:
                 dict[str, OpeningMargin],
                 PositionManager | None,
                 int,
+                dict[str, LogicalOrder],
+                dict[str, list[str]],
+                dict[str, str],
             ],
             checkpoint,
         )
@@ -1074,3 +1158,6 @@ class MiniReferenceOrderOwner:
         self._reserved_margins = margins.copy()
         self._last_positions = last_positions
         self._day_counter = counter
+        self._day_logical = day_logical.copy()
+        self._day_logical_physicals = {key: value.copy() for key, value in day_physicals.items()}
+        self._day_logical_refusals = day_refusals.copy()
