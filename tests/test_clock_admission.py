@@ -50,6 +50,74 @@ def clock_data(tmp_path, monkeypatch):
     return admitted, grid, Provider, revision
 
 
+def test_coalesce_scoped_revisions_merges_disjoint_same_revision_and_preserves_distinct_or_overlapping(
+    clock_data,
+):
+    from joseph_mini.batch import _coalesce_scoped_revisions
+
+    _, grid, provider, revision = clock_data
+    first, second = sorted(grid, key=lambda cell: cell.day)
+    third = CoverageCell(first.capability_id, date(2025, 1, 4), first.symbol)
+    other_revision, other_provider = object(), object()
+    scopes = (
+        ScopedRevision(revision, frozenset({first}), provider),
+        ScopedRevision(other_revision, frozenset({first}), other_provider),
+        ScopedRevision(revision, frozenset({second}), provider),
+        ScopedRevision(revision, frozenset({third}), provider),
+    )
+    result = _coalesce_scoped_revisions(scopes)
+    assert len(result) == 2
+    assert result[0].revision is revision and result[0].provider is provider
+    assert result[0].scope == {first, second, third}
+    assert result[1] == scopes[1]
+    overlapping = (scopes[0], ScopedRevision(revision, frozenset({first, second}), provider))
+    assert len(_coalesce_scoped_revisions(overlapping)) == 2
+    with pytest.raises(ValueError, match="duplicate"):
+        _admit_incremental_clock(
+            first.capability_id,
+            PreflightResult(_coalesce_scoped_revisions(overlapping), [], {}),
+            grid,
+            {"close"},
+        )
+    distinct_provider = ScopedRevision(revision, frozenset({second}), other_provider)
+    assert len(_coalesce_scoped_revisions((scopes[0], distinct_provider))) == 2
+
+
+def test_window_clock_admission_coalesces_per_day_streams_for_single_revision(
+    clock_data, monkeypatch, tmp_path
+):
+    from types import SimpleNamespace
+
+    from joseph_mini import _clock_admission, batch
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+
+    admitted, grid, _, _ = clock_data
+    capability = next(iter(grid)).capability_id
+    monkeypatch.setattr(batch, "select_preflight", lambda *args, **kwargs: ("fixture", admitted))
+    window = batch._WindowAdmission(
+        capability, grid, ["fixture"], {}, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    inputs = batch._WeightInputs({}, {capability: set(grid)}, {}, (), {capability: window}, [])
+    strategy = SimpleNamespace(incremental_clock_request=lambda: (grid, {"close"}))
+    captured = []
+    original = _clock_admission._merged_events
+
+    def merged(capability, result, cells=None):
+        captured.append(result.revisions)
+        return original(capability, result, cells)
+
+    monkeypatch.setattr(_clock_admission, "_merged_events", merged)
+    days = tuple(sorted(cell.day for cell in grid))
+    ordered = batch._ordered_weight_days(
+        strategy, _WeightDecisionDeclaration(capability, 1), inputs, days, days
+    )
+    next(ordered)
+    assert len(captured) == 1
+    assert len(captured[0]) == 1
+    assert captured[0][0].scope == frozenset(grid)
+    ordered.close()
+
+
 def test_admits_complete_grid_and_binds_real_revision(clock_data):
     admitted, grid, _, revision = clock_data
     evidence = _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
@@ -195,3 +263,123 @@ def test_rejects_missing_slot_after_proven_empty_prefix(clock_data):
     grid[second].add(next(iter(grid[second])) + timedelta(minutes=5))
     with pytest.raises(ValueError, match="incomplete"):
         _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
+
+
+def _window_clock_fixture(clock_data, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from joseph_dal import verify
+
+    from joseph_mini import batch
+
+    admitted, grid, provider, _ = clock_data
+    capability = "index-bars-5m"
+    monkeypatch.setattr(batch, "select_preflight", lambda *args, **kwargs: ("fixture", admitted))
+    monkeypatch.setattr(verify, "replay_verification_covers", lambda revisions: True)
+    window = batch._WindowAdmission(
+        capability, grid, ["fixture"], {}, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    inputs = batch._WeightInputs({}, {capability: set(grid)}, {}, (), {capability: window}, [])
+    seen = []
+    strategy = SimpleNamespace(
+        incremental_clock_request=lambda: (grid, {"close"}),
+        decide=lambda stamp, view: seen.append(view) or (),
+    )
+    return inputs, strategy, grid, provider, seen
+
+
+def test_ordered_weight_days_uses_window_history_and_records_clock_provenance_once_per_day(
+    clock_data, monkeypatch, tmp_path
+):
+    from joseph_mini import batch
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+
+    inputs, strategy, grid, _, seen = _window_clock_fixture(clock_data, monkeypatch, tmp_path)
+    calls = []
+    original = batch._weight_events
+
+    def events(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(batch, "_weight_events", events)
+    days = tuple(sorted(cell.day for cell in grid))
+    ordered = batch._ordered_weight_days(
+        strategy, _WeightDecisionDeclaration("index-bars-5m", 1), inputs, days, days, True
+    )
+    for index, day in enumerate(days):
+        assert next(ordered) == next(iter(grid[next(cell for cell in grid if cell.day == day)]))
+        decisions, views = next(ordered)
+        assert len(decisions) == 1
+        assert views[decisions[0].as_of] is seen[index]
+        assert [row["day"] for row in seen[index].rows("index-bars-5m")] == [
+            str(d) for d in days[: index + 1]
+        ]
+    assert not calls
+    assert len(inputs.provenance) == 2
+    receipts = []
+    for day, item in zip(days, inputs.provenance):
+        assert item["capability"] == "index-bars-5m"
+        assert item["revisions"][0]["scope"] == [
+            {"capability_id": "index-bars-5m", "day": str(day), "symbol": "IF"}
+        ]
+        receipts.append(item["revisions"][0]["receipt"])
+    assert isinstance(receipts[0], batch._WindowReceipt)
+    assert receipts[0] is receipts[1]
+
+
+def test_ordered_weight_days_window_fallback_does_not_duplicate_provenance(
+    clock_data, monkeypatch, tmp_path
+):
+    from joseph_mini import batch
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+
+    inputs, strategy, grid, provider, seen = _window_clock_fixture(
+        clock_data, monkeypatch, tmp_path
+    )
+    provider.mutate = staticmethod(
+        lambda row: [dict(row, extra=3, availability={"extra": "2030-01-01T00:00:00Z"})]
+    )
+    calls = []
+    original = batch._weight_events
+
+    def events(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(batch, "_weight_events", events)
+    days = tuple(sorted(cell.day for cell in grid))
+    values = list(
+        batch._ordered_weight_days(
+            strategy, _WeightDecisionDeclaration("index-bars-5m", 1), inputs, days, days, True
+        )
+    )
+    assert len(values) == 4 and len(seen) == 2
+    assert len(calls) == 4
+    assert len(inputs.provenance) == 5
+
+
+def test_ordered_weight_days_multi_capability_window_stays_on_parsed_window(
+    clock_data, monkeypatch, tmp_path
+):
+    from joseph_mini import _clock_admission, batch
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+
+    inputs, strategy, grid, _, _ = _window_clock_fixture(clock_data, monkeypatch, tmp_path)
+    inputs.strategy_cells["other"] = set()
+    inputs.admitted["other"] = PreflightResult((), [], {})
+    observed = []
+    original = _clock_admission._admit_incremental_clock
+
+    def admit(*args, **kwargs):
+        observed.append(kwargs["keep_history"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(_clock_admission, "_admit_incremental_clock", admit)
+    days = tuple(sorted(cell.day for cell in grid))
+    list(
+        batch._ordered_weight_days(
+            strategy, _WeightDecisionDeclaration("index-bars-5m", 1), inputs, days, days
+        )
+    )
+    assert observed == [False]
