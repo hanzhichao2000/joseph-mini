@@ -1022,7 +1022,8 @@ def test_gateway_rejected_forced_finalization_raises():
         )
 
 
-def test_contract_owner_carries_multi_symbol_fill_batch():
+@pytest.mark.parametrize("description", ["present", "absent", "none", "single-ambiguous"])
+def test_contract_owner_carries_multi_symbol_fill_batch(description):
     from datetime import date, datetime
 
     from joseph_api.execution import ExecutionReport, OrderBookSnapshot, PhysicalOrder
@@ -1038,6 +1039,7 @@ def test_contract_owner_carries_multi_symbol_fill_batch():
         def __init__(self):
             self.pending = []
             self.positions = {}
+            self.orders = {}
 
         def submit_logical(self, order, *, marks, at):
             physical = PhysicalOrder.model_validate(
@@ -1047,6 +1049,7 @@ def test_contract_owner_carries_multi_symbol_fill_batch():
                 }
             )
             self.pending.append(physical)
+            self.orders[physical.order_id] = physical
             return AdmissionResult(admitted=(physical,))
 
         def submit_physical(self, order, *, marks, at):
@@ -1060,23 +1063,27 @@ def test_contract_owner_carries_multi_symbol_fill_batch():
                 return StepResult()
             pending, self.pending = self.pending, []
             result = []
-            for order in pending:
-                self.positions[order.symbol] = order.quantity
-                result.append(
-                    ExecutionReport.model_validate(
-                        {
-                            "report_id": "fill-" + order.order_id,
-                            "order_id": order.order_id,
-                            "kind": "fill",
-                            "gateway_id": "gw-bar",
-                            "venue_clock": at,
-                            "trading_day": at.date(),
-                            "price": 100,
-                            "quantity": order.quantity,
-                            "fee": order.quantity * 0.1,
-                        }
+            self.positions.update((order.symbol, order.quantity) for order in pending)
+            for order in reversed(pending):
+                quantities = (1, 1) if order.quantity == 2 else (1,)
+                for index, quantity in enumerate(quantities):
+                    result.append(
+                        ExecutionReport.model_validate(
+                            {
+                                "report_id": f"fill-{order.order_id}-{index}",
+                                "order_id": order.order_id,
+                                "kind": "fill",
+                                "gateway_id": "gw-bar",
+                                "venue_clock": at,
+                                "trading_day": at.date(),
+                                "price": 101 + index if order.quantity == 2 else 100,
+                                "quantity": quantity,
+                                "fee": (0.2, 0.3)[index] if order.quantity == 2 else 0.1,
+                            }
+                        )
                     )
-                )
+            if description == "single-ambiguous":
+                result = result[:1]
             return StepResult(fills=tuple(result))
 
         def snapshot(self):
@@ -1109,6 +1116,15 @@ def test_contract_owner_carries_multi_symbol_fill_batch():
 
     symbols = ("CFFEX.IF2502", "CFFEX.IH2502")
     owner = ContractOwner()
+    if description not in ("absent", "single-ambiguous"):
+
+        def describe_order(order_id):
+            if description == "none":
+                return None
+            order = owner.orders[order_id]
+            return order.symbol, order.side, order.offset
+
+        owner.describe_order = describe_order
     engine = TradingDayEngine(
         initial_capital=1000,
         multiplier=1,
@@ -1132,14 +1148,28 @@ def test_contract_owner_carries_multi_symbol_fill_batch():
     )
     assert not day1.fills and len(owner.pending) == 2
     bars = {symbol: engine_bar(2, "10:00", symbol) for symbol in symbols}
-    day2 = engine.replay_target_day(
-        trading_date=date(2025, 1, 2),
-        opportunities=[
-            (symbol, quantity, {symbol}, bars) for symbol, quantity in zip(symbols, (1, 2))
-        ],
-        settlement_timestamp=datetime(2025, 1, 2, 15),
-        **common,
-    )
-    assert {(f.symbol, f.fill_quantity) for f in day2.fills} == set(zip(symbols, (1, 2)))
+
+    def replay_day2():
+        return engine.replay_target_day(
+            trading_date=date(2025, 1, 2),
+            opportunities=[
+                (symbol, quantity, {symbol}, bars) for symbol, quantity in zip(symbols, (1, 2))
+            ],
+            settlement_timestamp=datetime(2025, 1, 2, 15),
+            **common,
+        )
+
+    if description != "present":
+        with pytest.raises(
+            ValueError, match="cannot attribute carried fill without owner.describe_order"
+        ):
+            replay_day2()
+        return
+    day2 = replay_day2()
+    assert [(f.symbol, f.fill_quantity, f.fill_price, f.fee) for f in day2.fills] == [
+        (symbols[1], 1, 101, 0.2),
+        (symbols[1], 1, 102, 0.3),
+        (symbols[0], 1, 100, 0.1),
+    ]
     assert {(p.symbol, p.quantity) for p in day2.positions} == set(zip(symbols, (1, 2)))
-    assert day2.capital == pytest.approx(999.7)
+    assert day2.capital == pytest.approx(996.4)

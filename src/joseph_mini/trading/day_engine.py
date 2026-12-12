@@ -340,61 +340,63 @@ def replay_day(
         )
         if begin_day is not None:
             return
-        deltas: dict[tuple[str, OrderSide, OrderOffset], float] | None = None
         describe = getattr(owner, "describe_order", None)
+        metadata_by_order = {}
+        for report in result.fills:
+            if report.report_id not in published_reports:
+                metadata = admitted_meta.get(report.order_id)
+                if metadata is None and describe is not None:
+                    metadata = describe(report.order_id)
+                metadata_by_order[report.order_id] = metadata
+        unknown_fills = [
+            report
+            for report in result.fills
+            if report.report_id not in published_reports
+            and metadata_by_order[report.order_id] is None
+        ]
+        initial_positions: dict[tuple[str, str], float] = {
+            (p.symbol, p.direction): p.quantity for p in positions.get_all_positions()
+        }
         for report in result.fills:
             if report.report_id in published_reports:
                 continue
             if report.trading_day != trading_date:
                 raise ValueError("fill trading date differs from the replayed day")
             assert report.price is not None and report.quantity is not None
-            metadata = admitted_meta.get(report.order_id)
-            if metadata is None and describe is not None:
-                metadata = describe(report.order_id)
+            metadata = metadata_by_order[report.order_id]
             if metadata is None:
-                if deltas is None:
-                    current: dict[tuple[str, str], float] = {
-                        (p.symbol, p.direction): p.quantity for p in positions.get_all_positions()
-                    }
-                    rows = {row.symbol: row for row in owner.snapshot().positions}
-                    deltas = {}
-                    for symbol in {key[0] for key in current} | rows.keys():
-                        row = rows.get(symbol)
-                        for direction, value in (
-                            ("LONG", row.current_long if row else 0.0),
-                            ("SHORT", row.current_short if row else 0.0),
-                        ):
-                            if not isfinite(value):
-                                continue
-                            delta = value - current.get((symbol, direction), 0.0)
-                            if abs(delta) <= 1e-9:
-                                continue
-                            if direction == "LONG":
-                                key: tuple[str, OrderSide, OrderOffset] = (
-                                    (symbol, "BUY", "OPEN")
-                                    if delta > 0
-                                    else (symbol, "SELL", "CLOSE")
-                                )
-                            else:
-                                key = (
-                                    (symbol, "SELL", "OPEN")
-                                    if delta > 0
-                                    else (symbol, "BUY", "CLOSE")
-                                )
-                            deltas[key] = abs(delta)
-                candidates = [
-                    key for key, quantity in deltas.items() if quantity + 1e-9 >= report.quantity
-                ]
-                exact = [key for key in candidates if abs(deltas[key] - report.quantity) <= 1e-9]
-                matches = exact if exact else candidates
-                if len(matches) != 1:
-                    raise ValueError(f"cannot uniquely resolve carried fill {report.order_id}")
-                metadata = matches[0]
-            if deltas is not None:
-                symbol, side, offset = metadata
-                normalized = (symbol, side, "OPEN" if offset == "OPEN" else "CLOSE")
-                if normalized in deltas:
-                    deltas[normalized] -= report.quantity
+                if (
+                    len(unknown_fills) != 1
+                    or sum(fill.report_id not in published_reports for fill in result.fills) != 1
+                ):
+                    raise ValueError("cannot attribute carried fill without owner.describe_order")
+                rows = {row.symbol: row for row in owner.snapshot().positions}
+                deltas: dict[tuple[str, OrderSide, OrderOffset], float] = {}
+                for symbol in {key[0] for key in initial_positions} | rows.keys():
+                    row = rows.get(symbol)
+                    for direction, value in (
+                        ("LONG", row.current_long if row else 0.0),
+                        ("SHORT", row.current_short if row else 0.0),
+                    ):
+                        if not isfinite(value):
+                            raise ValueError(
+                                "cannot attribute carried fill without owner.describe_order"
+                            )
+                        delta = value - initial_positions.get((symbol, direction), 0.0)
+                        if abs(delta) <= 1e-9:
+                            continue
+                        if direction == "LONG":
+                            key: tuple[str, OrderSide, OrderOffset] = (
+                                (symbol, "BUY", "OPEN") if delta > 0 else (symbol, "SELL", "CLOSE")
+                            )
+                        else:
+                            key = (
+                                (symbol, "SELL", "OPEN") if delta > 0 else (symbol, "BUY", "CLOSE")
+                            )
+                        deltas[key] = abs(delta)
+                if len(deltas) != 1 or abs(next(iter(deltas.values())) - report.quantity) > 1e-9:
+                    raise ValueError("cannot attribute carried fill without owner.describe_order")
+                metadata = next(iter(deltas))
             symbol, side, offset = metadata
             fill = Fill(
                 fill_id=report.report_id,
