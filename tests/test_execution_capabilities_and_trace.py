@@ -454,3 +454,127 @@ def test_external_split_owner_stepped_trace_round_trip(tmp_path, monkeypatch, re
             == remainder["logical_order_id"]
             == lid
         )
+
+
+def test_unconfirmed_stepped_child_and_overnight_fill_round_trip(
+    tmp_path,
+    monkeypatch,
+    results_instance,  # noqa: F811
+):
+    from datetime import datetime, timedelta
+
+    from oms_test_owner import ContractTestOwner
+    from test_batch_next_open import engine_bar
+    from test_execution_routing import make_recording_engine
+
+    from joseph_mini.trading import day_engine
+
+    class Split:
+        algo_id = "overnight"
+        capabilities = ()
+        features = ("split",)
+        owner_needs = ("stepping",)
+
+        def child(self, order, at, name, quantity):
+            command = order.command
+            return joseph_exec.ChildOrder(
+                symbol=command.symbol,
+                side=command.side,
+                offset=command.offset,
+                type="LIMIT",
+                quantity=quantity,
+                price=1,
+                timing=command.timing,
+                as_of=at,
+                after=command.after,
+                order_id=name,
+                logical_order_id=command.order_id,
+            )
+
+        def on_order(self, order, context):
+            context.sink.submit(self.child(order, order.command.as_of, "carried", 1))
+            context.sink.schedule_wakeup(order.command.as_of + timedelta(hours=1))
+
+        def on_later(self, order, context):
+            context.sink.submit(self.child(order, context.clock, "unconfirmed", 1))
+
+    class Owner(ContractTestOwner):
+        @property
+        def physical_logical_ids(self):
+            return {key: value.order.logical_order_id for key, value in self.physical.items()}
+
+        def step(self, *, at, marks, window_end=False):
+            from joseph_api.execution import ExecutionReport
+
+            from joseph_mini.oms.protocols import StepResult
+
+            if at.day == 3 and not getattr(self, "carried_filled", False):
+                self.carried_filled = True
+                self.positions[symbol] = {"long": 1.0, "short": 0.0}
+                report = ExecutionReport(
+                    report_id="overnight-fill",
+                    order_id="carried",
+                    kind="fill",
+                    gateway_id="gw-bar",
+                    venue_clock=at,
+                    trading_day=at.date(),
+                    quantity=1,
+                    price=1,
+                    fee=0,
+                )
+                return StepResult((), (), (report,), self.snapshot())
+            return super().step(at=at, marks=marks, window_end=False)
+
+    monkeypatch.setattr(
+        day_engine,
+        "open_order_owner",
+        lambda name, **kwargs: Owner(
+            **kwargs, policy={"margin_per_lot": 1}, features=("bar", "stepping")
+        ),
+    )
+    engine, _ = make_recording_engine(joseph_exec.Execution(Split()))
+    symbol = "CFFEX.IF2502"
+    first, later, second = (
+        engine_bar(2, "10:00", symbol),
+        engine_bar(2, "11:00", symbol),
+        engine_bar(3, "10:00", symbol, price=1),
+    )
+    day1 = engine.replay_target_day(
+        trading_date=first.trading_date,
+        opportunities=[(symbol, 1, {symbol}, {symbol: first})],
+        contract_bars=[{symbol: first}, {symbol: later}],
+        settlement_price={symbol: 100},
+        margin_rates={symbol: 1},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        next_open=True,
+    )
+    day2 = engine.replay_target_day(
+        trading_date=second.trading_date,
+        opportunities=[(symbol, 1, {symbol}, {symbol: second})],
+        contract_bars=[{symbol: second}],
+        settlement_price={symbol: 1},
+        margin_rates={symbol: 1},
+        settlement_timestamp=datetime(2025, 1, 3, 15),
+        next_open=True,
+    )
+    traced = replace(
+        _trace_instance(results_instance),
+        days=((first.trading_date, day1), (second.trading_date, day2)),
+        split_trace=True,
+        logical_orders=day2.logical_orders,
+        physical_logical_ids=day2.physical_logical_ids,
+        remainders=day2.remainders,
+        decisions=[],
+        sessions=(first.trading_date, second.trading_date),
+    )
+    reserve_output(tmp_path)
+    write_results(tmp_path, first.trading_date, second.trading_date, [traced], date_source="cli")
+    rows = read_results(tmp_path).instances[traced.instance_id].tables["orders"].to_pylist()
+    assert not any(row["order_id"] == "unconfirmed" for row in rows)
+    carried = [
+        row
+        for row in rows
+        if row["order_id"] == "carried" and row["trading_date"] == second.trading_date
+    ]
+    assert len(carried) == 1 and carried[0]["status"] == "FILLED"
+    assert carried[0]["logical_order_id"] == day2.physical_logical_ids["carried"]

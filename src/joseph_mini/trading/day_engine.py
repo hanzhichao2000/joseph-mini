@@ -40,7 +40,7 @@ from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.hard_risk import SimpleMarginChecker
 from joseph_mini.trading.ledger import EntryType, LedgerEntry, LedgerStore
 from joseph_mini.trading.models import Bar, Fill, Order, Position
-from joseph_mini.trading.oms import OrderSnapshot
+from joseph_mini.trading.oms import OrderSnapshot, OrderStatus
 from joseph_mini.trading.position import PositionManager
 from joseph_mini.trading.settlement import settle_day
 from joseph_mini.trading.target_execution import plan_target_execution, plan_target_legs
@@ -403,17 +403,22 @@ def replay_day(
         for physical in planner.orders.values():
             if is_split:
                 physical_logical_ids[physical.order_id] = physical.logical_order_id
-            if begin_day is None and physical.order_id not in external_orders:
-                external_orders[physical.order_id] = OrderSnapshot(
-                    physical.order_id,
-                    physical.symbol,
-                    physical.side,
-                    physical.offset,
-                    physical.quantity,
-                    "ACCEPTED",
-                    submitted_at=at,
-                )
+            if begin_day is None:
                 admitted_meta[physical.order_id] = (physical.symbol, physical.side, physical.offset)
+
+    def observed_order(order_id: str, status: OrderStatus, reason: str | None = None) -> None:
+        physical = planner.orders.get(order_id) if planner is not None else None
+        if physical is not None and order_id not in external_orders:
+            external_orders[order_id] = OrderSnapshot(
+                order_id,
+                physical.symbol,
+                physical.side,
+                physical.offset,
+                physical.quantity,
+                status,
+                reason=reason,
+                submitted_at=physical.as_of,
+            )
 
     def advance(at: datetime, *, window_end: bool = False) -> None:
         if _owner_touched is not None:
@@ -503,7 +508,20 @@ def replay_day(
             accounting.apply(fill, multiplier=multipliers[symbol], margin_rate=fill_rates[symbol])
             fills.append(fill)
             published_reports.add(report.report_id)
-            if report.order_id in external_orders:
+            observed_order(report.order_id, "ACCEPTED")
+            if report.order_id not in external_orders:
+                external_orders[report.order_id] = OrderSnapshot(
+                    fill.order_id,
+                    fill.symbol,
+                    fill.side,
+                    fill.offset,
+                    fill.fill_quantity,
+                    "FILLED",
+                    filled_quantity=fill.fill_quantity,
+                    average_fill_price=fill.fill_price,
+                    filled_at=fill.timestamp,
+                )
+            else:
                 snapshot = external_orders[report.order_id]
                 quantity = snapshot.filled_quantity + report.quantity
                 value = (snapshot.average_fill_price or 0) * snapshot.filled_quantity
@@ -515,12 +533,18 @@ def replay_day(
                     filled_at=report.venue_clock,
                 )
         for remainder in result.remainders:
+            observed_order(remainder.physical_order_id, "CANCELLED", remainder.reason)
             remainder_snapshot = external_orders.get(remainder.physical_order_id)
             if remainder_snapshot is not None:
                 external_orders[remainder.physical_order_id] = replace(
                     remainder_snapshot, status="CANCELLED", reason=remainder.reason
                 )
         for action in result.actions:
+            observed_order(
+                action.order_id,
+                "CANCELLED" if action.action == "cancel" else "ACCEPTED",
+                action.reason,
+            )
             action_snapshot = external_orders.get(action.order_id)
             if action_snapshot is not None and action.action == "cancel":
                 external_orders[action.order_id] = replace(
@@ -872,6 +896,7 @@ def replay_day(
                                 submitted_at=bar.timestamp,
                             )
                     for refusal in admission.refused:
+                        observed_order(refusal.order_id, "REJECTED", refusal.reason)
                         snapshot = external_orders.get(refusal.order_id)
                         if snapshot is not None:
                             external_orders[refusal.order_id] = replace(
