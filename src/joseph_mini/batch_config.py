@@ -18,6 +18,8 @@ from pydantic import (
     model_validator,
 )
 
+from joseph_mini.oms import discover_order_owners
+
 Name = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", strict=True)]
 
 
@@ -151,6 +153,7 @@ class BatchConfig(BaseModel):
     universe: UniverseConfig | None = None
     gateway: str = "gw-bar"
     execution: str = "immediate"
+    order_owner: str = "mini-reference"
 
     @field_validator("start", "end", mode="before")
     @classmethod
@@ -165,6 +168,8 @@ class BatchConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_window(self) -> Self:
+        if self.order_owner not in discover_order_owners():
+            raise ConfigError("unknown order owner")
         if self.execution not in joseph_exec.discover_execution_algos():
             raise ConfigError("unknown execution algorithm")
         if self.gateway not in joseph_trading_gw.discover_gateways():

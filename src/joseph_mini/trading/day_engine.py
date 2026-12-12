@@ -795,6 +795,7 @@ class TradingDayEngine:
         execution: joseph_exec.Execution | None = None,
         route: bool = True,
         owner: OrderOwner | None = None,
+        order_owner: str = "mini-reference",
     ) -> None:
         """Carry settled state between day replays. Without a session, the bar gateway `gw-bar`
         is opened on a fresh feed."""
@@ -820,9 +821,7 @@ class TradingDayEngine:
         self._owner = (
             owner
             if owner is not None
-            else open_order_owner(
-                "mini-reference", session=self._session_counter, planner=self._planner
-            )
+            else open_order_owner(order_owner, session=self._session_counter, planner=self._planner)
         )
         self._failed = False
         self._initial_capital = initial_capital

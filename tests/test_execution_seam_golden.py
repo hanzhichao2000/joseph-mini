@@ -10,10 +10,14 @@ def test_execution_seam_golden(tmp_path, monkeypatch):
     assert actual == json.loads(fixture.read_text())
 
 
-def test_run_record_hash_ignores_only_the_attached_algorithm_and_the_interpreter(tmp_path):
+def test_run_record_hash_ignores_attached_algorithm_owner_and_interpreter(tmp_path):
     def record(**changes):
         document = {
-            "configuration": {"gateway": "gw-bar", "execution": "immediate"},
+            "configuration": {
+                "gateway": "gw-bar",
+                "execution": "immediate",
+                "order_owner": "mini-reference",
+            },
             "versions": {"python": "3.13.18", "joseph-mini": "0.6.1"},
         }
         for key, value in changes.items():
@@ -25,6 +29,7 @@ def test_run_record_hash_ignores_only_the_attached_algorithm_and_the_interpreter
 
     baseline = record()
     assert record(**{"configuration.execution": "another"}) == baseline
+    assert record(**{"configuration.order_owner": "another"}) == baseline
     assert record(**{"versions.python": "3.12.16"}) == baseline
     assert record(**{"versions.joseph-mini": "0.6.2"}) != baseline
     assert record(**{"configuration.gateway": "another"}) != baseline

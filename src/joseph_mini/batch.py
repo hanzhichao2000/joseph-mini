@@ -47,6 +47,7 @@ from joseph_mini.batch_results import (
     reserve_output,
     write_results,
 )
+from joseph_mini.oms import discover_order_owners
 from joseph_mini.portfolio import EqualNotionalAllocation, SessionCapital, SessionFunding
 from joseph_mini.runtime import RuntimeContext
 from joseph_mini.trading.day_engine import CostInputs, DayResult, TradingDayEngine
@@ -258,6 +259,7 @@ def _replay(
         margin_rate=margin_rates,
         cost_inputs=cost_inputs,
         session_admission=strategy.session_admission,
+        order_owner=config.order_owner,
         gateway=joseph_trading_gw.open_session(config.gateway, feed=feed, cost_inputs=cost_inputs),
         feed=feed,
         route=False,
@@ -1173,6 +1175,8 @@ def run_batch(
     runtime: RuntimeContext | None = None,
 ) -> None:
     """Validate registrations, plan sessions, resolve demands, then replay and publish a batch."""
+    if config.order_owner not in discover_order_owners():
+        raise BatchError("unknown order owner")
     start, end = _window(config)
     account = config.portfolio.accounts[0]
     share = EqualNotionalAllocation(account.initial_capital).share(len(config.strategies))
@@ -1987,6 +1991,7 @@ def _replay_weights(
         margin_rate=margin_rates,
         cost_inputs=cost_inputs,
         session_admission=strategy.session_admission,
+        order_owner=config.order_owner,
         gateway=joseph_trading_gw.open_session(config.gateway, feed=feed, cost_inputs=cost_inputs),
         feed=feed,
         execution=execution,
