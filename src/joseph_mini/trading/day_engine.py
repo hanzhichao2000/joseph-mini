@@ -342,18 +342,17 @@ def replay_day(
             return
         describe = getattr(owner, "describe_order", None)
         metadata_by_order = {}
-        for report in result.fills:
-            if report.report_id not in published_reports:
-                metadata = admitted_meta.get(report.order_id)
-                if metadata is None and describe is not None:
-                    metadata = describe(report.order_id)
-                metadata_by_order[report.order_id] = metadata
+        batch_new = [report for report in result.fills if report.report_id not in published_reports]
+        for report in batch_new:
+            metadata = admitted_meta.get(report.order_id)
+            if metadata is None and describe is not None:
+                metadata = describe(report.order_id)
+            metadata_by_order[report.order_id] = metadata
         unknown_fills = [
-            report
-            for report in result.fills
-            if report.report_id not in published_reports
-            and metadata_by_order[report.order_id] is None
+            report for report in batch_new if metadata_by_order[report.order_id] is None
         ]
+        if unknown_fills and len(batch_new) != 1:
+            raise ValueError("cannot attribute carried fill without owner.describe_order")
         initial_positions: dict[tuple[str, str], float] = {
             (p.symbol, p.direction): p.quantity for p in positions.get_all_positions()
         }
@@ -365,11 +364,6 @@ def replay_day(
             assert report.price is not None and report.quantity is not None
             metadata = metadata_by_order[report.order_id]
             if metadata is None:
-                if (
-                    len(unknown_fills) != 1
-                    or sum(fill.report_id not in published_reports for fill in result.fills) != 1
-                ):
-                    raise ValueError("cannot attribute carried fill without owner.describe_order")
                 rows = {row.symbol: row for row in owner.snapshot().positions}
                 deltas: dict[tuple[str, OrderSide, OrderOffset], float] = {}
                 for symbol in {key[0] for key in initial_positions} | rows.keys():

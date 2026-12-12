@@ -1173,3 +1173,118 @@ def test_contract_owner_carries_multi_symbol_fill_batch(description):
     ]
     assert {(p.symbol, p.quantity) for p in day2.positions} == set(zip(symbols, (1, 2)))
     assert day2.capital == pytest.approx(996.4)
+
+
+def test_contract_owner_rejects_mixed_known_and_carried_fill_batch(monkeypatch):
+    from datetime import date, datetime
+
+    from joseph_api.execution import ExecutionReport, OrderBookSnapshot
+    from test_batch_next_open import engine_bar
+
+    from joseph_mini.oms.protocols import AdmissionResult, StepResult
+    from joseph_mini.trading.accounting import FuturesFillAccounting
+    from joseph_mini.trading.models import Order
+
+    class ContractOwner:
+        owner_id = "contract"
+        features = ()
+        admitted_gateways = ()
+
+        def __init__(self):
+            self.order = None
+
+        def submit_logical(self, order, *, marks, at):
+            raise AssertionError("unexpected logical order")
+
+        def submit_physical(self, order, *, marks, at):
+            self.order = order
+            return AdmissionResult(admitted=(order,))
+
+        def cancel_order(self, order_id, *, reason, at):
+            raise AssertionError("unexpected cancellation")
+
+        def step(self, *, at, marks, window_end=False):
+            if self.order is None:
+                return StepResult()
+            return StepResult(
+                fills=tuple(
+                    ExecutionReport.model_validate(
+                        {
+                            "report_id": report_id,
+                            "order_id": order_id,
+                            "kind": "fill",
+                            "gateway_id": "gw-bar",
+                            "venue_clock": at,
+                            "trading_day": at.date(),
+                            "price": 100,
+                            "quantity": quantity,
+                            "fee": 0,
+                        }
+                    )
+                    for report_id, order_id, quantity in (
+                        ("known-open", self.order.order_id, 2),
+                        ("carried-close", "overnight-close", 1),
+                    )
+                )
+            )
+
+        def snapshot(self):
+            return OrderBookSnapshot.model_validate(
+                {
+                    "positions": [
+                        {
+                            "symbol": symbol,
+                            "current_long": 1,
+                            "current_short": 0,
+                            "estimated_long": 1,
+                            "estimated_short": 0,
+                        }
+                    ]
+                }
+            )
+
+        def logical_status(self, logical_order_id):
+            raise AssertionError("unexpected status")
+
+        def has_open_order(self, symbol):
+            return False
+
+        def checkpoint(self):
+            return self.order
+
+        def restore(self, checkpoint):
+            self.order = checkpoint
+
+    symbol = "CFFEX.IF2502"
+    owner = ContractOwner()
+    applied = []
+    apply = FuturesFillAccounting.apply
+
+    def capture(self, fill, **kwargs):
+        applied.append(fill)
+        return apply(self, fill, **kwargs)
+
+    monkeypatch.setattr(FuturesFillAccounting, "apply", capture)
+    engine = TradingDayEngine(
+        initial_capital=1000, multiplier=1, margin_rate=0.1, cost_inputs=Costs(), owner=owner
+    )
+    bar = engine_bar(2, "10:00", symbol)
+    order = Order(
+        order_id="known",
+        timestamp=bar.timestamp,
+        symbol=symbol,
+        side="BUY",
+        offset="OPEN",
+        quantity=2,
+    )
+    with pytest.raises(
+        ValueError, match="cannot attribute carried fill without owner.describe_order"
+    ):
+        engine.replay_day(
+            trading_date=date(2025, 1, 2),
+            events=[(order, bar)],
+            settlement_price=100,
+            margin_rates={symbol: 0.1},
+            settlement_timestamp=datetime(2025, 1, 2, 15),
+        )
+    assert not applied
