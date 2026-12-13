@@ -111,12 +111,19 @@ class LogicalOrderSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class OrderPlacement:
+    order_id: str
+    placed_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class StepResult:
     actions: tuple[OrderOwnerAction, ...] = ()
     remainders: tuple[RemainderRecord, ...] = ()
     fills: tuple[ExecutionReport, ...] = ()
     snapshot: OrderBookSnapshot | None = None
     refused: tuple[PhysicalRefusal, ...] = ()
+    placed: tuple[OrderPlacement, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

@@ -8,7 +8,7 @@ from oms_test_owner import ContractTestOwner
 from test_batch_next_open import engine_bar
 from test_execution_routing import make_recording_engine
 
-from joseph_mini.oms.protocols import StepResult
+from joseph_mini.oms.protocols import OrderPlacement, StepResult
 from joseph_mini.trading import day_engine
 
 
@@ -46,21 +46,31 @@ def carried_engine(monkeypatch):
             if "carried" in self.physical and at.day not in getattr(self, "filled_days", set()):
                 self.filled_days = getattr(self, "filled_days", set()) | {at.day}
                 quantity, price = (2, 100) if at.day == 2 else (3, 110)
-                processed.append((at.day, quantity))
-                self.physical["carried"].filled += quantity
-                self.positions[symbol] = {"long": float(2 if at.day == 2 else 5), "short": 0.0}
-                report = ExecutionReport(
-                    report_id=f"fill-{at.day}",
-                    order_id="carried",
-                    kind="fill",
-                    gateway_id="gw-bar",
-                    venue_clock=at,
-                    trading_day=at.date(),
-                    quantity=quantity,
-                    price=price,
-                    fee=0,
+                fill_days = getattr(self, "fill_days", {2, 3})
+                placement_days = getattr(self, "placement_days", {2})
+                report = None
+                if at.day in fill_days:
+                    processed.append((at.day, quantity))
+                    self.physical["carried"].filled += quantity
+                    self.positions[symbol] = {
+                        "long": float(2 if at.day == 2 else 5),
+                        "short": 0.0,
+                    }
+                    report = ExecutionReport(
+                        report_id=f"fill-{at.day}",
+                        order_id="carried",
+                        kind="fill",
+                        gateway_id="gw-bar",
+                        venue_clock=at,
+                        trading_day=at.date(),
+                        quantity=quantity,
+                        price=price,
+                        fee=0,
+                    )
+                placements = (OrderPlacement("carried", at),) if at.day in placement_days else ()
+                return StepResult(
+                    (), (), () if report is None else (report,), self.snapshot(), placed=placements
                 )
-                return StepResult((), (), (report,), self.snapshot())
             return StepResult(snapshot=self.snapshot())
 
     monkeypatch.setattr(
@@ -102,7 +112,74 @@ def test_external_order_accumulates_fills_across_days(carried_engine):
     assert (order.quantity, order.filled_quantity, order.status) == (5, 5, "FILLED")
     assert order.average_fill_price == 106
     assert order.submitted_at == first.timestamp
+    assert first_order.placed_at == first.timestamp
+    assert order.placed_at == first.timestamp
     assert "carried" not in engine._planner.orders
+
+
+def test_placement_only_order_preserves_first_day_clock(carried_engine):
+    engine, symbol, _ = carried_engine
+    engine.order_owner.fill_days = {3}
+    first, second = engine_bar(2, "10:00", symbol), engine_bar(3, "10:00", symbol)
+
+    first_result = replay_target(engine, symbol, first)
+    second_result = replay_target(engine, symbol, second)
+
+    first_order = next(o for o in first_result.orders if o.order_id == "carried")
+    second_order = next(o for o in second_result.orders if o.order_id == "carried")
+    assert not first_result.fills
+    assert first_order.placed_at == first.timestamp
+    assert second_order.placed_at == first.timestamp
+    assert (second_order.status, second_order.filled_quantity) == ("PARTIAL", 3)
+
+
+def test_placement_validation_and_rollback(carried_engine, monkeypatch):
+    engine, symbol, _ = carried_engine
+    owner = engine.order_owner
+    first = engine_bar(2, "10:00", symbol)
+    second = engine_bar(3, "10:00", symbol)
+
+    def step_with_placements(placements):
+        repeated = StepResult(snapshot=owner.snapshot(), placed=placements)
+        responses = iter((StepResult(snapshot=owner.snapshot()), repeated))
+        return lambda **kwargs: next(responses, repeated)
+
+    monkeypatch.setattr(
+        owner,
+        "step",
+        step_with_placements(
+            (OrderPlacement("carried", first.timestamp), OrderPlacement("carried", first.timestamp))
+        ),
+    )
+    result = replay_target(engine, symbol, first)
+    assert next(o for o in result.orders if o.order_id == "carried").placed_at == first.timestamp
+    history_before = deepcopy(engine._fill_history)
+    owner_before = owner.checkpoint()
+
+    monkeypatch.setattr(
+        owner,
+        "step",
+        step_with_placements((OrderPlacement("carried", second.timestamp),)),
+    )
+    with pytest.raises(ValueError, match="conflicting placement clock"):
+        replay_target(engine, symbol, second)
+    assert engine._fill_history == history_before
+    assert owner.checkpoint() == owner_before
+
+
+def test_unknown_placement_is_rejected(carried_engine, monkeypatch):
+    engine, symbol, _ = carried_engine
+    owner = engine.order_owner
+    bar = engine_bar(2, "10:00", symbol)
+    monkeypatch.setattr(
+        owner,
+        "step",
+        lambda **kwargs: StepResult(
+            snapshot=owner.snapshot(), placed=(OrderPlacement("unknown", bar.timestamp),)
+        ),
+    )
+    with pytest.raises(ValueError, match="without an external order"):
+        replay_target(engine, symbol, bar)
 
 
 @pytest.mark.parametrize("direct", [False, True], ids=["target", "direct"])
