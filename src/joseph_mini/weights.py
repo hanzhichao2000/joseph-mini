@@ -377,6 +377,7 @@ class WeightReplay:
         held = {position.symbol for position in positions}
         opportunities: list[tuple[str, float, set[str], dict[str, Bar]]] = []
         consumed = 0
+        decision_stamps = {self._local(decision.as_of) for decision in decisions}
         if snapshot is not None and snapshot.contract is None:
             known = (
                 {snapshot.selector}
@@ -564,7 +565,7 @@ class WeightReplay:
             if final_bar != session_end and not (final_bar is None and empty_universe):
                 raise WeightStrategyError(f"incomplete session close bars for {day}")
             if settlement_timestamp.date() != day or any(
-                stamp >= settlement_timestamp for stamp in stamps
+                stamp >= settlement_timestamp for stamp in stamps | decision_stamps
             ):
                 raise WeightStrategyError(f"invalid settlement cutoff for {day}")
         elif day_rows:

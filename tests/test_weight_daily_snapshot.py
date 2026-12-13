@@ -250,6 +250,44 @@ def test_post_eod_explicit_null_without_bars_plans_empty_day():
     assert instance.gaps == []
 
 
+@pytest.mark.parametrize("hour", [9, 10])
+def test_post_eod_null_day_rejects_late_decision(hour):
+    day = date(2025, 1, 2)
+    instance, previous, cutoff, null_receipt = _instance_without_contract_rows_for(day)
+    instance.bars_by_day[day] = {}
+    instance.settlement_cutoffs = {day: datetime(2025, 1, 2, 9, tzinfo=UTC)}
+    instance.session_close = {day: datetime(2025, 1, 2, 7, tzinfo=UTC)}
+
+    class NullPlugin:
+        def resolve(self, *args):
+            return NormalNull("empty", null_receipt)
+
+    instance.prepare_snapshot(day, previous, cutoff, "CFFEX.IF%1", NullPlugin(), {}, {})
+    decision = WeightDecision(datetime(2025, 1, 2, hour, tzinfo=UTC), (("CFFEX.IF", 1.0),))
+    with pytest.raises(WeightStrategyError, match="invalid settlement cutoff"):
+        instance.plan(day, [decision], ())
+
+
+def test_post_eod_null_day_rejects_stray_bar():
+    day = date(2025, 1, 2)
+    instance, previous, cutoff, null_receipt = _instance_without_contract_rows_for(day)
+    instance.settlement_cutoffs = {day: datetime(2025, 1, 2, 9, tzinfo=UTC)}
+    instance.session_close = {day: datetime(2025, 1, 2, 7, tzinfo=UTC)}
+
+    class NullPlugin:
+        def resolve(self, *args):
+            return NormalNull("empty", null_receipt)
+
+    instance.prepare_snapshot(day, previous, cutoff, "CFFEX.IF%1", NullPlugin(), {}, {})
+    instance.bars_by_day[day] = {
+        symbol: [bar for bar in bars if bar.timestamp.hour == 9]
+        for symbol, bars in instance.bars_by_day[day].items()
+    }
+    assert any(instance.bars_by_day[day].values())
+    with pytest.raises(WeightStrategyError, match="incomplete session close"):
+        instance.plan(day, [], ())
+
+
 @pytest.mark.parametrize("case", ["unfinished", "resolved", "missing_snapshot", "bad_cutoff"])
 def test_post_eod_empty_bars_still_fail_closed(case):
     from test_batch_weights import rows
