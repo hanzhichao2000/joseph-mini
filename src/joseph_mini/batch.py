@@ -40,7 +40,12 @@ from joseph_mini.as_of import (
     _WeightDecisionDeclaration,
     _WeightDeclarationError,
 )
-from joseph_mini.batch_config import BatchConfig, ConfigError, validate_execution_config
+from joseph_mini.batch_config import (
+    BatchConfig,
+    ConfigError,
+    open_configured_execution,
+    validate_execution_config,
+)
 from joseph_mini.batch_results import (
     BatchInstanceResult,
     _WindowReceipt,
@@ -1235,6 +1240,9 @@ def run_batch(
                 raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
         validated.append((entry.klass, strategy, declaration))
 
+    if any(declaration is None for _, _, declaration in validated) and config.execution_params:
+        raise BatchError("direct-quantity strategies do not yet support execution_params")
+
     owner_factory = owners[config.order_owner]
     if any(
         declaration is not None for _, _, declaration in validated
@@ -1259,8 +1267,8 @@ def run_batch(
             or getattr(algo_factory, "capabilities", None) is None
         ):
             try:
-                probe_execution = joseph_exec.open_execution(config.execution)
-            except joseph_exec.ExecutionError as exc:
+                probe_execution = open_configured_execution(config)
+            except ConfigError as exc:
                 raise BatchError(str(exc)) from None
         for timing in timings:
             try:
@@ -1349,7 +1357,10 @@ def run_batch(
                     if probe_execution is not None:
                         execution, probe_execution = probe_execution, None
                     else:
-                        execution = joseph_exec.open_execution(config.execution)
+                        try:
+                            execution = open_configured_execution(config)
+                        except ConfigError as exc:
+                            raise BatchError(str(exc)) from None
                     try:
                         validate_execution_config(
                             config,
