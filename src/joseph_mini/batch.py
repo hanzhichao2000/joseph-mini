@@ -1259,7 +1259,9 @@ def run_batch(
             or getattr(algo_factory, "capabilities", None) is None
         ):
             try:
-                probe_execution = joseph_exec.open_execution(config.execution)
+                probe_execution = joseph_exec.open_execution(
+                    config.execution, **config.execution_params
+                )
             except joseph_exec.ExecutionError as exc:
                 raise BatchError(str(exc)) from None
         for timing in timings:
@@ -1349,7 +1351,9 @@ def run_batch(
                     if probe_execution is not None:
                         execution, probe_execution = probe_execution, None
                     else:
-                        execution = joseph_exec.open_execution(config.execution)
+                        execution = joseph_exec.open_execution(
+                            config.execution, **config.execution_params
+                        )
                     try:
                         validate_execution_config(
                             config,

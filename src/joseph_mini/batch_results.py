@@ -38,7 +38,7 @@ _PACKAGES = (
     "joseph-trading-gw-bar",
     "pyarrow",
 )
-_SECRET_KEY = re.compile(r"TOKEN|KEY|SECRET|PASSWORD")
+_SECRET_KEY = re.compile(r"TOKEN|KEY|SECRET|PASSWORD", re.IGNORECASE)
 _ABSOLUTE_PATH = re.compile(r"""(?<![\w/])/[^\s"'<>|,;\][{}()]+""")
 _SCHEMAS = {
     "daily": pa.schema(
@@ -655,6 +655,8 @@ def _run_document(
         if hasattr(configuration, "model_dump")
         else configuration
     )
+    if isinstance(dumped, dict) and dumped.get("execution_params") == {}:
+        dumped = {key: value for key, value in dumped.items() if key != "execution_params"}
     return {
         "format_version": 1,
         "start": start.isoformat(),

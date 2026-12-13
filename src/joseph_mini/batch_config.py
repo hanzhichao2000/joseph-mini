@@ -67,6 +67,15 @@ def validate_execution_config(
     ):
         raise ConfigError("unknown gateway")
     required = config.required_execution_features
+    execution_params = getattr(config, "execution_params", {})
+    if not isinstance(execution_params, dict):
+        raise ConfigError("invalid execution parameters: expected a mapping")
+    for key in execution_params:
+        if not isinstance(key, str):
+            raise ConfigError("invalid execution parameters: keys must be strings")
+        lowered = key.lower()
+        if "capital" in lowered or "commission" in lowered or lowered == "fixed_per_lot":
+            raise ConfigError(f"invalid execution parameters: {key!r} belongs to the portfolio")
     if not isinstance(required, (tuple, list)):
         raise ConfigError("invalid required execution features")
     seen: set[str] = set()
@@ -80,15 +89,19 @@ def validate_execution_config(
         algo_factory = algorithms[config.execution]
         declared = getattr(algo_factory, "features", None)
         if execution is None:
-            execution = (
-                joseph_exec.open_execution(config.execution)
-                if declared is None
-                else SimpleNamespace(
+            if declared is None or execution_params:
+                try:
+                    execution = joseph_exec.open_execution(config.execution, **execution_params)
+                except (TypeError, ValueError):
+                    raise ConfigError(
+                        f"invalid execution parameters for algorithm {config.execution!r}"
+                    ) from None
+            else:
+                execution = SimpleNamespace(
                     algo_id=getattr(algo_factory, "algo_id", config.execution),
                     features=declared,
                     owner_needs=getattr(algo_factory, "owner_needs", ()),
                 )
-            )
         joseph_exec.validate_declaration(cast(Any, execution))
         factory = owners[config.order_owner]
         features = getattr(factory, "features", None)
@@ -270,6 +283,7 @@ class BatchConfig(BaseModel):
     universe: UniverseConfig | None = None
     gateway: str = "gw-bar"
     execution: str = "immediate"
+    execution_params: dict[str, Any] = Field(default_factory=dict)
     order_owner: str = "mini-reference"
     required_execution_features: tuple[str, ...] = ()
 
