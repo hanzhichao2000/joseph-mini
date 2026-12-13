@@ -1017,7 +1017,7 @@ def replay_day(
         for order_id, snapshot in external_orders.items():
             if snapshot.status in ("FILLED", "CANCELLED", "REJECTED"):
                 _fill_history.pop(order_id, None)
-            elif snapshot.filled_quantity:
+            elif snapshot.filled_quantity or snapshot.placed_at is not None:
                 _fill_history[order_id] = snapshot
     return DayResult(
         tuple(snapshots),
