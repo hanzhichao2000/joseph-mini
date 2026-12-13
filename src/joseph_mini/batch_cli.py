@@ -24,6 +24,22 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if (args.start is None) != (args.end is None):
             raise ValueError("start and end must be supplied together")
+        raw = yaml.safe_load(args.path_config.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and raw.get("mode") == "spot_daily":
+            from joseph_mini.spot_batch import run_spot_batch
+
+            try:
+                run_spot_batch(
+                    raw,
+                    base_dir=args.path_config.absolute().parent,
+                    output=args.dir_output,
+                    start=args.start,
+                    end=args.end,
+                )
+            except (Exception, KeyboardInterrupt):  # noqa: BLE001
+                print("joseph batch: execution or output publication failed", file=sys.stderr)
+                return 1
+            return 0
         config = load_config(args.path_config, start=args.start, end=args.end)
     except ConfigError as exc:
         print(f"joseph batch: {exc}", file=sys.stderr)

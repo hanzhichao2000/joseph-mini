@@ -9,7 +9,8 @@ import platform
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import date
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from importlib.metadata import PackageNotFoundError, version
 from math import fsum
 from pathlib import Path
@@ -183,6 +184,8 @@ class BatchInstanceResult:
     decision_timing: str
     planning: list[dict[str, Any]] = field(default_factory=list)
     sessions: tuple[date, ...] = ()
+    nav_sessions: tuple[date, ...] = ()
+    nav_start: date | None = None
     warmup_dates: tuple[date, ...] = ()
     identity: dict[str, Any] = field(default_factory=dict)
     decisions: list[dict[str, Any]] = field(default_factory=list)
@@ -195,6 +198,7 @@ class BatchInstanceResult:
     logical_orders: tuple[LogicalOrderSummary, ...] = ()
     remainders: tuple[RemainderRecord, ...] = ()
     physical_logical_ids: Mapping[str, str | None] = field(default_factory=dict)
+    spot_tables: Mapping[str, list[dict[str, Any]]] | None = None
 
 
 @dataclass(frozen=True)
@@ -224,7 +228,7 @@ class _ManifestInstance(BaseModel):
     instance_id: str
     klass: str = Field(min_length=1)
     provenance: list[dict[str, Any]]
-    decision_timing: Literal["next_open", "same_close"]
+    decision_timing: Literal["next_open", "same_close", "next_close"]
     look_ahead_sensitive: bool
     files: dict[str, str]
     decisions_recorded: bool | None = None
@@ -335,7 +339,81 @@ def _submission(order_id: str) -> tuple[date, int] | None:
     return (date.fromisoformat(match[1]), int(match[2])) if match else None
 
 
-def _files(instance_id: str, trace: bool, split_trace: bool = False) -> dict[str, str]:
+_SPOT_SCHEMAS = {
+    "nav": pa.schema(
+        [pa.field("day", pa.date32(), nullable=False), pa.field("nav", pa.string(), nullable=False)]
+    ),
+    "strategy_checks": pa.schema(
+        [
+            pa.field("as_of", pa.string(), nullable=False),
+            pa.field("payload", pa.string(), nullable=False),
+        ]
+    ),
+    "decisions": pa.schema(
+        [
+            pa.field("as_of", pa.string(), nullable=False),
+            pa.field("symbol", pa.string(), nullable=False),
+            pa.field("weight", pa.float64(), nullable=False),
+        ]
+    ),
+    "orders": pa.schema(
+        [
+            pa.field("order_id", pa.string(), nullable=False),
+            pa.field("side", pa.string(), nullable=False),
+            pa.field("symbol", pa.string(), nullable=False),
+            pa.field("timing", pa.string(), nullable=False),
+            pa.field("as_of", pa.string(), nullable=False),
+            pa.field("quantity", pa.float64()),
+            pa.field("exact_quantity", pa.string()),
+            pa.field("cash_budget", pa.float64()),
+            pa.field("funding_order_ids", pa.list_(pa.string()), nullable=False),
+        ]
+    ),
+    "fills": pa.schema(
+        [
+            pa.field("order_id", pa.string(), nullable=False),
+            pa.field("side", pa.string(), nullable=False),
+            pa.field("timestamp", pa.string(), nullable=False),
+            pa.field("symbol", pa.string(), nullable=False),
+            pa.field("price", pa.float64(), nullable=False),
+            pa.field("exact_quantity", pa.string(), nullable=False),
+            pa.field("fee", pa.float64(), nullable=False),
+        ]
+    ),
+    "spot_ledger": pa.schema(
+        [
+            pa.field("day", pa.date32(), nullable=False),
+            pa.field(
+                "positions",
+                pa.list_(
+                    pa.struct(
+                        [pa.field("symbol", pa.string()), pa.field("exact_quantity", pa.string())]
+                    )
+                ),
+                nullable=False,
+            ),
+            pa.field("cash", pa.string(), nullable=False),
+            pa.field(
+                "receivables",
+                pa.list_(
+                    pa.struct([pa.field("event_id", pa.string()), pa.field("amount", pa.string())])
+                ),
+                nullable=False,
+            ),
+            pa.field("nav", pa.string(), nullable=False),
+        ]
+    ),
+}
+
+
+def _files(
+    instance_id: str, trace: bool, split_trace: bool = False, spot: bool = False
+) -> dict[str, str]:
+    if spot:
+        return {
+            "summary": f"{instance_id}/summary.json",
+            **{name: f"{instance_id}/{name}.parquet" for name in _SPOT_SCHEMAS},
+        }
     return {
         "summary": f"{instance_id}/summary.json",
         **{
@@ -668,6 +746,14 @@ def _run_document(
                 "klass": instance.klass,
                 "identity": instance.identity,
                 "sessions": [day.isoformat() for day in instance.sessions],
+                **(
+                    {
+                        "nav_sessions": [day.isoformat() for day in instance.nav_sessions],
+                        "nav_start": instance.nav_start.isoformat() if instance.nav_start else None,
+                    }
+                    if instance.spot_tables is not None
+                    else {}
+                ),
                 "warmup_dates": [day.isoformat() for day in instance.warmup_dates],
                 "planning": instance.planning,
                 "universe": instance.universe,
@@ -677,6 +763,90 @@ def _run_document(
         ],
         "versions": {"python": platform.python_version(), **{p: _version(p) for p in _PACKAGES}},
     }
+
+
+def _validate_spot_tables(
+    tables: Mapping[str, Any],
+    start: date,
+    end: date,
+    sessions: Sequence[date],
+    nav_start: date | None,
+    nav_sessions: Sequence[date],
+) -> None:
+    for check in tables["strategy_checks"]:
+        try:
+            stamp = datetime.fromisoformat(check["as_of"])
+            json.loads(
+                check["payload"],
+                parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)),
+            )
+            if stamp.tzinfo is None or not start <= stamp.date() <= end:
+                raise ValueError("invalid strategy check timestamp")
+        except (TypeError, KeyError, ValueError) as exc:
+            raise ValueError("invalid strategy check") from exc
+    orders = tables["orders"]
+    by_id = {order["order_id"]: order for order in orders}
+    if len(by_id) != len(orders):
+        raise ValueError("duplicate spot order")
+    for order in orders:
+        if (
+            not order["order_id"]
+            or not order["symbol"]
+            or order["side"] not in ("BUY", "SELL")
+            or order["timing"] != "next_close"
+            or not order["as_of"]
+            or any(
+                ref not in by_id or ref == order["order_id"] for ref in order["funding_order_ids"]
+            )
+        ):
+            raise ValueError("invalid spot order")
+    for fill in tables["fills"]:
+        order = by_id.get(fill.get("order_id"))
+        if (
+            order is None
+            or fill.get("side") != order["side"]
+            or fill.get("symbol") != order["symbol"]
+        ):
+            raise ValueError("spot fill does not match order")
+    ledger = tables["spot_ledger"]
+    dates = [row["day"] for row in ledger]
+    if not dates or dates != sorted(set(dates)) or dates[0] < start or dates[-1] > end:
+        raise ValueError("invalid spot replay days")
+    nav = tables["nav"]
+    nav_dates = [row["day"] for row in nav]
+    if (
+        nav_start is None
+        or not start <= nav_start <= end
+        or not sessions
+        or list(sessions) != sorted(set(sessions))
+        or sessions[0] < start
+        or sessions[-1] > end
+        or not nav_sessions
+        or list(nav_sessions) != [day for day in sessions if day >= nav_start]
+        or nav_dates != list(nav_sessions)
+    ):
+        raise ValueError("invalid nav days")
+    ledger_nav = {row["day"]: row["nav"] for row in ledger}
+    for row in nav:
+        try:
+            value = Decimal(row["nav"])
+            if (
+                not value.is_finite()
+                or row["day"] not in ledger_nav
+                or value != Decimal(ledger_nav[row["day"]])
+            ):
+                raise ValueError("invalid nav value")
+        except (InvalidOperation, TypeError) as exc:
+            raise ValueError("invalid nav value") from exc
+    quantities = [row["exact_quantity"] for row in tables["fills"]]
+    quantities.extend(position["exact_quantity"] for row in ledger for position in row["positions"])
+    for quantity in quantities:
+        try:
+            value = Decimal(quantity)
+            if not value.is_finite() or value <= 0:
+                raise ValueError("invalid spot exact quantity")
+        except (InvalidOperation, TypeError) as exc:
+            raise ValueError("invalid spot exact quantity") from exc
 
 
 def write_results(
@@ -714,7 +884,12 @@ def write_results(
                     "provenance": instance.provenance,
                     "decision_timing": instance.decision_timing,
                     "look_ahead_sensitive": instance.decision_timing == "same_close",
-                    "files": _files(instance.instance_id, trace, instance.split_trace),
+                    "files": _files(
+                        instance.instance_id,
+                        trace,
+                        instance.split_trace,
+                        instance.spot_tables is not None,
+                    ),
                     "decisions_recorded": instance.decisions_recorded if trace else None,
                 }
             )
@@ -724,6 +899,36 @@ def write_results(
     for index, (instance, registration) in enumerate(zip(instances, manifest.instances), start=1):
         if instance.instance_id != f"strategy-{index}":
             raise ValueError("invalid batch instance ID")
+        if instance.spot_tables is not None:
+            if (
+                not trace
+                or instance.split_trace
+                or instance.decision_timing != "next_close"
+                or set(instance.spot_tables) != set(_SPOT_SCHEMAS)
+            ):
+                raise ValueError("invalid spot result tables or timing")
+            _validate_spot_tables(
+                instance.spot_tables,
+                start,
+                end,
+                instance.sessions,
+                instance.nav_start,
+                instance.nav_sessions,
+            )
+            ledger = instance.spot_tables["spot_ledger"]
+            (path / instance.instance_id).mkdir()
+            fills = instance.spot_tables["fills"]
+            summary = _Summary(
+                terminal_equity=float(ledger[-1]["nav"]),
+                total_fees=fsum(row["fee"] for row in fills),
+                fill_count=len(fills),
+            )
+            _write_json(path / registration.files["summary"], summary.model_dump())
+            for name, schema in _SPOT_SCHEMAS.items():
+                table = pa.Table.from_pylist(instance.spot_tables[name], schema=schema)
+                with (path / registration.files[name]).open("xb") as file:
+                    pq.write_table(table, file)
+            continue
         dates = [day for day, _ in instance.days]
         if not dates or dates != sorted(set(dates)) or dates[0] < start or dates[-1] > end:
             raise ValueError(f"invalid replay days for {instance.instance_id}")
@@ -799,6 +1004,8 @@ def resolve_manifest_receipts(manifest: Mapping[str, Any]) -> dict[str, Any]:
 
 def read_results(path: Path) -> PublishedBatch:
     """Load a complete v1, v2 or v3 manifest and all required files."""
+    if (path / _INCOMPLETE).exists():
+        raise ValueError("manifest.json publication is incomplete")
     manifest = _Manifest.model_validate_json(_required_file(path / _MANIFEST).read_bytes())
     if manifest.start > manifest.end:
         raise ValueError("invalid batch result interval")
@@ -822,12 +1029,15 @@ def read_results(path: Path) -> PublishedBatch:
     for index, instance in enumerate(manifest.instances, start=1):
         instance_id = f"strategy-{index}"
         split_trace = "logical_orders" in instance.files or "remainders" in instance.files
+        spot = "spot_ledger" in instance.files
         if instance.instance_id != instance_id or instance.files != _files(
-            instance_id, trace, split_trace
+            instance_id, trace, split_trace, spot
         ):
             raise ValueError("invalid batch instance ID or result paths")
         if (path / instance_id).is_symlink():
             raise ValueError(f"invalid batch instance directory: {instance_id}")
+        if spot and (not trace or split_trace or instance.decision_timing != "next_close"):
+            raise ValueError(f"invalid spot result timing or format for {instance_id}")
         if instance.look_ahead_sensitive != (instance.decision_timing == "same_close"):
             raise ValueError(f"inconsistent decision timing for {instance_id}")
         if trace != (instance.decisions_recorded is not None):
@@ -835,7 +1045,9 @@ def read_results(path: Path) -> PublishedBatch:
         summary_file = _required_file(path / instance.files["summary"])
         summary = _Summary.model_validate_json(summary_file.read_bytes())
         tables = {}
-        schemas = {**_SCHEMAS, **_SPLIT_SCHEMAS} if split_trace else _SCHEMAS
+        schemas = (
+            _SPOT_SCHEMAS if spot else ({**_SCHEMAS, **_SPLIT_SCHEMAS} if split_trace else _SCHEMAS)
+        )
         for name, schema in schemas.items():
             if name == "orders" and split_trace:
                 schema = _SPLIT_ORDERS_SCHEMA
@@ -846,5 +1058,25 @@ def read_results(path: Path) -> PublishedBatch:
             if not table.schema.equals(schema):
                 raise ValueError(f"incompatible schema for {instance_id}/{name}.parquet")
             tables[name] = table
+        if spot:
+            try:
+                if run is None:
+                    raise ValueError("missing run metadata")
+                strategy_run = run["strategies"][index - 1]
+                if strategy_run["instance_id"] != instance_id:
+                    raise ValueError("inconsistent strategy metadata")
+                sessions = [date.fromisoformat(day) for day in strategy_run["sessions"]]
+                nav_start = date.fromisoformat(strategy_run["nav_start"])
+                nav_sessions = [date.fromisoformat(day) for day in strategy_run["nav_sessions"]]
+            except (KeyError, IndexError, TypeError, ValueError) as exc:
+                raise ValueError("invalid spot session metadata") from exc
+            _validate_spot_tables(
+                {name: table.to_pylist() for name, table in tables.items()},
+                manifest.start,
+                manifest.end,
+                sessions,
+                nav_start,
+                nav_sessions,
+            )
         instances[instance_id] = PublishedInstance(summary.model_dump(), tables)
     return PublishedBatch(document, instances, run)

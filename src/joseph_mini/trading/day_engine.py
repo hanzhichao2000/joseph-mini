@@ -40,7 +40,7 @@ from joseph_mini.trading.economics import account_collateral_margin
 from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.hard_risk import SimpleMarginChecker
 from joseph_mini.trading.ledger import EntryType, LedgerEntry, LedgerStore
-from joseph_mini.trading.models import Bar, Fill, Order, Position
+from joseph_mini.trading.models import Bar, Fill, Order, Position, require_fixed_quantity
 from joseph_mini.trading.oms import OrderSnapshot, OrderStatus
 from joseph_mini.trading.position import PositionManager
 from joseph_mini.trading.settlement import settle_day
@@ -329,6 +329,7 @@ def replay_day(
             or order.origin_order_id is not None
             or order.metadata
             or order.timestamp != bar.timestamp
+            or order.quantity is None
             or not isfinite(order.quantity)
             or not isfinite(bar.close)
             or not isfinite(bar.volume)
@@ -508,6 +509,14 @@ def replay_day(
                 fee=report.fee,
                 reference_bar_open=None,
             )
+            physical = planner.orders.get(report.order_id) if planner is not None else None
+            if physical is not None and physical.quantity is None:
+                raise ValueError("fixed quantity required")
+            prior = external_orders.get(report.order_id)
+            if prior is None and _fill_history is not None:
+                prior = _fill_history.get(report.order_id)
+            if prior is not None and prior.quantity is None:
+                raise ValueError("fixed quantity required")
             positions.validate_fill_batch([fill], target_leg=None)
             accounting.apply(fill, multiplier=multipliers[symbol], margin_rate=fill_rates[symbol])
             fills.append(fill)
@@ -526,7 +535,8 @@ def replay_day(
                     physical.quantity if physical is not None else fill.fill_quantity,
                     (
                         "FILLED"
-                        if physical is None or fill.fill_quantity >= physical.quantity - 1e-9
+                        if physical is None
+                        or fill.fill_quantity >= require_fixed_quantity(physical.quantity) - 1e-9
                         else "PARTIAL"
                     ),
                     filled_quantity=fill.fill_quantity,
@@ -542,7 +552,9 @@ def replay_day(
                     snapshot,
                     filled_quantity=quantity,
                     average_fill_price=(value + report.price * report.quantity) / quantity,
-                    status="FILLED" if quantity >= snapshot.quantity - 1e-9 else "PARTIAL",
+                    status="FILLED"
+                    if quantity >= require_fixed_quantity(snapshot.quantity) - 1e-9
+                    else "PARTIAL",
                     filled_at=report.venue_clock,
                 )
         for refusal in result.refused:

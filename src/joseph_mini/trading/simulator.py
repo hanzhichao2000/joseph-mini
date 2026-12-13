@@ -11,7 +11,7 @@ from typing import Protocol, runtime_checkable
 
 from joseph_api.enums import Exchange
 
-from joseph_mini.trading.models import Bar, BarData, Fill, Order
+from joseph_mini.trading.models import Bar, BarData, Fill, Order, require_fixed_quantity
 
 warnings.warn(
     "joseph_mini.trading.simulator is deprecated and will be removed in a future major release; "
@@ -61,7 +61,7 @@ class BaseFillSimulator:
         return bool(side == "SELL" and limit_down is not None and fill_price <= limit_down)
 
     def _fill(self, order: Order, bar: Bar | BarData, price: float, reference: float) -> list[Fill]:
-        quantity = self._calculate_fill_quantity(order.quantity, bar)
+        quantity = self._calculate_fill_quantity(require_fixed_quantity(order.quantity), bar)
         if quantity <= 0:
             return []
         fill_price = self._apply_slippage(price, order.side)

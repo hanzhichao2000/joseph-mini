@@ -35,7 +35,14 @@ from joseph_mini.trading.day_context import (
     opening_margin,
 )
 from joseph_mini.trading.hard_risk import SimpleMarginChecker
-from joseph_mini.trading.models import Bar, Fill, Order, PhysicalAccount, Position
+from joseph_mini.trading.models import (
+    Bar,
+    Fill,
+    Order,
+    PhysicalAccount,
+    Position,
+    require_fixed_quantity,
+)
 from joseph_mini.trading.oms import OrderManager
 from joseph_mini.trading.position import PositionManager
 
@@ -58,7 +65,11 @@ class _Physical:
 
     @property
     def remaining(self) -> float:
-        return self.order.quantity - self.filled if self.terminal is None else 0
+        return (
+            require_fixed_quantity(self.order.quantity) - self.filled
+            if self.terminal is None
+            else 0
+        )
 
 
 class MiniReferenceOrderOwner:
@@ -199,7 +210,9 @@ class MiniReferenceOrderOwner:
             held,
         )
         config = day.cost_inputs.cost(order.symbol, day.trading_date, order.timestamp)
-        fee = self.estimate_fee(config, order.timestamp, price, order.quantity)
+        fee = self.estimate_fee(
+            config, order.timestamp, price, require_fixed_quantity(order.quantity)
+        )
         collateral_after = account.frozen_margin + decision.required_margin
         if not isfinite(fee) or not isfinite(collateral_after):
             raise ValueError("opening requires finite economics")
@@ -355,7 +368,7 @@ class MiniReferenceOrderOwner:
                 continue
             state = self._oms.snapshot(order.order_id)
             if state.status not in {"FILLED", "CANCELLED", "REJECTED"}:
-                reserved += state.quantity - state.filled_quantity
+                reserved += require_fixed_quantity(state.quantity) - state.filled_quantity
         return max(0.0, held - reserved)
 
     def refresh_margins(self) -> None:
@@ -375,7 +388,9 @@ class MiniReferenceOrderOwner:
                 )
                 state = self._oms.snapshot(order.order_id)
                 remaining = order.model_copy(
-                    update={"quantity": state.quantity - state.filled_quantity}
+                    update={
+                        "quantity": require_fixed_quantity(state.quantity) - state.filled_quantity
+                    }
                 )
                 self._reserved_margins[order.order_id] = opening_margin(
                     remaining,
@@ -406,7 +421,7 @@ class MiniReferenceOrderOwner:
             record = self._reserved_margins[order_id]
             state = self._oms.snapshot(order_id)
             remaining = order.model_copy(
-                update={"quantity": state.quantity - state.filled_quantity}
+                update={"quantity": require_fixed_quantity(state.quantity) - state.filled_quantity}
             )
             reason, _ = self.admit_opening(
                 remaining,
@@ -576,9 +591,9 @@ class MiniReferenceOrderOwner:
                     },
                 )
                 side = "long" if (order.side == "BUY") == (order.offset == "OPEN") else "short"
-                row[f"estimated_{side}"] += (state.quantity - state.filled_quantity) * (
-                    1 if order.offset == "OPEN" else -1
-                )
+                row[f"estimated_{side}"] += (
+                    require_fixed_quantity(state.quantity) - state.filled_quantity
+                ) * (1 if order.offset == "OPEN" else -1)
             long_margin = fsum(p.margin for p in positions if p.direction == "LONG")
             short_margin = fsum(p.margin for p in positions if p.direction == "SHORT")
             _, _, _, max_long, max_short = self.margin_state()
@@ -627,14 +642,20 @@ class MiniReferenceOrderOwner:
         filled = sum(item.filled for item in items)
         return PlanningState(
             lid,
-            logical.order.quantity,
+            require_fixed_quantity(logical.order.quantity),
             filled,
-            logical.order.quantity - filled - logical.abandoned,
+            require_fixed_quantity(logical.order.quantity) - filled - logical.abandoned,
             tuple(item.order for item in items if item.remaining),
             tuple(report for item in items for report in item.reports),
         )
 
     def _admit(self, orders: tuple[PhysicalOrder, ...]) -> AdmissionResult:
+        if any(order.quantity is None for order in orders):
+            return AdmissionResult(
+                refused=tuple(
+                    PhysicalRefusal(o.order_id, "fixed quantity required") for o in orders
+                )
+            )
         ids = set(self.physical)
         proposed: dict[str, float] = {}
         reason = None
@@ -651,7 +672,7 @@ class MiniReferenceOrderOwner:
                 break
             ids.add(order.order_id)
             if lid is not None:
-                proposed[lid] = proposed.get(lid, 0) + order.quantity
+                proposed[lid] = proposed.get(lid, 0) + require_fixed_quantity(order.quantity)
                 inflight = sum(
                     item.remaining
                     for item in self.physical.values()
@@ -659,7 +680,9 @@ class MiniReferenceOrderOwner:
                 )
                 if (
                     self._state(lid).filled_quantity + inflight + proposed[lid]
-                    > self.logical[lid].order.quantity - self.logical[lid].abandoned + 1e-9
+                    > require_fixed_quantity(self.logical[lid].order.quantity)
+                    - self.logical[lid].abandoned
+                    + 1e-9
                 ):
                     reason = f"logical order {lid} allowance exceeded"
                     break
@@ -680,7 +703,7 @@ class MiniReferenceOrderOwner:
                     and item.order.offset != "OPEN"
                     and self._side(item.order) == side
                 )
-                if order.quantity > held - reserved:
+                if require_fixed_quantity(order.quantity) > held - reserved:
                     refused.append(
                         PhysicalRefusal(
                             order.order_id,
@@ -692,11 +715,12 @@ class MiniReferenceOrderOwner:
                 before = self._margin(self._positions(False))
                 positions = self._positions(False)
                 pos = positions.setdefault(order.symbol, {"long": 0.0, "short": 0.0})
-                pos[side] = pos.get(side, 0.0) + order.quantity
+                pos[side] = pos.get(side, 0.0) + require_fixed_quantity(order.quantity)
                 required = (
                     self._margin(positions)
                     - before
-                    + self.policy.get("opening_fee_per_lot", 0.0) * order.quantity
+                    + self.policy.get("opening_fee_per_lot", 0.0)
+                    * require_fixed_quantity(order.quantity)
                 )
                 available = self.policy.get("available_cash", 2000000.0) - before
                 if required > available + 1e-9:
@@ -718,6 +742,7 @@ class MiniReferenceOrderOwner:
         day = self._day
         if day is None:
             raise OrderOwnerError("no Mini day is bound")
+        require_fixed_quantity(order.quantity)
         bar = day.latest_bars[order.symbol].model_copy(update={"close": mark})
         mini = Order(
             order_id=order.order_id,
@@ -726,7 +751,7 @@ class MiniReferenceOrderOwner:
             side=order.side,
             offset=order.offset,
             order_type=order.type,
-            quantity=order.quantity,
+            quantity=require_fixed_quantity(order.quantity),
             price=order.price,
         )
         self._oms.submit(mini)
@@ -738,7 +763,7 @@ class MiniReferenceOrderOwner:
             available = self.available_to_close(
                 order.symbol, order.side, order.offset, ignore_reservations=forced
             )
-            if order.quantity > available + 1e-9:
+            if require_fixed_quantity(order.quantity) > available + 1e-9:
                 reason = f"available-to-close {available}, held lots insufficient"
         if reason is not None:
             if not day.has_target and order.offset != "OPEN":
@@ -769,7 +794,7 @@ class MiniReferenceOrderOwner:
         if (
             day.has_target
             and state.status != "FILLED"
-            and 0 < state.filled_quantity < order.quantity
+            and 0 < state.filled_quantity < require_fixed_quantity(order.quantity)
         ):
             raise ValueError("partial target order cannot be safely replanned")
         return AdmissionResult(admitted=(order,))
@@ -786,6 +811,7 @@ class MiniReferenceOrderOwner:
     def submit_logical(
         self, order: LogicalOrder, *, marks: Mapping[str, float], at: datetime
     ) -> AdmissionResult:
+        require_fixed_quantity(order.quantity)
         if self._day is not None:
             if order.order_id in self._day_logical:
                 raise OrderOwnerError(f"duplicate logical order {order.order_id}")
@@ -793,7 +819,14 @@ class MiniReferenceOrderOwner:
             self._day_logical_physicals[order.order_id] = []
             self.marks.update(marks)
             if self.planner is not None:
-                state = PlanningState(order.order_id, order.quantity, 0, order.quantity, (), ())
+                state = PlanningState(
+                    order.order_id,
+                    require_fixed_quantity(order.quantity),
+                    0,
+                    require_fixed_quantity(order.quantity),
+                    (),
+                    (),
+                )
                 plan = self.planner.plan(
                     order, trigger="decision", at=at, state=state, remainder=None
                 )
@@ -811,13 +844,18 @@ class MiniReferenceOrderOwner:
                 )
             ids = [child.order_id for child in orders]
             reason = None
-            if any(child.deadline is not None for child in orders):
+            if any(child.quantity is None for child in orders):
+                reason = "fixed quantity required"
+            elif any(child.deadline is not None for child in orders):
                 reason = "deadline-cancel is unsupported"
             elif any(child.logical_order_id != order.order_id for child in orders):
                 reason = "physical order has incorrect logical order id"
             elif len(ids) != len(set(ids)) or any(oid in self._known_orders for oid in ids):
                 reason = "duplicate physical order id"
-            elif sum(child.quantity for child in orders) > order.quantity + 1e-9:
+            elif (
+                sum(require_fixed_quantity(child.quantity) for child in orders)
+                > require_fixed_quantity(order.quantity) + 1e-9
+            ):
                 reason = "physical quantity exceeds logical quantity"
             elif len(orders) != 1:
                 reason = "mini-day owner requires one physical order"
@@ -885,6 +923,10 @@ class MiniReferenceOrderOwner:
     def submit_physical(
         self, order: PhysicalOrder, *, marks: Mapping[str, float], at: datetime
     ) -> AdmissionResult:
+        if order.quantity is None:
+            return AdmissionResult(
+                refused=(PhysicalRefusal(order.order_id, "fixed quantity required"),)
+            )
         if order.deadline is not None:
             return AdmissionResult(
                 refused=(PhysicalRefusal(order.order_id, "deadline-cancel is unsupported"),)
@@ -1068,10 +1110,12 @@ class MiniReferenceOrderOwner:
             working = [
                 state for state in states if state.status in ("PENDING", "ACCEPTED", "PARTIAL")
             ]
-            inflight = sum(state.quantity - state.filled_quantity for state in working)
+            inflight = sum(
+                require_fixed_quantity(state.quantity) - state.filled_quantity for state in working
+            )
             refusal = self._day_logical_refusals.get(logical_order_id)
             status: LogicalOrderStatus
-            if filled >= order.quantity:
+            if filled >= require_fixed_quantity(order.quantity):
                 status = "FILLED"
             elif working and filled:
                 status = "PARTIAL"
@@ -1088,9 +1132,9 @@ class MiniReferenceOrderOwner:
             return LogicalOrderSummary(
                 logical_order_id,
                 order.decision_id,
-                order.quantity,
+                require_fixed_quantity(order.quantity),
                 filled,
-                order.quantity - filled,
+                require_fixed_quantity(order.quantity) - filled,
                 inflight,
                 value / filled if filled else None,
                 status,
@@ -1105,7 +1149,7 @@ class MiniReferenceOrderOwner:
         ]
         filled = sum(item.filled for item in items)
         inflight = sum(item.remaining for item in items)
-        if filled >= logical.order.quantity:
+        if filled >= require_fixed_quantity(logical.order.quantity):
             status = "FILLED"
         elif filled > 0 and inflight:
             status = "PARTIAL"
@@ -1133,9 +1177,9 @@ class MiniReferenceOrderOwner:
         return LogicalOrderSummary(
             logical_order_id,
             logical.order.decision_id,
-            logical.order.quantity,
+            require_fixed_quantity(logical.order.quantity),
             filled,
-            logical.order.quantity - filled,
+            require_fixed_quantity(logical.order.quantity) - filled,
             inflight,
             sum(item.value for item in items) / filled if filled else None,
             status,

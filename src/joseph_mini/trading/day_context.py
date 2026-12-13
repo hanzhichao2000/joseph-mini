@@ -7,7 +7,7 @@ from joseph_api.execution import ExecutionReport
 
 from joseph_mini.trading.accounting import FuturesFillAccounting
 from joseph_mini.trading.ledger import LedgerStore
-from joseph_mini.trading.models import Bar, Fill, Order, PhysicalAccount
+from joseph_mini.trading.models import Bar, Fill, Order, PhysicalAccount, require_fixed_quantity
 from joseph_mini.trading.oms import OrderSnapshot
 from joseph_mini.trading.position import PositionManager
 
@@ -51,8 +51,8 @@ def opening_margin(
 ) -> OpeningMargin:
     return OpeningMargin(
         order.order_id,
-        decision_price * order.quantity * multiplier * rate,
-        check_price * order.quantity * multiplier * rate,
+        decision_price * require_fixed_quantity(order.quantity) * multiplier * rate,
+        check_price * require_fixed_quantity(order.quantity) * multiplier * rate,
         account.available_cash,
     )
 
