@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from importlib.metadata import PackageNotFoundError, version
-from math import fsum
+from math import fsum, isfinite
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
@@ -39,6 +39,9 @@ _PACKAGES = (
     "pyarrow",
 )
 _SECRET_KEY = re.compile(r"TOKEN|KEY|SECRET|PASSWORD", re.IGNORECASE)
+_PUBLIC_EXECUTION_PARAMS = frozenset(
+    {"slices", "interval_seconds", "deadline_offset_seconds", "chase_remainder"}
+)
 _ABSOLUTE_PATH = re.compile(r"""(?<![\w/])/[^\s"'<>|,;\][{}()]+""")
 _SCHEMAS = {
     "daily": pa.schema(
@@ -641,6 +644,26 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
     return rows
 
 
+def _redact_execution_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _redact_execution_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_execution_value(item) for item in value]
+    return "[REDACTED]"
+
+
+def _project_execution_params(params: dict[str, Any]) -> dict[str, Any]:
+    projected = {}
+    for key, value in params.items():
+        safe_scalar = type(value) is bool or (type(value) in (int, float) and isfinite(value))
+        projected[key] = (
+            value
+            if key in _PUBLIC_EXECUTION_PARAMS and safe_scalar
+            else _redact_execution_value(value)
+        )
+    return projected
+
+
 def _run_document(
     start: date,
     end: date,
@@ -657,6 +680,8 @@ def _run_document(
     )
     if isinstance(dumped, dict) and dumped.get("execution_params") == {}:
         dumped = {key: value for key, value in dumped.items() if key != "execution_params"}
+    elif isinstance(dumped, dict) and "execution_params" in dumped:
+        dumped["execution_params"] = _project_execution_params(dumped["execution_params"])
     return {
         "format_version": 1,
         "start": start.isoformat(),

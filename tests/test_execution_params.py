@@ -28,7 +28,7 @@ def install_configurable(monkeypatch, captured):
         features = ("single-physical",)
         owner_needs = ()
 
-        def __init__(self, slices=1, api_token=None, nested=None):
+        def __init__(self, slices=1, api_token=None, nested=None, **extra):
             captured.append((slices, api_token, nested))
 
         def on_order(self, order, context):
@@ -56,6 +56,8 @@ def test_execution_params_reach_algorithm_and_are_redacted(monkeypatch, tmp_path
                 "slices": 3,
                 "api_token": "dummy-secret",
                 "nested": {"password": "nested-secret"},
+                "credential": "credential-secret",
+                "custom": "custom-value",
             },
         ),
         start="2025-01-02",
@@ -74,8 +76,12 @@ def test_execution_params_reach_algorithm_and_are_redacted(monkeypatch, tmp_path
     assert projected["slices"] == 3
     assert projected["api_token"] == "[REDACTED]"
     assert projected["nested"]["password"] == "[REDACTED]"
+    assert projected["credential"] == "[REDACTED]"
+    assert projected["custom"] == "[REDACTED]"
     assert "dummy-secret" not in str(document)
     assert "nested-secret" not in str(document)
+    assert "credential-secret" not in str(document)
+    assert "custom-value" not in str(document)
 
 
 def test_unknown_execution_param_fails_during_config(tmp_path):
@@ -105,3 +111,47 @@ def test_money_execution_param_fails_before_provider_creation(monkeypatch, tmp_p
 
 def test_execution_params_default_empty():
     assert BatchConfig.model_construct().execution_params == {}
+
+
+def test_constructor_exception_is_safely_hidden(monkeypatch, tmp_path):
+    import joseph_exec
+
+    class SensitiveFailure:
+        algo_id = "configurable"
+        capabilities = ()
+        features = ("single-physical",)
+        owner_needs = ()
+
+        def __init__(self, **params):
+            raise RuntimeError(f"cannot use {params['credential']}")
+
+        def on_order(self, order, context):
+            raise AssertionError("not reached")
+
+    discover = lambda: {"configurable": SensitiveFailure}
+    monkeypatch.setattr(joseph_exec, "discover_execution_algos", discover)
+    monkeypatch.setattr(joseph_exec.host, "discover_execution_algos", discover)
+    with pytest.raises(ConfigError) as caught:
+        load_config(
+            configurable_config(tmp_path, {"credential": "dummy-secret"}),
+            start="2025-01-02",
+            end="2025-01-03",
+        )
+    assert "invalid execution parameters" in str(caught.value)
+    assert "dummy-secret" not in str(caught.value)
+
+
+def test_direct_strategy_rejects_nondefault_algorithm_before_data(monkeypatch, tmp_path):
+    from joseph_mini import batch
+    from joseph_mini.batch import BatchError, run_batch
+
+    install_configurable(monkeypatch, [])
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "examples" / "batch-fixture"))
+    monkeypatch.setattr(batch, "_admit", lambda *args, **kwargs: pytest.fail("data admitted"))
+    config = load_config(
+        configurable_config(tmp_path, {"slices": 3}),
+        start="2025-01-02",
+        end="2025-01-03",
+    )
+    with pytest.raises(BatchError, match="direct-quantity.*execution_params"):
+        run_batch(config, base_dir=tmp_path, output=tmp_path / "out")

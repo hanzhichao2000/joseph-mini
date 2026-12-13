@@ -40,6 +40,15 @@ class ConfigError(ValueError):
     """A configuration error whose message is safe to show at the command boundary."""
 
 
+def open_configured_execution(config: Any) -> Any:
+    try:
+        return joseph_exec.open_execution(config.execution, **config.execution_params)
+    except Exception:  # noqa: BLE001
+        raise ConfigError(
+            f"invalid execution parameters for algorithm {config.execution!r}"
+        ) from None
+
+
 class _ProbeSession:
     def submit(self, command: Any) -> None:
         raise RuntimeError("probe session cannot submit")
@@ -90,12 +99,7 @@ def validate_execution_config(
         declared = getattr(algo_factory, "features", None)
         if execution is None:
             if declared is None or execution_params:
-                try:
-                    execution = joseph_exec.open_execution(config.execution, **execution_params)
-                except (TypeError, ValueError):
-                    raise ConfigError(
-                        f"invalid execution parameters for algorithm {config.execution!r}"
-                    ) from None
+                execution = open_configured_execution(config)
             else:
                 execution = SimpleNamespace(
                     algo_id=getattr(algo_factory, "algo_id", config.execution),
