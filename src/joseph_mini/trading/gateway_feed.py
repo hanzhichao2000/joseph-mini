@@ -1,4 +1,6 @@
 from collections import deque
+from collections.abc import Callable
+from datetime import datetime
 
 from joseph_mini.trading.models import Bar
 
@@ -7,6 +9,7 @@ class GatewayFeed:
     def __init__(self) -> None:
         self._bars: deque[Bar] = deque()
         self._closed = False
+        self._liquidation_bar_visible: Callable[[str, datetime], bool] | None = None
         self.pushed = 0
 
     def push(self, bar: Bar) -> None:

@@ -1,7 +1,7 @@
 """Configuration shared by the JSON and YAML batch entry points."""
 
 import json
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal, Self, cast
@@ -272,6 +272,17 @@ class BatchConfig(BaseModel):
     execution: str = "immediate"
     order_owner: str = "mini-reference"
     required_execution_features: tuple[str, ...] = ()
+    settlement_cutoffs: dict[date, datetime] | None = None
+    session_close: dict[date, datetime] | None = None
+
+    @field_validator("settlement_cutoffs", "session_close")
+    @classmethod
+    def check_settlement_cutoffs(
+        cls, value: dict[date, datetime] | None
+    ) -> dict[date, datetime] | None:
+        if value is not None and any(stamp.utcoffset() is None for stamp in value.values()):
+            raise ValueError("settlement cutoffs and session closes must be timezone-aware")
+        return value
 
     @field_validator("start", "end", mode="before")
     @classmethod

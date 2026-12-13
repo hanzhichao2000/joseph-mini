@@ -211,6 +211,254 @@ def run(tmp_path, config, output="out"):
     return read_results(tmp_path / output)
 
 
+def test_post_eod_requires_authoritative_session_close(tmp_path, env):
+    data = rows()
+    for row in data["contract-day"]:
+        if row["day"] >= "2025-01-02":
+            row["availability"]["settle"] = shanghai(row["day"], "16:00")
+    path = env(data)
+    config = yaml.safe_load(path.read_text())
+    config["settlement_cutoffs"] = {
+        day: shanghai(day, "17:00") for day in ("2025-01-02", "2025-01-03")
+    }
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(BatchError, match="session close"):
+        run(tmp_path, path)
+
+
+def test_post_eod_settlement_uses_explicit_cutoffs_and_real_final_bar(tmp_path, env):
+    data = rows()
+    for row in data["contract-day"]:
+        if row["day"] >= "2025-01-02":
+            row["availability"]["settle"] = shanghai(row["day"], "16:00")
+    path = env(data)
+    config = yaml.safe_load(path.read_text())
+    config["settlement_cutoffs"] = {
+        day: shanghai(day, "17:00") for day in ("2025-01-02", "2025-01-03")
+    }
+    config["session_close"] = {day: shanghai(day, "15:00") for day in ("2025-01-02", "2025-01-03")}
+    path.write_text(yaml.safe_dump(config))
+    loaded = load_config(path, start="2025-01-02", end="2025-01-03")
+    assert loaded.model_dump()["settlement_cutoffs"] == loaded.settlement_cutoffs
+    assert loaded.model_copy(deep=True).settlement_cutoffs == loaded.settlement_cutoffs
+    assert (
+        type(loaded).model_validate(loaded.model_dump()).settlement_cutoffs
+        == loaded.settlement_cutoffs
+    )
+    assert (
+        type(loaded).model_validate_json(loaded.model_dump_json()).settlement_cutoffs
+        == loaded.settlement_cutoffs
+    )
+    result = run(tmp_path, path)
+    instance = result.instances["strategy-1"]
+    fills = instance.tables["fills"].to_pylist()
+    close = fills[-1]
+    assert (close["timestamp"], close["submitted_at"], close["filled_at"]) == (
+        "2025-01-03T15:00:00",
+        "2025-01-03T15:00:00",
+        "2025-01-03T15:00:00",
+    )
+    assert (
+        close["side"],
+        close["offset"],
+        close["fill_price"],
+        close["fill_quantity"],
+        close["fee"],
+    ) == ("SELL", "CLOSE", 3000.0, 2.0, 180.0)
+    assert instance.summary["terminal_equity"] == 2_999_640.0
+    assert instance.summary["total_fees"] == 360.0
+    assert instance.tables["daily"].to_pylist()[-1]["account_margin"] == 0.0
+    assert result.run["configuration"]["settlement_cutoffs"] == {
+        day: shanghai(day, "17:00").replace("+00:00", "Z") for day in ("2025-01-02", "2025-01-03")
+    }
+    assert result.run["configuration"]["session_close"] == {
+        day: shanghai(day, "15:00").replace("+00:00", "Z") for day in ("2025-01-02", "2025-01-03")
+    }
+
+
+def test_settlement_without_availability_is_rejected_only_in_post_eod_mode():
+    from joseph_mini.portfolio import EqualNotionalAllocation
+    from joseph_mini.weights import WeightReplay, WeightStrategyError
+
+    day = date(2025, 1, 2)
+    cutoff = datetime.fromisoformat(shanghai("2025-01-02", "17:00"))
+    row = {
+        "symbol": "CFFEX.IF2502",
+        "timestamp": shanghai("2025-01-02", "15:00"),
+        "known_at": shanghai("2025-01-02", "16:00"),
+        "settle": 3000.0,
+    }
+    replay = WeightReplay(("IF",), "UTC", EqualNotionalAllocation(1), 1, "test", None)
+    assert replay._settlement_prices([row], {row["symbol"]}, day, cutoff) == {
+        "CFFEX.IF2502": 3000.0
+    }
+    replay.settlement_cutoffs = {day: cutoff}
+    with pytest.raises(WeightStrategyError, match="settlement gap"):
+        replay._settlement_prices([row], {row["symbol"]}, day, cutoff)
+
+
+@pytest.mark.parametrize("clock", [None, "17:01"])
+def test_post_eod_rejects_missing_or_late_row_known_at(tmp_path, env, clock):
+    data = rows()
+    for row in data["contract-day"]:
+        if row["day"] >= "2025-01-02":
+            row["availability"]["settle"] = shanghai(row["day"], "16:00")
+        if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2502":
+            row["known_at"] = shanghai(row["day"], clock) if clock else None
+    path = env(data)
+    config = yaml.safe_load(path.read_text())
+    config["settlement_cutoffs"] = {
+        day: shanghai(day, "17:00") for day in ("2025-01-02", "2025-01-03")
+    }
+    config["session_close"] = {day: shanghai(day, "15:00") for day in ("2025-01-02", "2025-01-03")}
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(BatchError, match="settlement gap"):
+        run(tmp_path, path)
+
+
+@pytest.mark.parametrize("clock", ["14:59", "15:00"])
+def test_post_eod_cutoff_must_follow_all_bars(tmp_path, env, clock):
+    path = env(rows())
+    config = yaml.safe_load(path.read_text())
+    config["settlement_cutoffs"] = {
+        "2025-01-02": shanghai("2025-01-02", clock),
+        "2025-01-03": shanghai("2025-01-03", "17:00"),
+    }
+    config["session_close"] = {day: shanghai(day, "15:00") for day in ("2025-01-02", "2025-01-03")}
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(BatchError, match="invalid settlement cutoff"):
+        run(tmp_path, path)
+
+
+@pytest.mark.parametrize("clock", [None, "17:01"])
+def test_post_eod_rejects_missing_or_late_settlement_clock(tmp_path, env, clock):
+    data = rows()
+    for row in data["contract-day"]:
+        if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2502":
+            row["availability"]["settle"] = shanghai(row["day"], clock) if clock else None
+    path = env(data)
+    config = yaml.safe_load(path.read_text())
+    config["settlement_cutoffs"] = {
+        day: shanghai(day, "17:00") for day in ("2025-01-02", "2025-01-03")
+    }
+    config["session_close"] = {day: shanghai(day, "15:00") for day in ("2025-01-02", "2025-01-03")}
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(BatchError, match="settlement gap"):
+        run(tmp_path, path)
+
+
+def test_post_eod_rejects_settlement_clock_before_observation(tmp_path, env):
+    data = rows()
+    path = env(data)
+    config = yaml.safe_load(path.read_text())
+    config["settlement_cutoffs"] = {
+        day: shanghai(day, "17:00") for day in ("2025-01-02", "2025-01-03")
+    }
+    config["session_close"] = {day: shanghai(day, "15:00") for day in ("2025-01-02", "2025-01-03")}
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(BatchError, match="inconsistent settlement clock"):
+        run(tmp_path, path)
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_post_eod_rejects_incomplete_or_empty_session(tmp_path, env, empty):
+    data = rows()
+    data["contract-bars-5m"] = [
+        row
+        for row in data["contract-bars-5m"]
+        if row["day"] != "2025-01-02"
+        or (not empty and row["timestamp"] != shanghai("2025-01-02", "15:00"))
+    ]
+    path = env(data)
+    config = yaml.safe_load(path.read_text())
+    config["settlement_cutoffs"] = {
+        "2025-01-02": shanghai("2025-01-02", "17:00"),
+        "2025-01-03": shanghai("2025-01-03", "17:00"),
+    }
+    config["session_close"] = {day: shanghai(day, "15:00") for day in ("2025-01-02", "2025-01-03")}
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(BatchError) as error:
+        run(tmp_path, path)
+    if empty:
+        assert "insufficient coverage" in str(error.value)
+    else:
+        assert "incomplete session close bars" in str(error.value.__cause__)
+
+
+def test_post_eod_rejects_late_final_bar_arrival(tmp_path, env, monkeypatch):
+    from joseph_mini.weights import WeightReplay
+
+    original = WeightReplay.load_bars
+
+    def late_final(self, bar_rows, arrivals=None):
+        arrivals = dict(arrivals or {})
+        for key in arrivals:
+            if key[0] == date(2025, 1, 3) and key[2] == "CFFEX.IF2502" and key[1].hour == 7:
+                arrivals[key] = datetime.fromisoformat(shanghai("2025-01-03", "15:01"))
+        return original(self, bar_rows, arrivals)
+
+    monkeypatch.setattr(WeightReplay, "load_bars", late_final)
+    data = rows()
+    for row in data["contract-day"]:
+        if row["day"] >= "2025-01-02":
+            row["availability"]["settle"] = shanghai(row["day"], "16:00")
+    path = env(data)
+    config = yaml.safe_load(path.read_text())
+    config["settlement_cutoffs"] = {
+        day: shanghai(day, "17:00") for day in ("2025-01-02", "2025-01-03")
+    }
+    config["session_close"] = {day: shanghai(day, "15:00") for day in ("2025-01-02", "2025-01-03")}
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(BatchError) as error:
+        run(tmp_path, path)
+    assert "invisible final bar" in str(error.value.__cause__)
+
+
+def test_post_eod_rejects_stale_bar_for_held_symbol(tmp_path, env):
+    data = rows()
+    for row in data["contract-day"]:
+        if row["day"] >= "2025-01-02":
+            row["availability"]["settle"] = shanghai(row["day"], "16:00")
+    extra = next(
+        row.copy()
+        for row in data["contract-bars-5m"]
+        if row["day"] == "2025-01-03"
+        and row["symbol"] == "CFFEX.IF2503"
+        and row["timestamp"] == shanghai("2025-01-03", "15:00")
+    )
+    extra["timestamp"] = shanghai("2025-01-03", "15:05")
+    data["contract-bars-5m"].append(extra)
+    path = env(data)
+    config = yaml.safe_load(path.read_text())
+    config["settlement_cutoffs"] = {
+        day: shanghai(day, "17:00") for day in ("2025-01-02", "2025-01-03")
+    }
+    config["session_close"] = {day: shanghai(day, "15:00") for day in ("2025-01-02", "2025-01-03")}
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(BatchError) as error:
+        run(tmp_path, path)
+    assert "incomplete session close bars" in str(error.value.__cause__)
+
+
+def test_post_eod_rejects_next_session_bar_before_prior_settlement(tmp_path, env):
+    data = rows()
+    for row in data["contract-day"]:
+        if row["day"] >= "2025-01-02":
+            row["availability"]["settle"] = shanghai(row["day"], "16:00")
+    bar = next(row.copy() for row in data["contract-bars-5m"] if row["day"] == "2025-01-03")
+    bar["timestamp"] = shanghai("2025-01-02", "16:30")
+    data["contract-bars-5m"].append(bar)
+    path = env(data)
+    config = yaml.safe_load(path.read_text())
+    config["settlement_cutoffs"] = {
+        day: shanghai(day, "17:00") for day in ("2025-01-02", "2025-01-03")
+    }
+    config["session_close"] = {day: shanghai(day, "15:00") for day in ("2025-01-02", "2025-01-03")}
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(BatchError):
+        run(tmp_path, path)
+
+
 def test_batch_artifacts_use_frozen_redacted_runtime(tmp_path, env, monkeypatch, capsys):
     from joseph_api.env import Declaration
 

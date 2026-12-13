@@ -651,7 +651,14 @@ def _run_document(
     runtime_config: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     dumped = (
-        configuration.model_dump(mode="json")
+        configuration.model_dump(
+            mode="json",
+            exclude={
+                name
+                for name in ("settlement_cutoffs", "session_close")
+                if getattr(configuration, name, None) is None
+            },
+        )
         if hasattr(configuration, "model_dump")
         else configuration
     )
