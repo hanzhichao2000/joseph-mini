@@ -21,6 +21,7 @@ from joseph_mini.oms.protocols import (
     LogicalOrderStatus,
     LogicalOrderSummary,
     OrderOwnerAction,
+    OrderPlacement,
     PhysicalRefusal,
     PlanningPort,
     PlanningState,
@@ -942,6 +943,7 @@ class MiniReferenceOrderOwner:
         actions: list[OrderOwnerAction] = []
         remainders: list[RemainderRecord] = []
         fills: list[ExecutionReport] = []
+        placements: list[OrderPlacement] = []
         before = self.checkpoint()
         try:
             for report in self.session.reports():
@@ -952,6 +954,8 @@ class MiniReferenceOrderOwner:
                         raise OrderOwnerError(f"conflicting report {report.report_id}")
                     continue
                 item = self.physical[report.order_id]
+                if report.kind == "placed":
+                    placements.append(OrderPlacement(report.order_id, report.venue_clock))
                 if report.kind == "fill":
                     if (
                         item.terminal is not None
@@ -1056,7 +1060,13 @@ class MiniReferenceOrderOwner:
                             self.logical[lid] = replace(self.logical[lid], reason="risk re-check")
                         request(item, "risk re-check", required, available)
                         excluded.add(item.order.order_id)
-        return StepResult(tuple(actions), tuple(remainders), tuple(fills), self.snapshot())
+        return StepResult(
+            tuple(actions),
+            tuple(remainders),
+            tuple(fills),
+            self.snapshot(),
+            placed=tuple(placements),
+        )
 
     def logical_status(self, logical_order_id: str) -> LogicalOrderSummary:
         if logical_order_id in self._day_logical:

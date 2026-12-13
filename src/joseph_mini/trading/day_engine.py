@@ -442,6 +442,19 @@ def replay_day(
             physical_logical_ids.update(getattr(owner, "physical_logical_ids", None) or {})
         if begin_day is not None:
             return
+        for placement in result.placed:
+            observed_order(placement.order_id, "ACCEPTED")
+            placement_snapshot = external_orders.get(placement.order_id)
+            if placement_snapshot is None:
+                raise ValueError("cannot attribute placement without an external order")
+            if (
+                placement_snapshot.placed_at is not None
+                and placement_snapshot.placed_at != placement.placed_at
+            ):
+                raise ValueError("conflicting placement clock")
+            external_orders[placement.order_id] = replace(
+                placement_snapshot, placed_at=placement.placed_at
+            )
         describe = getattr(owner, "describe_order", None)
         metadata_by_order = {}
         batch_new = [report for report in result.fills if report.report_id not in published_reports]

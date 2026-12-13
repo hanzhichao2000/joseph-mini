@@ -8,7 +8,7 @@ from oms_test_owner import ContractTestOwner
 from test_batch_next_open import engine_bar
 from test_execution_routing import make_recording_engine
 
-from joseph_mini.oms.protocols import StepResult
+from joseph_mini.oms.protocols import OrderPlacement, StepResult
 from joseph_mini.trading import day_engine
 
 
@@ -60,7 +60,8 @@ def carried_engine(monkeypatch):
                     price=price,
                     fee=0,
                 )
-                return StepResult((), (), (report,), self.snapshot())
+                placements = (OrderPlacement("carried", at),) if at.day == 2 else ()
+                return StepResult((), (), (report,), self.snapshot(), placed=placements)
             return StepResult(snapshot=self.snapshot())
 
     monkeypatch.setattr(
@@ -102,6 +103,8 @@ def test_external_order_accumulates_fills_across_days(carried_engine):
     assert (order.quantity, order.filled_quantity, order.status) == (5, 5, "FILLED")
     assert order.average_fill_price == 106
     assert order.submitted_at == first.timestamp
+    assert first_order.placed_at == first.timestamp
+    assert order.placed_at == first.timestamp
     assert "carried" not in engine._planner.orders
 
 
