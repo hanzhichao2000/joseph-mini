@@ -98,6 +98,8 @@ class WeightReplay:
     builder: "TargetBuilder"
     instance: str | None = None
     calendar: tuple[date, ...] = ()
+    settlement_cutoffs: Mapping[date, datetime] | None = None
+    session_close: Mapping[date, datetime] | None = None
     zone: ZoneInfo = field(init=False)
     bars: dict[tuple[date, datetime, str], Bar] = field(default_factory=dict, init=False)
     _bar_rows: dict[tuple[date, datetime, str], Mapping[str, Any]] = field(
@@ -543,7 +545,28 @@ class WeightReplay:
         for name in held | {opportunity[0] for opportunity in opportunities}:
             if name not in economics:
                 raise WeightStrategyError(f"missing contract-day row for {name} on {day}")
-        if day_rows:
+        if self.settlement_cutoffs is not None:
+            cutoff = self.settlement_cutoffs.get(day)
+            if cutoff is None or cutoff.utcoffset() is None:
+                raise WeightStrategyError(f"missing timezone-aware settlement cutoff for {day}")
+            close = self.session_close.get(day) if self.session_close is not None else None
+            if close is None or close.utcoffset() is None:
+                raise WeightStrategyError(f"missing authoritative session close for {day}")
+            session_end = self._local(close)
+            settlement_timestamp = self._local(cutoff)
+            if session_end.date() != day or settlement_timestamp <= session_end:
+                raise WeightStrategyError(f"invalid settlement cutoff or session close for {day}")
+            day_bars = self.bars_by_day.get(day, {})
+            if (
+                not day_bars
+                or max(bar.timestamp for bars in day_bars.values() for bar in bars) != session_end
+            ):
+                raise WeightStrategyError(f"incomplete session close bars for {day}")
+            if settlement_timestamp.date() != day or any(
+                stamp >= settlement_timestamp for stamp in stamps
+            ):
+                raise WeightStrategyError(f"invalid settlement cutoff for {day}")
+        elif day_rows:
             settlement_timestamp = self._cutoff(day_rows)
         else:
             # Empty day: the snapshot cutoff is when "nothing is listed" became known.
@@ -632,9 +655,28 @@ class WeightReplay:
     ) -> dict[str, float]:
         visible: dict[str, tuple[datetime, float]] = {}
         for row in day_rows:
+            if self.settlement_cutoffs is not None and not isinstance(
+                row.get("availability"), Mapping
+            ):
+                continue
             published = self._field_clock(row, "settle")
+            observed = self._clock(row.get("timestamp"))
+            if (
+                self.settlement_cutoffs is not None
+                and row["symbol"] in required
+                and published is not None
+                and observed is not None
+                and published < observed
+            ):
+                raise WeightStrategyError(
+                    f"inconsistent settlement clock for {row['symbol']} on {day}"
+                )
             if published is None or published > cutoff:
                 continue
+            if self.settlement_cutoffs is not None:
+                known = self._clock(row.get("known_at"))
+                if known is None or known > cutoff or observed is None or observed > cutoff:
+                    continue
             raw_price = row.get("settle")
             if raw_price is None or isinstance(raw_price, bool):
                 continue

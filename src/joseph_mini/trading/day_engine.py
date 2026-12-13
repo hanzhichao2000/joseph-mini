@@ -243,6 +243,7 @@ def replay_day(
     _owner: OrderOwner | None = None,
     _session_admission: bool = False,
     _finalize: bool = False,
+    _liquidation_timestamp: datetime | None = None,
     _target: tuple[Sequence[tuple[str, float, set[str], Mapping[str, Bar]]], set[str]]
     | None = None,
     _next_open: bool = False,
@@ -809,14 +810,19 @@ def replay_day(
         if _finalize:
             context.finalizing = True
             try:
+                final_timestamp = _liquidation_timestamp or settlement_timestamp
                 last_bars = {
                     symbol: bar
                     for symbol, bar in latest.items()
-                    if bar.timestamp == settlement_timestamp
+                    if bar.timestamp == final_timestamp
                 }
                 for index, position in enumerate(positions.get_all_positions()):
                     if position.symbol not in last_bars:
                         raise ValueError(f"missing final bar for {position.symbol}")
+                    if _feed._liquidation_bar_visible is not None and not (
+                        _feed._liquidation_bar_visible(position.symbol, final_timestamp)
+                    ):
+                        raise ValueError(f"invisible final bar for {position.symbol}")
                     order_id = f"backtest-finalize-{trading_date.isoformat()}-{index}"
                     if order_id in used_ids:
                         raise ValueError("order id already used")
@@ -824,7 +830,7 @@ def replay_day(
                     final_admission = yield _Submit(
                         Order(
                             order_id=order_id,
-                            timestamp=settlement_timestamp,
+                            timestamp=last_bars[position.symbol].timestamp,
                             symbol=position.symbol,
                             side="SELL" if position.direction == "LONG" else "BUY",
                             offset="CLOSE",
@@ -1056,6 +1062,8 @@ class TradingDayEngine:
             )
         self._session_counter = _CountingSession(session)
         self._decision_views: dict[datetime, joseph_exec.AsOfView] = {}
+        self._liquidation_timestamp: datetime | None = None
+        self._strict_session_order = False
         self._planner = (
             _ExecutionPlanningPort(self._execution) if self._execution is not None else None
         )
@@ -1117,7 +1125,7 @@ class TradingDayEngine:
     ) -> DayResult:
         """Replay targets, including explicitly planned days with no opportunities.
 
-        Finalization requires each open contract's bar at settlement time.
+        Finalization requires each open contract's bar at the liquidation timestamp.
         """
         if opportunities is None:
             if symbol is None or target_quantity is None or managed_symbols is None or bars is None:
@@ -1172,9 +1180,13 @@ class TradingDayEngine:
             raise ValueError("trading dates must increase")
         if self._settlement_timestamp is not None:
             try:
-                if (
-                    events[0][1].timestamp if events else settlement_timestamp
-                ) <= self._settlement_timestamp:
+                starts = [events[0][1].timestamp] if events else []
+                if self._strict_session_order:
+                    starts.extend(
+                        bar.timestamp for group in contract_bars or () for bar in group.values()
+                    )
+                    starts.extend((economic_updates or {}).keys())
+                if min(starts, default=settlement_timestamp) <= self._settlement_timestamp:
                     raise ValueError("day must follow previous settlement")
             except TypeError as exc:
                 raise ValueError("incompatible timestamps") from exc
@@ -1249,6 +1261,7 @@ class TradingDayEngine:
                 _fill_history=fill_history,
                 _session_admission=self._session_admission,
                 _finalize=finalize,
+                _liquidation_timestamp=self._liquidation_timestamp,
                 _target=(opportunities, used_ids),
                 _next_open=next_open,
                 _bars=contract_bars,

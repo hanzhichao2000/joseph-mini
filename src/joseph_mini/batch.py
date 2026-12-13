@@ -2121,6 +2121,8 @@ def _replay_weights(
         identity,
         strategy,
         instance=instance_id,
+        settlement_cutoffs=config.settlement_cutoffs,
+        session_close=config.session_close,
     )
     replay.load({CONTRACT_DAY: inputs.contract_day}, calendar)
     multiplier: dict[str, float] = {}
@@ -2411,6 +2413,24 @@ def _replay_weights(
                     return quantity
 
                 engine.set_decision_views(views)
+                engine._strict_session_order = config.settlement_cutoffs is not None
+                engine._liquidation_timestamp = (
+                    max(
+                        (bar.timestamp for group in plan.bars for bar in group.values()),
+                        default=None,
+                    )
+                    if config.settlement_cutoffs is not None
+                    else None
+                )
+                engine._feed._liquidation_bar_visible = (
+                    (
+                        lambda symbol, stamp, day=day: replay._has_price(
+                            day, stamp, symbol, replay._aware(stamp)
+                        )
+                    )
+                    if config.settlement_cutoffs is not None
+                    else None
+                )
                 result = engine.replay_target_day(
                     trading_date=day,
                     opportunities=plan.opportunities,
@@ -2426,6 +2446,9 @@ def _replay_weights(
                     resize_target=resize_target,
                 )
             finally:
+                engine._liquidation_timestamp = None
+                engine._feed._liquidation_bar_visible = None
+                engine._strict_session_order = False
                 engine.set_decision_views({})
                 views.clear()
                 day_views.clear()
