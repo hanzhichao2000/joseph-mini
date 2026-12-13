@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
+from math import isfinite
 from typing import Any, Literal
 
 from joseph_api.enums import Exchange
@@ -299,6 +302,16 @@ class Bar(MarketDataEvent):
         )
 
 
+def validate_exact_quantity(exact: str | None, quantity: float | None) -> None:
+    if exact is None:
+        return
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[0-9]*[1-9])?", exact):
+        raise ValueError("invalid exact quantity")
+    value = Decimal(exact)
+    if value <= 0 or quantity is None or not isfinite(quantity) or float(value) != quantity:
+        raise ValueError("exact quantity must match quantity projection")
+
+
 class Order(ExecutionEvent):
     """Order event.
 
@@ -323,7 +336,10 @@ class Order(ExecutionEvent):
         gt=0,
         description="Limit price (required for LIMIT orders, optional for MARKET)",
     )
-    quantity: float = Field(..., gt=0, description="Order quantity (supports fractional)")
+    quantity: float | None = Field(default=None, gt=0, description="Order quantity")
+    cash_budget: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    funding_order_ids: tuple[str, ...] | None = None
+    exact_quantity: str | None = None
     status: Literal["PENDING", "FILLED", "PARTIAL", "CANCELLED"] = Field(
         default="PENDING", description="Order status"
     )
@@ -349,13 +365,28 @@ class Order(ExecutionEvent):
         """Ensure LIMIT orders have a price."""
         if self.order_type == "LIMIT" and self.price is None:
             raise ValueError("LIMIT orders must have a price")
+        if (
+            sum(
+                value is not None
+                for value in (self.quantity, self.cash_budget, self.funding_order_ids)
+            )
+            != 1
+        ):
+            raise ValueError("exactly one order amount is required")
+        if self.quantity is None and self.side != "BUY":
+            raise ValueError("amount orders must be buys")
+        if self.funding_order_ids is not None and (
+            not self.funding_order_ids or any(not value for value in self.funding_order_ids)
+        ):
+            raise ValueError("funding order ids required")
+        validate_exact_quantity(self.exact_quantity, self.quantity)
         return self
 
     @field_validator("filled_quantity")
     @classmethod
     def validate_filled_quantity(cls, v: float, info: ValidationInfo) -> float:
         """Ensure filled_quantity <= quantity."""
-        if "quantity" in info.data and v > info.data["quantity"]:
+        if info.data.get("quantity") is not None and v > info.data["quantity"]:
             raise ValueError(
                 f"filled_quantity ({v}) cannot exceed quantity ({info.data['quantity']})"
             )
@@ -378,6 +409,14 @@ class Fill(ExecutionEvent):
     order_id: str = Field(..., min_length=1, description="Parent order ID")
     fill_price: float = Field(..., gt=0, description="Execution price")
     fill_quantity: float = Field(..., gt=0, description="Executed quantity")
+    exact_quantity: str | None = None
+    terminal: bool | None = None
+
+    @model_validator(mode="after")
+    def validate_exact_fill(self) -> Fill:
+        validate_exact_quantity(self.exact_quantity, self.fill_quantity)
+        return self
+
     fee: float | None = Field(
         default=None, ge=0, allow_inf_nan=False, description="Actual fill fee"
     )
@@ -572,3 +611,9 @@ class PhysicalAccount(BaseModel):
         if amount > self.frozen_cash:
             raise ValueError(f"Cannot release more than frozen cash: {amount} > {self.frozen_cash}")
         self.frozen_cash -= amount
+
+
+def require_fixed_quantity(quantity: float | None) -> float:
+    if quantity is None:
+        raise ValueError("fixed quantity required")
+    return quantity

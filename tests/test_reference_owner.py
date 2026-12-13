@@ -185,3 +185,24 @@ def test_partially_filled_terminal_order_is_cancelled(kind):
     assert summary.status == "CANCELLED"
     assert summary.filled_quantity == 1
     assert summary.terminal_reason == "venue reason"
+
+
+def test_amount_orders_rejected_before_owner_state_changes():
+    from datetime import datetime
+
+    at = datetime.fromisoformat("2025-01-01T09:00:00")
+    session = _RecordingSession()
+    owner = make_ref_owner(session=session, planner=None, policy={})
+    logical, physical = _orders(at)
+    logical = logical.model_copy(update={"quantity": None, "cash_budget": 100})
+    physical = physical.model_copy(update={"quantity": None, "cash_budget": 100})
+    before = owner.checkpoint()
+    with pytest.raises(ValueError, match="fixed quantity"):
+        owner.submit_logical(logical, marks={"IF2506": 100}, at=at)
+    result = owner.submit_physical(physical, marks={"IF2506": 100}, at=at)
+    assert result.refused and "fixed quantity" in result.refused[0].reason
+    after = owner.checkpoint()
+    assert after[:5] == before[:5]
+    assert after[6:] == before[6:]
+    assert not owner._oms._orders
+    assert not session.submitted

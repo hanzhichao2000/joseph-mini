@@ -8,11 +8,12 @@ venue reports, or recover incomplete financial applications. It is not a live ga
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
+from decimal import Decimal, localcontext
 from math import isfinite
 from threading import RLock
 from typing import Literal
 
-from joseph_mini.trading.models import Fill, Order
+from joseph_mini.trading.models import Fill, Order, validate_exact_quantity
 
 OrderStatus = Literal["PENDING", "ACCEPTED", "PARTIAL", "FILLED", "CANCELLED", "REJECTED"]
 
@@ -23,7 +24,7 @@ class OrderSnapshot:
     symbol: str
     side: str
     offset: str
-    quantity: float
+    quantity: float | None
     status: OrderStatus = "PENDING"
     filled_quantity: float = 0.0
     average_fill_price: float | None = None
@@ -31,6 +32,10 @@ class OrderSnapshot:
     submitted_at: datetime | None = None
     filled_at: datetime | None = None
     placed_at: datetime | None = None
+    cash_budget: float | None = None
+    funding_order_ids: tuple[str, ...] | None = None
+    exact_quantity: str | None = None
+    exact_filled_quantity: str | None = None
 
 
 class OrderManager:
@@ -63,7 +68,8 @@ class OrderManager:
                 raise ValueError("duplicate order")
             if order.status != "PENDING" or order.filled_quantity != 0:
                 raise ValueError("new order must be unfilled and pending")
-            if not isfinite(order.quantity) or order.quantity <= 0:
+            order = Order.model_validate(order.model_dump())
+            if order.quantity is not None and (not isfinite(order.quantity) or order.quantity <= 0):
                 raise ValueError("invalid quantity")
             state = OrderSnapshot(
                 order.order_id,
@@ -72,6 +78,12 @@ class OrderManager:
                 order.offset,
                 order.quantity,
                 submitted_at=order.timestamp,
+                cash_budget=order.cash_budget,
+                funding_order_ids=order.funding_order_ids,
+                exact_quantity=order.exact_quantity,
+                exact_filled_quantity="0"
+                if order.exact_quantity is not None or order.quantity is None
+                else None,
             )
             self._orders[order.order_id] = state
             return state
@@ -131,17 +143,40 @@ class OrderManager:
                 raise ValueError("non-finite fill")
             if fill.fill_quantity <= 0 or fill.fill_price <= 0:
                 raise ValueError("invalid fill")
-            total = state.filled_quantity + fill.fill_quantity
-            if total > state.quantity:
-                raise ValueError("fill exceeds remaining quantity")
+            validate_exact_quantity(fill.exact_quantity, fill.fill_quantity)
+            exact_total = None
+            if state.exact_filled_quantity is not None:
+                if fill.exact_quantity is None:
+                    raise ValueError("exact fill quantity required")
+                if state.quantity is None and fill.terminal is not True:
+                    raise ValueError("amount fill must be terminal")
+                with localcontext() as context:
+                    context.prec = len(state.exact_filled_quantity) + len(fill.exact_quantity) + 2
+                    exact_total = Decimal(state.exact_filled_quantity) + Decimal(
+                        fill.exact_quantity
+                    )
+                if state.exact_quantity is not None and exact_total > Decimal(state.exact_quantity):
+                    raise ValueError("fill exceeds remaining quantity")
+                total = float(exact_total)
+                complete = state.quantity is None or exact_total == Decimal(
+                    state.exact_quantity or "0"
+                )
+            else:
+                if fill.exact_quantity is not None:
+                    raise ValueError("unexpected exact fill quantity")
+                total = state.filled_quantity + fill.fill_quantity
+                if state.quantity is None or total > state.quantity:
+                    raise ValueError("fill exceeds remaining quantity")
+                complete = total == state.quantity
             average = (
                 (state.average_fill_price or 0) * state.filled_quantity
                 + fill.fill_price * fill.fill_quantity
             ) / total
             state = replace(
                 state,
-                status="FILLED" if total == state.quantity else "PARTIAL",
+                status="FILLED" if complete else "PARTIAL",
                 filled_quantity=total,
+                exact_filled_quantity=format(exact_total, "f") if exact_total is not None else None,
                 average_fill_price=average,
                 filled_at=fill.timestamp,
             )

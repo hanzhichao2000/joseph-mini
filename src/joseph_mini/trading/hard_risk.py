@@ -47,6 +47,8 @@ class SimpleMarginChecker:
     def calculate_required_margin(
         self, order: Order, multiplier: float, margin_rate: float
     ) -> float:
+        if order.quantity is None:
+            raise ValueError("fixed quantity required")
         if order.offset in ("CLOSE", "CLOSE_TODAY", "CLOSE_YESTERDAY"):
             return 0.0
         if order.price is None:

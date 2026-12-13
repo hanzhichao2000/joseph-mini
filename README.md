@@ -43,7 +43,7 @@ the Python import path. Run
 from that environment. The two date flags are optional and supplied together; without them the
 configuration's dates are used. The output directory must be new or empty. See the
 [installed fixture example](examples/batch-fixture/README.md) and the
-[batch invocation and result contract](https://github.com/hanzhichao2000/joseph-docs-public/blob/main/packages/joseph-mini/contracts/batch-results.md).
+batch invocation and result contract in the public documentation repository.
 
 JSON and YAML accept the same fields. Provide an inclusive `start` and `end`, in the
 configuration or on the command line, a `plugins` list of Python import names such as `batch_fixture`, and ordered `strategies`
@@ -59,6 +59,27 @@ and data errors fail the run.
 
 Calendar planning accepts a shorter leading history when the available calendar
 is contiguous and supplies every requested warm-up session.
+
+### Daily spot replay
+
+Set `mode: spot_daily` for the narrow cash-spot path. Supply one account with only
+`initial_capital`, `allocation: equal_notional`, and weight strategies using calendar planning,
+calendar warm-up, and `next_close` timing. Each decision supports at most one positive target;
+repeating a fully held target records the decision without another order. A nonempty all-zero
+target requests liquidation, while an empty decision leaves the holding unchanged. Provide exactly one source and one protected revision per capability under `dal.sources`
+and `dal.revisions`: `trading_calendar`, `spot-bars`, and `spot-distributions`. Relative revision
+paths resolve from the configuration directory; admitted receipts and preflight coverage are
+verified before replay. This path does not use the automatic fallback described above.
+
+Exactly one listed plugin must export `COST_INPUTS` with a callable `cost` method; the bar gateway
+uses it to calculate execution costs. Results are traced v3 publications with per-instance
+`decisions`, `strategy_checks`, `orders`, `fills`, `nav`, and `spot_ledger` Parquet tables, a summary and run metadata. `nav` records every trading session from `replay_start` through the end, inclusive, including sessions without decisions. If `replay_start` is omitted, it defaults to `decision_start`, or to `start` when no decision start is supplied. Set `replay_start` explicitly when the first execution session follows an earlier decision session. `spot_ledger` retains every input calendar day, including warmup and nontrading distribution milestones.
+A strategy may provide `drain_decision_records()`, returning and clearing JSON-serializable records;
+Mini drains it immediately after each `decide` call and writes each payload with that call's `as_of`.
+Strategies without this optional method produce an empty checks table. Orders preserve command timing, amount forms and funding links; fills identify their order and side.
+Fills include exact decimal quantities; daily ledger rows include positions, cash, receivables and NAV, including
+non-trading days. An incomplete publication is not readable. Rotation through the complete batch
+path and real ETF provider/window integration are not yet established by this synthetic fixture.
 
 ## Gateway setting
 
