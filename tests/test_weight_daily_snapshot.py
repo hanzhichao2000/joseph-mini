@@ -229,6 +229,56 @@ def test_null_day_without_contract_rows_plans_no_targets():
     assert instance.universe[-1]["status"] == "null"
 
 
+def test_post_eod_explicit_null_without_bars_plans_empty_day():
+    day = date(2025, 1, 2)
+    instance, previous, cutoff, null_receipt = _instance_without_contract_rows_for(day)
+    instance.bars_by_day[day] = {}
+    instance.settlement_cutoffs = {day: datetime(2025, 1, 2, 9, tzinfo=UTC)}
+    instance.session_close = {day: datetime(2025, 1, 2, 7, tzinfo=UTC)}
+
+    class NullPlugin:
+        def resolve(self, *args):
+            return NormalNull("empty", null_receipt)
+
+    instance.prepare_snapshot(day, previous, cutoff, "CFFEX.IF%1", NullPlugin(), {}, {})
+    result = instance.plan(day, [WeightDecision(cutoff, (("CFFEX.IF", 1.0),))], ())
+    assert result.opportunities == []
+    assert result.bars == []
+    assert result.settlement_price == {}
+    assert result.settlement_timestamp == datetime(2025, 1, 2, 17)
+    assert instance.universe[-1]["status"] == "null"
+    assert instance.gaps == []
+
+
+@pytest.mark.parametrize("case", ["unfinished", "resolved", "missing_snapshot", "bad_cutoff"])
+def test_post_eod_empty_bars_still_fail_closed(case):
+    from test_batch_weights import rows
+
+    day = date(2025, 1, 2)
+    instance = replay()
+    instance.load(rows(), [day])
+    instance.settlement_cutoffs = {day: datetime(2025, 1, 2, 9, tzinfo=UTC)}
+    instance.session_close = {day: datetime(2025, 1, 2, 7, tzinfo=UTC)}
+    null_receipt = Receipt(
+        "futures", "%1", "CFFEX.IF%1", "instance", (), (), day, PREVIOUS, CUTOFF, "1"
+    )
+
+    class NullPlugin:
+        def resolve(self, *args):
+            return NormalNull("empty", null_receipt)
+
+    if case == "resolved":
+        instance.prepare_snapshot(day, PREVIOUS, CUTOFF, "CFFEX.IF2502", None, {}, {})
+    elif case != "missing_snapshot":
+        instance.prepare_snapshot(day, PREVIOUS, CUTOFF, "CFFEX.IF%1", NullPlugin(), {}, {})
+    if case == "bad_cutoff":
+        instance.settlement_cutoffs[day] = datetime(2025, 1, 2, 7, tzinfo=UTC)
+    expected = "invalid settlement cutoff" if case == "bad_cutoff" else "incomplete session close"
+    unfinished = {"CFFEX.IF2502"} if case == "unfinished" else set()
+    with pytest.raises(WeightStrategyError, match=expected):
+        instance.plan(day, [], (), unfinished_contracts=unfinished)
+
+
 def test_resolved_contract_without_contract_rows_fails_closed():
     day = date(2025, 1, 2)
     instance, previous, cutoff, _ = _instance_without_contract_rows_for(day)

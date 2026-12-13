@@ -557,10 +557,11 @@ class WeightReplay:
             if session_end.date() != day or settlement_timestamp <= session_end:
                 raise WeightStrategyError(f"invalid settlement cutoff or session close for {day}")
             day_bars = self.bars_by_day.get(day, {})
-            if (
-                not day_bars
-                or max(bar.timestamp for bars in day_bars.values() for bar in bars) != session_end
-            ):
+            empty_universe = snapshot is not None and snapshot.contract is None and not required
+            final_bar = max(
+                (bar.timestamp for bars in day_bars.values() for bar in bars), default=None
+            )
+            if final_bar != session_end and not (final_bar is None and empty_universe):
                 raise WeightStrategyError(f"incomplete session close bars for {day}")
             if settlement_timestamp.date() != day or any(
                 stamp >= settlement_timestamp for stamp in stamps
