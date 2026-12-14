@@ -275,6 +275,7 @@ def test_weight_only_owner_requires_admission_and_cannot_run_direct(monkeypatch,
     "index,quantity,reason",
     [
         (1, 1, None),
+        (0, True, "boolean"),
         (0, -1, "reverse"),
         (0, 3, "increase"),
         (0, float("nan"), "bad"),
@@ -332,4 +333,26 @@ def test_ordered_weight_decisions_keep_signed_trace_and_refusal():
     assert [
         (r.symbol, r.requested_quantity, r.admitted_quantity, r.reason) for r in result.allocations
     ] == [(a, -2, -1, "margin"), (b, 3, None, "order pending")]
+    assert len(gateway.commands) == 1
+
+
+def test_strategy_float_subclass_normalized_before_reference_admission():
+    from test_execution_routing import (
+        CountingExecution,
+        engine_bar,
+        make_recording_engine,
+        replay_target,
+    )
+
+    class StrategyFloat(float):
+        def __abs__(self):
+            return StrategyFloat(super().__abs__())
+
+    engine, gateway = make_recording_engine(CountingExecution())
+    symbol = "CFFEX.IF2502"
+    result = replay_target(
+        engine, 2, symbol, StrategyFloat(0.625), {symbol: engine_bar(2, "10:00", symbol)}
+    )
+    assert type(result.allocations[0].requested_quantity) is float
+    assert result.allocations[0].admitted_quantity == 0.625
     assert len(gateway.commands) == 1

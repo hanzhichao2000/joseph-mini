@@ -673,7 +673,9 @@ def replay_day(
                     if _resize_target is not None:
                         quantity = _resize_target(index, symbol, quantity, active, pending)
                     requests.append(
-                        WeightTarget(index, symbol, quantity, tuple(sorted(managed)), trading_date)
+                        WeightTarget(
+                            index, symbol, float(quantity), tuple(sorted(managed)), trading_date
+                        )
                     )
                 results = owner.admit_weight_targets(tuple(requests), marks=marks, at=batch_stamp)
                 if not isinstance(results, tuple) or len(results) != len(requests):
