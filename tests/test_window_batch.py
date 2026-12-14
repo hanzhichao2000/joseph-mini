@@ -55,6 +55,7 @@ def _window_replay_fixture(tmp_path, monkeypatch):
         cache.window_mode = True
         return {"capability": "contract-authority", "pinned": False, "receipt": {}}
 
+    monkeypatch.setattr(batch, "resolve_authority", lambda *args: None)
     monkeypatch.setattr(batch, "_prepare_window_admissions", prepare)
     return config_path, baseline, revisions
 
@@ -207,6 +208,7 @@ def test_weight_window_path_matches_legacy_tables_through_batch(tmp_path, monkey
         admission_cache.window_mode = True
         return {"capability": "contract-authority", "pinned": False, "receipt": {}}
 
+    monkeypatch.setattr(batch, "resolve_authority", lambda *args: None)
     monkeypatch.setattr(batch, "_prepare_window_admissions", prepare)
     actual = run(tmp_path, config_path, "window")
     for name, table in baseline.instances["strategy-1"].tables.items():
@@ -345,6 +347,7 @@ def test_selector_fresh_shared_cache_replays_without_new_admissions(tmp_path, mo
         coverage.append(active())
         return original_decide(self, as_of, view)
 
+    monkeypatch.setattr(batch, "resolve_authority", lambda *args: None)
     monkeypatch.setattr(batch, "_prepare_window_admissions", prepare)
     monkeypatch.setattr(batch, "_enter_replay_verification", enter)
     monkeypatch.setattr(batch, "_admit", admit)
@@ -459,6 +462,7 @@ def test_no_pick_does_not_require_a_missing_session_bar_through_batch(tmp_path, 
         cache.window_mode = True
         return {"capability": "contract-authority", "pinned": False, "receipt": {}}
 
+    monkeypatch.setattr(batch, "resolve_authority", lambda *args: None)
     monkeypatch.setattr(batch, "_prepare_window_admissions", prepare)
     result = run(tmp_path, config_path, "null-window")
     assert all(

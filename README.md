@@ -125,9 +125,28 @@ Mini can reuse the admitted clock history when all fields are visible at each ba
 days arrive in order. Otherwise it uses the general as-of path. Replay manifests keep their
 exact-demand validation on every read.
 
+Published-only providers of contract days, contract or index five-minute bars, contract
+catalogs or observations require one file provider in `dal.sources.contract-authority`.
+The authority receipt identifies the allowed source revisions. Mini verifies its files,
+checks coverage including warmup days, and validates the admitted market revisions against
+its lineage. Other providers can omit the authority unless they opt into this path.
+
+- To pin the authority, set `dal.revisions.contract-authority: [revisions/authority]`
+  to one revision directory relative to the configuration file or an absolute path.
+  This works alongside automatic market lookup or fully pinned replay. An invalid pin
+  fails even if the environment points to a valid receipt.
+- Without this pin, set `JOSEPH_DAL_AUTHORITY` to a revision directory under the DAL
+  cache root. Relative environment paths start at that root. Mini records this choice
+  as unpinned. Missing or invalid authority inputs stop the run before market replay.
+  DAL may retire a corrupt managed cache entry. Replace it with a verified publication.
+
+The `contract_authority` field in `run.json` and the manifest provenance include the
+receipt and `pinned` flag. Before comparing two published batches, pass both results
+from `read_results` to `joseph_mini.comparison.require_pinned_authorities(baseline, candidate)`.
+Both sides must have verifiable pin records.
+
 When automatic sources include `contract-authority`, Mini admits the configured
-file-only market inputs for the window, verifies their retained revisions against
-one authority before replay, and records the authority as unpinned. Session reads
+file-only market inputs for the window. Session reads
 use the first provider that covers the requested scope; an optional missing cell
 becomes an error when a session requires it. Before replay, Mini reads each admitted
 catalog revision once to prepare observation coverage. It uses the coverage cell supplied

@@ -46,7 +46,7 @@ def write_config(tmp_path, text):
     return path
 
 
-def aliases_are_prefixed(source):
+def aliases_are_prefixed(source, *, path=None):
     tree = ast.parse(source)
 
     def approved(value):
@@ -70,6 +70,7 @@ def aliases_are_prefixed(source):
             not name.startswith("JOSEPH_")
             or name.startswith("JOSEPH_MINI_")
             or name == "JOSEPH_PROGRESS"
+            or (path == SRC / "joseph_mini/batch_authority.py" and name == "JOSEPH_DAL_AUTHORITY")
         )
 
     for node in ast.walk(tree):
@@ -192,9 +193,19 @@ def test_direct_environment_access_allows_approved_names(source):
     assert aliases_are_prefixed(source)
 
 
+def test_authority_location_is_scoped_to_the_authority_reader():
+    reader = SRC / "joseph_mini/batch_authority.py"
+    location = "os.environ.get('JOSEPH_DAL_AUTHORITY')"
+    assert aliases_are_prefixed(location, path=reader)
+    assert not aliases_are_prefixed(location, path=SRC / "joseph_mini/batch.py")
+    assert not aliases_are_prefixed("os.environ.get('JOSEPH_DAL_OTHER')", path=reader)
+    assert not aliases_are_prefixed("os.environ.get(key)", path=reader)
+    assert not aliases_are_prefixed("Field(alias='JOSEPH_DAL_AUTHORITY')", path=reader)
+
+
 def test_env_prefix_guard(tmp_path):
     for path in SRC.rglob("*.py"):
-        assert aliases_are_prefixed(path.read_text()), str(path)
+        assert aliases_are_prefixed(path.read_text(), path=path), str(path)
     assert not aliases_are_prefixed('x = Field(validation_alias=AliasChoices("BARE"))')
     assert not aliases_are_prefixed("BARE = 'UNAPPROVED'; x = Field(validation_alias=BARE)")
     assert not aliases_are_prefixed("x = Field(alias=make_alias('JOSEPH_MINI_OK'))")

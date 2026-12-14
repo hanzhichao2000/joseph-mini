@@ -40,6 +40,7 @@ from joseph_mini.as_of import (
     _WeightDecisionDeclaration,
     _WeightDeclarationError,
 )
+from joseph_mini.batch_authority import AUTHORITY, Authority, resolve_authority
 from joseph_mini.batch_config import (
     BatchConfig,
     ConfigError,
@@ -450,7 +451,7 @@ def _admit_cached(
         requested = manifest_cells
     key = (capability, requested)
     if key not in cache:
-        cache[key] = _admit(
+        admitted = _admit(
             config,
             capability,
             key[1],
@@ -460,6 +461,11 @@ def _admit_cached(
             manifests=manifests,
             revisions=revisions,
         )
+        if isinstance(cache, _AdmissionCache) and cache.authority and capability in _GOVERNED:
+            _validate_window_authority(
+                cache.authority.revision, [admitted[1]], lineage_path="lineage.json"
+            )
+        cache[key] = admitted
     return cache[key]
 
 
@@ -469,6 +475,7 @@ class _AdmissionCache(dict[tuple[str, frozenset[CoverageCell]], tuple[str, Prefl
         self.windows: dict[str, _WindowAdmission] = {}
         self.pinned: dict[str, _PinnedWindow] = {}
         self.window_mode = False
+        self.authority: Authority | None = None
 
 
 def _scope_rows(cells: Iterable[CoverageCell]) -> list[dict[str, str | None]]:
@@ -731,12 +738,10 @@ def _prepare_window_admissions(
     from joseph_dal.universe_filter import require_filter
 
     demands: dict[str, set[CoverageCell]] = {}
-    authority_days: set[date] = set()
     for instance in instances:
         strategy = instance.strategy
         days = tuple(getattr(strategy, "sessions", ()))
         history = tuple(getattr(strategy, "warmup_dates", ())) + days
-        authority_days.update(history)
         for capability, cells in instance.demands.items():
             if capability in _GOVERNED:
                 demands.setdefault(capability, set()).update(cells)
@@ -754,9 +759,9 @@ def _prepare_window_admissions(
                 for day in days
                 for product in strategy.products  # type: ignore[attr-defined]
             )
-    if not authority_days:
-        start, end = _window(config)
-        authority_days.update(start + timedelta(days=i) for i in range((end - start).days + 1))
+
+    authority = admission_cache.authority
+    assert authority is not None
 
     def admit_window(capability: str, cells: set[CoverageCell]) -> None:
         if not cells:
@@ -776,30 +781,22 @@ def _prepare_window_admissions(
     for capability, cells in sorted(demands.items()):
         admit_window(capability, cells)
     if catalog := admission_cache.windows.get("contract-catalog"):
+        selected_catalog = [result for _, result, _ in catalog.candidates if result.revisions]
+        if selected_catalog:
+            _validate_window_authority(
+                authority.revision, selected_catalog, lineage_path="lineage.json"
+            )
         observations = _catalog_observation_superset(catalog)
         admit_window("contract-observation", observations)
-    _, authority = _admit(
-        config,
-        "contract-authority",
-        {CoverageCell("contract-authority", day, None) for day in authority_days},
-        providers,
-        work_dir=work_dir / "authority",
-        cache=cache_dir,
-        manifests={},
-    )
-    if len(authority.revisions) != 1:
-        raise BatchError("contract authority must be one revision covering the run")
     sources = [
         result
         for window in admission_cache.windows.values()
         for _, result, _ in window.candidates
         if result.revisions
     ]
-    provenance = _validate_window_authority(
-        authority.revisions[0].revision, sources, lineage_path="lineage.json"
-    )
+    _validate_window_authority(authority.revision, sources, lineage_path="lineage.json")
     admission_cache.window_mode = True
-    return provenance
+    return authority.provenance()
 
 
 def _admit_pinned(
@@ -955,7 +952,7 @@ def _prepare_pinned_admissions(
     def admit(capability: str, cells: set[CoverageCell]) -> _PinnedWindow | None:
         if not cells:
             return None
-        return _admit_pinned(
+        window = _admit_pinned(
             config,
             capability,
             cells,
@@ -964,6 +961,11 @@ def _prepare_pinned_admissions(
             work_dir=work_dir / capability,
             base_dir=base_dir,
         )
+        if admission_cache.authority and capability in _GOVERNED and window.admitted.revisions:
+            _validate_window_authority(
+                admission_cache.authority.revision, [window.admitted], lineage_path="lineage.json"
+            )
+        return window
 
     # Observation cells are read from the admitted catalog, so they follow that admission.
     for capability in sorted((declared.keys() | sessions.keys()) - {"contract-observation"}):
@@ -1204,7 +1206,7 @@ def run_batch(
         if any(provider not in providers for provider in priority):
             raise BatchError("source priority references an unregistered provider")
 
-    pinned = bool(config.dal.revisions or config.dal.replay_manifests)
+    pinned = bool((config.dal.revisions.keys() - {AUTHORITY}) or config.dal.replay_manifests)
     override = base_dir / config.dal.cache_dir if config.dal.cache_dir is not None else None
     cache = None if pinned else resolve_cache_root(override)
     if cache is not None and (
@@ -1307,6 +1309,14 @@ def run_batch(
 
     instances: list[_PlannedStrategy] = []
     admission_cache = _AdmissionCache()
+    try:
+        authority = resolve_authority(
+            config, providers, base_dir, cache or resolve_cache_root(), _GOVERNED
+        )
+    except (ValueError, RuntimeError, OSError, DalHostError) as exc:
+        detail = str(exc) if type(exc) is ValueError else _admission_error_message(exc)
+        raise BatchError(f"invalid contract authority: {detail}") from exc
+    admission_cache.authority = authority
     with TemporaryDirectory(prefix="joseph-batch-") as temp, ExitStack() as replay_scope:
         pinned_work = Path(temp) / "pinned"
         if config.dal.revisions.get(CALENDAR):
@@ -1421,7 +1431,34 @@ def run_batch(
                 "weight strategies sharing an account require the same trading sessions"
             )
 
-        if config.dal.revisions:
+        if authority is not None:
+            authority_days = {
+                day
+                for instance in instances
+                for field_name in ("warmup_dates", "sessions")
+                for day in getattr(instance.strategy, field_name, ())
+            }
+            if not authority_days:
+                authority_days.update(
+                    start + timedelta(days=i) for i in range((end - start).days + 1)
+                )
+            _, selected = _admit(
+                config,
+                AUTHORITY,
+                {CoverageCell(AUTHORITY, day, None) for day in authority_days},
+                providers,
+                work_dir=pinned_work / "authority",
+                cache=None,
+                manifests={},
+                revisions=(authority.root,),
+            )
+            if (
+                len(selected.revisions) != 1
+                or selected.revisions[0].revision.record != authority.revision.record
+            ):
+                raise BatchError("contract authority changed during admission")
+            _enter_replay_verification(replay_scope, [authority.revision])
+        if config.dal.revisions.keys() - {AUTHORITY}:
             _prepare_pinned_admissions(
                 config,
                 instances,
@@ -1439,8 +1476,8 @@ def run_batch(
                     for scoped in window.admitted.revisions
                 ),
             )
-        authority_provenance = None
-        if not pinned and "contract-authority" in config.dal.sources:
+        authority_provenance = authority.provenance() if authority else None
+        if not pinned and AUTHORITY in config.dal.sources:
             assert cache is not None
             authority_provenance = _prepare_window_admissions(
                 config,
@@ -1686,6 +1723,7 @@ def run_batch(
         configuration=config,
         base_dir=base_dir,
         runtime_config=runtime.redacted_config() if runtime is not None else None,
+        contract_authority=authority_provenance,
     )
 
 
