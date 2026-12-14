@@ -30,6 +30,9 @@ from .protocols import (
     PlanResult,
     RemainderRecord,
     StepResult,
+    WeightAdmission,
+    WeightTarget,
+    WeightTargetOwner,
 )
 from .vectors import (
     VectorResult,
@@ -67,6 +70,9 @@ __all__ = [
     "RemainderRecord",
     "StepResult",
     "VectorResult",
+    "WeightAdmission",
+    "WeightTarget",
+    "WeightTargetOwner",
     "canonicalize",
     "digest",
     "discover_order_owners",

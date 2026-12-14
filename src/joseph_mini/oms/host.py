@@ -69,13 +69,16 @@ def open_order_owner(
         raise OrderOwnerError(f"owner {name!r} has invalid batch features")
     if batch_features != getattr(factory, "batch_features", ()):
         raise OrderOwnerError(f"owner {name!r} batch features differ from its factory")
-    if "direct-quantity" in batch_features and (
+    if "weight-target" in batch_features and not callable(
+        getattr(owner, "admit_weight_targets", None)
+    ):
+        raise OrderOwnerError(f"owner {name!r} requires admit_weight_targets")
+    if batch_features and (
         not callable(getattr(owner, "bind_batch_account", None))
         or not callable(getattr(owner, "unbind_batch_account", None))
     ):
         raise OrderOwnerError(
-            f"owner {name!r} direct-quantity binding requires bind_batch_account "
-            "and unbind_batch_account"
+            f"owner {name!r} batch binding requires bind_batch_account and unbind_batch_account"
         )
     if (
         type(owner.admitted_gateways) is not tuple

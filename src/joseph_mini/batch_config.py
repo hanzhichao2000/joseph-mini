@@ -133,7 +133,7 @@ def validate_execution_config(
             raise ConfigError(
                 f"order owner {config.order_owner!r} batch features must be declared on its factory"
             )
-        if "direct-quantity" in batch_features:
+        if batch_features:
             probe = (
                 factory(session=_ProbeSession(), planner=None)
                 if isinstance(owner, SimpleNamespace)
@@ -143,11 +143,15 @@ def validate_execution_config(
                 raise ConfigError(
                     f"order owner {config.order_owner!r} batch features differ on its instance"
                 )
+            if "weight-target" in batch_features and not callable(
+                getattr(probe, "admit_weight_targets", None)
+            ):
+                raise ConfigError(f"owner {config.order_owner!r} requires admit_weight_targets")
             if not callable(getattr(probe, "bind_batch_account", None)) or not callable(
                 getattr(probe, "unbind_batch_account", None)
             ):
                 raise ConfigError(
-                    f"order owner {config.order_owner!r} direct-quantity binding requires "
+                    f"order owner {config.order_owner!r} batch binding requires "
                     "bind_batch_account and unbind_batch_account"
                 )
         validate_compatibility(
@@ -159,23 +163,29 @@ def validate_execution_config(
             required_features=tuple(required),
             decision_timing=decision_timing,
         )
-        if "direct-quantity" not in getattr(owner, "batch_features", ()) and not callable(
-            getattr(factory, "begin_day", None)
-        ):
-            if isinstance(factory, type):
-                raise ConfigError(
-                    f"joseph batch does not yet support account economics for order owner "
-                    f"{config.order_owner!r}; use mini-reference or a batch-account owner"
+        if not batch_features:
+            # Legacy factories may wrap the built-in day-context owner.
+            probe = factory
+            if not isinstance(factory, type):
+                probe = (
+                    factory(session=_ProbeSession(), planner=None)
+                    if isinstance(owner, SimpleNamespace)
+                    else owner
                 )
-            probe = (
-                factory(session=_ProbeSession(), planner=None)
-                if isinstance(owner, SimpleNamespace)
-                else owner
-            )
             if not callable(getattr(probe, "begin_day", None)):
                 raise ConfigError(
                     f"joseph batch does not yet support account economics for order owner "
                     f"{config.order_owner!r}; use mini-reference or a batch-account owner"
+                )
+        if decision_timing is not None and "weight-target" not in batch_features:
+            reference = owners.get("mini-reference")
+            if (
+                batch_features
+                or not isinstance(reference, type)
+                or not issubclass(probe if isinstance(probe, type) else type(probe), reference)
+            ):
+                raise ConfigError(
+                    f"order owner {config.order_owner!r} requires weight-target batch support"
                 )
     except (joseph_exec.ExecutionError, OrderOwnerError) as exc:
         raise ConfigError(str(exc)) from None

@@ -18,7 +18,7 @@ from joseph_api.execution import (
 )
 from joseph_trading_gw import GatewaySession
 
-from joseph_mini.oms import open_order_owner
+from joseph_mini.oms import WeightAdmission, WeightTarget, WeightTargetOwner, open_order_owner
 from joseph_mini.oms.protocols import (
     AdmissionResult,
     LogicalOrderSummary,
@@ -643,11 +643,70 @@ def replay_day(
             batch = decisions.get(batch_stamp)
             if not batch:
                 continue
-            admit = getattr(owner, "admit_target_batch", None)
-            if admit is not None:
-                admitted = admit(batch, batch_stamp, resize_target=_resize_target)
+            admitted: list[tuple[int, str, float, set[str], Mapping[str, Bar]]] = []
+            if isinstance(owner, WeightTargetOwner):
+                stamp = batch_stamp.time()
+                if _session_admission and (
+                    time(11, 25) <= stamp <= time(11, 30) or time(14, 55) <= stamp <= time(15, 0)
+                ):
+                    allocations.extend(
+                        AllocationRequest(index, symbol, quantity, None, "session admission window")
+                        for index, (symbol, quantity, _, _) in batch
+                    )
+                    continue
+                active = bool(positions.get_all_positions())
+                pending = any(owner.has_open_order(item) for item in symbols)
+                requests: list[WeightTarget] = []
+                seen: set[str] = set()
+                scopes: set[str] = set()
+                marks = {key: item.close for key, item in latest.items()}
+                for index, (symbol, quantity, managed, opportunity) in sorted(
+                    batch, key=lambda row: (row[1][0][6:-4], row[1][0])
+                ):
+                    if symbol in seen or managed & scopes:
+                        raise ValueError("overlapping targets in allocation batch")
+                    seen.add(symbol)
+                    scopes.update(managed)
+                    if symbol not in opportunity:
+                        raise ValueError(f"missing bar for {symbol}")
+                    marks[symbol] = opportunity[symbol].close
+                    if _resize_target is not None:
+                        quantity = _resize_target(index, symbol, quantity, active, pending)
+                    requests.append(
+                        WeightTarget(index, symbol, quantity, tuple(sorted(managed)), trading_date)
+                    )
+                results = owner.admit_weight_targets(tuple(requests), marks=marks, at=batch_stamp)
+                if not isinstance(results, tuple) or len(results) != len(requests):
+                    raise ValueError("invalid weight admission count")
+                for target_request, result in zip(requests, results, strict=True):
+                    if (
+                        not isinstance(result, WeightAdmission)
+                        or result.opportunity_index != target_request.opportunity_index
+                    ):
+                        raise ValueError("invalid weight admission identity")
+                    accepted_quantity = result.admitted_quantity
+                    requested = target_request.quantity
+                    if accepted_quantity is not None and (
+                        type(accepted_quantity) not in (int, float)
+                        or not isfinite(accepted_quantity)
+                        or not min(0, requested) <= accepted_quantity <= max(0, requested)
+                    ):
+                        raise ValueError("invalid admitted weight quantity")
+                    if accepted_quantity != requested and not (
+                        isinstance(result.reason, str) and result.reason.strip()
+                    ):
+                        raise ValueError("missing weight admission reason")
+                    index = target_request.opportunity_index
+                    symbol, _, managed, opportunity = opportunities[index]
+                    allocations.append(
+                        AllocationRequest(
+                            index, symbol, requested, accepted_quantity, result.reason
+                        )
+                    )
+                    if accepted_quantity is not None:
+                        admitted.append((index, symbol, accepted_quantity, managed, opportunity))
             else:
-                admitted = []
+                # Standalone day replays may supply an unbound order-only owner.
                 snap = owner.snapshot()
                 used_margin = sum(
                     item.margin_max
