@@ -61,6 +61,25 @@ and data errors fail the run.
 Calendar planning accepts a shorter leading history when the available calendar
 is contiguous and supplies every requested warm-up session.
 
+## Replay an archived diagnostic capture
+
+Run the diagnostic tool from the repository root in the development environment.
+For the default fixture format, omit `--capture-namespace` (default `example`).
+For an older packet, supply its exact namespace from a trusted external specification.
+For instance, a synthetic archive with namespace `archive1` uses:
+
+```sh
+python tools/replay_frozen_20d.py "$CAPTURE_DIR" "$REFERENCE_DIR" \
+  --capture-namespace archive1 --output "$OUTPUT_DIR"
+```
+
+The namespace starts with a lowercase ASCII letter and contains up to 32 lowercase ASCII
+letters or digits. It must match both the locator (`archive1-frozen-capture/v1`) and the
+margin schema (`archive1-full-margin/v1` or `archive1-margin-rules/v1`). Full margin
+requires the trading-date policy. Use an absolute capture directory and keep all inputs
+unchanged. The tool checks the original hashes and never guesses the namespace. These
+integrity checks cannot authenticate the packet or establish acceptance.
+
 ## Gateway setting
 
 The `gateway` setting names an installed gateway plugin; it defaults to `gw-bar`, the bar gateway

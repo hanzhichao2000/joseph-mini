@@ -248,3 +248,33 @@ def test_rejects_missing_packet_file(tmp_path, filename):
     (root / GENERATION / "primary" / filename).unlink()
     with pytest.raises(ValueError):
         read_capture(root)
+
+
+def test_archived_locator_requires_explicit_namespace_and_intact_hashes(tmp_path):
+    root, locator = make_capture(tmp_path)
+    locator["version"] = "archive1-frozen-capture/v1"
+    (root / "current.json").write_text(json.dumps(locator))
+    with pytest.raises(ValueError, match="invalid locator identity"):
+        read_capture(root)
+    with pytest.raises(ValueError, match="invalid locator identity"):
+        read_capture(root, namespace="archive")
+    assert read_capture(root, namespace="archive1").namespace == "archive1"
+    locator["margin_hash"] = "0" * 64
+    (root / "current.json").write_text(json.dumps(locator))
+    with pytest.raises(ValueError, match="locator hash mismatch"):
+        read_capture(root, namespace="archive1")
+
+
+def test_namespace_does_not_relax_locator_version(tmp_path):
+    root, locator = make_capture(tmp_path)
+    locator["version"] = "archive1-frozen-capture/v2"
+    (root / "current.json").write_text(json.dumps(locator))
+    with pytest.raises(ValueError, match="invalid locator identity"):
+        read_capture(root, namespace="archive1")
+
+
+@pytest.mark.parametrize("namespace", ["", ".*", "a/b", "a-b", "A", "a" * 33])
+def test_invalid_capture_namespace(tmp_path, namespace):
+    root, _ = make_capture(tmp_path)
+    with pytest.raises(ValueError, match="namespace"):
+        read_capture(root, namespace=namespace)

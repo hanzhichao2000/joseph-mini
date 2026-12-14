@@ -44,12 +44,13 @@ def replay_capture_days(
         raise ValueError("explicit projected targets are required; captured decisions are weights")
     margin_manifest = json.loads(capture.margin)
     schema = margin_manifest.get("schema_version")
+    full_margin = f"{capture.namespace}-full-margin/v1"
     if (
-        schema == "example-full-margin/v1"
+        schema == full_margin
         and margin_manifest.get("selection_policy", "legacy-prior-session") != "trading-date"
     ):
         raise ValueError("legacy margin policy requires wire reprojection")
-    if schema not in {"example-full-margin/v1", "example-margin-rules/v1"}:
+    if schema not in {full_margin, f"{capture.namespace}-margin-rules/v1"}:
         raise ValueError("unsupported margin schema")
     decisions = pd.read_parquet(BytesIO(capture.decisions))
     if (

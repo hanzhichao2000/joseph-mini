@@ -250,8 +250,15 @@ def test_post_eod_explicit_null_without_bars_plans_empty_day():
     assert instance.gaps == []
 
 
-@pytest.mark.parametrize("hour", [9, 10])
-def test_post_eod_null_day_rejects_late_decision(hour):
+@pytest.mark.parametrize(
+    ("hour", "reason"),
+    [
+        (0, "precedes daily snapshot"),
+        (9, "invalid settlement cutoff"),
+        (10, "invalid settlement cutoff"),
+    ],
+)
+def test_post_eod_null_day_rejects_out_of_window_decision(hour, reason):
     day = date(2025, 1, 2)
     instance, previous, cutoff, null_receipt = _instance_without_contract_rows_for(day)
     instance.bars_by_day[day] = {}
@@ -264,7 +271,7 @@ def test_post_eod_null_day_rejects_late_decision(hour):
 
     instance.prepare_snapshot(day, previous, cutoff, "CFFEX.IF%1", NullPlugin(), {}, {})
     decision = WeightDecision(datetime(2025, 1, 2, hour, tzinfo=UTC), (("CFFEX.IF", 1.0),))
-    with pytest.raises(WeightStrategyError, match="invalid settlement cutoff"):
+    with pytest.raises(WeightStrategyError, match=reason):
         instance.plan(day, [decision], ())
 
 

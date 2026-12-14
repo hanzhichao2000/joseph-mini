@@ -377,6 +377,11 @@ class WeightReplay:
         held = {position.symbol for position in positions}
         opportunities: list[tuple[str, float, set[str], dict[str, Bar]]] = []
         consumed = 0
+        if snapshot is not None and any(
+            decision.as_of.utcoffset() is None or decision.as_of < snapshot.cutoff
+            for decision in decisions
+        ):
+            raise WeightStrategyError("decision precedes daily snapshot cutoff")
         decision_stamps = {self._local(decision.as_of) for decision in decisions}
         if snapshot is not None and snapshot.contract is None:
             known = (
@@ -420,8 +425,6 @@ class WeightReplay:
         for weight_decision in decisions:
             as_of, weights = weight_decision.as_of, weight_decision.weights
             stamp = self._local(as_of)
-            if snapshot is not None and (as_of.utcoffset() is None or as_of < snapshot.cutoff):
-                raise WeightStrategyError("decision precedes daily snapshot cutoff")
             if not weights:
                 continue
             context = _Context(self, day, as_of, snapshot)

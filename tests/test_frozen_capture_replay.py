@@ -418,7 +418,13 @@ def test_missing_bar_rejected():
         select_bar({}, pd.Timestamp("2025-01-02 10:00"), "CFFEX.IF2503")
 
 
-def test_recorded_same_slice_allocates_in_product_order_with_fee_budget(tmp_path):
+@pytest.mark.parametrize(
+    ("namespace", "schema"),
+    [("example", "full-margin"), ("archive1", "full-margin"), ("archive1", "margin-rules")],
+)
+def test_recorded_same_slice_allocates_in_product_order_with_fee_budget(
+    tmp_path, namespace, schema
+):
     day = "2025-01-02"
     first, second = "CFFEX.IC2503", "CFFEX.IF2503"
     decisions = pd.DataFrame({"IF": [1.0], "IC": [0.5]}, index=pd.to_datetime([f"{day} 10:00"]))
@@ -466,7 +472,7 @@ def test_recorded_same_slice_allocates_in_product_order_with_fee_budget(tmp_path
     ).encode()
     margin = json.dumps(
         {
-            "schema_version": "example-full-margin/v1",
+            "schema_version": f"{namespace}-{schema}/v1",
             "selection_policy": "trading-date",
             "primary_receipt_sha256": digest(receipt),
             "rules_path": "rules.json",
@@ -487,7 +493,7 @@ def test_recorded_same_slice_allocates_in_product_order_with_fee_budget(tmp_path
     (root / "current.json").write_text(
         json.dumps(
             {
-                "version": "example-frozen-capture/v1",
+                "version": f"{namespace}-frozen-capture/v1",
                 "demand": root.name,
                 "generation": generation,
                 "receipt_hash": digest(receipt),
@@ -496,7 +502,7 @@ def test_recorded_same_slice_allocates_in_product_order_with_fee_budget(tmp_path
             }
         )
     )
-    packet = read_capture(root)
+    packet = read_capture(root, namespace=namespace)
     assert packet is not None
     (result,) = replay_capture_days(
         packet,
@@ -516,3 +522,22 @@ def test_recorded_same_slice_allocates_in_product_order_with_fee_budget(tmp_path
     assert result.capital == pytest.approx(150 - 2 * 0.01)
     assert result.account_margin == pytest.approx(result.capital)
     assert result.capital >= result.account_margin
+
+
+@pytest.mark.parametrize(
+    ("schema", "policy", "error"),
+    [
+        ("example-full-margin/v1", "trading-date", "unsupported margin schema"),
+        ("archive1-full-margin/v2", "trading-date", "unsupported margin schema"),
+        ("archive1-margin-rules/v2", "trading-date", "unsupported margin schema"),
+        ("archive1-full-margin/v1", "legacy-prior-session", "legacy margin policy"),
+    ],
+)
+def test_archived_replay_requires_matching_margin_schema_and_policy(schema, policy, error):
+    packet = replace(
+        capture(),
+        namespace="archive1",
+        margin=json.dumps({"schema_version": schema, "selection_policy": policy}).encode(),
+    )
+    with pytest.raises(ValueError, match=error):
+        replay_capture_days(packet, days=[date(2025, 1, 2)], notional_basis=10000)
