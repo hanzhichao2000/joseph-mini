@@ -1245,13 +1245,14 @@ def run_batch(
     if any(declaration is None for _, _, declaration in validated) and config.execution_params:
         raise BatchError("direct-quantity strategies do not yet support execution_params")
 
-    owner_factory = owners[config.order_owner]
-    if any(
-        declaration is not None for _, _, declaration in validated
-    ) and "direct-quantity" in getattr(owner_factory, "batch_features", ()):
+    batch_features = getattr(owners[config.order_owner], "batch_features", ())
+    if (
+        batch_features
+        and "direct-quantity" not in batch_features
+        and any(declaration is None for _, _, declaration in validated)
+    ):
         raise BatchError(
-            f"order owner {config.order_owner!r} supports direct-quantity batches only; "
-            "weight strategies require mini-reference"
+            f"order owner {config.order_owner!r} requires direct-quantity batch support"
         )
 
     timings = list(

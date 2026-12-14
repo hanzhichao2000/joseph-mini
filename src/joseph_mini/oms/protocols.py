@@ -14,7 +14,7 @@ from joseph_api.execution import (
 
 OWNER_ENTRY_POINT_GROUP = "joseph_oms.owners"
 OWNER_FEATURES = frozenset({"stepping", "deadline-cancel", "bar", "tick"})
-BATCH_OWNER_FEATURES = frozenset({"direct-quantity"})
+BATCH_OWNER_FEATURES = frozenset({"direct-quantity", "weight-target"})
 ALGO_FEATURES = frozenset({"single-physical", "split", "gap-fill"})
 LogicalOrderStatus = Literal["PENDING", "ACCEPTED", "PARTIAL", "FILLED", "CANCELLED", "REJECTED"]
 PlanningTrigger = Literal["decision", "wakeup", "delta"]
@@ -124,6 +124,29 @@ class StepResult:
     snapshot: OrderBookSnapshot | None = None
     refused: tuple[PhysicalRefusal, ...] = ()
     placed: tuple[OrderPlacement, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class WeightTarget:
+    opportunity_index: int
+    symbol: str
+    quantity: float
+    managed_symbols: tuple[str, ...]
+    trading_day: date | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WeightAdmission:
+    opportunity_index: int
+    admitted_quantity: float | None
+    reason: str | None = None
+
+
+@runtime_checkable
+class WeightTargetOwner(Protocol):
+    def admit_weight_targets(
+        self, targets: tuple[WeightTarget, ...], *, marks: Mapping[str, float], at: datetime
+    ) -> tuple[WeightAdmission, ...]: ...
 
 
 @dataclass(frozen=True, slots=True)

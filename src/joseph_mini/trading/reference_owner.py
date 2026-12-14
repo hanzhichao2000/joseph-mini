@@ -1,6 +1,6 @@
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import date, datetime, time
+from datetime import date, datetime
 from math import fsum, isfinite, nextafter
 from typing import Any, cast
 
@@ -27,9 +27,10 @@ from joseph_mini.oms.protocols import (
     PlanningState,
     RemainderRecord,
     StepResult,
+    WeightAdmission,
+    WeightTarget,
 )
 from joseph_mini.trading.day_context import (
-    AllocationRequest,
     MiniDayContext,
     OpeningMargin,
     OrderAction,
@@ -212,62 +213,32 @@ class MiniReferenceOrderOwner:
             return decision.reason or "Insufficient funds for opening fee", record
         return None, record
 
-    def admit_target_batch(
-        self,
-        batch: Sequence[tuple[int, tuple[str, float, set[str], Mapping[str, Bar]]]],
-        batch_stamp: datetime,
-        *,
-        resize_target: Callable[[int, str, float, bool, bool], float] | None = None,
-    ) -> list[tuple[int, str, float, set[str], Mapping[str, Bar]]]:
+    def admit_weight_targets(
+        self, targets: tuple[WeightTarget, ...], *, marks: Mapping[str, float], at: datetime
+    ) -> tuple[WeightAdmission, ...]:
         day = self._day
         if day is None:
             raise OrderOwnerError("no Mini day is bound")
-        stamp = batch_stamp.time()
-        if day.session_admission and (
-            time(11, 25) <= stamp <= time(11, 30) or time(14, 55) <= stamp <= time(15, 0)
-        ):
-            day.allocations.extend(
-                AllocationRequest(index, symbol, quantity, None, "session admission window")
-                for index, (symbol, quantity, _, _) in batch
-            )
-            return []
         waiting_symbols = {order.symbol for order, _, _ in self._held_orders.values()}
         held, _, _, long_margin, short_margin = self.margin_state()
         balance = day.ledger.balance()
         capital = max(0.0, balance - max(long_margin, short_margin))
         margin = max(0.0, balance - max(long_margin, short_margin))
-        admitted: list[tuple[int, str, float, set[str], Mapping[str, Bar]]] = []
-        seen: set[str] = set()
-        admitted_scopes: list[set[str]] = []
-        for index, (symbol, quantity, managed, opportunity) in sorted(
-            batch, key=lambda row: (row[1][0][6:-4], row[1][0])
-        ):
-            if resize_target is not None:
-                pending = bool(waiting_symbols) or any(
-                    self._oms.snapshot(order_id).status not in {"FILLED", "CANCELLED", "REJECTED"}
-                    for order_id in self._known_orders
-                )
-                quantity = resize_target(index, symbol, quantity, bool(held), pending)
+        admitted: list[WeightAdmission] = []
+        for request in targets:
+            index, symbol, quantity = request.opportunity_index, request.symbol, request.quantity
             requested = quantity
-            if symbol in seen or any(managed & other for other in admitted_scopes):
-                raise ValueError("overlapping targets in allocation batch")
-            seen.add(symbol)
-            admitted_scopes.append(managed)
-            if managed & waiting_symbols:
-                day.allocations.append(
-                    AllocationRequest(index, symbol, quantity, None, "order pending")
-                )
+            if waiting_symbols.intersection(request.managed_symbols):
+                admitted.append(WeightAdmission(index, None, "order pending"))
                 continue
-            if symbol not in opportunity:
-                raise ValueError(f"missing bar for {symbol}")
             direction = "LONG" if quantity > 0 else "SHORT"
             covered = fsum(
                 p.quantity for p in held if p.symbol == symbol and p.direction == direction
             )
-            bar = opportunity[symbol]
-            unit_margin = bar.close * day.multipliers[symbol] * day.fill_rates[symbol]
-            config = day.cost_inputs.cost(symbol, day.trading_date, bar.timestamp)
-            unit_fee = self.estimate_fee(config, bar.timestamp, bar.close, 1)
+            price = marks[symbol]
+            unit_margin = price * day.multipliers[symbol] * day.fill_rates[symbol]
+            config = day.cost_inputs.cost(symbol, day.trading_date, at)
+            unit_fee = self.estimate_fee(config, at, price, 1)
             if not all(
                 isfinite(value) for value in (unit_margin, unit_fee, unit_margin + unit_fee)
             ):
@@ -287,7 +258,7 @@ class MiniReferenceOrderOwner:
                 )
                 opening = min(opening, (margin + offset) / unit_margin)
                 if opening > 0:
-                    opening_fee = self.estimate_fee(config, bar.timestamp, bar.close, opening)
+                    opening_fee = self.estimate_fee(config, at, price, opening)
                     opening = min(opening, max(0.0, (capital + offset - opening_fee) / unit_margin))
                 if balance < max(same, opposite):
                     opening = 0.0
@@ -297,9 +268,9 @@ class MiniReferenceOrderOwner:
                         break
                     new = target - covered
                     debit = max(0.0, new * unit_margin - offset)
-                    gross = bar.close * new * day.multipliers[symbol]
+                    gross = price * new * day.multipliers[symbol]
                     gross_margin = gross * day.fill_rates[symbol]
-                    fee = self.estimate_fee(config, bar.timestamp, bar.close, new)
+                    fee = self.estimate_fee(config, at, price, new)
                     side_after = fsum((same, gross_margin))
                     collateral_after = max(side_after, opposite)
                     if (
@@ -312,7 +283,7 @@ class MiniReferenceOrderOwner:
                 else:
                     raise ValueError("allocation cannot safely represent finite economics")
                 new = max(0.0, target - covered)
-                fee = self.estimate_fee(config, bar.timestamp, bar.close, new)
+                fee = self.estimate_fee(config, at, price, new)
                 debit = max(0.0, new * unit_margin - offset)
                 balance -= fee
                 capital = max(0.0, capital - debit - fee)
@@ -322,17 +293,14 @@ class MiniReferenceOrderOwner:
                 else:
                     short_margin = fsum((short_margin, new * unit_margin))
                 quantity = target if quantity > 0 else -target
-            admitted.append((index, symbol, quantity, managed, opportunity))
-            day.allocations.append(
-                AllocationRequest(
+            admitted.append(
+                WeightAdmission(
                     index,
-                    symbol,
-                    requested,
                     quantity,
                     None if quantity == requested else "capital, fee or margin allocation",
                 )
             )
-        return admitted
+        return tuple(admitted)
 
     def available_to_close(
         self, symbol: str, side: str, offset: str, *, ignore_reservations: bool = False

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
-from test_order_owner_config import config_path
+from test_order_owner_config import ROOT, config_path
 
 from joseph_mini.batch_config import load_config
 from joseph_mini.oms import BATCH_OWNER_FEATURES, BatchAccountView
@@ -238,3 +238,121 @@ def test_bind_failure_still_unbinds_and_runs_end_day_cleanup():
     assert owner.unbound == 1
     assert owner.ended == 1
     assert owner.view is None
+
+
+def test_weight_only_owner_requires_admission_and_cannot_run_direct(monkeypatch, tmp_path):
+    from joseph_mini import batch, batch_config
+
+    class WeightOnly:
+        features = ("bar",)
+        admitted_gateways = ("gw-bar",)
+        batch_features = ("weight-target",)
+
+        def __init__(self, **kwargs):
+            pass
+
+        def bind_batch_account(self, view):
+            self.view = view
+
+        def unbind_batch_account(self):
+            self.view = None
+
+    owners = {**batch.discover_order_owners(), "weights": WeightOnly}
+    for module in (batch, batch_config):
+        monkeypatch.setattr(module, "discover_order_owners", lambda: owners)
+    path = config_path(tmp_path, "weights")
+    with pytest.raises(batch_config.ConfigError, match="admit_weight_targets"):
+        load_config(path, start="2025-01-02", end="2025-01-03")
+    monkeypatch.setattr(WeightOnly, "admit_weight_targets", lambda *a, **kw: (), raising=False)
+    monkeypatch.syspath_prepend(str(ROOT / "examples/batch-fixture"))
+    config = load_config(path, start="2025-01-02", end="2025-01-03")
+    monkeypatch.setattr(batch, "_admit", lambda *a, **kw: pytest.fail("data admitted"))
+    with pytest.raises(batch.BatchError, match="direct-quantity"):
+        batch.run_batch(config, base_dir=tmp_path / "work", output=tmp_path / "out")
+
+
+@pytest.mark.parametrize(
+    "index,quantity,reason",
+    [
+        (1, 1, None),
+        (0, True, "boolean"),
+        (0, -1, "reverse"),
+        (0, 3, "increase"),
+        (0, float("nan"), "bad"),
+        (0, None, None),
+    ],
+)
+def test_invalid_weight_admission_never_reaches_gateway(index, quantity, reason):
+    from test_execution_routing import (
+        CountingExecution,
+        engine_bar,
+        make_recording_engine,
+        replay_target,
+    )
+
+    from joseph_mini.oms import WeightAdmission
+
+    engine, gateway = make_recording_engine(CountingExecution())
+    symbol = "CFFEX.IF2502"
+    engine._owner.admit_weight_targets = lambda *a, **kw: (
+        WeightAdmission(index, quantity, reason),
+    )
+    with pytest.raises(ValueError, match="weight"):
+        replay_target(engine, 2, symbol, 2, {symbol: engine_bar(2, "10:00", symbol)})
+    assert not gateway.commands
+
+
+def test_ordered_weight_decisions_keep_signed_trace_and_refusal():
+    from test_execution_routing import CountingExecution, engine_bar, make_recording_engine
+
+    from joseph_mini.oms import WeightAdmission, WeightTarget
+
+    engine, gateway = make_recording_engine(CountingExecution())
+    a, b = "CFFEX.IF2502", "CFFEX.IH2502"
+    at = datetime(2025, 1, 2, 10)
+
+    def admit(targets, *, marks, at):
+        assert targets == (
+            WeightTarget(1, a, -2, (a,), at.date()),
+            WeightTarget(0, b, 3, (b,), at.date()),
+        )
+        assert set(marks) == {a, b}
+        return WeightAdmission(1, -1, "margin"), WeightAdmission(0, None, "order pending")
+
+    engine._owner.admit_weight_targets = admit
+    result = engine.replay_target_day(
+        trading_date=at.date(),
+        opportunities=[
+            (symbol, qty, {symbol}, {symbol: engine_bar(2, "10:00", symbol)})
+            for symbol, qty in [(b, 3), (a, -2)]
+        ],
+        settlement_price={a: 100, b: 100},
+        margin_rates={a: 1, b: 1},
+        settlement_timestamp=at.replace(hour=15),
+    )
+    assert [
+        (r.symbol, r.requested_quantity, r.admitted_quantity, r.reason) for r in result.allocations
+    ] == [(a, -2, -1, "margin"), (b, 3, None, "order pending")]
+    assert len(gateway.commands) == 1
+
+
+def test_strategy_float_subclass_normalized_before_reference_admission():
+    from test_execution_routing import (
+        CountingExecution,
+        engine_bar,
+        make_recording_engine,
+        replay_target,
+    )
+
+    class StrategyFloat(float):
+        def __abs__(self):
+            return StrategyFloat(super().__abs__())
+
+    engine, gateway = make_recording_engine(CountingExecution())
+    symbol = "CFFEX.IF2502"
+    result = replay_target(
+        engine, 2, symbol, StrategyFloat(0.625), {symbol: engine_bar(2, "10:00", symbol)}
+    )
+    assert type(result.allocations[0].requested_quantity) is float
+    assert result.allocations[0].admitted_quantity == 0.625
+    assert len(gateway.commands) == 1
