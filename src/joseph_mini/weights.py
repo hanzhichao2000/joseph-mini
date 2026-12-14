@@ -377,6 +377,12 @@ class WeightReplay:
         held = {position.symbol for position in positions}
         opportunities: list[tuple[str, float, set[str], dict[str, Bar]]] = []
         consumed = 0
+        if snapshot is not None and any(
+            decision.as_of.utcoffset() is None or decision.as_of < snapshot.cutoff
+            for decision in decisions
+        ):
+            raise WeightStrategyError("decision precedes daily snapshot cutoff")
+        decision_stamps = {self._local(decision.as_of) for decision in decisions}
         if snapshot is not None and snapshot.contract is None:
             known = (
                 {snapshot.selector}
@@ -419,8 +425,6 @@ class WeightReplay:
         for weight_decision in decisions:
             as_of, weights = weight_decision.as_of, weight_decision.weights
             stamp = self._local(as_of)
-            if snapshot is not None and (as_of.utcoffset() is None or as_of < snapshot.cutoff):
-                raise WeightStrategyError("decision precedes daily snapshot cutoff")
             if not weights:
                 continue
             context = _Context(self, day, as_of, snapshot)
@@ -557,13 +561,14 @@ class WeightReplay:
             if session_end.date() != day or settlement_timestamp <= session_end:
                 raise WeightStrategyError(f"invalid settlement cutoff or session close for {day}")
             day_bars = self.bars_by_day.get(day, {})
-            if (
-                not day_bars
-                or max(bar.timestamp for bars in day_bars.values() for bar in bars) != session_end
-            ):
+            empty_universe = snapshot is not None and snapshot.contract is None and not required
+            final_bar = max(
+                (bar.timestamp for bars in day_bars.values() for bar in bars), default=None
+            )
+            if final_bar != session_end and not (final_bar is None and empty_universe):
                 raise WeightStrategyError(f"incomplete session close bars for {day}")
             if settlement_timestamp.date() != day or any(
-                stamp >= settlement_timestamp for stamp in stamps
+                stamp >= settlement_timestamp for stamp in stamps | decision_stamps
             ):
                 raise WeightStrategyError(f"invalid settlement cutoff for {day}")
         elif day_rows:

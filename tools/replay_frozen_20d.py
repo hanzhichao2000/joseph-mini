@@ -31,7 +31,7 @@ from fixtures.frozen_replay import coordinate, replay_capture_days
 from joseph_mini.trading.economics import account_collateral_margin
 from joseph_mini.trading.position import PositionManager
 from joseph_mini.trading.settlement import settle_day
-from tests.fixtures.frozen_capture import read_capture
+from tests.fixtures.frozen_capture import capture_namespace, read_capture
 
 SNAPSHOT_FIELDS = ("capital", "margin_occupied", "unrealized_pnl", "equity", "position_count")
 
@@ -296,6 +296,12 @@ def main() -> None:
     parser.add_argument("capture", type=Path, help="absolute frozen capture demand directory")
     parser.add_argument("reference", type=Path, help="baseline output/default directory")
     parser.add_argument("--output", type=Path, default=Path("/tmp/cp3-20d"))
+    parser.add_argument(
+        "--capture-namespace",
+        type=capture_namespace,
+        default="example",
+        help="exact namespace from a trusted capture specification (default: example)",
+    )
     args = parser.parse_args()
     hashes = {
         "trades.csv": "7797e67e697e4abf85a2d1e49a65593de326a70561a19eb950feb693211404c5",
@@ -305,7 +311,7 @@ def main() -> None:
     for name, expected in hashes.items():
         if hashlib.sha256((args.reference / name).read_bytes()).hexdigest() != expected:
             raise ValueError(f"baseline hash mismatch: {name}")
-    capture = read_capture(args.capture)
+    capture = read_capture(args.capture, namespace=args.capture_namespace)
     if capture is None:
         raise ValueError("capture is empty")
     targets, decisions = reconstruct(capture, 10_000_000.0)

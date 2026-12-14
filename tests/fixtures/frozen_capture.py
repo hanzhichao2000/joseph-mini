@@ -9,6 +9,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+def capture_namespace(value: str) -> str:
+    """Validate an externally supplied identifier without inferring it from the packet."""
+    if not isinstance(value, str) or not re.fullmatch(r"[a-z][a-z0-9]{0,31}", value):
+        raise ValueError("invalid capture namespace")
+    return value
+
+
 @dataclass(frozen=True)
 class Capture:
     receipt: bytes
@@ -23,6 +30,7 @@ class Capture:
     settlement_daily: bytes
     margin_rules: bytes
     metadata: bytes
+    namespace: str = "example"
 
 
 def _read_file(directory, name, limit=None):
@@ -39,12 +47,13 @@ def _read_file(directory, name, limit=None):
         os.close(fd)
 
 
-def read_capture(path: Path) -> Capture | None:
+def read_capture(path: Path, *, namespace: str = "example") -> Capture | None:
     """Check internal content bindings, not provenance or authentic evidence.
 
     The caller must ensure the directory is not concurrently modified. A trusted
     external anchor and evidence replay are required to authenticate a packet.
     """
+    namespace = capture_namespace(namespace)
     if not path.is_absolute() or path.resolve() != path:
         raise ValueError("capture directory must be an unaliased absolute path")
     if not re.fullmatch(r"[0-9a-f]{64}", path.name):
@@ -76,7 +85,10 @@ def read_capture(path: Path) -> Capture | None:
             }
             if not isinstance(locator, dict) or set(locator) != fields:
                 raise ValueError("invalid locator fields")
-            if locator["version"] != "qt5m-frozen-capture/v1" or locator["demand"] != path.name:
+            if (
+                locator["version"] != f"{namespace}-frozen-capture/v1"
+                or locator["demand"] != path.name
+            ):
                 raise ValueError("invalid locator identity")
             for field, length in (
                 ("generation", 32),
@@ -139,6 +151,7 @@ def read_capture(path: Path) -> Capture | None:
                 locator["settlement_hash"],
                 locator["margin_hash"],
                 *parts[3:],
+                namespace=namespace,
             )
         finally:
             os.close(root)
