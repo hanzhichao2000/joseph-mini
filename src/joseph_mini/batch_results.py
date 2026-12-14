@@ -672,6 +672,7 @@ def _run_document(
     instances: Sequence[BatchInstanceResult],
     base_dir: Path | None,
     runtime_config: dict[str, str] | None = None,
+    contract_authority: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     dumped = (
         configuration.model_dump(
@@ -696,6 +697,7 @@ def _run_document(
         "date_source": date_source,
         "configuration": _project(dumped, base_dir),
         "runtime": runtime_config,
+        **({"contract_authority": contract_authority} if contract_authority else {}),
         "strategies": [
             {
                 "instance_id": instance.instance_id,
@@ -723,6 +725,7 @@ def write_results(
     configuration: Any = None,
     base_dir: Path | None = None,
     runtime_config: dict[str, str] | None = None,
+    contract_authority: dict[str, Any] | None = None,
 ) -> None:
     """Write instance files and traced run metadata, then atomically publish the manifest."""
     reservation = path / _INCOMPLETE
@@ -782,7 +785,14 @@ def write_results(
         _write_json(
             path / _RUN,
             _run_document(
-                start, end, date_source, configuration, instances, base_dir, runtime_config
+                start,
+                end,
+                date_source,
+                configuration,
+                instances,
+                base_dir,
+                runtime_config,
+                contract_authority,
             ),
         )
     temporary_manifest = path / ".manifest.json.tmp"

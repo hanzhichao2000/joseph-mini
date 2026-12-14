@@ -265,7 +265,19 @@ class DalConfig(BaseModel):
         pinned = self.revisions.keys() | self.replay_manifests.keys()
         if self.revisions.keys() & self.replay_manifests.keys():
             raise ValueError("revisions and replay manifests are mutually exclusive")
-        if pinned and (pinned != self.sources.keys() or self.cache_dir is not None):
+        authority = "contract-authority"
+        if authority in self.replay_manifests:
+            raise ValueError("use dal.revisions to pin contract-authority")
+        if authority in self.revisions and (
+            authority not in self.sources or len(self.revisions[authority]) != 1
+        ):
+            raise ValueError("contract-authority requires one source and one revision directory")
+        if authority in self.sources and len(self.sources[authority]) != 1:
+            raise ValueError("contract-authority requires one provider")
+        market_pins = pinned - {authority}
+        if market_pins and (
+            market_pins != self.sources.keys() - {authority} or self.cache_dir is not None
+        ):
             raise ValueError("explicit replay requires pins for all sources and no cache_dir")
         for capability, providers in self.sources.items():
             if len(providers) != len(set(providers)):
