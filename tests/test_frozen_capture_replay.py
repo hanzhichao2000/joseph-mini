@@ -77,7 +77,7 @@ def capture():
     return Capture(
         b"{}",
         b"{}",
-        b'{"schema_version":"qt5m-full-margin/v1","selection_policy":"trading-date"}',
+        b'{"schema_version":"example-full-margin/v1","selection_policy":"trading-date"}',
         "c" * 64,
         "d" * 64,
         "e" * 64,
@@ -237,7 +237,7 @@ def test_missing_and_duplicate_coordinates_fail_closed(field):
 def test_legacy_margin_policy_rejected():
     packet = replace(
         capture(),
-        margin=b'{"schema_version":"qt5m-full-margin/v1","selection_policy":"legacy-prior-session"}',
+        margin=b'{"schema_version":"example-full-margin/v1","selection_policy":"legacy-prior-session"}',
     )
     with pytest.raises(ValueError, match="legacy"):
         replay_capture_days(packet, days=[date(2025, 1, 2)], notional_basis=10000)
@@ -466,7 +466,7 @@ def test_recorded_same_slice_allocates_in_product_order_with_fee_budget(tmp_path
     ).encode()
     margin = json.dumps(
         {
-            "schema_version": "qt5m-full-margin/v1",
+            "schema_version": "example-full-margin/v1",
             "selection_policy": "trading-date",
             "primary_receipt_sha256": digest(receipt),
             "rules_path": "rules.json",
@@ -487,7 +487,7 @@ def test_recorded_same_slice_allocates_in_product_order_with_fee_budget(tmp_path
     (root / "current.json").write_text(
         json.dumps(
             {
-                "version": "qt5m-frozen-capture/v1",
+                "version": "example-frozen-capture/v1",
                 "demand": root.name,
                 "generation": generation,
                 "receipt_hash": digest(receipt),

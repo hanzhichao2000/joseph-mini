@@ -76,7 +76,7 @@ def read_capture(path: Path) -> Capture | None:
             }
             if not isinstance(locator, dict) or set(locator) != fields:
                 raise ValueError("invalid locator fields")
-            if locator["version"] != "qt5m-frozen-capture/v1" or locator["demand"] != path.name:
+            if locator["version"] != "example-frozen-capture/v1" or locator["demand"] != path.name:
                 raise ValueError("invalid locator identity")
             for field, length in (
                 ("generation", 32),

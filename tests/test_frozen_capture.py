@@ -13,7 +13,7 @@ def make_capture(tmp_path):
     root = tmp_path / DEMAND
     root.mkdir()
     locator = {
-        "version": "qt5m-frozen-capture/v1",
+        "version": "example-frozen-capture/v1",
         "demand": DEMAND,
         "generation": GENERATION,
         "receipt_hash": "c" * 64,

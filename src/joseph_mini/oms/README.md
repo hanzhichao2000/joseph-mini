@@ -35,4 +35,4 @@ Verify both suites directly:
 python -c 'from joseph_mini.oms import load_vector_suite, verify_vector_digests; [verify_vector_digests(load_vector_suite(s)) for s in ("baseline", "extensions")]; print("vector digests verified")'
 ```
 
-See [order-owner-protocol.md](order-owner-protocol.md). Its public publication home is `contracts/order-owner-protocol.md` in [joseph-docs-public](https://github.com/hanzhichao2000/joseph-docs-public).
+See [order-owner-protocol.md](order-owner-protocol.md). Its public publication home is `contracts/order-owner-protocol.md` in the public documentation repository.

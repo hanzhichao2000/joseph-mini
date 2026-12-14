@@ -43,7 +43,8 @@ the Python import path. Run
 from that environment. The two date flags are optional and supplied together; without them the
 configuration's dates are used. The output directory must be new or empty. See the
 [installed fixture example](examples/batch-fixture/README.md) and the
-[batch invocation and result contract](https://github.com/hanzhichao2000/joseph-docs-public/blob/main/packages/joseph-mini/contracts/batch-results.md).
+batch invocation and result contract in the public documentation repository at
+`packages/joseph-mini/contracts/batch-results.md`.
 
 JSON and YAML accept the same fields. Provide an inclusive `start` and `end`, in the
 configuration or on the command line, a `plugins` list of Python import names such as `batch_fixture`, and ordered `strategies`

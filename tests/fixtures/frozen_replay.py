@@ -45,11 +45,11 @@ def replay_capture_days(
     margin_manifest = json.loads(capture.margin)
     schema = margin_manifest.get("schema_version")
     if (
-        schema == "qt5m-full-margin/v1"
+        schema == "example-full-margin/v1"
         and margin_manifest.get("selection_policy", "legacy-prior-session") != "trading-date"
     ):
         raise ValueError("legacy margin policy requires wire reprojection")
-    if schema not in {"qt5m-full-margin/v1", "qt5m-margin-rules/v1"}:
+    if schema not in {"example-full-margin/v1", "example-margin-rules/v1"}:
         raise ValueError("unsupported margin schema")
     decisions = pd.read_parquet(BytesIO(capture.decisions))
     if (
