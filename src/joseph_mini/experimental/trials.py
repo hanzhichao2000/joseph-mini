@@ -213,6 +213,8 @@ class TrialLedger:
             registered = next(
                 r for r in self.registry.history() if r.record_id == trial.hypothesis_id
             )
+            if registered.spec.prediction_target != self.selection_task.prediction_target:
+                raise HypothesisError(f"task_target_mismatch:{trial.hypothesis_id}")
             for field in ("direction", "horizon", "prediction_target"):
                 if getattr(trial, field) != getattr(registered.spec, field):
                     raise HypothesisError(
