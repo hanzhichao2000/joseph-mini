@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
 dependencies = [
+    "numpy>=2.4.6",
     "pydantic-settings>=2.13.1",
     "rfc8785>=0.1.4",
     "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@05a7a71940923864207ec80ee9089aaca68184e4",

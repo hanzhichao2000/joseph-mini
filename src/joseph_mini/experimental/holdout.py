@@ -1,0 +1,217 @@
+"""Consumer-side discovery controls and one-time holdout confirmation."""
+
+import hashlib
+import json
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Generic, TypeVar
+
+import numpy as np
+from numpy.typing import NDArray
+
+from joseph_mini.experimental._canonical import canonical_json, identity
+from joseph_mini.experimental._ledger import append_jsonl, atomic_write, locked, read_jsonl
+
+T = TypeVar("T")
+
+
+class HoldoutError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class FamilySpec:
+    research_goal: str
+    prediction_target: str
+    data_scope: str
+    holdout_window: tuple[date, date]
+    related_history: tuple[str, ...]
+
+    @property
+    def family_id(self) -> str:
+        return identity("fam_", asdict(self))
+
+
+@dataclass(frozen=True)
+class Family:
+    family_id: str
+    spec: FamilySpec
+    run_id: str
+    defined_at: datetime
+
+
+@dataclass(frozen=True)
+class FrozenManifest:
+    family_id: str
+    candidates: object
+    rules: object
+    data_pins: object
+    frozen_at: str
+    manifest_hash: str
+
+
+@dataclass(frozen=True)
+class Receipt:
+    family_id: str
+    manifest_hash: str
+    run_id: str
+    opened_at: str
+    confirmation_id: str
+
+
+class HoldoutRegistry:
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def define(self, spec: FamilySpec, *, run_id: str, defined_at: datetime) -> Family:
+        path = self.root / "families.jsonl"
+        with locked(path):
+            for data in read_jsonl(path):
+                if data["family_id"] == spec.family_id:
+                    return Family(
+                        spec.family_id,
+                        spec,
+                        data["run_id"],
+                        datetime.fromisoformat(data["defined_at"]),
+                    )
+            family = Family(spec.family_id, spec, run_id, defined_at)
+            append_jsonl(path, asdict(family))
+            return family
+
+    def _directory(self, family_id: str) -> Path:
+        path = self.root / "families" / family_id
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def freeze(
+        self,
+        family_id: str,
+        candidates: object,
+        rules: object,
+        data_pins: object,
+        *,
+        frozen_at: datetime,
+    ) -> FrozenManifest:
+        directory = self._directory(family_id)
+        path = directory / "frozen.json"
+        content = {"candidates": candidates, "rules": rules, "data_pins": data_pins}
+        digest = hashlib.sha256(canonical_json(content).encode()).hexdigest()[:16]
+        with locked(directory / "state"):
+            if self.receipt(family_id) is not None:
+                raise HoldoutError(f"holdout_already_opened:{family_id}")
+            if path.exists():
+                existing = FrozenManifest(**json.loads(path.read_text(encoding="utf-8")))
+                if existing.manifest_hash != digest:
+                    raise HoldoutError(f"holdout_already_frozen:{family_id}")
+                return existing
+            manifest = FrozenManifest(
+                family_id, candidates, rules, data_pins, frozen_at.isoformat(), digest
+            )
+            atomic_write(path, asdict(manifest))
+            return manifest
+
+    def open(self, family_id: str, *, run_id: str, opened_at: datetime) -> Receipt:
+        directory = self._directory(family_id)
+        with locked(directory / "state"):
+            existing = self.receipt(family_id)
+            path = directory / "frozen.json"
+            if not path.exists():
+                code = "holdout_state_invalid" if existing else "holdout_not_frozen"
+                raise HoldoutError(f"{code}:{family_id}")
+            try:
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+                content = {key: manifest[key] for key in ("candidates", "rules", "data_pins")}
+                manifest_hash = hashlib.sha256(canonical_json(content).encode()).hexdigest()[:16]
+                if (
+                    manifest["family_id"] != family_id
+                    or manifest["manifest_hash"] != manifest_hash
+                    or (existing is not None and existing.manifest_hash != manifest_hash)
+                ):
+                    raise ValueError("hash mismatch")
+            except (ValueError, KeyError, TypeError) as exc:
+                raise HoldoutError(f"holdout_manifest_tampered:{family_id}") from exc
+            if existing is not None:
+                return existing
+            when = opened_at.isoformat()
+            confirmation_id = (
+                "cfm_"
+                + hashlib.sha256((family_id + manifest_hash + when + run_id).encode()).hexdigest()[
+                    :16
+                ]
+            )
+            result = Receipt(family_id, manifest_hash, run_id, when, confirmation_id)
+            atomic_write(directory / "receipt.json", asdict(result))
+            return result
+
+    def receipt(self, family_id: str) -> Receipt | None:
+        path = self.root / "families" / family_id / "receipt.json"
+        return Receipt(**json.loads(path.read_text(encoding="utf-8"))) if path.exists() else None
+
+
+class ScopedCache:
+    def __init__(self, root: Path, *, namespace: str):
+        self.root = Path(root) / hashlib.sha256(namespace.encode()).hexdigest()
+
+    def _path(self, key: str) -> Path:
+        return self.root / hashlib.sha256(key.encode()).hexdigest()
+
+    def put(self, key: str, value: bytes) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._path(key).write_bytes(value)
+
+    def get(self, key: str) -> bytes | None:
+        path = self._path(key)
+        return path.read_bytes() if path.exists() else None
+
+
+def confirmation_namespace(family_id: str) -> str:
+    return f"{family_id}:confirmation"
+
+
+@dataclass(frozen=True)
+class FetchReceipt:
+    requested: tuple[date, date]
+    served: tuple[date, date]
+    clipped: bool
+
+
+class DiscoveryView(Generic[T]):
+    def __init__(
+        self,
+        registry: HoldoutRegistry,
+        family: Family,
+        fetch: Callable[[date, date], T],
+        *,
+        cache_dir: Path,
+    ):
+        self.registry = registry
+        self.family = family
+        self._fetch = fetch
+        self.cache = ScopedCache(cache_dir, namespace=f"{family.family_id}:discovery")
+
+    def fetch(self, start: date, end: date) -> tuple[T, FetchReceipt]:
+        boundary = self.family.spec.holdout_window[0]
+        if start >= boundary:
+            raise HoldoutError(f"holdout_window_locked:{self.family.family_id}")
+        served_end = min(end, boundary - timedelta(days=1))
+        return self._fetch(start, served_end), FetchReceipt(
+            (start, end), (start, served_end), served_end != end
+        )
+
+
+def drop_cross_boundary_labels(
+    dates: Sequence[date], horizons: Sequence[date | timedelta], holdout_start: date
+) -> tuple[NDArray[np.bool_], int]:
+    if len(dates) != len(horizons):
+        raise ValueError("inputs must be aligned")
+    mask = np.array(
+        [
+            (h if isinstance(h, date) else d + h) < holdout_start
+            for d, h in zip(dates, horizons, strict=True)
+        ],
+        dtype=np.bool_,
+    )
+    return mask, int((~mask).sum())

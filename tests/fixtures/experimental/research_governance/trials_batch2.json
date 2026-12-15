@@ -1,0 +1,522 @@
+[
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-00",
+    "params_hash": "0",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": null,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-01",
+    "params_hash": "1",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.8462384706603663,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-02",
+    "params_hash": "2",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.7458892645614789,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-03",
+    "params_hash": "3",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.8280263816126261,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-04",
+    "params_hash": "4",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.28738010398538016,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-05",
+    "params_hash": "5",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.13914982946844945,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-06",
+    "params_hash": "6",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.2687441444721378,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-07",
+    "params_hash": "7",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.37966253273718686,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-08",
+    "params_hash": "8",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.09321065276452856,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-09",
+    "params_hash": "9",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.7601034213301345,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-00",
+    "params_hash": "40",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.5189055564142918,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-01",
+    "params_hash": "41",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.9002285873315357,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-02",
+    "params_hash": "42",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.4198929151933398,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-03",
+    "params_hash": "43",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.9360985693774255,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-04",
+    "params_hash": "44",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.9326519313848329,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-05",
+    "params_hash": "45",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.5163935095009422,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-06",
+    "params_hash": "46",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.9159424751788486,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-07",
+    "params_hash": "47",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.2792454633627891,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-08",
+    "params_hash": "48",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.7191205593416375,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-09",
+    "params_hash": "49",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.46753985782061946,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-00",
+    "params_hash": "50",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.8094252620637529,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-01",
+    "params_hash": "51",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.8904675462256658,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-02",
+    "params_hash": "52",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": null,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-03",
+    "params_hash": "53",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.27157382960919396,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-04",
+    "params_hash": "54",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.8081600220344693,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-05",
+    "params_hash": "55",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.042827127658713215,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-06",
+    "params_hash": "56",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.9134267679471368,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-07",
+    "params_hash": "57",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.9236120430743361,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-08",
+    "params_hash": "58",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.07531952200358327,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-09",
+    "params_hash": "59",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.9081704137966604,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-00",
+    "params_hash": "60",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.3248176175693339,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-01",
+    "params_hash": "61",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.6196442201342577,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-02",
+    "params_hash": "62",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.23128755903644072,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-03",
+    "params_hash": "63",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.22020066190755994,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-04",
+    "params_hash": "64",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.4811273438478276,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-05",
+    "params_hash": "65",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": null,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-06",
+    "params_hash": "66",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.7017247760973507,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-07",
+    "params_hash": "67",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.6205330728466639,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-08",
+    "params_hash": "68",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.43664233095619887,
+    "outcome": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-09",
+    "params_hash": "69",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "p_value": 0.4453479103732412,
+    "outcome": null
+  }
+]

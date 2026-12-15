@@ -1,0 +1,94 @@
+import json
+from dataclasses import replace
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from joseph_mini.experimental.hypothesis import HypothesisRegistry, HypothesisSpec
+from joseph_mini.experimental.stats import fdr
+from joseph_mini.experimental.trials import SelectionTask, Trial, TrialLedger
+
+ROOT = Path(__file__).parent
+FIXTURES = ROOT / "fixtures" / "experimental" / "research_governance"
+NOW = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def make_ledger(root, one_batch=False):
+    registry = HypothesisRegistry(root / "registry")
+    specs = json.loads((FIXTURES / "hypotheses.json").read_text())
+    for spec in specs:
+        for key in ("field_semantics", "failure_criteria", "evidence_requirements"):
+            spec[key] = tuple(spec[key])
+    first = registry.register(HypothesisSpec(**specs[0]), registered_at=NOW)
+    second = registry.revise(first.hypothesis_id, HypothesisSpec(**specs[1]), registered_at=NOW)
+    task = SelectionTask(
+        "goal", "return", "scope", (date(2025, 1, 1), date(2025, 2, 1)), (), "space", 120
+    )
+    ledger = TrialLedger(root / "ledgers", task, registry)
+    for batch in range(1, 4):
+        for data in json.loads((FIXTURES / f"trials_batch{batch}.json").read_text()):
+            hypothesis = (first, second)[data.pop("hypothesis")]
+            data["window"] = tuple(date.fromisoformat(d) for d in data["window"])
+            trial = Trial(
+                hypothesis_id=hypothesis.hypothesis_id,
+                batch="1" if one_batch else str(batch),
+                run_id="A" if batch < 3 else "B",
+                **data,
+            )
+            ledger.record(trial, recorded_at=NOW)
+    return ledger
+
+
+def test_new_run_does_not_reset_history(tmp_path):
+    ledger = make_ledger(tmp_path)
+    assert ledger.selection_count() == 105
+    assert len(ledger.duplicates()) == 15
+    assert {record.trial.run_id for record in ledger._history()} == {"A", "B"}
+    reopened = TrialLedger(tmp_path / "ledgers", ledger.selection_task, ledger.registry)
+    assert reopened.selection_count() == 105
+
+
+def test_full_distinct_test_set_and_fdr_reference(tmp_path):
+    ledger = make_ledger(tmp_path)
+    reference = json.loads(
+        (ROOT / "fixtures" / "experimental" / "reference" / "fdr_trials_reference.json").read_text()
+    )
+    values = [record.trial.p_value for record in ledger.test_set()]
+    assert len(values) + len(ledger.excluded_from_test()) == 105
+    for method in ("bh", "by"):
+        result = fdr(reference["p_values"], method=method)
+        assert result.reject.tolist() == reference[method]["reject"]
+        np.testing.assert_allclose(result.adjusted, reference[method]["adjusted"], rtol=1e-12)
+
+
+def test_batch_split_does_not_change_correction(tmp_path):
+    first = make_ledger(tmp_path / "split")
+    second = make_ledger(tmp_path / "one", one_batch=True)
+    for method in ("bh", "by"):
+        a = fdr([r.trial.p_value for r in first.test_set()], method=method)
+        b = fdr([r.trial.p_value for r in second.test_set()], method=method)
+        np.testing.assert_array_equal(a.reject, b.reject)
+        np.testing.assert_array_equal(a.adjusted, b.adjusted)
+
+
+def test_preregistration_timestamp_is_enforced(tmp_path):
+    ledger = make_ledger(tmp_path)
+    trial = ledger.test_set()[0].trial
+    with pytest.raises(
+        ValueError, match=f"^hypothesis_registered_after_scoring:{trial.hypothesis_id}$"
+    ):
+        ledger.record(
+            replace(trial, params_hash="early"), recorded_at=datetime(2025, 1, 1, tzinfo=UTC)
+        )
+
+
+def test_fixture_has_aligned_multiple_formulas():
+    batches = [json.loads((FIXTURES / f"trials_batch{i}.json").read_text()) for i in range(1, 4)]
+    formulas = {trial["formula_hash"] for batch in batches for trial in batch}
+    with np.load(FIXTURES / "series.npz") as data:
+        assert len(formulas) >= 10
+        assert set(data["formula_hashes"]) == formulas
+        assert data["scores"].shape == (len(formulas), 240)
+        assert data["dates"].shape == data["forward_returns"].shape == (240,)
