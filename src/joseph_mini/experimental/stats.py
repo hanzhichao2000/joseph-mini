@@ -201,6 +201,7 @@ class CandidateResult:
     candidate_id: str
     p_value: float
     t_stat: float
+    formula_hash: str = ""
 
 
 T = TypeVar("T", CandidateResult, TrialRecord)
@@ -265,11 +266,13 @@ def select_survivors(
     selected.sort(key=lambda item: (-abs(t_stats[key(item)]), key(item)))
     deduped: dict[str, T] = {}
     for item in selected:
-        group = (
-            item.trial.formula_hash
-            if dedup_by == "formula_hash" and isinstance(item, TrialRecord)
-            else key(item)
-        )
+        group = key(item)
+        if dedup_by == "formula_hash":
+            group = (
+                item.trial.formula_hash
+                if isinstance(item, TrialRecord)
+                else item.formula_hash or key(item)
+            )
         deduped.setdefault(group, item)
     return list(deduped.values())[:max_survivors]
 
@@ -303,12 +306,8 @@ def random_control(
         results = []
         for index in range(candidates):
             result = tsic_regression(rng.normal(size=len(returns)), returns)
-            results.append(CandidateResult(str(index), result.p_value, result.t_stat))
-        selected = (
-            selector(results)
-            if rules is None
-            else selector(results, **{**rules, "dedup_by": "candidate_id"})
-        )
+            results.append(CandidateResult(str(index), result.p_value, result.t_stat, str(index)))
+        selected = selector(results) if rules is None else selector(results, **rules)
         survivors.append(tuple(candidate.candidate_id for candidate in selected))
     counts = tuple(len(selected) for selected in survivors)
     passed = sum(count > 0 for count in counts)
