@@ -71,7 +71,9 @@ def test_candidate_receives_only_discovery_rows(tmp_path, monkeypatch):
         received.append(dates.max())
         return original(dates, close)
 
-    monkeypatch.setattr(__import__(__name__, fromlist=["alpha_factor"]), "alpha_factor", record_input)
+    monkeypatch.setattr(
+        __import__(__name__, fromlist=["alpha_factor"]), "alpha_factor", record_input
+    )
     test_fixed_trial_list_checkpoint(tmp_path)
     assert received and max(received) < np.datetime64("2024-08-01")
 
@@ -107,6 +109,7 @@ def test_holdout_perturbation_does_not_change_discovery(tmp_path, monkeypatch):
         data = original_load(*args, **kwargs)
         if Path(args[0]) != FIXTURES / "series.npz":
             return data
+
         class Source:
             def __enter__(self):
                 self.values = {key: data[key].copy() for key in data.files}
@@ -192,34 +195,57 @@ def test_fixed_trial_list_checkpoint(tmp_path):
     assert ledger.selection_count() == 105 and len(ledger.duplicates()) == 15
     test_set = ledger.test_set()
     assert len(ledger.excluded_from_test()) == 9
+    holdout = HoldoutRegistry(tmp_path / "holdout")
+    family = holdout.define(
+        FamilySpec(
+            task.research_goal,
+            task.prediction_target,
+            task.data_scope,
+            window,
+            task.related_history,
+        ),
+        run_id="A",
+        defined_at=NOW,
+    )
     series_path = FIXTURES / "series.npz"
     with np.load(series_path) as series:
-        dates = series["dates"]
-        scores = series["scores"].copy()
-        scores[4] = alpha_factor(dates, scores[4])
-        returns = series["forward_returns"]
-        formulas = series["formula_hashes"]
-        discovery = dates < np.datetime64(window[0])
-        discovery_dates = dates[discovery].astype(object)
-        assert discovery_dates[-1] == window[0] - timedelta(days=1)
-        label_mask, dropped = drop_cross_boundary_labels(
-            discovery_dates, [timedelta(days=5)] * len(discovery_dates), window[0]
-        )
-        assert dropped == 5
-        results = {
-            str(h): stats.tsic_regression(
-                scores[i, discovery][label_mask], returns[discovery][label_mask]
+        source_dates = series["dates"]
+
+        def fetch(start, end):
+            mask = (source_dates >= np.datetime64(start)) & (source_dates <= np.datetime64(end))
+            return (
+                source_dates[mask],
+                series["scores"][:, mask].copy(),
+                series["forward_returns"][mask],
             )
-            for i, h in enumerate(formulas)
-        }
-        assert all(result.n == len(discovery_dates) - 5 for result in results.values())
+
+        view = DiscoveryView(holdout, family, fetch, cache_dir=tmp_path / "cache")
+        (dates, scores, returns), receipt = view.fetch(
+            source_dates[0].astype(object), source_dates[-1].astype(object)
+        )
+        max_candidate_date = dates.max().astype(object)
+        assert receipt.clipped and receipt.served[1] == max_candidate_date
+        assert max_candidate_date < window[0]
+        scores[4] = alpha_factor(dates, scores[4])
+        formulas = series["formula_hashes"]
+        discovery_dates = dates.astype(object)
+        assert discovery_dates[-1] == window[0] - timedelta(days=1)
+        results_by_trial = {}
         for record in test_set:
-            if record.trial.p_value is not None:
-                index = list(formulas).index(record.trial.formula_hash)
-                result = stats.tsic_regression(
-                    scores[index, discovery][label_mask], returns[discovery][label_mask]
-                )
-                assert record.trial.p_value == result.p_value
+            trial = record.trial
+            hypothesis = next(h for h in (first, revised) if h.record_id == trial.hypothesis_id)
+            horizon = hypothesis.spec.horizon
+            mask, dropped = drop_cross_boundary_labels(
+                discovery_dates,
+                [timedelta(days=int(horizon.removesuffix("d")))] * len(dates),
+                window[0],
+            )
+            assert dropped == int(horizon.removesuffix("d"))
+            index = list(formulas).index(trial.formula_hash)
+            result = stats.tsic_regression(scores[index, mask], returns[mask])
+            assert trial.p_value == result.p_value
+            results_by_trial[record.trial_key] = result
+        results = {r.trial.formula_hash: results_by_trial[r.trial_key] for r in reversed(test_set)}
         selected = stats.select_survivors(
             [
                 stats.CandidateResult(
@@ -271,18 +297,6 @@ def test_fixed_trial_list_checkpoint(tmp_path):
                 }
             )
         assert len(candidates) == 5
-        holdout = HoldoutRegistry(tmp_path / "holdout")
-        family = holdout.define(
-            FamilySpec(
-                task.research_goal,
-                task.prediction_target,
-                task.data_scope,
-                window,
-                task.related_history,
-            ),
-            run_id="A",
-            defined_at=NOW,
-        )
         manifest = holdout.freeze(
             family.family_id,
             candidates,
@@ -318,16 +332,6 @@ def test_fixed_trial_list_checkpoint(tmp_path):
             "formula-01",
             "formula-00",
         ]
-        view = DiscoveryView(
-            holdout,
-            family,
-            lambda start, end: dates[
-                (dates >= np.datetime64(start)) & (dates <= np.datetime64(end))
-            ],
-            cache_dir=tmp_path / "cache",
-        )
-        served, receipt = view.fetch(date(2024, 7, 1), date(2024, 8, 10))
-        assert receipt.clipped and len(served) and np.all(served < np.datetime64(window[0]))
     assert holdout.open(family.family_id, run_id="A", opened_at=NOW) == holdout.open(
         family.family_id, run_id="B", opened_at=NOW
     )

@@ -33,12 +33,16 @@ scores[4] += 100
 window_start = date(2024, 8, 1)
 discovery = dates < np.datetime64(window_start)
 discovery_dates = dates[discovery].astype(object)
-mask, _ = drop_cross_boundary_labels(
-    discovery_dates, [timedelta(days=5)] * len(discovery_dates), window_start
-)
-p_values = [
-    tsic_regression(score[discovery][mask], returns[discovery][mask]).p_value for score in scores
-]
+p_values = {}
+for hypothesis in (spec, revised):
+    horizon = int(hypothesis["horizon"].removesuffix("d"))
+    mask, _ = drop_cross_boundary_labels(
+        discovery_dates, [timedelta(days=horizon)] * len(discovery_dates), window_start
+    )
+    p_values[hypothesis["horizon"]] = [
+        tsic_regression(score[discovery][mask], returns[discovery][mask]).p_value
+        for score in scores
+    ]
 np.savez(
     root / "series.npz",
     dates=dates,
@@ -57,7 +61,9 @@ def trial(i: int, hypothesis: int = 0) -> dict:
         "window": ["2024-01-01", "2024-12-31"],
         "horizon": (spec, revised)[hypothesis]["horizon"],
         "prediction_target": (spec, revised)[hypothesis]["prediction_target"],
-        "p_value": None if i % 13 == 0 else p_values[i % 10],
+        "p_value": None
+        if i % 13 == 0
+        else p_values[(spec, revised)[hypothesis]["horizon"]][i % 10],
         "outcome": None,
     }
 

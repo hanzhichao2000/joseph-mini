@@ -514,7 +514,7 @@
     ],
     "horizon": "10d",
     "prediction_target": "return",
-    "p_value": 0.015723937191563436,
+    "p_value": 0.017997525040966286,
     "outcome": null
   },
   {
@@ -528,7 +528,7 @@
     ],
     "horizon": "10d",
     "prediction_target": "return",
-    "p_value": 2.5198372283180228e-08,
+    "p_value": 4.2889955466039855e-08,
     "outcome": null
   },
   {
@@ -542,7 +542,7 @@
     ],
     "horizon": "10d",
     "prediction_target": "return",
-    "p_value": 2.3298828604089682e-17,
+    "p_value": 6.957610829824861e-17,
     "outcome": null
   },
   {
@@ -556,7 +556,7 @@
     ],
     "horizon": "10d",
     "prediction_target": "return",
-    "p_value": 3.4385717557463666e-31,
+    "p_value": 5.507484966825193e-29,
     "outcome": null
   }
 ]
