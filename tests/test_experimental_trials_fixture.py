@@ -56,6 +56,8 @@ def test_full_distinct_test_set_and_fdr_reference(tmp_path):
         (ROOT / "fixtures" / "experimental" / "reference" / "fdr_trials_reference.json").read_text()
     )
     values = [record.trial.p_value for record in ledger.test_set()]
+    inputs = {record.trial_key: record.trial.p_value for record in ledger.test_set()}
+    assert inputs == reference.get("inputs", {})
     assert len(values) + len(ledger.excluded_from_test()) == 105
     for method in ("bh", "by"):
         result = fdr(reference["p_values"], method=method)
