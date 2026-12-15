@@ -51,7 +51,17 @@ def test_new_run_does_not_reset_history(tmp_path):
 
 
 def assert_fdr_inputs_match(inputs, reference):
-    assert inputs == reference
+    missing = object()
+    for key in dict.fromkeys((*inputs, *reference)):
+        ledger_value = inputs.get(key, missing)
+        reference_value = reference.get(key, missing)
+        if ledger_value != reference_value:
+            ledger_display = "<missing>" if ledger_value is missing else repr(ledger_value)
+            reference_display = "<missing>" if reference_value is missing else repr(reference_value)
+            raise AssertionError(
+                f"trial_key={key}: ledger p-value={ledger_display}, "
+                f"reference p-value={reference_display}"
+            )
 
 
 def test_full_distinct_test_set_and_fdr_reference(tmp_path):
@@ -90,6 +100,32 @@ def test_fdr_input_mismatch_names_trial_key(tmp_path, monkeypatch):
     with pytest.raises(AssertionError) as error:
         test_full_distinct_test_set_and_fdr_reference(tmp_path)
     assert changed["key"] in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("inputs", "reference", "message"),
+    [
+        (
+            {"first": 0.1, "second": 0.2},
+            {"first": 0.3, "second": 0.4},
+            "trial_key=first: ledger p-value=0.1, reference p-value=0.3",
+        ),
+        (
+            {"ledger-only": 0.1},
+            {},
+            "trial_key=ledger-only: ledger p-value=0.1, reference p-value=<missing>",
+        ),
+        (
+            {},
+            {"reference-only": 0.2},
+            "trial_key=reference-only: ledger p-value=<missing>, reference p-value=0.2",
+        ),
+    ],
+)
+def test_fdr_input_comparison_reports_first_mismatch(inputs, reference, message):
+    with pytest.raises(AssertionError) as error:
+        assert_fdr_inputs_match(inputs, reference)
+    assert str(error.value) == message
 
 
 def test_batch_split_does_not_change_correction(tmp_path):

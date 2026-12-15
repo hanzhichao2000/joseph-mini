@@ -58,9 +58,12 @@ def test_foreign_receipt_is_refused(setup):
     source = registry.root / "families" / other.family_id / "receipt.json"
     destination = registry.root / "families" / family.family_id / "receipt.json"
     destination.write_bytes(source.read_bytes())
+    before = {path.name for path in destination.parent.iterdir()}
+    receipt = destination.read_bytes()
     with pytest.raises(HoldoutError, match=f"^holdout_receipt_mismatch:{family.family_id}$"):
         registry.open(family.family_id, run_id="A", opened_at=NOW)
-    assert destination.read_bytes() == source.read_bytes()
+    assert {path.name for path in destination.parent.iterdir()} == before
+    assert destination.read_bytes() == receipt == source.read_bytes()
 
 
 def test_two_run_ids_one_family(setup):
