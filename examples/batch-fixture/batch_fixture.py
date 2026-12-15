@@ -116,8 +116,7 @@ class _Rows:
     def __init__(self, rows, strip_fields=()):
         self.coverage_data = json.dumps(rows, sort_keys=True).encode() if strip_fields else None
         content = [
-            {key: value for key, value in row.items() if key not in strip_fields}
-            for row in rows
+            {key: value for key, value in row.items() if key not in strip_fields} for row in rows
         ]
         self.data = json.dumps(content, sort_keys=True).encode()
         self.digest = hashlib.sha256(self.data).hexdigest()
@@ -197,5 +196,34 @@ class FixtureStrategy:
         return lambda positions: plan
 
 
+class IntradayStrategy(FixtureStrategy):
+    """Request a half-size target once the first order has filled."""
+
+    decision_timing = "next_open"
+
+    def __init__(self, *, quantity):
+        super().__init__(quantity=quantity)
+        self.decisions = []
+
+    def on_opportunity(self, context):
+        quantity = context.planned_quantity
+        if context.fills:
+            quantity /= 2
+        self.decisions.append(
+            {
+                "trading_date": context.trading_date,
+                "timestamp": context.as_of,
+                "decision_id": f"{context.trading_date}#{context.opportunity_index}",
+                "symbol": context.symbol,
+                "target_quantity": quantity,
+                "inputs": {
+                    "observed_fill_ids": [f.fill_id for f in context.fills],
+                    "long": context.current_long,
+                },
+            }
+        )
+        return quantity
+
+
 DAL_PROVIDERS = {"fixture": FixtureProvider}
-STRATEGIES = {"FixtureStrategy": FixtureStrategy}
+STRATEGIES = {"FixtureStrategy": FixtureStrategy, "IntradayStrategy": IntradayStrategy}

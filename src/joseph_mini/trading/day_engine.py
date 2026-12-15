@@ -51,8 +51,11 @@ __all__ = [
     "CostInputs",
     "CostRecord",
     "DayResult",
+    "IntradayContext",
+    "ObservedFill",
     "OrderAction",
     "SimpleMarginChecker",
+    "TargetCallback",
     "TradingDayEngine",
     "opening_margin",
     "replay_day",
@@ -224,6 +227,39 @@ class DayResult:
     physical_logical_ids: Mapping[str, str | None] = field(default_factory=dict)
 
 
+@dataclass(frozen=True, slots=True)
+class ObservedFill:
+    """Detached execution facts available to an intraday decision."""
+
+    timestamp: datetime
+    fill_id: str
+    order_id: str
+    symbol: str
+    side: str
+    offset: str
+    quantity: float
+    price: float
+    fee: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class IntradayContext:
+    """A decision at a closed bar, after draining earlier orders and before new orders."""
+
+    trading_date: date
+    as_of: datetime
+    opportunity_index: int
+    symbol: str
+    close: float
+    planned_quantity: float
+    current_long: float
+    current_short: float
+    fills: tuple[ObservedFill, ...]
+
+
+TargetCallback = Callable[[IntradayContext], float]
+
+
 def replay_day(
     *,
     trading_date: date,
@@ -249,6 +285,7 @@ def replay_day(
     _next_open: bool = False,
     _bars: Sequence[Mapping[str, Bar]] | None = None,
     _economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
+    _on_opportunity: TargetCallback | None = None,
     _resize_target: Callable[[int, str, float, bool, bool], float] | None = None,
     _execution: joseph_exec.Execution | None = None,
     _decision_views: Mapping[datetime, joseph_exec.AsOfView] | None = None,
@@ -625,6 +662,7 @@ def replay_day(
             for bar in mapping.values():
                 arriving.setdefault(bar.timestamp, {})[bar.symbol] = bar
         # Every bar of a moment is pushed once, before anything is decided at that moment.
+        observed_fills: tuple[ObservedFill, ...] = ()
         updates = _economic_updates or {}
         for batch_stamp in sorted(decisions.keys() | arriving.keys() | updates.keys()):
             multipliers.update(updates.get(batch_stamp, {}))
@@ -643,6 +681,52 @@ def replay_day(
             batch = decisions.get(batch_stamp)
             if not batch:
                 continue
+            if _on_opportunity is not None:
+                # A batch of simultaneous targets shares one snapshot. No order from
+                # this batch can affect a sibling, including under same_close.
+                new_fills = fills[len(observed_fills) :]
+                if any(fill.timestamp > batch_stamp for fill in new_fills):
+                    raise ValueError("future fill at an intraday decision")
+                observed_fills += tuple(
+                    ObservedFill(
+                        fill.timestamp,
+                        fill.fill_id,
+                        fill.order_id,
+                        fill.symbol,
+                        fill.side,
+                        fill.offset,
+                        fill.fill_quantity,
+                        fill.fill_price,
+                        fill.fee,
+                    )
+                    for fill in new_fills
+                )
+                holdings = {p.symbol: p for p in owner.snapshot().positions}
+                adjusted = []
+                for index, (symbol, quantity, managed, opportunity) in batch:
+                    if symbol not in opportunity or opportunity[symbol].timestamp != batch_stamp:
+                        raise ValueError("missing or misaligned intraday target bar")
+                    held_now = holdings.get(symbol)
+                    decision = IntradayContext(
+                        trading_date,
+                        batch_stamp,
+                        index,
+                        symbol,
+                        opportunity[symbol].close,
+                        quantity,
+                        held_now.current_long if held_now else 0.0,
+                        held_now.current_short if held_now else 0.0,
+                        observed_fills,
+                    )
+                    target = _on_opportunity(decision)
+                    if (
+                        isinstance(target, bool)
+                        or not isinstance(target, (int, float))
+                        or not isfinite(target)
+                    ):
+                        raise ValueError("intraday target quantity must be finite")
+                    adjusted.append((index, (symbol, float(target), managed, opportunity)))
+                batch = adjusted
             admitted: list[tuple[int, str, float, set[str], Mapping[str, Bar]]] = []
             if isinstance(owner, WeightTargetOwner):
                 stamp = batch_stamp.time()
@@ -1197,6 +1281,47 @@ class TradingDayEngine:
         funding_timestamp: datetime | None = None,
         resize_target: Callable[[int, str, float, bool, bool], float] | None = None,
     ) -> DayResult:
+        """Replay precomputed targets with the original direct API and timing."""
+        return self.replay_batch_day(
+            trading_date=trading_date,
+            symbol=symbol,
+            target_quantity=target_quantity,
+            managed_symbols=managed_symbols,
+            bars=bars,
+            opportunities=opportunities,
+            settlement_price=settlement_price,
+            settlement_timestamp=settlement_timestamp,
+            margin_rates=margin_rates,
+            finalize=finalize,
+            next_open=next_open,
+            contract_bars=contract_bars,
+            economic_updates=economic_updates,
+            portfolio_transfer=portfolio_transfer,
+            funding_timestamp=funding_timestamp,
+            resize_target=resize_target,
+        )
+
+    def replay_batch_day(
+        self,
+        *,
+        trading_date: date,
+        symbol: str | None = None,
+        target_quantity: float | None = None,
+        managed_symbols: set[str] | None = None,
+        bars: Sequence[Mapping[str, Bar]] | None = None,
+        opportunities: Sequence[tuple[str, float, set[str], Mapping[str, Bar]]] | None = None,
+        settlement_price: float | Mapping[str, float],
+        settlement_timestamp: datetime,
+        margin_rates: Mapping[str, float] | None = None,
+        finalize: bool = False,
+        next_open: bool = True,
+        contract_bars: Sequence[Mapping[str, Bar]] | None = None,
+        economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
+        portfolio_transfer: float = 0.0,
+        funding_timestamp: datetime | None = None,
+        on_opportunity: TargetCallback | None = None,
+        resize_target: Callable[[int, str, float, bool, bool], float] | None = None,
+    ) -> DayResult:
         """Replay targets, including explicitly planned days with no opportunities.
 
         Finalization requires each open contract's bar at the liquidation timestamp.
@@ -1298,11 +1423,11 @@ class TradingDayEngine:
                 ledger.append(
                     EntryType.PORTFOLIO_TRANSFER, portfolio_transfer, timestamp=funding_at
                 )
-        self._symbols.update(
+        day_symbols = {
             key
             for _, _, managed, opportunity in opportunities
             for key in managed | set(opportunity)
-        )
+        }
         used_ids = set(self._order_ids)
         self._require_usable()
         owner_before = self._owner.checkpoint()
@@ -1340,6 +1465,7 @@ class TradingDayEngine:
                 _next_open=next_open,
                 _bars=contract_bars,
                 _economic_updates=economic_updates,
+                _on_opportunity=on_opportunity,
                 _resize_target=resize_target,
                 _execution=self._execution,
                 _planner=self._planner,
@@ -1362,6 +1488,7 @@ class TradingDayEngine:
                 self._planner.orders.update(planner_orders_before)
             self._failed = self._failed or reached_gateway
             raise
+        self._symbols.update(day_symbols)
         self._ledger, self._positions = ledger, positions
         self._fill_history = fill_history
         self._date, self._settlement_timestamp = trading_date, settlement_timestamp

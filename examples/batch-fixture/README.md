@@ -35,3 +35,36 @@ assert cold == warm
 assert list(cold.instances) == ["strategy-1", "strategy-2"]
 assert all(entry.summary["fill_count"] > 0 for entry in cold.instances.values())
 ```
+
+## Intraday callback
+
+With the same environment and fixture data as above, run the single-strategy
+configuration in a fresh directory for a cold start.
+
+```sh
+cp /path/to/batch-fixture/intraday.yaml .
+joseph batch --path-config intraday.yaml --dir-output first --start 2025-01-02 --end 2025-01-03
+joseph batch --path-config intraday.yaml --dir-output repeat --start 2025-01-02 --end 2025-01-03
+```
+
+At 06:55 UTC on January 2 the strategy requests one contract. The next bar
+fills that order. At 07:00 UTC the callback sees the fill and the long position
+and reduces its target to 0.5. The reduction fills on the first bar of January 3.
+The strategy records the observed fill IDs and long quantity in each decision.
+
+```python
+import json
+from pathlib import Path
+from joseph_mini.batch_results import read_results
+
+first = read_results(Path("first"))
+assert first == read_results(Path("repeat"))
+tables = first.instances["strategy-1"].tables
+decisions = tables["decisions"].to_pylist()
+fills = tables["fills"].to_pylist()
+assert [row["target_quantity"] for row in decisions] == [1, 0.5, 0.5, 0.5]
+assert json.loads(decisions[0]["payload"])["observed_fill_ids"] == []
+assert json.loads(decisions[1]["payload"]) == {
+    "long": 1, "observed_fill_ids": [fills[0]["fill_id"]]
+}
+```

@@ -1,0 +1,15 @@
+plugins: [batch_fixture]
+portfolio:
+  accounts:
+    - initial_capital: 200000
+      kind: virtual
+  allocation: equal_notional
+strategies:
+  - klass: IntradayStrategy
+    params: {quantity: 1}
+dal:
+  cache_dir: cache
+  sources:
+    example-bars: [fixture]
+    execution-costs: [fixture]
+    trading_calendar: [fixture]

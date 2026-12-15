@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from heapq import merge
 from importlib import import_module
+from inspect import signature
 from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -56,7 +57,7 @@ from joseph_mini.batch_results import (
 from joseph_mini.oms import discover_order_owners
 from joseph_mini.portfolio import EqualNotionalAllocation, SessionCapital, SessionFunding
 from joseph_mini.runtime import RuntimeContext
-from joseph_mini.trading.day_engine import CostInputs, DayResult, TradingDayEngine
+from joseph_mini.trading.day_engine import CostInputs, DayResult, TargetCallback, TradingDayEngine
 from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.models import Bar, Position
 from joseph_mini.weights import (
@@ -122,6 +123,30 @@ class Strategy(Protocol):
     def demands(self, start: date, end: date) -> Iterable[CoverageCell]: ...
 
 
+@dataclass(frozen=True)
+class _DecisionSettings:
+    timing: str
+    callback: TargetCallback | None
+
+
+class Engine(Protocol):
+    """The direct batch scheduler's day-atomic replay contract."""
+
+    def replay_batch_day(
+        self,
+        *,
+        trading_date: date,
+        opportunities: Sequence[tuple[str, float, set[str], Mapping[str, Bar]]],
+        contract_bars: Sequence[Mapping[str, Bar]],
+        settlement_price: Mapping[str, float],
+        margin_rates: Mapping[str, float],
+        settlement_timestamp: datetime,
+        finalize: bool,
+        next_open: bool,
+        on_opportunity: TargetCallback | None,
+    ) -> DayResult: ...
+
+
 class _DirectStrategy(Strategy, Protocol):
     def prepare(
         self, start: date, end: date, events: Mapping[str, Sequence[Any]]
@@ -145,6 +170,7 @@ class _PlannedStrategy:
     planning: list[dict[str, Any]]
     uses_selector: bool
     execution: joseph_exec.Execution | None
+    settings: _DecisionSettings
 
 
 @dataclass
@@ -250,6 +276,7 @@ def _replay(
     events: Mapping[str, Sequence[Any]],
     initial_capital: float,
     cost_inputs: CostInputs,
+    settings: _DecisionSettings,
 ) -> tuple[tuple[date, DayResult], ...]:
     start, end = _window(config)
     plans = strategy.prepare(start, end, events)
@@ -270,13 +297,25 @@ def _replay(
         feed=feed,
         route=False,
     )
+    return _run_direct_days(engine, strategy, days, plans, multiplier, margin_rates, settings)
+
+
+def _run_direct_days(
+    engine: Engine,
+    strategy: _DirectStrategy,
+    days: Sequence[date],
+    plans: Mapping[date, Callable[[tuple[Position, ...]], ReplayDay]],
+    multiplier: dict[str, float],
+    margin_rates: dict[str, float],
+    settings: _DecisionSettings,
+) -> tuple[tuple[date, DayResult], ...]:
     results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()
     for day in days:
         plan = plans[day](positions)
         multiplier.update(plan.multiplier)
         margin_rates.update(plan.margin_rates)
-        result = engine.replay_target_day(
+        result = engine.replay_batch_day(
             trading_date=day,
             opportunities=plan.opportunities,
             contract_bars=plan.bars,
@@ -284,6 +323,8 @@ def _replay(
             margin_rates=plan.margin_rates,
             settlement_timestamp=plan.settlement_timestamp,
             finalize=day == days[-1],
+            next_open=settings.timing == "next_open",
+            on_opportunity=settings.callback,
         )
         results.append((day, result))
         positions = result.positions
@@ -846,7 +887,7 @@ def _admit_pinned(
 
 def _prepare_pinned_calendar(
     config: BatchConfig,
-    validated: Sequence[tuple[str, Strategy, _WeightDecisionDeclaration | None]],
+    validated: Sequence[tuple[str, Strategy, _WeightDecisionDeclaration | None, _DecisionSettings]],
     providers: Mapping[str, Any],
     admission_cache: _AdmissionCache,
     *,
@@ -856,7 +897,7 @@ def _prepare_pinned_calendar(
     """Admit the pinned calendar once, for the widest planning range a strategy requests."""
     planning = [
         strategy
-        for _, strategy, _ in validated
+        for _, strategy, _, _ in validated
         if getattr(strategy, "planning", "none") == "calendar"
     ]
     if not planning:
@@ -1214,7 +1255,7 @@ def run_batch(
     ):
         raise BatchError("cache and output directories must be disjoint")
 
-    validated: list[tuple[str, Strategy, _WeightDecisionDeclaration | None]] = []
+    validated: list[tuple[str, Strategy, _WeightDecisionDeclaration | None, _DecisionSettings]] = []
     for entry in config.strategies:
         if entry.klass not in registrations:
             raise BatchError("unregistered strategy class")
@@ -1223,13 +1264,27 @@ def run_batch(
             if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
                 raise TypeError("strategy must not declare capital or commission")
             weights = getattr(strategy, "target_kind", None) == "weights"
-            allowed = ("same_close", "next_open") if weights else ("same_close",)
-            if not isinstance(strategy, Strategy) or strategy.decision_timing not in allowed:
+            intraday = hasattr(strategy, "on_opportunity")
+            callback = getattr(strategy, "on_opportunity", None)
+            timing = getattr(strategy, "decision_timing", "next_open")
+            if intraday:
+                if weights:
+                    raise BatchError("on_opportunity requires a direct-quantity strategy")
+                try:
+                    if not callable(callback):
+                        raise TypeError("missing callback")
+                    signature(callback).bind(object())
+                except (TypeError, ValueError) as exc:
+                    raise BatchError("on_opportunity must take a decision context") from exc
+            allowed = ("same_close", "next_open") if weights or intraday else ("same_close",)
+            if (not intraday and not isinstance(strategy, Strategy)) or timing not in allowed:
                 raise TypeError("invalid precomputed target strategy")
             if not isinstance(strategy.session_admission, bool) or not callable(strategy.demands):
                 raise TypeError("invalid strategy inputs")
             if not weights and not callable(getattr(strategy, "prepare", None)):
                 raise TypeError("invalid strategy preparation")
+        except BatchError:
+            raise
         except Exception as exc:
             raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
         declaration = None
@@ -1240,16 +1295,16 @@ def run_batch(
                 raise BatchError(str(exc)) from exc
             except Exception as exc:
                 raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
-        validated.append((entry.klass, strategy, declaration))
+        validated.append((entry.klass, strategy, declaration, _DecisionSettings(timing, callback)))
 
-    if any(declaration is None for _, _, declaration in validated) and config.execution_params:
+    if any(declaration is None for _, _, declaration, _ in validated) and config.execution_params:
         raise BatchError("direct-quantity strategies do not yet support execution_params")
 
     batch_features = getattr(owners[config.order_owner], "batch_features", ())
     if (
         batch_features
         and "direct-quantity" not in batch_features
-        and any(declaration is None for _, _, declaration in validated)
+        and any(declaration is None for _, _, declaration, _ in validated)
     ):
         raise BatchError(
             f"order owner {config.order_owner!r} requires direct-quantity batch support"
@@ -1257,9 +1312,7 @@ def run_batch(
 
     timings = list(
         dict.fromkeys(
-            strategy.decision_timing
-            for _, strategy, declaration in validated
-            if declaration is not None
+            settings.timing for _, _, declaration, settings in validated if declaration is not None
         )
     )
     probe_execution: Any = None
@@ -1302,7 +1355,7 @@ def run_batch(
     if output.exists() and (output.is_symlink() or any(output.iterdir())):
         raise BatchError("output directory must be new or empty")
 
-    for _, strategy, declaration in validated:
+    for _, strategy, declaration, _ in validated:
         if declaration is None:
             bind = getattr(strategy, "bind_account", None)
             if bind is not None:
@@ -1329,7 +1382,7 @@ def run_batch(
                 work_dir=pinned_work,
                 base_dir=base_dir,
             )
-        for klass, strategy, declaration in validated:
+        for klass, strategy, declaration, settings in validated:
             planning: list[dict[str, Any]] = []
             if getattr(strategy, "planning", "none") == "calendar":
                 try:
@@ -1375,7 +1428,7 @@ def run_batch(
                     try:
                         validate_execution_config(
                             config,
-                            decision_timing=strategy.decision_timing,
+                            decision_timing=settings.timing,
                             owners=owners,
                             execution=execution,
                         )
@@ -1419,6 +1472,7 @@ def run_batch(
                     planning,
                     uses_selector,
                     execution,
+                    settings,
                 )
             )
 
@@ -1604,6 +1658,7 @@ def run_batch(
                         base_dir,
                         admission_cache,
                         weight_capital,
+                        decision_timing=instance.settings.timing,
                         execution=instance.execution,
                         uses_selector=instance.uses_selector,
                     )
@@ -1611,7 +1666,12 @@ def run_batch(
                     days = ()
                 else:
                     days = _replay(
-                        config, cast(_DirectStrategy, strategy), events, share, cost_inputs
+                        config,
+                        cast(_DirectStrategy, strategy),
+                        events,
+                        share,
+                        cost_inputs,
+                        instance.settings,
                     )
             except BatchError:
                 raise
@@ -1624,7 +1684,7 @@ def run_batch(
                     klass,
                     days,
                     provenance,
-                    strategy.decision_timing,
+                    instance.settings.timing,
                     planning=instance.planning,
                     sessions=tuple(getattr(strategy, "sessions", ())),
                     warmup_dates=tuple(getattr(strategy, "warmup_dates", ())),
@@ -2140,6 +2200,7 @@ def _replay_weights(
     admission_cache: dict[tuple[str, frozenset[CoverageCell]], tuple[str, PreflightResult]],
     weight_capital: float,
     *,
+    decision_timing: str,
     execution: joseph_exec.Execution,
     uses_selector: bool,
 ) -> Generator[
@@ -2490,7 +2551,7 @@ def _replay_weights(
                     margin_rates=plan.margin_rates,
                     settlement_timestamp=plan.settlement_timestamp,
                     finalize=day == days[-1],
-                    next_open=strategy.decision_timing == "next_open",
+                    next_open=decision_timing == "next_open",
                     portfolio_transfer=transfer,
                     funding_timestamp=(replay._local(session_cutoff) if session_cutoff else None),
                     resize_target=resize_target,
