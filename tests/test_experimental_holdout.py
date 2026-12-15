@@ -134,6 +134,34 @@ def test_freeze_changed_candidate_refused(setup):
     assert freeze(registry, family) == original
 
 
+def test_missing_receipt_recovers_from_log(setup):
+    registry, _, family = setup
+    freeze(registry, family)
+    first = registry.open(family.family_id, run_id="A", opened_at=NOW)
+    path = registry.root / "families" / family.family_id / "receipt.json"
+    path.unlink()
+    recovered = registry.open(family.family_id, run_id="B", opened_at=NOW)
+    assert recovered.confirmation_id == first.confirmation_id
+    assert recovered.recovered_from_log is True
+    assert path.exists()
+    assert len((registry.root / "receipts.jsonl").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("field", ["confirmation_id", "run_id", "opened_at"])
+def test_edited_receipt_is_refused_by_every_reader(setup, field):
+    registry, _, family = setup
+    freeze(registry, family)
+    registry.open(family.family_id, run_id="A", opened_at=NOW)
+    path = registry.root / "families" / family.family_id / "receipt.json"
+    data = json.loads(path.read_text())
+    data[field] = "changed"
+    path.write_text(json.dumps(data))
+    with pytest.raises(HoldoutError, match=f"^holdout_receipt_mismatch:{family.family_id}$"):
+        registry.receipt(family.family_id)
+    with pytest.raises(HoldoutError, match=f"^holdout_receipt_mismatch:{family.family_id}$"):
+        registry.open(family.family_id, run_id="B", opened_at=NOW)
+
+
 def test_changed_run_id_does_not_reopen(setup):
     registry, _, family = setup
     freeze(registry, family)
