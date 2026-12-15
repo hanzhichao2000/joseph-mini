@@ -60,9 +60,12 @@ def test_full_distinct_test_set_and_fdr_reference(tmp_path):
     assert inputs == reference.get("inputs", {})
     assert len(values) + len(ledger.excluded_from_test()) == 105
     for method in ("bh", "by"):
-        result = fdr(reference["p_values"], method=method)
-        assert result.reject.tolist() == reference[method]["reject"]
-        np.testing.assert_allclose(result.adjusted, reference[method]["adjusted"], rtol=1e-12)
+        result = fdr(values, method=method)
+        expected = reference["outputs"][method]
+        assert set(expected) == set(inputs)
+        for key, reject, adjusted in zip(inputs, result.reject, result.adjusted, strict=True):
+            assert bool(reject) == expected[key]["reject"]
+            assert adjusted == pytest.approx(expected[key]["adjusted"], rel=0, abs=1e-12)
 
 
 def test_batch_split_does_not_change_correction(tmp_path):
