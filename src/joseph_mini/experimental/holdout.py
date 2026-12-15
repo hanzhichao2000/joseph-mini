@@ -81,6 +81,12 @@ class HoldoutRegistry:
             append_jsonl(path, asdict(family))
             return family
 
+    def _require_defined(self, family_id: str) -> None:
+        path = self.root / "families.jsonl"
+        with locked(path):
+            if not any(data["family_id"] == family_id for data in read_jsonl(path)):
+                raise HoldoutError(f"holdout_not_defined:{family_id}")
+
     def _directory(self, family_id: str) -> Path:
         path = self.root / "families" / family_id
         path.mkdir(parents=True, exist_ok=True)
@@ -95,6 +101,7 @@ class HoldoutRegistry:
         *,
         frozen_at: datetime,
     ) -> FrozenManifest:
+        self._require_defined(family_id)
         directory = self._directory(family_id)
         path = directory / "frozen.json"
         content = {"candidates": candidates, "rules": rules, "data_pins": data_pins}
@@ -114,6 +121,7 @@ class HoldoutRegistry:
             return manifest
 
     def open(self, family_id: str, *, run_id: str, opened_at: datetime) -> Receipt:
+        self._require_defined(family_id)
         directory = self._directory(family_id)
         with locked(directory / "state"):
             existing = self.receipt(family_id)
@@ -125,15 +133,13 @@ class HoldoutRegistry:
                 manifest = json.loads(path.read_text(encoding="utf-8"))
                 content = {key: manifest[key] for key in ("candidates", "rules", "data_pins")}
                 manifest_hash = hashlib.sha256(canonical_json(content).encode()).hexdigest()[:16]
-                if (
-                    manifest["family_id"] != family_id
-                    or manifest["manifest_hash"] != manifest_hash
-                    or (existing is not None and existing.manifest_hash != manifest_hash)
-                ):
+                if manifest["family_id"] != family_id or manifest["manifest_hash"] != manifest_hash:
                     raise ValueError("hash mismatch")
             except (ValueError, KeyError, TypeError) as exc:
                 raise HoldoutError(f"holdout_manifest_tampered:{family_id}") from exc
             if existing is not None:
+                if existing.family_id != family_id or existing.manifest_hash != manifest_hash:
+                    raise HoldoutError(f"holdout_receipt_mismatch:{family_id}")
                 return existing
             when = opened_at.isoformat()
             confirmation_id = (

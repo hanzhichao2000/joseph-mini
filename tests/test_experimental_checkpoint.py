@@ -6,7 +6,12 @@ from pathlib import Path
 import numpy as np
 
 from joseph_mini.experimental import stats
-from joseph_mini.experimental.holdout import DiscoveryView, FamilySpec, HoldoutRegistry
+from joseph_mini.experimental.holdout import (
+    DiscoveryView,
+    FamilySpec,
+    HoldoutRegistry,
+    drop_cross_boundary_labels,
+)
 from joseph_mini.experimental.hypothesis import HypothesisRegistry, HypothesisSpec
 from joseph_mini.experimental.trials import SelectionTask, Trial, TrialLedger
 
@@ -67,8 +72,14 @@ def test_fixed_trial_list_checkpoint(tmp_path):
         discovery = dates < np.datetime64(window[0])
         discovery_dates = dates[discovery].astype(object)
         assert discovery_dates[-1] == window[0] - timedelta(days=1)
+        label_mask, dropped = drop_cross_boundary_labels(
+            discovery_dates, [timedelta(days=5)] * len(discovery_dates), window[0]
+        )
+        assert dropped == 5
         results = {
-            str(h): stats.tsic_regression(scores[i, discovery], returns[discovery])
+            str(h): stats.tsic_regression(
+                scores[i, discovery][label_mask], returns[discovery][label_mask]
+            )
             for i, h in enumerate(formulas)
             if str(h) in survivors
         }

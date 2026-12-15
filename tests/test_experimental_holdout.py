@@ -264,7 +264,7 @@ def test_existing_receipt_hash_mismatch_refused(setup):
     data = json.loads(path.read_text())
     data["manifest_hash"] = "changed"
     path.write_text(json.dumps(data))
-    with pytest.raises(HoldoutError, match=f"holdout_manifest_tampered:{family.family_id}"):
+    with pytest.raises(HoldoutError, match=f"holdout_receipt_mismatch:{family.family_id}"):
         registry.open(family.family_id, run_id="B", opened_at=NOW)
 
 
