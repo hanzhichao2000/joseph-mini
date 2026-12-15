@@ -73,6 +73,18 @@ def test_monthly_ic_uses_two_variable_observations_and_drops_singleton():
     assert result.hit_rate == 1.0
 
 
+def test_hit_rate_includes_zero_observations():
+    result = monthly_scores(
+        [date(2025, 1, i) for i in range(1, 5)],
+        [1, 0, -1, 2],
+        [1, 1, -1, 0],
+        horizon="1d",
+    )
+    assert result.hits == 2
+    assert result.zero_excluded == 2
+    assert result.hit_rate == 0.5
+
+
 def test_hac_rejects_insufficient_data():
     with pytest.raises(ValueError):
         tsic_regression(np.array([1.0, 2.0, 3.0]), np.array([2.0, 3.0, 4.0]), lag=3)
