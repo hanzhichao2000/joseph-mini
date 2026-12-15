@@ -24,7 +24,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.8462384706603663,
+    "p_value": 0.015723937191563436,
     "outcome": null
   },
   {
@@ -38,7 +38,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.7458892645614789,
+    "p_value": 2.5198372283180228e-08,
     "outcome": null
   },
   {
@@ -52,7 +52,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.8280263816126261,
+    "p_value": 2.3298828604089682e-17,
     "outcome": null
   },
   {
@@ -66,7 +66,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.28738010398538016,
+    "p_value": 3.438571756751709e-31,
     "outcome": null
   },
   {
@@ -80,7 +80,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.13914982946844945,
+    "p_value": 0.03644072008880308,
     "outcome": null
   },
   {
@@ -94,7 +94,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.2687441444721378,
+    "p_value": 0.5775860813592817,
     "outcome": null
   },
   {
@@ -108,7 +108,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.37966253273718686,
+    "p_value": 0.5874027107672628,
     "outcome": null
   },
   {
@@ -122,7 +122,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.09321065276452856,
+    "p_value": 0.778135015195919,
     "outcome": null
   },
   {
@@ -136,7 +136,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.7601034213301345,
+    "p_value": 0.2948756794391514,
     "outcome": null
   },
   {
@@ -150,7 +150,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.5189055564142918,
+    "p_value": 0.02448731039227132,
     "outcome": null
   },
   {
@@ -164,7 +164,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.9002285873315357,
+    "p_value": 0.015723937191563436,
     "outcome": null
   },
   {
@@ -178,7 +178,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.4198929151933398,
+    "p_value": 2.5198372283180228e-08,
     "outcome": null
   },
   {
@@ -192,7 +192,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.9360985693774255,
+    "p_value": 2.3298828604089682e-17,
     "outcome": null
   },
   {
@@ -206,7 +206,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.9326519313848329,
+    "p_value": 3.438571756751709e-31,
     "outcome": null
   },
   {
@@ -220,7 +220,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.5163935095009422,
+    "p_value": 0.03644072008880308,
     "outcome": null
   },
   {
@@ -234,7 +234,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.9159424751788486,
+    "p_value": 0.5775860813592817,
     "outcome": null
   },
   {
@@ -248,7 +248,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.2792454633627891,
+    "p_value": 0.5874027107672628,
     "outcome": null
   },
   {
@@ -262,7 +262,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.7191205593416375,
+    "p_value": 0.778135015195919,
     "outcome": null
   },
   {
@@ -276,7 +276,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.46753985782061946,
+    "p_value": 0.2948756794391514,
     "outcome": null
   },
   {
@@ -290,7 +290,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.8094252620637529,
+    "p_value": 0.02448731039227132,
     "outcome": null
   },
   {
@@ -304,7 +304,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.8904675462256658,
+    "p_value": 0.015723937191563436,
     "outcome": null
   },
   {
@@ -332,7 +332,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.27157382960919396,
+    "p_value": 2.3298828604089682e-17,
     "outcome": null
   },
   {
@@ -346,7 +346,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.8081600220344693,
+    "p_value": 3.438571756751709e-31,
     "outcome": null
   },
   {
@@ -360,7 +360,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.042827127658713215,
+    "p_value": 0.03644072008880308,
     "outcome": null
   },
   {
@@ -374,7 +374,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.9134267679471368,
+    "p_value": 0.5775860813592817,
     "outcome": null
   },
   {
@@ -388,7 +388,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.9236120430743361,
+    "p_value": 0.5874027107672628,
     "outcome": null
   },
   {
@@ -402,7 +402,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.07531952200358327,
+    "p_value": 0.778135015195919,
     "outcome": null
   },
   {
@@ -416,7 +416,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.9081704137966604,
+    "p_value": 0.2948756794391514,
     "outcome": null
   },
   {
@@ -430,7 +430,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.3248176175693339,
+    "p_value": 0.02448731039227132,
     "outcome": null
   },
   {
@@ -444,7 +444,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.6196442201342577,
+    "p_value": 0.015723937191563436,
     "outcome": null
   },
   {
@@ -458,7 +458,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.23128755903644072,
+    "p_value": 2.5198372283180228e-08,
     "outcome": null
   },
   {
@@ -472,7 +472,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.22020066190755994,
+    "p_value": 2.3298828604089682e-17,
     "outcome": null
   },
   {
@@ -486,7 +486,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.4811273438478276,
+    "p_value": 3.438571756751709e-31,
     "outcome": null
   },
   {
@@ -514,7 +514,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.7017247760973507,
+    "p_value": 0.5775860813592817,
     "outcome": null
   },
   {
@@ -528,7 +528,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.6205330728466639,
+    "p_value": 0.5874027107672628,
     "outcome": null
   },
   {
@@ -542,7 +542,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.43664233095619887,
+    "p_value": 0.778135015195919,
     "outcome": null
   },
   {
@@ -556,7 +556,7 @@
     ],
     "horizon": "5d",
     "prediction_target": "return",
-    "p_value": 0.4453479103732412,
+    "p_value": 0.2948756794391514,
     "outcome": null
   }
 ]

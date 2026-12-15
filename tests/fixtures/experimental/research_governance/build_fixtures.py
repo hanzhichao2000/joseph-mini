@@ -1,9 +1,13 @@
 """Build deterministic research governance fixtures."""
 
 import json
+from datetime import date, timedelta
 from pathlib import Path
 
 import numpy as np
+
+from joseph_mini.experimental.holdout import drop_cross_boundary_labels
+from joseph_mini.experimental.stats import tsic_regression
 
 root = Path(__file__).parent
 rng = np.random.default_rng(1641641)
@@ -20,6 +24,28 @@ spec = {
 revised = {**spec, "mechanism": "revised momentum", "horizon": "10d"}
 (root / "hypotheses.json").write_text(json.dumps([spec, revised], indent=2) + "\n")
 
+dates = np.arange(np.datetime64("2024-01-01"), np.datetime64("2024-08-28"))
+formula_hashes = np.array([f"formula-{i:02d}" for i in range(10)])
+returns = rng.normal(size=len(dates))
+scores = rng.normal(size=(len(formula_hashes), len(dates)))
+scores[:5] += np.arange(1, 6)[:, None] * 0.15 * returns
+window_start = date(2024, 8, 1)
+discovery = dates < np.datetime64(window_start)
+discovery_dates = dates[discovery].astype(object)
+mask, _ = drop_cross_boundary_labels(
+    discovery_dates, [timedelta(days=5)] * len(discovery_dates), window_start
+)
+p_values = [
+    tsic_regression(score[discovery][mask], returns[discovery][mask]).p_value for score in scores
+]
+np.savez(
+    root / "series.npz",
+    dates=dates,
+    scores=scores,
+    formula_hashes=formula_hashes,
+    forward_returns=returns,
+)
+
 
 def trial(i: int, hypothesis: int = 0) -> dict:
     return {
@@ -30,7 +56,7 @@ def trial(i: int, hypothesis: int = 0) -> dict:
         "window": ["2024-01-01", "2024-12-31"],
         "horizon": (spec, revised)[hypothesis]["horizon"],
         "prediction_target": (spec, revised)[hypothesis]["prediction_target"],
-        "p_value": None if i % 13 == 0 else float(rng.uniform()),
+        "p_value": None if i % 13 == 0 else p_values[i % 10],
         "outcome": None,
     }
 
@@ -40,14 +66,3 @@ second = [*first[:10], *(trial(i) for i in range(40, 70))]
 third = [*first[10:15], *(trial(i) for i in range(70, 100)), *(trial(i, 1) for i in range(5))]
 for i, batch in enumerate((first, second, third), 1):
     (root / f"trials_batch{i}.json").write_text(json.dumps(batch, indent=2) + "\n")
-dates = np.arange(np.datetime64("2024-01-01"), np.datetime64("2024-08-28"))
-formula_hashes = np.array([f"formula-{i:02d}" for i in range(10)])
-scores = rng.normal(size=(len(formula_hashes), 240))
-returns = 0.3 * scores[0] + rng.normal(size=240)
-np.savez(
-    root / "series.npz",
-    dates=dates,
-    scores=scores,
-    formula_hashes=formula_hashes,
-    forward_returns=returns,
-)

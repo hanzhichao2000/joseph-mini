@@ -56,13 +56,7 @@ def test_fixed_trial_list_checkpoint(tmp_path):
             )
     assert ledger.selection_count() == 105 and len(ledger.duplicates()) == 15
     test_set = ledger.test_set()
-    correction = stats.fdr([r.trial.p_value for r in test_set], method="bh", alpha=0.05)
-    survivors = {
-        r.trial.formula_hash
-        for r, rejected in zip(test_set, correction.reject, strict=True)
-        if rejected
-    }
-    assert len(survivors) >= 5
+    assert len(ledger.excluded_from_test()) == 9
     series_path = FIXTURES / "series.npz"
     with np.load(series_path) as series:
         dates = series["dates"]
@@ -81,11 +75,8 @@ def test_fixed_trial_list_checkpoint(tmp_path):
                 scores[i, discovery][label_mask], returns[discovery][label_mask]
             )
             for i, h in enumerate(formulas)
-            if str(h) in survivors
         }
-        assert set(results) == survivors
         assert all(result.n == len(discovery_dates) - 5 for result in results.values())
-        assert all(abs(result.t_stat) >= 1.0 for result in results.values())
         for record in test_set:
             if record.trial.p_value is not None:
                 index = list(formulas).index(record.trial.formula_hash)
@@ -93,7 +84,56 @@ def test_fixed_trial_list_checkpoint(tmp_path):
                     scores[index, discovery][label_mask], returns[discovery][label_mask]
                 )
                 assert record.trial.p_value == result.p_value
-        candidates = sorted(survivors, key=lambda h: (-abs(results[h].t_stat), h))[:5]
+        selected = stats.select_survivors(
+            [
+                stats.CandidateResult(
+                    r.trial_key, r.trial.p_value, results[r.trial.formula_hash].t_stat
+                )
+                for r in test_set
+            ],
+            alpha=0.05,
+            method="bh",
+            min_abs_t=1.0,
+            max_survivors=105,
+        )
+        survivor_formulas = {
+            r.trial.formula_hash
+            for r in test_set
+            if r.trial_key in {s.candidate_id for s in selected}
+        }
+        assert len(survivor_formulas) == 5
+        unique_records = {
+            r.trial.formula_hash: r
+            for r in reversed(test_set)
+            if r.trial.formula_hash in survivor_formulas
+        }
+        ranked = stats.select_survivors(
+            [
+                stats.CandidateResult(h, results[h].p_value, results[h].t_stat)
+                for h in unique_records
+            ],
+            alpha=0.05,
+            method="bh",
+            min_abs_t=1.0,
+            max_survivors=5,
+        )
+        assert all(abs(item.t_stat) >= 1.0 for item in ranked)
+        candidates = []
+        for item in ranked:
+            trial = unique_records[item.candidate_id].trial
+            hypothesis = next(h for h in (first, revised) if h.record_id == trial.hypothesis_id)
+            candidates.append(
+                {
+                    "record_id": hypothesis.record_id,
+                    "content_id": hypothesis.content_id,
+                    "formula_hash": trial.formula_hash,
+                    "params_hash": trial.params_hash,
+                    "direction": trial.direction,
+                    "horizon": trial.horizon,
+                    "prediction_target": trial.prediction_target,
+                    "window": [d.isoformat() for d in trial.window],
+                }
+            )
         assert len(candidates) == 5
         holdout = HoldoutRegistry(tmp_path / "holdout")
         family = holdout.define(
@@ -110,7 +150,13 @@ def test_fixed_trial_list_checkpoint(tmp_path):
         manifest = holdout.freeze(
             family.family_id,
             candidates,
-            {"alpha": 0.05, "min_abs_t": 1.0},
+            {
+                "stage": "discovery_screening",
+                "alpha": 0.05,
+                "method": "bh",
+                "min_abs_t": 1.0,
+                "max_survivors": 5,
+            },
             {"series.npz": hashlib.sha256(series_path.read_bytes()).hexdigest()},
             frozen_at=NOW,
         )
@@ -129,12 +175,12 @@ def test_fixed_trial_list_checkpoint(tmp_path):
             }
             for candidate in manifest.candidates
         )
-        assert manifest.candidates == [
-            "formula-08",
+        assert [candidate["formula_hash"] for candidate in manifest.candidates] == [
             "formula-04",
             "formula-03",
-            "formula-05",
             "formula-02",
+            "formula-01",
+            "formula-00",
         ]
         view = DiscoveryView(
             holdout,
