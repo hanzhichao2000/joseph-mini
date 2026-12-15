@@ -85,6 +85,14 @@ def test_fixed_trial_list_checkpoint(tmp_path):
         }
         assert set(results) == survivors
         assert all(result.n == len(discovery_dates) - 5 for result in results.values())
+        assert all(abs(result.t_stat) >= 1.0 for result in results.values())
+        for record in test_set:
+            if record.trial.p_value is not None:
+                index = list(formulas).index(record.trial.formula_hash)
+                result = stats.tsic_regression(
+                    scores[index, discovery][label_mask], returns[discovery][label_mask]
+                )
+                assert record.trial.p_value == result.p_value
         candidates = sorted(survivors, key=lambda h: (-abs(results[h].t_stat), h))[:5]
         assert len(candidates) == 5
         holdout = HoldoutRegistry(tmp_path / "holdout")
@@ -107,6 +115,20 @@ def test_fixed_trial_list_checkpoint(tmp_path):
             frozen_at=NOW,
         )
         assert manifest.candidates == candidates
+        assert all(
+            set(candidate)
+            == {
+                "record_id",
+                "content_id",
+                "formula_hash",
+                "params_hash",
+                "direction",
+                "horizon",
+                "prediction_target",
+                "window",
+            }
+            for candidate in manifest.candidates
+        )
         assert manifest.candidates == [
             "formula-08",
             "formula-04",
