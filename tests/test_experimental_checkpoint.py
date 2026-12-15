@@ -93,6 +93,67 @@ def test_ten_day_fixture_uses_its_own_filtered_labels():
         assert trial["p_value"] == result.p_value
 
 
+def test_holdout_perturbation_does_not_change_discovery(tmp_path, monkeypatch):
+    original_load = np.load
+    original_regression = stats.tsic_regression
+    original_select = stats.select_survivors
+    original_freeze = HoldoutRegistry.freeze
+    original_factor = alpha_factor
+    observed_inputs = []
+    observations = []
+    poison = False
+
+    def load(*args, **kwargs):
+        data = original_load(*args, **kwargs)
+        if Path(args[0]) != FIXTURES / "series.npz":
+            return data
+        class Source:
+            def __enter__(self):
+                self.values = {key: data[key].copy() for key in data.files}
+                if poison:
+                    holdout = self.values["dates"] >= np.datetime64("2024-08-01")
+                    self.values["scores"][:, holdout] = np.nan
+                    self.values["forward_returns"][holdout] = -999999.0
+                return self.values
+
+            def __exit__(self, *args):
+                data.close()
+
+        return Source()
+
+    def regression(*args, **kwargs):
+        result = original_regression(*args, **kwargs)
+        observations[-1][0].append(result)
+        return result
+
+    def select(*args, **kwargs):
+        result = original_select(*args, **kwargs)
+        observations[-1][1].append(result)
+        return result
+
+    def freeze(*args, **kwargs):
+        result = original_freeze(*args, **kwargs)
+        observations[-1][2].append(result)
+        return result
+
+    def factor(dates, close):
+        observed_inputs.append(close.copy())
+        return original_factor(dates, close)
+
+    monkeypatch.setattr(__import__(__name__, fromlist=["alpha_factor"]), "alpha_factor", factor)
+    monkeypatch.setattr(np, "load", load)
+    monkeypatch.setattr(stats, "tsic_regression", regression)
+    monkeypatch.setattr(stats, "select_survivors", select)
+    monkeypatch.setattr(HoldoutRegistry, "freeze", freeze)
+    observations.append(([], [], []))
+    test_fixed_trial_list_checkpoint(tmp_path / "original")
+    poison = True
+    observations.append(([], [], []))
+    test_fixed_trial_list_checkpoint(tmp_path / "perturbed")
+    assert observations[0] == observations[1]
+    np.testing.assert_array_equal(observed_inputs[0], observed_inputs[1])
+
+
 def test_fixed_trial_list_checkpoint(tmp_path):
     hypotheses = json.loads((FIXTURES / "hypotheses.json").read_text())
 
