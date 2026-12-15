@@ -3,7 +3,7 @@
 import hashlib
 import json
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Generic, TypeVar
@@ -59,6 +59,7 @@ class Receipt:
     run_id: str
     opened_at: str
     confirmation_id: str
+    recovered_from_log: bool = False
 
 
 class HoldoutRegistry:
@@ -107,7 +108,7 @@ class HoldoutRegistry:
         content = {"candidates": candidates, "rules": rules, "data_pins": data_pins}
         digest = hashlib.sha256(canonical_json(content).encode()).hexdigest()[:16]
         with locked(directory / "state"):
-            if self.receipt(family_id) is not None:
+            if self._receipt_locked(family_id) is not None:
                 raise HoldoutError(f"holdout_already_opened:{family_id}")
             if path.exists():
                 existing = FrozenManifest(**json.loads(path.read_text(encoding="utf-8")))
@@ -124,7 +125,7 @@ class HoldoutRegistry:
         self._require_defined(family_id)
         directory = self._directory(family_id)
         with locked(directory / "state"):
-            existing = self.receipt(family_id)
+            existing = self._receipt_locked(family_id)
             path = directory / "frozen.json"
             if not path.exists():
                 code = "holdout_state_invalid" if existing else "holdout_not_frozen"
@@ -142,19 +143,64 @@ class HoldoutRegistry:
                     raise HoldoutError(f"holdout_receipt_mismatch:{family_id}")
                 return existing
             when = opened_at.isoformat()
-            confirmation_id = (
-                "cfm_"
-                + hashlib.sha256((family_id + manifest_hash + when + run_id).encode()).hexdigest()[
-                    :16
-                ]
-            )
-            result = Receipt(family_id, manifest_hash, run_id, when, confirmation_id)
+            fields = {
+                "family_id": family_id,
+                "manifest_hash": manifest_hash,
+                "opened_at": when,
+                "run_id": run_id,
+            }
+            result = Receipt(family_id, manifest_hash, run_id, when, identity("cfm_", fields))
+            log = self.root / "receipts.jsonl"
+            with locked(log):
+                append_jsonl(log, asdict(result))
             atomic_write(directory / "receipt.json", asdict(result))
             return result
 
-    def receipt(self, family_id: str) -> Receipt | None:
+    def _validate_receipt(self, family_id: str, data: object) -> Receipt:
+        try:
+            if not isinstance(data, dict):
+                raise TypeError("invalid receipt")
+            receipt = Receipt(**data)
+            fields = {
+                key: data[key] for key in ("family_id", "manifest_hash", "opened_at", "run_id")
+            }
+            if (
+                any(type(value) is not str for value in fields.values())
+                or receipt.family_id != family_id
+                or receipt.confirmation_id != identity("cfm_", fields)
+                or receipt.recovered_from_log is not False
+            ):
+                raise ValueError("invalid receipt")
+            return receipt
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HoldoutError(f"holdout_receipt_mismatch:{family_id}") from exc
+
+    def _receipt_locked(self, family_id: str) -> Receipt | None:
         path = self.root / "families" / family_id / "receipt.json"
-        return Receipt(**json.loads(path.read_text(encoding="utf-8"))) if path.exists() else None
+        if path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise HoldoutError(f"holdout_receipt_mismatch:{family_id}") from exc
+            return self._validate_receipt(family_id, data)
+        log = self.root / "receipts.jsonl"
+        with locked(log):
+            entries = [entry for entry in read_jsonl(log) if entry.get("family_id") == family_id]
+            if not entries:
+                return None
+            receipt = self._validate_receipt(family_id, entries[0])
+            if any(self._validate_receipt(family_id, entry) != receipt for entry in entries[1:]):
+                raise HoldoutError(f"holdout_receipt_mismatch:{family_id}")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(path, asdict(receipt))
+            return replace(receipt, recovered_from_log=True)
+
+    def receipt(self, family_id: str) -> Receipt | None:
+        directory = self.root / "families" / family_id
+        if not directory.exists():
+            return None
+        with locked(directory / "state"):
+            return self._receipt_locked(family_id)
 
 
 class ScopedCache:
