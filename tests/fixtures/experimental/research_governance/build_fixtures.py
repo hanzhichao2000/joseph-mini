@@ -17,7 +17,7 @@ spec = {
     "failure_criteria": ["negative"],
     "evidence_requirements": ["holdout"],
 }
-revised = {**spec, "mechanism": "revised momentum"}
+revised = {**spec, "mechanism": "revised momentum", "horizon": "10d"}
 (root / "hypotheses.json").write_text(json.dumps([spec, revised], indent=2) + "\n")
 
 
@@ -26,9 +26,10 @@ def trial(i: int, hypothesis: int = 0) -> dict:
         "hypothesis": hypothesis,
         "formula_hash": f"formula-{i % 10:02d}",
         "params_hash": str(i),
-        "direction": "positive",
+        "direction": (spec, revised)[hypothesis]["direction"],
         "window": ["2024-01-01", "2024-12-31"],
-        "horizon": "5d",
+        "horizon": (spec, revised)[hypothesis]["horizon"],
+        "prediction_target": (spec, revised)[hypothesis]["prediction_target"],
         "p_value": None if i % 13 == 0 else float(rng.uniform()),
         "outcome": None,
     }

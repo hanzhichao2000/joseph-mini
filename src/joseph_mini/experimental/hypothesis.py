@@ -20,6 +20,10 @@ __all__ = [
 HypothesisId = str
 
 
+class HypothesisError(ValueError):
+    pass
+
+
 def _timestamp(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("timestamp must be timezone-aware")

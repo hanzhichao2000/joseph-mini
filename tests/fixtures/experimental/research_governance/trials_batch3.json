@@ -9,6 +9,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.24847082767399298,
     "outcome": null
   },
@@ -22,6 +23,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.5555759233760352,
     "outcome": null
   },
@@ -35,6 +37,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.001504042458689181,
     "outcome": null
   },
@@ -48,6 +51,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": null,
     "outcome": null
   },
@@ -61,6 +65,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.6627848139449789,
     "outcome": null
   },
@@ -74,6 +79,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.7982205818008635,
     "outcome": null
   },
@@ -87,6 +93,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.8550466224744135,
     "outcome": null
   },
@@ -100,6 +107,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.5132099595908088,
     "outcome": null
   },
@@ -113,6 +121,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.5252829435652661,
     "outcome": null
   },
@@ -126,6 +135,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.6897717880185139,
     "outcome": null
   },
@@ -139,6 +149,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.4458468861028114,
     "outcome": null
   },
@@ -152,6 +163,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.43518790876348445,
     "outcome": null
   },
@@ -165,6 +177,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.3253204639786422,
     "outcome": null
   },
@@ -178,6 +191,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": null,
     "outcome": null
   },
@@ -191,6 +205,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.2216110540582249,
     "outcome": null
   },
@@ -204,6 +219,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.6962747343425444,
     "outcome": null
   },
@@ -217,6 +233,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.2155328107986848,
     "outcome": null
   },
@@ -230,6 +247,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.36998016377350507,
     "outcome": null
   },
@@ -243,6 +261,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.7253818852886574,
     "outcome": null
   },
@@ -256,6 +275,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.5719763975383174,
     "outcome": null
   },
@@ -269,6 +289,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.4786942835779804,
     "outcome": null
   },
@@ -282,6 +303,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.7941307699404443,
     "outcome": null
   },
@@ -295,6 +317,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.45942166244050675,
     "outcome": null
   },
@@ -308,6 +331,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.0007824881354426827,
     "outcome": null
   },
@@ -321,6 +345,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.7579468214663363,
     "outcome": null
   },
@@ -334,6 +359,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.87822058274472,
     "outcome": null
   },
@@ -347,6 +373,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": null,
     "outcome": null
   },
@@ -360,6 +387,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.9893494949464201,
     "outcome": null
   },
@@ -373,6 +401,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.0005205376569020759,
     "outcome": null
   },
@@ -386,6 +415,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.0006693712811198793,
     "outcome": null
   },
@@ -399,6 +429,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.40479667541993913,
     "outcome": null
   },
@@ -412,6 +443,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.2798473996721068,
     "outcome": null
   },
@@ -425,6 +457,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.037891252434045675,
     "outcome": null
   },
@@ -438,6 +471,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.9936159982142994,
     "outcome": null
   },
@@ -451,6 +485,7 @@
       "2024-12-31"
     ],
     "horizon": "5d",
+    "prediction_target": "return",
     "p_value": 0.7364902154052211,
     "outcome": null
   },
@@ -463,7 +498,8 @@
       "2024-01-01",
       "2024-12-31"
     ],
-    "horizon": "5d",
+    "horizon": "10d",
+    "prediction_target": "return",
     "p_value": null,
     "outcome": null
   },
@@ -476,7 +512,8 @@
       "2024-01-01",
       "2024-12-31"
     ],
-    "horizon": "5d",
+    "horizon": "10d",
+    "prediction_target": "return",
     "p_value": 0.9492782629090325,
     "outcome": null
   },
@@ -489,7 +526,8 @@
       "2024-01-01",
       "2024-12-31"
     ],
-    "horizon": "5d",
+    "horizon": "10d",
+    "prediction_target": "return",
     "p_value": 0.17600956650670174,
     "outcome": null
   },
@@ -502,7 +540,8 @@
       "2024-01-01",
       "2024-12-31"
     ],
-    "horizon": "5d",
+    "horizon": "10d",
+    "prediction_target": "return",
     "p_value": 0.706069913573711,
     "outcome": null
   },
@@ -515,7 +554,8 @@
       "2024-01-01",
       "2024-12-31"
     ],
-    "horizon": "5d",
+    "horizon": "10d",
+    "prediction_target": "return",
     "p_value": 0.8338472228995429,
     "outcome": null
   }

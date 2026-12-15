@@ -10,7 +10,7 @@ from typing import Literal
 
 from joseph_mini.experimental._canonical import identity as _identity
 from joseph_mini.experimental._ledger import append_jsonl, locked, read_jsonl
-from joseph_mini.experimental.hypothesis import HypothesisRegistry, _timestamp
+from joseph_mini.experimental.hypothesis import HypothesisError, HypothesisRegistry, _timestamp
 
 
 def _nonempty(value: object, name: str) -> None:
@@ -78,9 +78,18 @@ class Trial:
     run_id: str
     p_value: float | None
     outcome: str | None
+    prediction_target: str
 
     def __post_init__(self) -> None:
-        for name in ("hypothesis_id", "formula_hash", "params_hash", "horizon", "batch", "run_id"):
+        for name in (
+            "hypothesis_id",
+            "formula_hash",
+            "params_hash",
+            "horizon",
+            "batch",
+            "run_id",
+            "prediction_target",
+        ):
             _nonempty(getattr(self, name), name)
         if self.direction not in ("positive", "negative") or type(self.direction) is not str:
             raise ValueError("invalid direction")
@@ -196,6 +205,14 @@ class TrialLedger:
             if self.registry is None:
                 raise ValueError(f"hypothesis_not_registered:{trial.hypothesis_id}")
             self.registry.assert_registered_before_scoring(trial.hypothesis_id, scored_at=when)
+            registered = next(
+                r for r in self.registry.history() if r.record_id == trial.hypothesis_id
+            )
+            for field in ("direction", "horizon", "prediction_target"):
+                if getattr(trial, field) != getattr(registered.spec, field):
+                    raise HypothesisError(
+                        f"hypothesis_binding_mismatch:{trial.hypothesis_id}:{field}"
+                    )
             submission_id = _identity(
                 "sub_",
                 {

@@ -1,6 +1,5 @@
 import hashlib
 import json
-from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -25,10 +24,7 @@ def test_fixed_trial_list_checkpoint(tmp_path):
 
     registry = HypothesisRegistry(tmp_path / "hypotheses")
     first = registry.register(spec(hypotheses[0]), registered_at=NOW)
-    second = registry.register(spec(hypotheses[1]), registered_at=NOW)
-    revised = registry.revise(
-        second.hypothesis_id, replace(spec(hypotheses[1]), horizon="10d"), registered_at=NOW
-    )
+    revised = registry.revise(first.hypothesis_id, spec(hypotheses[1]), registered_at=NOW)
     window = (date(2024, 8, 1), date(2024, 8, 27))
     task = SelectionTask(
         "goal",

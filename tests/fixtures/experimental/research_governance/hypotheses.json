@@ -22,7 +22,7 @@
     ],
     "direction": "positive",
     "prediction_target": "return",
-    "horizon": "5d",
+    "horizon": "10d",
     "baseline": "zero",
     "failure_criteria": [
       "negative"

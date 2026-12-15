@@ -31,6 +31,7 @@ def context(tmp_path):
         "A",
         0.01,
         None,
+        "target",
     )
     return ledger, trial, task, registry
 

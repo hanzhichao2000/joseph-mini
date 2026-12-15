@@ -16,7 +16,17 @@ def test_reopen_lower_budget_preserves_identity_and_history(tmp_path):
     )
     ledger = TrialLedger(tmp_path / "ledgers", task, registry)
     trial = Trial(
-        record.hypothesis_id, "f", "p", "positive", task.holdout_window, "5d", "1", "A", 0.1, None
+        record.hypothesis_id,
+        "f",
+        "p",
+        "positive",
+        task.holdout_window,
+        "5d",
+        "1",
+        "A",
+        0.1,
+        None,
+        "t",
     )
     ledger.record(trial, recorded_at=now)
     ledger.raise_budget(150, "expand")
