@@ -310,6 +310,14 @@ def test_fixed_trial_list_checkpoint(tmp_path):
             {"series.npz": hashlib.sha256(series_path.read_bytes()).hexdigest()},
             frozen_at=NOW,
         )
+        stored_manifest = json.loads(
+            (holdout.root / "families" / family.family_id / "frozen.json").read_text()
+        )
+        replay = stats.select_survivors(test_set, **stored_manifest["rules"])
+        assert [(r.trial_key, r.trial.params_hash) for r in replay] == [
+            (candidate["trial_key"], candidate["params_hash"])
+            for candidate in stored_manifest["candidates"]
+        ]
         assert manifest.candidates == candidates
         assert all(
             set(candidate)

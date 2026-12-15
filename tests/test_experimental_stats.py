@@ -128,6 +128,38 @@ def test_random_control_uses_whole_set_selector():
         assert len(survivors) == count
 
 
+def test_random_control_replays_frozen_rules_for_each_full_round():
+    from joseph_mini.experimental import stats
+
+    rules = {
+        "stage": "discovery_screening",
+        "population": "distinct_trials_with_p",
+        "alpha": 0.05,
+        "method": "bh",
+        "min_abs_t": 1.0,
+        "dedup_by": "formula_hash",
+        "dedup_keep": "max_abs_t",
+        "rank_by": "abs_t_desc",
+        "tie_break": "trial_key_asc",
+        "max_survivors": 5,
+    }
+    calls = []
+
+    def selector(candidates, **kwargs):
+        calls.append((len(candidates), kwargs))
+        return stats.select_survivors(candidates, **kwargs)
+
+    random_control(
+        rounds=3,
+        candidates=7,
+        selector=selector,
+        rules=rules,
+        null_returns=lambda rng, n: rng.normal(size=n),
+        seed=7,
+    )
+    assert calls == [(7, {**rules, "dedup_by": "candidate_id"})] * 3
+
+
 def test_null_data_report():
     report = random_control(
         rounds=10,
