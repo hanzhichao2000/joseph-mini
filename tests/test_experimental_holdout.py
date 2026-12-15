@@ -35,6 +35,34 @@ def freeze(registry, family):
     )
 
 
+def test_undefined_family_cannot_freeze_or_open(tmp_path):
+    registry = HoldoutRegistry(tmp_path)
+    with pytest.raises(HoldoutError, match="^holdout_not_defined:missing$"):
+        registry.freeze("missing", ["a"], {}, {}, frozen_at=NOW)
+    assert not (tmp_path / "families" / "missing").exists()
+
+
+def test_undefined_family_cannot_open(tmp_path):
+    registry = HoldoutRegistry(tmp_path)
+    with pytest.raises(HoldoutError, match="^holdout_not_defined:missing$"):
+        registry.open("missing", run_id="A", opened_at=NOW)
+    assert not (tmp_path / "families" / "missing").exists()
+
+
+def test_foreign_receipt_is_refused(setup):
+    registry, spec, family = setup
+    other = registry.define(replace(spec, research_goal="other"), run_id="B", defined_at=NOW)
+    freeze(registry, family)
+    freeze(registry, other)
+    registry.open(other.family_id, run_id="B", opened_at=NOW)
+    source = registry.root / "families" / other.family_id / "receipt.json"
+    destination = registry.root / "families" / family.family_id / "receipt.json"
+    destination.write_bytes(source.read_bytes())
+    with pytest.raises(HoldoutError, match=f"^holdout_receipt_mismatch:{family.family_id}$"):
+        registry.open(family.family_id, run_id="A", opened_at=NOW)
+    assert destination.read_bytes() == source.read_bytes()
+
+
 def test_two_run_ids_one_family(setup):
     registry, spec, family = setup
     assert registry.define(spec, run_id="B", defined_at=NOW) == family

@@ -1,6 +1,6 @@
 import hashlib
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -65,12 +65,15 @@ def test_fixed_trial_list_checkpoint(tmp_path):
         returns = series["forward_returns"]
         formulas = series["formula_hashes"]
         discovery = dates < np.datetime64(window[0])
+        discovery_dates = dates[discovery].astype(object)
+        assert discovery_dates[-1] == window[0] - timedelta(days=1)
         results = {
             str(h): stats.tsic_regression(scores[i, discovery], returns[discovery])
             for i, h in enumerate(formulas)
             if str(h) in survivors
         }
         assert set(results) == survivors
+        assert all(result.n == len(discovery_dates) - 5 for result in results.values())
         candidates = sorted(survivors, key=lambda h: (-abs(results[h].t_stat), h))[:5]
         assert len(candidates) == 5
         holdout = HoldoutRegistry(tmp_path / "holdout")
