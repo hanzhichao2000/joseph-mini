@@ -3,7 +3,7 @@ from datetime import UTC, date, datetime
 
 import pytest
 
-from joseph_mini.experimental.hypothesis import HypothesisRegistry, HypothesisSpec
+from joseph_mini.experimental.hypothesis import HypothesisError, HypothesisRegistry, HypothesisSpec
 from joseph_mini.experimental.trials import SelectionTask, Trial, TrialLedger
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -47,6 +47,28 @@ def test_mismatched_registered_direction_and_horizon_refused_without_writing(con
     assert ledger.selection_count() == 0
     assert ledger.test_set() == []
     assert not (ledger.root / "trials.jsonl").exists()
+
+
+def test_task_target_must_match_registered_hypothesis(context, tmp_path):
+    _, trial, task, registry = context
+    original = next(r for r in registry.history() if r.record_id == trial.hypothesis_id)
+    registered = registry.register(
+        replace(original.spec, prediction_target="forward_return"), registered_at=NOW
+    )
+    trial = replace(trial, hypothesis_id=registered.record_id, prediction_target="forward_return")
+    ledger = TrialLedger(
+        tmp_path / "ledgers", replace(task, prediction_target="realized_volatility"), registry
+    )
+    with pytest.raises(HypothesisError, match=f"^task_target_mismatch:{registered.record_id}$"):
+        ledger.record(trial, recorded_at=NOW)
+    assert not (ledger.root / "trials.jsonl").exists()
+    assert ledger.selection_count() == 0
+
+
+def test_matching_task_hypothesis_and_trial_targets_are_accepted(context):
+    ledger, trial, _, _ = context
+    ledger.record(trial, recorded_at=NOW)
+    assert ledger.selection_count() == 1
 
 
 def test_same_trial_submitted_twice(context):
