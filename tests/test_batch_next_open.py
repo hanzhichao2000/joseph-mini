@@ -875,3 +875,17 @@ def test_execution_receives_its_own_strategy_view(tmp_path, env, monkeypatch):
         other = "IH" if own == "IF" else "IF"
         assert any(view is candidate for candidate in decisions[own])
         assert all(view is not candidate for candidate in decisions[other])
+
+
+def test_weight_preparation_cannot_relabel_execution(tmp_path, env, monkeypatch):
+    import weight_stub
+
+    class ChangingTiming(NextOpenStub):
+        def demands(self, start, end):
+            self.decision_timing = "same_close"
+            return super().demands(start, end)
+
+    monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", ChangingTiming)
+    result = run(tmp_path, env(rows()), output="timing")
+    assert result.manifest["instances"][0]["decision_timing"] == "next_open"
+    assert _decision_rows(result, "2025-01-02#0")[3][0]["timestamp"].endswith("15:00:00")

@@ -175,6 +175,27 @@ engine with fractional quantities; a weight strategy's `decision_timing` selects
 `next_open` as described under Gateway setting. Use `joseph-mini runtime-check` for the existing runtime
 diagnostic.
 
+A direct-quantity strategy can implement a synchronous `on_opportunity(context)`
+method that returns a finite target quantity for each planned opportunity. Mini
+fixes the timing at registration. This method defaults to `next_open`, where an
+order can fill at the next bar for its contract. Explicit `same_close` is marked
+as look-ahead sensitive. The prior precomputed direct path keeps its
+`same_close` requirement. Weight strategies use their existing decision interface.
+
+The batch scheduler calls `Engine.replay_batch_day` for each planned direct day.
+After processing earlier orders, the engine passes an immutable
+`joseph_mini.trading.day_engine.IntradayContext` with the trading date,
+decision time (`as_of`), opportunity index, symbol, current closed bar price
+(`close`), planned quantity, current long and short quantities for that symbol,
+and all fills observed so far that trading day across symbols. Simultaneous
+opportunities share the same account snapshot before new orders. A day without
+opportunities has no callback. The plugin still receives the full input window
+in `prepare(events)` and must keep its plan and retained data causal.
+
+On callback failure Mini preserves the prior settled account state and publishes
+no partial batch. Restart with a fresh engine and strategy. Mini cannot undo
+plugin side effects. See the [two-day example](examples/batch-fixture/README.md#intraday-callback).
+
 Run metadata records installed distribution versions for Alpha and both trading gateway
 packages alongside Mini and its other recorded dependencies. A missing distribution is recorded
 as `null`; the recorded configuration identifies the gateway selected for the run.
