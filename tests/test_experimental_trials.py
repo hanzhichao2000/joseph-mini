@@ -35,6 +35,19 @@ def context(tmp_path):
     return ledger, trial, task, registry
 
 
+def test_mismatched_registered_direction_and_horizon_refused_without_writing(context):
+    ledger, trial, _, _ = context
+    with pytest.raises(
+        ValueError, match=f"^hypothesis_binding_mismatch:{trial.hypothesis_id}:direction$"
+    ):
+        ledger.record(
+            replace(trial, direction="negative", horizon="99d", p_value=1e-5), recorded_at=NOW
+        )
+    assert ledger.selection_count() == 0
+    assert ledger.test_set() == []
+    assert not (ledger.root / "trials.jsonl").exists()
+
+
 def test_same_trial_submitted_twice(context):
     ledger, trial, _, _ = context
     first = ledger.record(trial, recorded_at=NOW)
