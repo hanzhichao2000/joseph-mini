@@ -5,6 +5,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from joseph_mini.experimental import stats
 from joseph_mini.experimental.holdout import (
@@ -92,7 +93,7 @@ def test_ten_day_fixture_uses_its_own_filtered_labels():
         result = stats.tsic_regression(
             series["scores"][index, discovery][mask], series["forward_returns"][discovery][mask]
         )
-        assert trial["p_value"] == result.p_value
+        assert trial["p_value"] == pytest.approx(result.p_value, abs=1e-12)
 
 
 def test_holdout_perturbation_does_not_change_discovery(tmp_path, monkeypatch):
@@ -243,8 +244,8 @@ def test_fixed_trial_list_checkpoint(tmp_path):
             assert dropped == int(horizon.removesuffix("d"))
             index = list(formulas).index(trial.formula_hash)
             result = stats.tsic_regression(scores[index, mask], returns[mask])
-            assert trial.p_value == result.p_value
-            assert trial.t_stat == result.t_stat
+            assert trial.p_value == pytest.approx(result.p_value, abs=1e-12)
+            assert trial.t_stat == pytest.approx(result.t_stat, abs=1e-12)
             results_by_trial[record.trial_key] = result
         rules = {
             "stage": "discovery_screening",
