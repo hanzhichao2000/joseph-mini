@@ -4,10 +4,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from math import erfc, floor, sqrt
-from typing import Literal
+from typing import Literal, TypeVar
 
 import numpy as np
 from numpy.typing import NDArray
+
+from joseph_mini.experimental.trials import TrialRecord
 
 
 @dataclass(frozen=True)
@@ -201,29 +203,75 @@ class CandidateResult:
     t_stat: float
 
 
+T = TypeVar("T", CandidateResult, TrialRecord)
+
+
 def select_survivors(
-    candidates: Sequence[CandidateResult],
+    candidates: Sequence[T],
     *,
+    stage: str = "discovery_screening",
+    population: str = "distinct_trials_with_p",
     alpha: float = 0.05,
     method: Literal["bh", "by"] = "bh",
     min_abs_t: float = 0.0,
+    dedup_by: str = "candidate_id",
+    dedup_keep: str = "max_abs_t",
+    rank_by: str = "abs_t_desc",
+    tie_break: str = "trial_key_asc",
     max_survivors: int = 5,
-) -> list[CandidateResult]:
-    if min_abs_t < 0 or max_survivors < 0:
-        raise ValueError("invalid selection limits")
-    if not candidates:
+) -> list[T]:
+    if (
+        stage != "discovery_screening"
+        or population != "distinct_trials_with_p"
+        or dedup_by not in ("candidate_id", "formula_hash")
+        or dedup_keep != "max_abs_t"
+        or rank_by != "abs_t_desc"
+        or tie_break != "trial_key_asc"
+        or min_abs_t < 0
+        or max_survivors < 0
+    ):
+        raise ValueError("invalid selection rules")
+
+    def key(item: T) -> str:
+        return item.trial_key if isinstance(item, TrialRecord) else item.candidate_id
+
+    def values(item: T) -> tuple[float | None, float | None]:
+        return (
+            (item.trial.p_value, item.trial.t_stat)
+            if isinstance(item, TrialRecord)
+            else (item.p_value, item.t_stat)
+        )
+
+    unique: dict[str, T] = {}
+    for item in candidates:
+        unique.setdefault(key(item), item)
+    eligible = [item for item in unique.values() if values(item)[0] is not None]
+    if not eligible:
         return []
-    rejected = fdr(
-        [candidate.p_value for candidate in candidates], method=method, alpha=alpha
-    ).reject
+    p_values = []
+    t_stats = {}
+    for item in eligible:
+        p_value, t_stat = values(item)
+        if p_value is None or t_stat is None or not np.isfinite(t_stat):
+            raise ValueError("missing or invalid t_stat")
+        p_values.append(p_value)
+        t_stats[key(item)] = t_stat
+    rejected = fdr(p_values, method=method, alpha=alpha).reject
     selected = [
-        candidate
-        for candidate, reject in zip(candidates, rejected, strict=True)
-        if reject and abs(candidate.t_stat) >= min_abs_t
+        item
+        for item, reject in zip(eligible, rejected, strict=True)
+        if reject and abs(t_stats[key(item)]) >= min_abs_t
     ]
-    return sorted(selected, key=lambda candidate: abs(candidate.t_stat), reverse=True)[
-        :max_survivors
-    ]
+    selected.sort(key=lambda item: (-abs(t_stats[key(item)]), key(item)))
+    deduped: dict[str, T] = {}
+    for item in selected:
+        group = (
+            item.trial.formula_hash
+            if dedup_by == "formula_hash" and isinstance(item, TrialRecord)
+            else key(item)
+        )
+        deduped.setdefault(group, item)
+    return list(deduped.values())[:max_survivors]
 
 
 @dataclass(frozen=True)
@@ -239,9 +287,10 @@ def random_control(
     *,
     rounds: int,
     candidates: int,
-    selector: Callable[[Sequence[CandidateResult]], list[CandidateResult]] = select_survivors,
+    selector: Callable[..., list[CandidateResult]] = select_survivors,
     null_returns: Callable[[np.random.Generator, int], NDArray[np.float64]],
     seed: int,
+    rules: dict[str, object] | None = None,
 ) -> RandomControlReport:
     if rounds <= 0 or candidates <= 0:
         raise ValueError("rounds and candidates must be positive")
@@ -255,7 +304,12 @@ def random_control(
         for index in range(candidates):
             result = tsic_regression(rng.normal(size=len(returns)), returns)
             results.append(CandidateResult(str(index), result.p_value, result.t_stat))
-        survivors.append(tuple(candidate.candidate_id for candidate in selector(results)))
+        selected = (
+            selector(results)
+            if rules is None
+            else selector(results, **{**rules, "dedup_by": "candidate_id"})
+        )
+        survivors.append(tuple(candidate.candidate_id for candidate in selected))
     counts = tuple(len(selected) for selected in survivors)
     passed = sum(count > 0 for count in counts)
     return RandomControlReport(tuple(survivors), counts, passed, rounds, passed / rounds)

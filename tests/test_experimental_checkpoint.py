@@ -244,48 +244,29 @@ def test_fixed_trial_list_checkpoint(tmp_path):
             index = list(formulas).index(trial.formula_hash)
             result = stats.tsic_regression(scores[index, mask], returns[mask])
             assert trial.p_value == result.p_value
+            assert trial.t_stat == result.t_stat
             results_by_trial[record.trial_key] = result
-        results = {r.trial.formula_hash: results_by_trial[r.trial_key] for r in reversed(test_set)}
-        selected = stats.select_survivors(
-            [
-                stats.CandidateResult(
-                    r.trial_key, r.trial.p_value, results[r.trial.formula_hash].t_stat
-                )
-                for r in test_set
-            ],
-            alpha=0.05,
-            method="bh",
-            min_abs_t=1.0,
-            max_survivors=105,
-        )
-        survivor_formulas = {
-            r.trial.formula_hash
-            for r in test_set
-            if r.trial_key in {s.candidate_id for s in selected}
+        rules = {
+            "stage": "discovery_screening",
+            "population": "distinct_trials_with_p",
+            "alpha": 0.05,
+            "method": "bh",
+            "min_abs_t": 1.0,
+            "dedup_by": "formula_hash",
+            "dedup_keep": "max_abs_t",
+            "rank_by": "abs_t_desc",
+            "tie_break": "trial_key_asc",
+            "max_survivors": 5,
         }
-        assert len(survivor_formulas) == 5
-        unique_records = {
-            r.trial.formula_hash: r
-            for r in reversed(test_set)
-            if r.trial.formula_hash in survivor_formulas
-        }
-        ranked = stats.select_survivors(
-            [
-                stats.CandidateResult(h, results[h].p_value, results[h].t_stat)
-                for h in unique_records
-            ],
-            alpha=0.05,
-            method="bh",
-            min_abs_t=1.0,
-            max_survivors=5,
-        )
-        assert all(abs(item.t_stat) >= 1.0 for item in ranked)
+        ranked = stats.select_survivors(test_set, **rules)
+        assert all(abs(item.trial.t_stat) >= 1.0 for item in ranked)
         candidates = []
         for item in ranked:
-            trial = unique_records[item.candidate_id].trial
+            trial = item.trial
             hypothesis = next(h for h in (first, revised) if h.record_id == trial.hypothesis_id)
             candidates.append(
                 {
+                    "trial_key": item.trial_key,
                     "record_id": hypothesis.record_id,
                     "content_id": hypothesis.content_id,
                     "formula_hash": trial.formula_hash,
@@ -294,19 +275,15 @@ def test_fixed_trial_list_checkpoint(tmp_path):
                     "horizon": trial.horizon,
                     "prediction_target": trial.prediction_target,
                     "window": [d.isoformat() for d in trial.window],
+                    "p_value": trial.p_value,
+                    "t_stat": trial.t_stat,
                 }
             )
         assert len(candidates) == 5
         manifest = holdout.freeze(
             family.family_id,
             candidates,
-            {
-                "stage": "discovery_screening",
-                "alpha": 0.05,
-                "method": "bh",
-                "min_abs_t": 1.0,
-                "max_survivors": 5,
-            },
+            rules,
             {"series.npz": hashlib.sha256(series_path.read_bytes()).hexdigest()},
             frozen_at=NOW,
         )
@@ -314,6 +291,14 @@ def test_fixed_trial_list_checkpoint(tmp_path):
             (holdout.root / "families" / family.family_id / "frozen.json").read_text()
         )
         replay = stats.select_survivors(test_set, **stored_manifest["rules"])
+        control = stats.random_control(
+            rounds=3,
+            candidates=len(test_set),
+            rules=stored_manifest["rules"],
+            null_returns=lambda rng, n: rng.normal(size=n),
+            seed=7,
+        )
+        assert len(control.per_round_passes) == 3
         assert [(r.trial_key, r.trial.params_hash) for r in replay] == [
             (candidate["trial_key"], candidate["params_hash"])
             for candidate in stored_manifest["candidates"]
@@ -322,6 +307,9 @@ def test_fixed_trial_list_checkpoint(tmp_path):
         assert all(
             set(candidate)
             == {
+                "trial_key",
+                "p_value",
+                "t_stat",
                 "record_id",
                 "content_id",
                 "formula_hash",

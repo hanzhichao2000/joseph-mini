@@ -79,8 +79,13 @@ class Trial:
     p_value: float | None
     outcome: str | None
     prediction_target: str
+    t_stat: float | None = None
 
     def __post_init__(self) -> None:
+        if self.t_stat is not None and (
+            type(self.t_stat) not in (int, float) or not isfinite(self.t_stat)
+        ):
+            raise ValueError("invalid t_stat")
         for name in (
             "hypothesis_id",
             "formula_hash",
