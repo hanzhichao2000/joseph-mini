@@ -42,11 +42,11 @@ def test_monthly_scores_drops_short_month_and_computes_metrics():
     assert result.dropped_months == 1
     assert result.hit_rate == pytest.approx(4 / 6)
     assert result.zero_excluded == 1
-    assert result.high_minus_low == pytest.approx(1.0)
+    assert result.high_minus_low == pytest.approx(2.0)
 
 
 def test_median_split_omits_constant_and_midpoint_ties():
-    dates = [date(2025, 1, day) for day in range(1, 7)]
+    dates = [date(2025, month, day) for month in (1, 2) for day in range(1, 4)]
     constant = monthly_scores(dates, [1] * 6, [1, 2, 3, 4, 5, 6], horizon="5d")
     assert np.isnan(constant.high_minus_low)
     assert (constant.n_low, constant.n_high) == (0, 0)
@@ -97,3 +97,4 @@ def test_zero_scores_excluded_from_direction_hit_rate():
     )
     assert result.zero_excluded == 2
     assert result.hit_rate == 1.0
+    assert result.hits == 2

@@ -67,7 +67,11 @@ def tsic_regression(
 
 @dataclass(frozen=True)
 class MonthlyScores:
-    monthly_ic: tuple[float, ...]
+    monthly_ic: dict[str, float]
+    valid_months: int
+    hits: int
+    n_low: int
+    n_high: int
     dropped_months: int
     icir: float
     hit_rate: float
@@ -96,29 +100,30 @@ def monthly_scores(
     *,
     horizon: str,
 ) -> MonthlyScores:
-    """Report monthly rank IC, direction hits and retrospective sample tercile spread.
+    """Summarize ranks and median halves.
 
-    Observations with score == 0 or forward_return == 0 carry no direction;
-    they are excluded from the hit-rate denominator and reported as zero_excluded.
+    Rank and split reference: research/ih-m0/signal_eval.py and ih_benchmark.py
+    at da5d780a75f51a3c842285fb0b9f157f5aacda19. Hits follows the
+    reference; direction hit rate excludes zero scores or returns.
     """
     if not (len(dates) == len(scores) == len(forward_returns)):
         raise ValueError("inputs must be aligned")
     groups: dict[tuple[int, int], list[tuple[float, float]]] = {}
     for day, score, ret in zip(dates, scores, forward_returns, strict=True):
         groups.setdefault((day.year, day.month), []).append((score, ret))
-    correlations: list[float] = []
+    correlations: dict[str, float] = {}
     dropped = 0
     for key in sorted(groups):
         data = np.asarray(groups[key], dtype=float)
         data = data[np.isfinite(data).all(axis=1)]
-        if len(data) < 3:
+        if len(data) < 2:
             dropped += 1
             continue
         a, b = _ranks(data[:, 0]), _ranks(data[:, 1])
         if np.std(a) == 0 or np.std(b) == 0:
             dropped += 1
             continue
-        correlations.append(float(np.corrcoef(a, b)[0, 1]))
+        correlations[f"{key[0]:04d}-{key[1]:02d}"] = float(np.corrcoef(a, b)[0, 1])
     sample = np.column_stack((scores, forward_returns)).astype(float)
     sample = sample[np.isfinite(sample).all(axis=1)]
     nonzero = (sample[:, 0] != 0) & (sample[:, 1] != 0)
@@ -128,18 +133,31 @@ def monthly_scores(
         if nonzero.any()
         else float("nan")
     )
+    hits = int(np.sum((sample[:, 0] > 0) == (sample[:, 1] > 0)))
     order = np.argsort(sample[:, 0], kind="stable")
-    tercile = len(sample) // 3
-    spread = (
-        float(np.mean(sample[order[-tercile:], 1]) - np.mean(sample[order[:tercile], 1]))
-        if tercile
-        else float("nan")
-    )
-    values = np.asarray(correlations)
+    ranks_min = np.empty(len(sample), dtype=int)
+    ranks_max = np.empty(len(sample), dtype=int)
+    start = 0
+    while start < len(sample):
+        end = start + 1
+        while end < len(sample) and sample[order[end], 0] == sample[order[start], 0]:
+            end += 1
+        ranks_min[order[start:end]] = start + 1
+        ranks_max[order[start:end]] = end
+        start = end
+    midpoint = (len(sample) + 1) / 2
+    low = sample[ranks_max < midpoint, 1]
+    high = sample[ranks_min > midpoint, 1]
+    spread = float(np.mean(high) - np.mean(low)) if len(low) and len(high) else float("nan")
+    values = np.asarray(list(correlations.values()))
     std = float(np.std(values, ddof=1)) if len(values) > 1 else float("nan")
     icir = float(np.mean(values) / std) if len(values) and std > 0 else float("nan")
     return MonthlyScores(
-        tuple(correlations),
+        correlations,
+        len(correlations),
+        hits,
+        len(low),
+        len(high),
         dropped,
         icir,
         hit_rate,
