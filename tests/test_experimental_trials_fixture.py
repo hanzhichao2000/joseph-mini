@@ -50,6 +50,10 @@ def test_new_run_does_not_reset_history(tmp_path):
     assert reopened.selection_count() == 105
 
 
+def assert_fdr_inputs_match(inputs, reference):
+    assert inputs == reference
+
+
 def test_full_distinct_test_set_and_fdr_reference(tmp_path):
     ledger = make_ledger(tmp_path)
     reference = json.loads(
@@ -57,7 +61,7 @@ def test_full_distinct_test_set_and_fdr_reference(tmp_path):
     )
     values = [record.trial.p_value for record in ledger.test_set()]
     inputs = {record.trial_key: record.trial.p_value for record in ledger.test_set()}
-    assert inputs == reference.get("inputs", {})
+    assert_fdr_inputs_match(inputs, reference.get("inputs", {}))
     assert len(values) + len(ledger.excluded_from_test()) == 105
     for method in ("bh", "by"):
         result = fdr(values, method=method)
@@ -66,6 +70,26 @@ def test_full_distinct_test_set_and_fdr_reference(tmp_path):
         for key, reject, adjusted in zip(inputs, result.reject, result.adjusted, strict=True):
             assert bool(reject) == expected[key]["reject"]
             assert adjusted == pytest.approx(expected[key]["adjusted"], rel=0, abs=1e-12)
+
+
+def test_fdr_input_mismatch_names_trial_key(tmp_path, monkeypatch):
+    original_read_text = Path.read_text
+    changed = {}
+
+    def read_text(path, *args, **kwargs):
+        text = original_read_text(path, *args, **kwargs)
+        if path.name == "fdr_trials_reference.json":
+            reference = json.loads(text)
+            key = next(iter(reference["inputs"]))
+            reference["inputs"][key] += 0.1
+            changed["key"] = key
+            return json.dumps(reference)
+        return text
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    with pytest.raises(AssertionError) as error:
+        test_full_distinct_test_set_and_fdr_reference(tmp_path)
+    assert changed["key"] in str(error.value)
 
 
 def test_batch_split_does_not_change_correction(tmp_path):
