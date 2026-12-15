@@ -157,7 +157,7 @@ def test_random_control_replays_frozen_rules_for_each_full_round():
         null_returns=lambda rng, n: rng.normal(size=n),
         seed=7,
     )
-    assert calls == [(7, {**rules, "dedup_by": "candidate_id"})] * 3
+    assert calls == [(7, rules)] * 3
 
 
 def test_null_data_report():
