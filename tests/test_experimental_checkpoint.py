@@ -63,6 +63,36 @@ def test_alpha_factor_in_checkpoint_fixture():
         np.testing.assert_array_equal(factor, series["scores"][4])
 
 
+def test_candidate_receives_only_discovery_rows(tmp_path, monkeypatch):
+    received = []
+    original = alpha_factor
+
+    def record_input(dates, close):
+        received.append(dates.max())
+        return original(dates, close)
+
+    monkeypatch.setattr(__import__(__name__, fromlist=["alpha_factor"]), "alpha_factor", record_input)
+    test_fixed_trial_list_checkpoint(tmp_path)
+    assert received and max(received) < np.datetime64("2024-08-01")
+
+
+def test_ten_day_fixture_uses_its_own_filtered_labels():
+    batch = json.loads((FIXTURES / "trials_batch3.json").read_text())
+    trial = next(item for item in batch if item["hypothesis"] == 1 and item["p_value"] is not None)
+    with np.load(FIXTURES / "series.npz") as series:
+        discovery = series["dates"] < np.datetime64("2024-08-01")
+        dates = series["dates"][discovery].astype(object)
+        mask, dropped = drop_cross_boundary_labels(
+            dates, [timedelta(days=10)] * len(dates), date(2024, 8, 1)
+        )
+        assert dropped == 10
+        index = list(series["formula_hashes"]).index(trial["formula_hash"])
+        result = stats.tsic_regression(
+            series["scores"][index, discovery][mask], series["forward_returns"][discovery][mask]
+        )
+        assert trial["p_value"] == result.p_value
+
+
 def test_fixed_trial_list_checkpoint(tmp_path):
     hypotheses = json.loads((FIXTURES / "hypotheses.json").read_text())
 
