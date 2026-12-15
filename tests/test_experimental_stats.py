@@ -132,7 +132,6 @@ def test_null_data_report():
     report = random_control(
         rounds=10,
         candidates=50,
-        acceptance=lambda s, r: bool(np.mean(s * r) > 0),
         null_returns=lambda rng, n: rng.normal(size=n),
         seed=7,
     )

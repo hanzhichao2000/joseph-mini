@@ -195,7 +195,40 @@ def fdr(
 
 
 @dataclass(frozen=True)
+class CandidateResult:
+    candidate_id: str
+    p_value: float
+    t_stat: float
+
+
+def select_survivors(
+    candidates: Sequence[CandidateResult],
+    *,
+    alpha: float = 0.05,
+    method: Literal["bh", "by"] = "bh",
+    min_abs_t: float = 0.0,
+    max_survivors: int = 5,
+) -> list[CandidateResult]:
+    if min_abs_t < 0 or max_survivors < 0:
+        raise ValueError("invalid selection limits")
+    if not candidates:
+        return []
+    rejected = fdr(
+        [candidate.p_value for candidate in candidates], method=method, alpha=alpha
+    ).reject
+    selected = [
+        candidate
+        for candidate, reject in zip(candidates, rejected, strict=True)
+        if reject and abs(candidate.t_stat) >= min_abs_t
+    ]
+    return sorted(selected, key=lambda candidate: abs(candidate.t_stat), reverse=True)[
+        :max_survivors
+    ]
+
+
+@dataclass(frozen=True)
 class RandomControlReport:
+    per_round_survivors: tuple[tuple[str, ...], ...]
     per_round_passes: tuple[int, ...]
     rounds_with_pass: int
     rounds: int
@@ -206,20 +239,23 @@ def random_control(
     *,
     rounds: int,
     candidates: int,
-    acceptance: Callable[[NDArray[np.float64], NDArray[np.float64]], bool],
+    selector: Callable[[Sequence[CandidateResult]], list[CandidateResult]] = select_survivors,
     null_returns: Callable[[np.random.Generator, int], NDArray[np.float64]],
     seed: int,
 ) -> RandomControlReport:
     if rounds <= 0 or candidates <= 0:
         raise ValueError("rounds and candidates must be positive")
     rng = np.random.default_rng(seed)
-    counts = []
+    survivors = []
     for _ in range(rounds):
         returns = np.asarray(null_returns(rng, candidates), dtype=float)
         if returns.ndim != 1 or len(returns) == 0:
             raise ValueError("null returns must be a non-empty vector")
-        counts.append(
-            sum(bool(acceptance(rng.normal(size=len(returns)), returns)) for _ in range(candidates))
-        )
+        results = []
+        for index in range(candidates):
+            result = tsic_regression(rng.normal(size=len(returns)), returns)
+            results.append(CandidateResult(str(index), result.p_value, result.t_stat))
+        survivors.append(tuple(candidate.candidate_id for candidate in selector(results)))
+    counts = tuple(len(selected) for selected in survivors)
     passed = sum(count > 0 for count in counts)
-    return RandomControlReport(tuple(counts), passed, rounds, passed / rounds)
+    return RandomControlReport(tuple(survivors), counts, passed, rounds, passed / rounds)
