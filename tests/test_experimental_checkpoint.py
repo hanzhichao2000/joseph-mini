@@ -1,4 +1,5 @@
 import hashlib
+import inspect
 import json
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -19,12 +20,47 @@ FIXTURES = Path(__file__).parent / "fixtures" / "experimental" / "research_gover
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
-def test_alpha_factor_in_checkpoint_fixture():
-    """Alpha isolation is required; a missing joseph_alpha.isolated must fail, never skip."""
-    from joseph_alpha.isolated import IsolatedExecutor  # noqa: F401
+def alpha_factor(dates, close):
+    """Alpha isolation is required; missing joseph_alpha.isolated fails rather than skips."""
+    import pyarrow as pa
+    from joseph_alpha.isolated import IsolatedExecutor, IsolationLevel, KernelSource, ResourceLimits
+    from joseph_alpha.kernels import sma
+    from joseph_alpha.reference import ReferenceExecutor
 
+    table = pa.table(
+        {
+            "end": pa.array(dates.astype("datetime64[us]"), type=pa.timestamp("us")),
+            "open": close,
+            "high": close + 1,
+            "low": close - 1,
+            "close": close,
+            "volume": np.full(len(close), 1000.0),
+        }
+    )
+    kernel = sma.SimpleMovingAverageKernel(1)
+    source = inspect.getsource(sma) + "\nkernel = SimpleMovingAverageKernel(1)\n"
+    executor = IsolatedExecutor(
+        level=IsolationLevel.PROCESS, limits=ResourceLimits(5, 2**30, 2**20, 64), timeout_s=10
+    )
+    actual = executor.compute(
+        table, KernelSource(source), expected_outputs=kernel.capability.outputs
+    )
+    expected = ReferenceExecutor().compute(table, kernel)
+
+    def serialize(value):
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, value.schema) as writer:
+            writer.write_table(value)
+        return sink.getvalue().to_pybytes()
+
+    assert serialize(actual) == serialize(expected)
+    return actual["sma"].combine_chunks().to_numpy()
+
+
+def test_alpha_factor_in_checkpoint_fixture():
     with np.load(FIXTURES / "series.npz") as series:
-        assert "alpha_ohlc" in series
+        factor = alpha_factor(series["dates"], series["scores"][4])
+        np.testing.assert_array_equal(factor, series["scores"][4])
 
 
 def test_fixed_trial_list_checkpoint(tmp_path):
@@ -68,7 +104,8 @@ def test_fixed_trial_list_checkpoint(tmp_path):
     series_path = FIXTURES / "series.npz"
     with np.load(series_path) as series:
         dates = series["dates"]
-        scores = series["scores"]
+        scores = series["scores"].copy()
+        scores[4] = alpha_factor(dates, scores[4])
         returns = series["forward_returns"]
         formulas = series["formula_hashes"]
         discovery = dates < np.datetime64(window[0])

@@ -29,6 +29,7 @@ formula_hashes = np.array([f"formula-{i:02d}" for i in range(10)])
 returns = rng.normal(size=len(dates))
 scores = rng.normal(size=(len(formula_hashes), len(dates)))
 scores[:5] += np.arange(1, 6)[:, None] * 0.15 * returns
+scores[4] += 100
 window_start = date(2024, 8, 1)
 discovery = dates < np.datetime64(window_start)
 discovery_dates = dates[discovery].astype(object)
