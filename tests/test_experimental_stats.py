@@ -90,6 +90,44 @@ def test_hac_rejects_insufficient_data():
         tsic_regression(np.array([1.0, 2.0, 3.0]), np.array([2.0, 3.0, 4.0]), lag=3)
 
 
+def test_selection_applies_fdr_before_t_ranking():
+    from joseph_mini.experimental import stats
+
+    candidates = [
+        stats.CandidateResult("a", 0.001, 2.0),
+        stats.CandidateResult("b", 0.002, -4.0),
+        stats.CandidateResult("c", 0.9, 10.0),
+        stats.CandidateResult("d", 0.003, 0.5),
+    ]
+    selected = stats.select_survivors(candidates, min_abs_t=1, max_survivors=1)
+    assert [candidate.candidate_id for candidate in selected] == ["b"]
+
+
+def test_random_control_uses_whole_set_selector():
+    from joseph_mini.experimental import stats
+
+    rounds = []
+
+    def selector(candidates):
+        rounds.append(tuple(candidate.candidate_id for candidate in candidates))
+        return stats.select_survivors(candidates, alpha=0.5)
+
+    report = random_control(
+        rounds=3,
+        candidates=7,
+        selector=selector,
+        null_returns=lambda rng, n: rng.normal(size=n),
+        seed=7,
+    )
+    assert len(rounds) == 3
+    assert all(len(candidates) == 7 for candidates in rounds)
+    for candidates, survivors, count in zip(
+        rounds, report.per_round_survivors, report.per_round_passes, strict=True
+    ):
+        assert set(survivors) <= set(candidates)
+        assert len(survivors) == count
+
+
 def test_null_data_report():
     report = random_control(
         rounds=10,
