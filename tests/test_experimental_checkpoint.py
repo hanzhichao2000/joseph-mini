@@ -19,6 +19,14 @@ FIXTURES = Path(__file__).parent / "fixtures" / "experimental" / "research_gover
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
+def test_alpha_factor_in_checkpoint_fixture():
+    """Alpha isolation is required; a missing joseph_alpha.isolated must fail, never skip."""
+    from joseph_alpha.isolated import IsolatedExecutor  # noqa: F401
+
+    with np.load(FIXTURES / "series.npz") as series:
+        assert "alpha_ohlc" in series
+
+
 def test_fixed_trial_list_checkpoint(tmp_path):
     hypotheses = json.loads((FIXTURES / "hypotheses.json").read_text())
 
