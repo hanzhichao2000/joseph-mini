@@ -103,8 +103,8 @@ def monthly_scores(
     """Summarize ranks and median halves.
 
     Rank and split reference: research/ih-m0/signal_eval.py and ih_benchmark.py
-    at da5d780a75f51a3c842285fb0b9f157f5aacda19. Hits follows the
-    reference; direction hit rate excludes zero scores or returns.
+    at da5d780a75f51a3c842285fb0b9f157f5aacda19. Hits and hit rate
+    include zero observations; zero_excluded counts them diagnostically.
     """
     if not (len(dates) == len(scores) == len(forward_returns)):
         raise ValueError("inputs must be aligned")
@@ -128,12 +128,8 @@ def monthly_scores(
     sample = sample[np.isfinite(sample).all(axis=1)]
     nonzero = (sample[:, 0] != 0) & (sample[:, 1] != 0)
     zero_excluded = int((~nonzero).sum())
-    hit_rate = (
-        float(np.mean(np.sign(sample[nonzero, 0]) == np.sign(sample[nonzero, 1])))
-        if nonzero.any()
-        else float("nan")
-    )
     hits = int(np.sum((sample[:, 0] > 0) == (sample[:, 1] > 0)))
+    hit_rate = hits / len(sample) if len(sample) else float("nan")
     order = np.argsort(sample[:, 0], kind="stable")
     ranks_min = np.empty(len(sample), dtype=int)
     ranks_max = np.empty(len(sample), dtype=int)

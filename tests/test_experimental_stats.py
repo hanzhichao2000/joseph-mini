@@ -40,7 +40,7 @@ def test_monthly_scores_drops_short_month_and_computes_metrics():
     )
     result = monthly_scores(dates, [-3, -2, -1, 1, 2, 3, 0], [-3, 2, -1, 3, -1, 2, 1], horizon="5d")
     assert result.dropped_months == 1
-    assert result.hit_rate == pytest.approx(4 / 6)
+    assert result.hit_rate == pytest.approx(4 / 7)
     assert result.zero_excluded == 1
     assert result.high_minus_low == pytest.approx(2.0)
 
@@ -70,7 +70,7 @@ def test_monthly_ic_uses_two_variable_observations_and_drops_singleton():
     assert result.dropped_months == 1
     assert result.monthly_ic["2025-01"] == pytest.approx(-1.0)
     assert result.zero_excluded == 1
-    assert result.hit_rate == 1.0
+    assert result.hit_rate == pytest.approx(2 / 3)
 
 
 def test_hit_rate_includes_zero_observations():
@@ -103,10 +103,10 @@ def test_null_data_report():
     assert report.proportion == report.rounds_with_pass / 10
 
 
-def test_zero_scores_excluded_from_direction_hit_rate():
+def test_zero_scores_are_reported_in_direction_diagnostics():
     result = monthly_scores(
         [date(2025, 1, i) for i in range(1, 5)], [1, 0, -1, 2], [1, 1, -1, 0], horizon="1d"
     )
     assert result.zero_excluded == 2
-    assert result.hit_rate == 1.0
+    assert result.hit_rate == 0.5
     assert result.hits == 2
