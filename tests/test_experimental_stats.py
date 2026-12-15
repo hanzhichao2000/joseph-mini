@@ -45,6 +45,34 @@ def test_monthly_scores_drops_short_month_and_computes_metrics():
     assert result.high_minus_low == pytest.approx(1.0)
 
 
+def test_median_split_omits_constant_and_midpoint_ties():
+    dates = [date(2025, 1, day) for day in range(1, 7)]
+    constant = monthly_scores(dates, [1] * 6, [1, 2, 3, 4, 5, 6], horizon="5d")
+    assert np.isnan(constant.high_minus_low)
+    assert (constant.n_low, constant.n_high) == (0, 0)
+    scores = [1, 2, 3, 3, 4, 5]
+    returns = [1, 2, 10, 20, 5, 6]
+    result = monthly_scores(dates, scores, returns, horizon="5d")
+    reverse = monthly_scores(dates[::-1], scores[::-1], returns[::-1], horizon="5d")
+    assert result == reverse
+    assert (result.n_low, result.n_high) == (2, 2)
+    assert result.high_minus_low == pytest.approx(4.0)
+
+
+def test_monthly_ic_uses_two_variable_observations_and_drops_singleton():
+    result = monthly_scores(
+        [date(2025, 1, 1), date(2025, 1, 2), date(2025, 2, 1)],
+        [1, 2, 0],
+        [2, 1, 1],
+        horizon="1d",
+    )
+    assert result.valid_months == 1
+    assert result.dropped_months == 1
+    assert result.monthly_ic["2025-01"] == pytest.approx(-1.0)
+    assert result.zero_excluded == 1
+    assert result.hit_rate == 1.0
+
+
 def test_hac_rejects_insufficient_data():
     with pytest.raises(ValueError):
         tsic_regression(np.array([1.0, 2.0, 3.0]), np.array([2.0, 3.0, 4.0]), lag=3)
