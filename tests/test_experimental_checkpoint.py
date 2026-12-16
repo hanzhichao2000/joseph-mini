@@ -8,8 +8,10 @@ import numpy as np
 import pytest
 
 from joseph_mini.experimental import stats
+from joseph_mini.experimental._canonical import canonical_json
 from joseph_mini.experimental.holdout import (
     DiscoveryView,
+    HoldoutError,
     FamilySpec,
     HoldoutRegistry,
     drop_cross_boundary_labels,
@@ -287,11 +289,18 @@ def test_fixed_trial_list_checkpoint(tmp_path):
             rules,
             {"series.npz": hashlib.sha256(series_path.read_bytes()).hexdigest()},
             frozen_at=NOW,
+            population=test_set,
         )
         stored_manifest = json.loads(
             (holdout.root / "families" / family.family_id / "frozen.json").read_text()
         )
-        replay = stats.select_survivors(test_set, **stored_manifest["rules"])
+        expected_digest = hashlib.sha256(
+            canonical_json(sorted(item.trial_key for item in test_set)).encode()
+        ).hexdigest()[:32]
+        assert stored_manifest["population_digest"] == expected_digest
+        with pytest.raises(HoldoutError, match=f"^population_mismatch:{family.family_id}$"):
+            holdout.replay(family.family_id, test_set[:-1])
+        replay = holdout.replay(family.family_id, test_set)
         control = stats.random_control(
             rounds=3,
             candidates=len(test_set),
