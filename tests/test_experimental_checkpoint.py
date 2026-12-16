@@ -1,6 +1,7 @@
 import hashlib
 import inspect
 import json
+import shutil
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -160,6 +161,48 @@ def test_holdout_perturbation_does_not_change_discovery(tmp_path, monkeypatch):
     test_fixed_trial_list_checkpoint(tmp_path / "perturbed")
     assert observations[0] == observations[1]
     np.testing.assert_array_equal(observed_inputs[0], observed_inputs[1])
+
+
+def test_file_holdout_perturbation_preserves_discovery_manifest(tmp_path, monkeypatch):
+    module = __import__(__name__, fromlist=["FIXTURES"])
+    regression = stats.tsic_regression
+    freeze = HoldoutRegistry.freeze
+    observations = []
+
+    def capture_regression(*args, **kwargs):
+        result = regression(*args, **kwargs)
+        observations[-1][0].append(result)
+        return result
+
+    def capture_freeze(*args, **kwargs):
+        result = freeze(*args, **kwargs)
+        observations[-1][1].append(result)
+        return result
+
+    monkeypatch.setattr(stats, "tsic_regression", capture_regression)
+    monkeypatch.setattr(HoldoutRegistry, "freeze", capture_freeze)
+    original_fixtures = FIXTURES
+    for name in ("original", "perturbed"):
+        source = tmp_path / name / "fixtures"
+        shutil.copytree(original_fixtures, source)
+        if name == "perturbed":
+            path = source / "series.npz"
+            with np.load(path) as data:
+                values = {key: data[key].copy() for key in data.files}
+            holdout = values["dates"] >= np.datetime64("2024-08-01")
+            values["scores"][:, holdout] = -999999.0
+            values["forward_returns"][holdout] = 999999.0
+            np.savez(path, **values)
+        monkeypatch.setattr(module, "FIXTURES", source)
+        observations.append(([], []))
+        test_fixed_trial_list_checkpoint(tmp_path / name / "run")
+    original, perturbed = (observation[1][0] for observation in observations)
+    assert observations[0][0] == observations[1][0]
+    assert original.candidates == perturbed.candidates
+    assert original.manifest_hash == perturbed.manifest_hash
+    assert original.data_pins["discovery"] == perturbed.data_pins["discovery"]
+    assert original.source_fingerprint != perturbed.source_fingerprint
+    print(f"manifest hashes: {original.manifest_hash} {perturbed.manifest_hash}")
 
 
 def test_fixed_trial_list_checkpoint(tmp_path):
