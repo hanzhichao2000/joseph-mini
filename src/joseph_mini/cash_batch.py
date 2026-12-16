@@ -15,6 +15,8 @@ class CashSession:
     dividends: Mapping[str, float]
     splits: Mapping[str, float]
     pay_dates: Mapping[str, date] = field(default_factory=dict)
+    split_rounding: Mapping[str, str] = field(default_factory=dict)
+    suspended: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -63,8 +65,18 @@ def run_cash_batch(
                 amount = _amount(dividends[held])
                 pending[payment] = pending.get(payment, Decimal(0)) + shares * amount
                 dividends = {held: 0.0}
+        blocked = held in session.suspended or target in session.suspended
         fill = settle(
-            cash, held, shares, target, session.prices, dividends, session.splits, fee_bp, slip_bp
+            cash,
+            held,
+            shares,
+            held if blocked else target,
+            session.prices,
+            dividends,
+            session.splits,
+            fee_bp,
+            slip_bp,
+            split_rounding=session.split_rounding.get(held),
         )
         if paid:
             fill = replace(fill, dividend=float(_amount(fill.dividend) + paid))

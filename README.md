@@ -268,7 +268,7 @@ day = settle(100, "", 0, "A", {"A": 10}, {}, {}, fee_bp=5)
 held = settle(day.cash, day.symbol, day.shares, "A", {"A": 5}, {"A": 0}, {"A": 2}, 5)
 ```
 
-Provide unadjusted closing prices, dividends per prior share and positive integer
+Provide unadjusted closing prices, dividends per prior share and by default positive integer
 split multipliers (use 0 and 1 for a held asset without actions). Distributions
 credit before the split. A switch sells all shares and buys whole shares with
 available cash. Unaffordable purchases leave cash. Fees and optional slippage
@@ -284,4 +284,10 @@ session date. Restrict its inputs to the prior close. Return a symbol to rotate,
 an empty string for cash or None to skip review. A missed purchase needs a new
 decision. For deferred distributions supply pay_dates on the ex-date and
 include payment sessions. Add CashDay.receivable to settlement.nav for equity.
+For a fractional conversion, set the symbol's ratio in `splits` and its
+`split_rounding` entry to `"up"` or `"down"`. Rounding applies to the total
+opening units after multiplication. No cash compensation is modeled.
+List halted symbols in `suspended` and provide a valuation mark for held
+units. A halt on either side skips the entire switch. The requested target
+stays in the log and the next review must issue a fresh decision.
 This in-memory path leaves the configured futures batch and order routing unchanged.
