@@ -32,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.path_config.suffix.lower() == ".json"
             else yaml.load(text, Loader=_UniqueLoader)
         )
-        if isinstance(raw, dict) and "cash_plugin" in raw:
+        if isinstance(raw, dict) and "trading_gateway" in raw:
             if (args.start is None) != (args.end is None):
                 raise ValueError("start and end must be supplied together")
             if args.start is not None:

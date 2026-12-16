@@ -55,23 +55,12 @@ def test_single_position_is_held_and_empty_weights_exit():
 
 
 def test_actual_cli_loads_external_plugin_once(tmp_path):
-    plugin = tmp_path / "fixture_plugin.py"
-    plugin.write_text("""from datetime import date
-from joseph_mini.cash_batch import CashSession
-from joseph_mini.cash_cli import CashBatchInput
-from joseph_mini.cash_weights import CashAccountPlan
+    from pathlib import Path
 
-def build(config):
-    rows = [CashSession(date(2024,1,2), {"X":10}, {}, {})]
-    plan = CashAccountPlan(date(2024,1,1), config["capital"], config["fee_bp"], lambda a,b: {"X":1})
-    return CashBatchInput(rows, {"strategy": plan, "benchmark": plan})
-""")
-    config = tmp_path / "config.yaml"
-    config.write_text(
-        "cash_plugin: fixture_plugin:build\nstart: 2024-01-02\nend: 2024-01-02\ncapital: 100\nfee_bp: 5\n"
-    )
+    example = Path(__file__).resolve().parents[1] / "examples" / "cash_batch"
+    config = example / "config.yaml"
     output = tmp_path / "out"
-    env = {**os.environ, "PYTHONPATH": str(tmp_path)}
+    env = {**os.environ, "PYTHONPATH": str(example)}
     executable = os.path.join(os.path.dirname(sys.executable), "joseph")
     proc = subprocess.run(
         [executable, "batch", "--path-config", str(config), "--dir-output", str(output)],
@@ -82,8 +71,8 @@ def build(config):
     )
     assert proc.returncode == 0, proc.stderr
     results = json.loads((output / "cash_daily.json").read_text())
-    assert results["strategy"][0]["equity"] == pytest.approx(99.955)
-    assert results["benchmark"] == results["strategy"]
+    assert results["top assets"][0]["equity"] == pytest.approx(99950.025)
+    assert results["benchmark"][0]["equity"] < 100000
 
 
 def test_conversion_and_weight_validation():
@@ -117,3 +106,44 @@ def test_float_roundoff_weights_are_normalized_but_overallocation_is_rejected():
     assert row.nav == 100
     with pytest.raises(ValueError, match="Weights exceed one"):
         run({"X": 0.6, "Y": 0.400000000001})
+
+
+def test_gateway_costs_apply_to_sizing_and_sales():
+    from decimal import Decimal
+
+    class Gateway:
+        def quote(self, *, symbol, previous_day, day, close, quantity):
+            notional = close * quantity * (Decimal("1.01") if quantity > 0 else Decimal("0.99"))
+            return notional, abs(notional) * Decimal("0.01")
+
+    sessions = [CashSession(date(2024, 1, d), {"X": 10}, {"X": 0}, {"X": 1}) for d in (2, 3)]
+    choices = iter([{"X": 1}, {}])
+    rows = run_cash_weights(
+        sessions, CashAccountPlan(date(2024, 1, 1), 100, 0, lambda a, b: next(choices), Gateway())
+    )
+    assert rows[0].holdings == {"X": 9}
+    assert rows[0].cash == pytest.approx(8.191)
+    assert rows[1].cash == pytest.approx(96.4)
+
+
+def test_cash_config_rejects_invalid_before_provider_runs(monkeypatch):
+    from copy import deepcopy
+    from pathlib import Path
+
+    import yaml
+
+    from joseph_mini.cash_config import CashConfig, instantiate
+
+    example = Path(__file__).resolve().parents[1] / "examples" / "cash_batch"
+    monkeypatch.syspath_prepend(str(example))
+    raw = yaml.safe_load((example / "config.yaml").read_text())
+    for mutate in (
+        lambda c: c["strategies"][0]["params"].update(factor="missing"),
+        lambda c: c["strategies"][0].update(klass="missing"),
+        lambda c: c["factors"].append(c["factors"][0]),
+        lambda c: c.update(fee_bp=5),
+    ):
+        invalid = deepcopy(raw)
+        mutate(invalid)
+        with pytest.raises(ValueError):
+            instantiate(CashConfig.model_validate(invalid))

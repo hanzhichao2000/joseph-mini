@@ -1,6 +1,5 @@
 """Adapter from an explicit cash-plan factory to the batch command."""
 
-import importlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -10,6 +9,7 @@ from typing import Any
 
 from joseph_mini.batch_results import reserve_output
 from joseph_mini.cash_batch import CashSession
+from joseph_mini.cash_config import CashConfig, instantiate
 from joseph_mini.cash_weights import CashAccountPlan, run_cash_weights
 
 
@@ -39,28 +39,28 @@ def run_cash_plans(batch: CashBatchInput) -> dict[str, list[dict[str, Any]]]:
 
 
 def run_cash_cli(config: Mapping[str, Any], output: Path) -> None:
-    """Load the named external factory exactly once and publish daily account NAV."""
-    factory_path = config.get("cash_plugin")
-    if not isinstance(factory_path, str) or factory_path.count(":") != 1:
-        raise ValueError("cash_plugin must be module:function")
-    module, name = factory_path.split(":")
-    if (
-        not module
-        or not name
-        or not all(part.isidentifier() for part in module.split("."))
-        or not name.isidentifier()
+    """Validate components, then run independently funded accounts."""
+    parsed = CashConfig.model_validate(config)
+    factors, strategies, portfolios, gateway, builder = instantiate(parsed)
+    sessions, previous_day, decisions = builder(
+        parsed.model_dump(), factors, strategies, portfolios
+    )
+    if not isinstance(sessions, list) or not all(isinstance(row, CashSession) for row in sessions):
+        raise ValueError("invalid cash sessions")
+    if not isinstance(previous_day, date) or not isinstance(decisions, dict):
+        raise TypeError("invalid daily inputs")
+    if not set(strategies).issubset(decisions) or any(
+        not isinstance(key, str) or not key.strip() or not callable(value)
+        for key, value in decisions.items()
     ):
-        raise ValueError("invalid cash_plugin")
-    start, end = date.fromisoformat(str(config["start"])), date.fromisoformat(str(config["end"]))
-    if start > end:
-        raise ValueError("invalid date window")
-    factory = getattr(importlib.import_module(module), name)
-    batch = factory(dict(config))
-    if not isinstance(batch, CashBatchInput):
-        raise TypeError("cash plugin must return CashBatchInput")
-    if any(not start <= row.day <= end for row in batch.sessions):
+        raise ValueError("invalid daily decisions")
+    if any(not parsed.start <= row.day <= parsed.end for row in sessions):
         raise ValueError("session outside date window")
-    results = run_cash_plans(batch)
+    accounts = {
+        key: CashAccountPlan(previous_day, parsed.account.initial_capital, 0, decide, gateway)
+        for key, decide in decisions.items()
+    }
+    results = run_cash_plans(CashBatchInput(sessions, accounts))
     reserve_output(output)
     (output / "cash_daily.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     (output / ".batch-incomplete").unlink()

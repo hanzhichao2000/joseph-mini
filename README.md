@@ -318,18 +318,28 @@ cash payment dates, conversions and suspensions.
 
 ### Cash accounts with external strategy plans
 
-The batch command also accepts a `cash_plugin` factory for close-settled cash
-accounts. The factory is an importable `module:function`, called once with the
-configuration mapping. It returns `CashBatchInput(sessions, accounts)`: a shared
-list of `CashSession` values and a mapping of account names to independent
-`CashAccountPlan(previous_day, capital, fee_bp, decide)` values. This allows a
-single data load to provide a strategy and several benchmarks. The factory owns
-data access, factor and portfolio parameters, and signal generation; Mini
-has no dependency on the factory's data provider or strategy package.
+The batch command accepts the composable cash configuration shown in
+`examples/cash_batch/config.yaml`. It declares dates, explicit plugin modules,
+DAL capability provider lists, a named universe, factors, strategies and their
+portfolios, initial capital, and a cash trading gateway with execution costs.
+IDs may contain spaces. Strategy and portfolio `params.factor` values reference
+factor IDs. Each plugin exports any of `FACTORS`, `STRATEGIES`, `PORTFOLIOS`,
+`CASH_GATEWAYS`, and `DAILY_INPUTS` dictionaries. Duplicate registrations and
+unknown classes or references fail validation.
+
+The first `dal.sources.daily_bars` provider selects a `DAILY_INPUTS` builder.
+It receives the normalized configuration dictionary and instantiated factors,
+strategies, and portfolios keyed by ID (portfolios by strategy ID). It returns
+`(sessions, previous_day, decisions)`, including every strategy ID and any
+additional benchmark accounts. Each decision is a callable; every account starts
+with the configured capital. The adapter owns data access, calendar completeness,
+provider validation and scheduling. The gateway's `quote` prices each signed
+quantity and returns signed notional and commission; sizing and settlement use
+those same quotes. The included plugin is synthetic and needs no external data.
 
 For each session, `decide(previous_day, execution_day)` returns weights by symbol,
 `{}` to move to cash, or `None` to hold until a review. Weights are nonnegative
-and sum to at most one; machine-precision excess is normalized to one. The factory
+and sum to at most one; machine-precision excess is normalized to one. The adapter
 must use only information available by the
 previous close; Mini cannot inspect or enforce its data access. Decisions execute
 at the next supplied close. Whole units, turnover fees, dividend receivables,
