@@ -82,6 +82,9 @@ integrity checks cannot authenticate the packet or establish acceptance.
 
 ## Gateway setting
 
+The reference order owner accepts fixed quantities only. It rejects cash budgets and funding
+references before registering or submitting an order.
+
 The `gateway` setting names an installed gateway plugin; it defaults to `gw-bar`, the bar gateway
 of `joseph-trading-gw`. An id that is not installed fails before any data is read, and the run
 record names the gateway that was attached. Mini imports the gateway host only: the bar plugin is
@@ -226,3 +229,28 @@ by the engine's settlement cutoff. If a required price is unavailable at that cu
 reports a settlement gap. Settlement also requires the contract multiplier and margin rate
 visible at that cutoff. Intraday margin uses the rate already visible at the first replay
 event of the session. Contracts the engine does not use need no settlement inputs.
+
+## Historical portfolio volatility
+
+Declare one fixed portfolio per consumer. Supply the ordered session calendar, decision date,
+timezone-aware cutoff and local source bindings for that date. The source must publish positive
+finite closes with verified availability by the cutoff. A 60-return window needs 61 closes per
+symbol. Incomplete or mismatched coverage stops the calculation.
+
+```python
+from joseph_dal.demand import plan_daily
+from joseph_dal.daily_inputs import prepare_daily
+from joseph_mini.portfolio_risk import PortfolioVolatility
+
+risk = PortfolioVolatility("example", "1", ("A", "B"), 60)
+plan = plan_daily({"portfolio": [risk.window()]}, sessions=sessions, cutoffs={day: cutoff})
+report = prepare_daily(plan, sources, cache_dir=cache_dir)
+volatility = risk.calculate(
+    report, consumer="portfolio", sessions=sessions, evaluation=day, cutoff=cutoff
+)
+```
+
+Preparation reads cached observations by default. With a trusted source, explicitly pass
+`allow_acquire=True` to prepare missing observations. The result is the unannualized sample
+standard deviation (ddof 1) of daily simple returns on a daily-rebalanced equal-weight portfolio.
+This diagnostic leaves capital allocation, live risk limits and order routing unchanged.
