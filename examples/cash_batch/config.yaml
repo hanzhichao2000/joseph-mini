@@ -1,0 +1,6 @@
+cash_plugin: plugin:build
+start: 2024-01-02
+end: 2024-01-03
+account:
+  initial_capital: 100000
+fee_bp: 5

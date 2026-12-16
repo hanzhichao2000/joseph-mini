@@ -315,3 +315,37 @@ the same cash sessions and an execution-date to eligible-symbols mapping.
 Both let weights drift between reviews. The funded benchmark sizes whole
 units against a common budget after reserving fees on net trades. It honors
 cash payment dates, conversions and suspensions.
+
+### Cash accounts with external strategy plans
+
+The batch command also accepts a `cash_plugin` factory for close-settled cash
+accounts. The factory is an importable `module:function`, called once with the
+configuration mapping. It returns `CashBatchInput(sessions, accounts)`: a shared
+list of `CashSession` values and a mapping of account names to independent
+`CashAccountPlan(previous_day, capital, fee_bp, decide)` values. This allows a
+single data load to provide a strategy and several benchmarks. The factory owns
+data access, factor and portfolio parameters, and signal generation; Mini
+has no dependency on the factory's data provider or strategy package.
+
+For each session, `decide(previous_day, execution_day)` returns weights by symbol,
+`{}` to move to cash, or `None` to hold until a review. Weights are nonnegative
+and sum to at most one. The factory must use only information available by the
+previous close; Mini cannot inspect or enforce its data access. Decisions execute
+at the next supplied close. Whole units, turnover fees, dividend receivables,
+conversions and suspensions affect account NAV. A suspension of any held or
+targeted instrument skips that day's rebalance; a repeated single-asset 100%
+target holds its units. Pay-date sessions must be included in the calendar.
+The existing single-position and futures interfaces remain available.
+
+Run the included synthetic plugin with:
+
+```sh
+PYTHONPATH=examples/cash_batch joseph batch \
+  --path-config examples/cash_batch/config.yaml --dir-output /tmp/cash-example
+```
+
+The output `cash_daily.json` maps account names to daily records containing
+`trading_date`, `equity`, `cash`, `receivable`, and `fees`. It contains no
+market history or individual trades. Python callers can run the identical logic
+with `joseph_mini.cash_cli.run_cash_plans` and use the returned daily records
+for P&L analysis. The output directory must be new or empty.
