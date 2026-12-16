@@ -68,3 +68,24 @@ def test_batch_deferred_income_survives_switch_without_funding_it():
     assert hold.settlement.cash == 10 and hold.settlement.nav == 100
     with pytest.raises(ValueError, match="increasing"):
         run(sessions + sessions)
+
+
+def test_deferred_payment_funds_exactly_one_share():
+    from datetime import date
+
+    from joseph_mini.cash_batch import CashSession, run_cash_batch
+
+    start, buy, sell, pay = (date(2025, 1, i) for i in range(1, 5))
+    ledger = run_cash_batch(
+        [
+            CashSession(buy, {"A": 1}, {}, {}),
+            CashSession(sell, {"A": 0.10}, {"A": 0.01}, {"A": 1}, {"A": pay}),
+            CashSession(pay, {"B": 0.33}, {}, {}),
+        ],
+        lambda prior, day: {buy: "A", sell: "", pay: "B"}[day],
+        previous_day=start,
+        capital=3,
+        fee_bp=0,
+    )
+    assert ledger[-1].settlement.bought == 1
+    assert ledger[-1].settlement.cash == 0

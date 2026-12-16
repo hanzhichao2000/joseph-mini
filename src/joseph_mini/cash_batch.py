@@ -3,8 +3,9 @@
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date
+from decimal import Decimal
 
-from joseph_mini.cash import Settlement, settle
+from joseph_mini.cash import Settlement, _amount, settle
 
 
 @dataclass(frozen=True)
@@ -41,7 +42,7 @@ def run_cash_batch(
     Unpaid income remains in NAV after a sale but cannot finance purchases.
     """
     cash, held, shares = capital, "", 0
-    pending: dict[date, float] = {}
+    pending: dict[date, Decimal] = {}
     ledger = []
     for session in sessions:
         day = session.day
@@ -49,24 +50,24 @@ def run_cash_batch(
             raise ValueError("Expected increasing sessions including dividend payment dates")
         decision = decide(previous_day, day)
         target = held if decision is None else decision
-        paid = pending.pop(day, 0.0)
-        cash += paid
+        paid = pending.pop(day, Decimal(0))
+        cash = float(_amount(cash) + paid)
         dividends = session.dividends
         if held and held in session.pay_dates:
             payment = session.pay_dates[held]
             if payment < day:
                 raise ValueError("Payment precedes ex-date")
             if payment > day:
-                amount = dividends[held]
-                if not 0 <= amount < float("inf"):
-                    raise ValueError("Invalid deferred dividend")
-                pending[payment] = pending.get(payment, 0.0) + shares * amount
+                if held not in dividends:
+                    raise ValueError(f"Missing dividend for {held}")
+                amount = _amount(dividends[held])
+                pending[payment] = pending.get(payment, Decimal(0)) + shares * amount
                 dividends = {held: 0.0}
         fill = settle(
             cash, held, shares, target, session.prices, dividends, session.splits, fee_bp, slip_bp
         )
         if paid:
-            fill = replace(fill, dividend=fill.dividend + paid)
+            fill = replace(fill, dividend=float(_amount(fill.dividend) + paid))
         cash, held, shares = fill.cash, fill.symbol, fill.shares
         ledger.append(
             CashDay(
@@ -74,7 +75,7 @@ def run_cash_batch(
                 previous_day if decision is not None else None,
                 target,
                 fill,
-                sum(pending.values(), 0.0),
+                float(sum(pending.values())),
             )
         )
         previous_day = day
