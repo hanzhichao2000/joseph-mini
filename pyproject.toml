@@ -27,8 +27,7 @@ dependencies = [
 dev = [
     "pytest>=8", "ruff>=0.17.6", "mypy>=2.4.1", "pre-commit>=3", "pandas>=2", "types-PyYAML>=6",
     "joseph-dal-universe-futures @ git+https://github.com/hanzhichao2000/joseph-dal.git@05a7a71940923864207ec80ee9089aaca68184e4#subdirectory=providers/universe-futures",
-    # temporary: PR hanzhichao2000/joseph-alpha#14 head; re-pin to main after it merges
-    "joseph-alpha @ git+https://github.com/hanzhichao2000/joseph-alpha.git@a6869ce239545f2aa8f8a972743e3f1fdfbe17fd",
+    "joseph-alpha @ git+https://github.com/hanzhichao2000/joseph-alpha.git@65f523fe042a4a4c2713824246e062147a369660",
 ]
 ux = ["rich>=14.3.3"]
 
