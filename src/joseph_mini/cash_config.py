@@ -2,6 +2,7 @@
 
 import importlib
 from datetime import date
+from decimal import Decimal
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -47,6 +48,19 @@ class Gateway(Model):
     klass: str = Field(min_length=1)
     params: dict[str, Any] = Field(default_factory=dict)
     execution_costs: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_costs(self) -> "Gateway":
+        cost_keys = {"commission_bp", "slippage_bp"}
+        if cost_keys.intersection(self.params) or set(self.execution_costs) - cost_keys:
+            raise ValueError("execution costs must be declared in execution_costs")
+        for value in self.execution_costs.values():
+            if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+                raise ValueError("execution costs must be numeric")  # noqa: TRY004
+            rate = Decimal(str(value))
+            if not rate.is_finite() or not 0 <= rate < 10000:
+                raise ValueError("execution costs must be finite and below 10000 bp")
+        return self
 
 
 class CashConfig(Model):

@@ -147,3 +147,23 @@ def test_cash_config_rejects_invalid_before_provider_runs(monkeypatch):
         mutate(invalid)
         with pytest.raises(ValueError):
             instantiate(CashConfig.model_validate(invalid))
+
+
+@pytest.mark.parametrize(
+    ("section", "key", "value"),
+    [
+        ("params", "commission_bp", 5),
+        ("params", "slippage_bp", 0),
+        ("execution_costs", "fill_timing", "next_close"),
+        ("execution_costs", "other", 1),
+        ("execution_costs", "commission_bp", 10000),
+        ("execution_costs", "commission_bp", float("nan")),
+        ("execution_costs", "slippage_bp", -1),
+        ("execution_costs", "slippage_bp", "5"),
+    ],
+)
+def test_gateway_cost_schema_rejects_misplaced_or_invalid_values(section, key, value):
+    from joseph_mini.cash_config import Gateway
+
+    with pytest.raises(ValueError):
+        Gateway.model_validate({"klass": "CashBarGateway", section: {key: value}})

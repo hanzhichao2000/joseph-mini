@@ -1,7 +1,6 @@
 """Installed command for batch replay."""
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
@@ -9,7 +8,7 @@ import yaml
 from joseph_dal import ProviderDiscoveryError
 
 from joseph_mini.batch import BatchError, _load_plugins, run_batch
-from joseph_mini.batch_config import ConfigError, _unique_pairs, _UniqueLoader, load_config
+from joseph_mini.batch_config import ConfigError, read_config, validate_batch_config
 from joseph_mini.cash_cli import run_cash_cli
 from joseph_mini.runtime import bootstrap_context
 
@@ -24,28 +23,15 @@ def main(argv: list[str] | None = None) -> int:
     batch.add_argument("--end")
     args = parser.parse_args(argv)
     try:
-        if args.path_config.suffix.lower() not in {".yaml", ".yml", ".json"}:
-            raise ValueError("expected a YAML or JSON configuration")
-        text = args.path_config.read_text(encoding="utf-8")
-        raw = (
-            json.loads(text, object_pairs_hook=_unique_pairs)
-            if args.path_config.suffix.lower() == ".json"
-            else yaml.load(text, Loader=_UniqueLoader)
-        )
+        raw = read_config(args.path_config, start=args.start, end=args.end)
         if isinstance(raw, dict) and "trading_gateway" in raw:
-            if (args.start is None) != (args.end is None):
-                raise ValueError("start and end must be supplied together")
-            if args.start is not None:
-                raw.update(start=args.start, end=args.end)
             try:
                 run_cash_cli(raw, args.dir_output)
             except (Exception, KeyboardInterrupt):  # noqa: BLE001
                 print("joseph batch: execution or output publication failed", file=sys.stderr)
                 return 1
             return 0
-        if (args.start is None) != (args.end is None):
-            raise ValueError("start and end must be supplied together")
-        config = load_config(args.path_config, start=args.start, end=args.end)
+        config = validate_batch_config(raw)
     except ConfigError as exc:
         print(f"joseph batch: {exc}", file=sys.stderr)
         return 1
