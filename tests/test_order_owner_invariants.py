@@ -1292,7 +1292,18 @@ def test_contract_owner_rejects_mixed_known_and_carried_fill_batch(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "case", ["oversize", "wrong-parent", "duplicate", "split", "altered", "renamed", "deadline"]
+    "case",
+    [
+        "oversize",
+        "wrong-parent",
+        "duplicate",
+        "split",
+        "altered",
+        "renamed",
+        "deadline",
+        "cash_budget",
+        "funding_order_ids",
+    ],
 )
 def test_logical_batch_preflight_refuses_all_before_gateway(case):
     from datetime import datetime
@@ -1347,13 +1358,21 @@ def test_logical_batch_preflight_refuses_all_before_gateway(case):
         }
         child = child.model_copy(update=updates[case])
 
+    amount = case in ("cash_budget", "funding_order_ids")
+    if amount:
+        child = PhysicalOrder.model_validate(
+            {
+                **child.model_dump(exclude={"quantity"}),
+                case: 100 if case == "cash_budget" else ("funding",),
+            }
+        )
+    single = amount or case in ("altered", "renamed", "deadline")
+
     class Planner:
-        features = ("single-physical",) if case in ("altered", "renamed", "deadline") else ()
+        features = ("single-physical",) if single else ()
 
         def plan(self, *args, **kwargs):
-            return PlanResult(
-                (child,) if case in ("altered", "renamed", "deadline") else (child, second)
-            )
+            return PlanResult((child,) if single else (child, second))
 
     session = _RecordingSession()
     ledger, positions = LedgerStore(1000, init_timestamp=at), PositionManager()
@@ -1373,10 +1392,11 @@ def test_logical_batch_preflight_refuses_all_before_gateway(case):
     owner = MiniReferenceOrderOwner(session=session, planner=Planner())
     owner.begin_day(context)
     result = owner.submit_logical(order, marks={symbol: 100}, at=at)
-    assert not result.admitted and len(result.refused) == (
-        1 if case in ("altered", "renamed", "deadline") else 2
-    )
+    assert not result.admitted and len(result.refused) == (1 if single else 2)
     assert not session.submitted
+    if amount:
+        assert result.refused[0].reason == "fixed quantity required"
+        assert owner.logical_status(order.order_id).status == "REJECTED"
     if case == "deadline":
         assert result.refused[0].reason == "deadline-cancel is unsupported"
     assert owner.logical_status(order.order_id).terminal_reason == result.refused[0].reason
