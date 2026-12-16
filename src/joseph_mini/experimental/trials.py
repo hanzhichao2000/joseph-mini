@@ -67,6 +67,13 @@ class SelectionTask:
 
 
 @dataclass(frozen=True)
+class TrialResult:
+    p_value: float | None
+    t_stat: float | None
+    outcome: str | None
+
+
+@dataclass(frozen=True)
 class Trial:
     hypothesis_id: str
     formula_hash: str
@@ -76,10 +83,20 @@ class Trial:
     horizon: str
     batch: str
     run_id: str
-    p_value: float | None
-    outcome: str | None
+    result: TrialResult | None
     prediction_target: str
-    t_stat: float | None = None
+
+    @property
+    def p_value(self) -> float | None:
+        return self.result.p_value if self.result else None
+
+    @property
+    def t_stat(self) -> float | None:
+        return self.result.t_stat if self.result else None
+
+    @property
+    def outcome(self) -> str | None:
+        return self.result.outcome if self.result else None
 
     def __post_init__(self) -> None:
         if self.t_stat is not None and (
@@ -183,6 +200,8 @@ class TrialLedger:
         for data in read_jsonl(path):
             trial = data["trial"]
             trial["window"] = tuple(date.fromisoformat(d) for d in trial["window"])
+            if trial["result"] is not None:
+                trial["result"] = TrialResult(**trial["result"])
             records.append(
                 TrialRecord(
                     Trial(**trial),
@@ -196,6 +215,8 @@ class TrialLedger:
 
     def record(self, trial: Trial, *, recorded_at: datetime) -> TrialRecord:
         when = _timestamp(recorded_at)
+        if (trial.p_value is None) != (trial.t_stat is None):
+            raise ValueError(f"incomplete_result:{trial.trial_key}")
         with self._lock():
             records = self._history_locked()
             first = next(
@@ -274,17 +295,10 @@ class TrialLedger:
                 records[record.trial_key] = record
                 continue
             original = records[record.duplicate_of]
-            updates = {}
-            for name in ("p_value", "outcome"):
-                if (
-                    getattr(original.trial, name) is None
-                    and getattr(record.trial, name) is not None
-                ):
-                    updates[name] = getattr(record.trial, name)
-            if updates:
+            if original.trial.p_value is None and record.trial.p_value is not None:
                 records[record.duplicate_of] = replace(
                     original,
-                    trial=replace(original.trial, **updates),
+                    trial=replace(original.trial, result=record.trial.result),
                     completed_by=record.submission_id,
                     completed_at=record.recorded_at,
                 )

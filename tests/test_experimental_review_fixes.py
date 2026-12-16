@@ -6,7 +6,7 @@ import pytest
 from test_experimental_trials import NOW
 from test_experimental_trials import context as trial_context  # noqa: F401
 
-from joseph_mini.experimental.trials import _identity
+from joseph_mini.experimental.trials import TrialResult, _identity
 
 
 def test_identity_is_strict_and_distinguishes_dates():
@@ -22,9 +22,12 @@ def test_completion_survives_reopen(trial_context, tmp_path):  # noqa: F811
     from joseph_mini.experimental.trials import TrialLedger
 
     ledger, trial, task, registry = trial_context
-    first = ledger.record(replace(trial, p_value=None), recorded_at=NOW)
+    first = ledger.record(replace(trial, result=None), recorded_at=NOW)
     when = NOW + timedelta(seconds=1)
-    duplicate = ledger.record(replace(trial, run_id="B", outcome="passed"), recorded_at=when)
+    duplicate = ledger.record(
+        replace(trial, run_id="B", result=TrialResult(trial.p_value, trial.t_stat, "passed")),
+        recorded_at=when,
+    )
     reopened = TrialLedger(tmp_path / "ledgers", task, registry)
     completed = reopened.test_set()[0]
     assert completed.trial.p_value == trial.p_value and completed.trial.outcome == "passed"
@@ -54,7 +57,10 @@ def test_ids_and_invalid_fields(trial_context):  # noqa: F811
         ("outcome", ""),
     ):
         with pytest.raises((TypeError, ValueError)):
-            replace(trial, **{field: value})
+            replace(trial, result=replace(trial.result, **{field: value})) if field in (
+                "p_value",
+                "outcome",
+            ) else replace(trial, **{field: value})
     for field, value in (("budget", True), ("research_goal", ""), ("related_history", "bad")):
         with pytest.raises((TypeError, ValueError)):
             replace(task, **{field: value})

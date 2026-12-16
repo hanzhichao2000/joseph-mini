@@ -17,7 +17,7 @@ from joseph_mini.experimental.holdout import (
     drop_cross_boundary_labels,
 )
 from joseph_mini.experimental.hypothesis import HypothesisRegistry, HypothesisSpec
-from joseph_mini.experimental.trials import SelectionTask, Trial, TrialLedger
+from joseph_mini.experimental.trials import SelectionTask, Trial, TrialLedger, TrialResult
 
 FIXTURES = Path(__file__).parent / "fixtures" / "experimental" / "research_governance"
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -83,7 +83,7 @@ def test_candidate_receives_only_discovery_rows(tmp_path, monkeypatch):
 
 def test_ten_day_fixture_uses_its_own_filtered_labels():
     batch = json.loads((FIXTURES / "trials_batch3.json").read_text())
-    trial = next(item for item in batch if item["hypothesis"] == 1 and item["p_value"] is not None)
+    trial = next(item for item in batch if item["hypothesis"] == 1 and item["result"] is not None)
     with np.load(FIXTURES / "series.npz") as series:
         discovery = series["dates"] < np.datetime64("2024-08-01")
         dates = series["dates"][discovery].astype(object)
@@ -97,7 +97,7 @@ def test_ten_day_fixture_uses_its_own_filtered_labels():
         )
         # Cross-runner drift is ~1.5e-12 relative; 1e-9 gives three orders of margin
         # and is 1000x tighter than pytest's default relative tolerance of 1e-6.
-        assert result.p_value == pytest.approx(trial["p_value"], rel=1e-9, abs=0)
+        assert result.p_value == pytest.approx(trial["result"]["p_value"], rel=1e-9, abs=0)
 
 
 def test_holdout_perturbation_does_not_change_discovery(tmp_path, monkeypatch):
@@ -188,6 +188,8 @@ def test_fixed_trial_list_checkpoint(tmp_path):
         for item in json.loads((FIXTURES / f"trials_batch{batch}.json").read_text()):
             hypothesis = [first.hypothesis_id, revised.hypothesis_id][item.pop("hypothesis")]
             item["window"] = tuple(date.fromisoformat(d) for d in item["window"])
+            if item["result"] is not None:
+                item["result"] = TrialResult(**item["result"])
             ledger.record(
                 Trial(
                     hypothesis_id=hypothesis,

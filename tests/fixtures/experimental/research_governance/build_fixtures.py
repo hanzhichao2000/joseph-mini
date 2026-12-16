@@ -60,11 +60,13 @@ def trial(i: int, hypothesis: int = 0) -> dict:
         "window": ["2024-01-01", "2024-12-31"],
         "horizon": (spec, revised)[hypothesis]["horizon"],
         "prediction_target": (spec, revised)[hypothesis]["prediction_target"],
-        "p_value": None
+        "result": None
         if i % 13 == 0
-        else results[(spec, revised)[hypothesis]["horizon"]][i % 10].p_value,
-        "t_stat": results[(spec, revised)[hypothesis]["horizon"]][i % 10].t_stat,
-        "outcome": None,
+        else {
+            "p_value": results[(spec, revised)[hypothesis]["horizon"]][i % 10].p_value,
+            "t_stat": results[(spec, revised)[hypothesis]["horizon"]][i % 10].t_stat,
+            "outcome": None,
+        },
     }
 
 

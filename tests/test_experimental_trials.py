@@ -4,7 +4,7 @@ from datetime import UTC, date, datetime
 import pytest
 
 from joseph_mini.experimental.hypothesis import HypothesisError, HypothesisRegistry, HypothesisSpec
-from joseph_mini.experimental.trials import SelectionTask, Trial, TrialLedger
+from joseph_mini.experimental.trials import SelectionTask, Trial, TrialLedger, TrialResult
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -29,8 +29,7 @@ def context(tmp_path):
         "5d",
         "batch",
         "A",
-        0.01,
-        None,
+        TrialResult(0.01, 2.0, None),
         "target",
     )
     return ledger, trial, task, registry
@@ -42,7 +41,10 @@ def test_mismatched_registered_direction_and_horizon_refused_without_writing(con
         ValueError, match=f"^hypothesis_binding_mismatch:{trial.hypothesis_id}:direction$"
     ):
         ledger.record(
-            replace(trial, direction="negative", horizon="99d", p_value=1e-5), recorded_at=NOW
+            replace(
+                trial, direction="negative", horizon="99d", result=TrialResult(1e-5, 2.0, None)
+            ),
+            recorded_at=NOW,
         )
     assert ledger.selection_count() == 0
     assert ledger.test_set() == []
@@ -106,7 +108,12 @@ def test_missing_p_values_excluded_and_counted(context):
     ledger.raise_budget(6, "six trials")
     for i in range(6):
         ledger.record(
-            replace(trial, params_hash=str(i), p_value=None if i == 2 else 0.01), recorded_at=NOW
+            replace(
+                trial,
+                params_hash=str(i),
+                result=None if i == 2 else TrialResult(0.01, 2.0, None),
+            ),
+            recorded_at=NOW,
         )
     assert len(ledger.test_set()) == 5
     assert [r.trial.params_hash for r in ledger.excluded_from_test()] == ["2"]

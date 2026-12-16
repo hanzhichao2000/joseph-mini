@@ -1,21 +1,22 @@
 import json
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from joseph_mini.experimental.holdout import drop_cross_boundary_labels
 from joseph_mini.experimental.hypothesis import HypothesisRegistry, HypothesisSpec
-from joseph_mini.experimental.stats import fdr, select_survivors
-from joseph_mini.experimental.trials import SelectionTask, Trial, TrialLedger
+from joseph_mini.experimental.stats import fdr, select_survivors, tsic_regression
+from joseph_mini.experimental.trials import SelectionTask, Trial, TrialLedger, TrialResult
 
 ROOT = Path(__file__).parent
 FIXTURES = ROOT / "fixtures" / "experimental" / "research_governance"
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
-def make_ledger(root, one_batch=False):
+def make_ledger(root, one_batch=False, interrupt=False):
     registry = HypothesisRegistry(root / "registry")
     specs = json.loads((FIXTURES / "hypotheses.json").read_text())
     for spec in specs:
@@ -27,16 +28,23 @@ def make_ledger(root, one_batch=False):
         "goal", "return", "scope", (date(2025, 1, 1), date(2025, 2, 1)), (), "space", 120
     )
     ledger = TrialLedger(root / "ledgers", task, registry)
+    interrupted_key = None
     for batch in range(1, 4):
         for data in json.loads((FIXTURES / f"trials_batch{batch}.json").read_text()):
             hypothesis = (first, second)[data.pop("hypothesis")]
             data["window"] = tuple(date.fromisoformat(d) for d in data["window"])
+            if data["result"] is not None:
+                data["result"] = TrialResult(**data["result"])
             trial = Trial(
                 hypothesis_id=hypothesis.hypothesis_id,
                 batch="1" if one_batch else str(batch),
                 run_id="A" if batch < 3 else "B",
                 **data,
             )
+            if interrupt and interrupted_key is None and trial.result is not None:
+                interrupted_key = trial.trial_key
+            if interrupt and trial.trial_key == interrupted_key:
+                trial = replace(trial, result=None)
             ledger.record(trial, recorded_at=NOW)
     return ledger
 
@@ -45,7 +53,9 @@ def make_ledger(root, one_batch=False):
 def test_incomplete_result_is_rejected(tmp_path, p_value, t_stat):
     ledger = make_ledger(tmp_path)
     trial = replace(
-        ledger.test_set()[0].trial, params_hash="incomplete", p_value=p_value, t_stat=t_stat
+        ledger.test_set()[0].trial,
+        params_hash="incomplete",
+        result=TrialResult(p_value, t_stat, None),
     )
     before = ledger.selection_count()
     with pytest.raises(ValueError, match=f"^incomplete_result:{trial.trial_key}$"):
@@ -55,17 +65,29 @@ def test_incomplete_result_is_rejected(tmp_path, p_value, t_stat):
 
 def test_interrupted_result_replay_matches_uninterrupted_fixture(tmp_path):
     baseline = make_ledger(tmp_path / "baseline")
-    interrupted = make_ledger(tmp_path / "interrupted")
-    original = interrupted.test_set()[0].trial
-    # Recreate the ledger with one incomplete submission followed by its completed duplicate.
-    path = interrupted.root / "trials.jsonl"
-    records = [json.loads(line) for line in path.read_text().splitlines()]
-    first = next(item for item in records if item["trial_key"] == original.trial_key)
-    first["trial"]["p_value"] = None
-    first["trial"]["t_stat"] = None
-    first["trial"]["outcome"] = None
-    path.write_text("".join(json.dumps(item) + "\n" for item in records))
-    completion = interrupted.record(replace(original, run_id="completion"), recorded_at=NOW)
+    interrupted = make_ledger(tmp_path / "interrupted", interrupt=True)
+    original = baseline.test_set()[0].trial
+    interrupted = TrialLedger(
+        tmp_path / "interrupted" / "ledgers", interrupted.selection_task, interrupted.registry
+    )
+    with np.load(FIXTURES / "series.npz") as series:
+        discovery = series["dates"] < np.datetime64("2024-08-01")
+        dates = series["dates"][discovery].astype(object)
+        mask, _ = drop_cross_boundary_labels(
+            dates, [timedelta(days=5)] * len(dates), date(2024, 8, 1)
+        )
+        index = list(series["formula_hashes"]).index(original.formula_hash)
+        result = tsic_regression(
+            series["scores"][index, discovery][mask], series["forward_returns"][discovery][mask]
+        )
+    completion = interrupted.record(
+        replace(
+            original,
+            run_id="completion",
+            result=TrialResult(result.p_value, result.t_stat, original.outcome),
+        ),
+        recorded_at=NOW,
+    )
     reopened = TrialLedger(
         tmp_path / "interrupted" / "ledgers", interrupted.selection_task, interrupted.registry
     )
@@ -77,21 +99,26 @@ def test_interrupted_result_replay_matches_uninterrupted_fixture(tmp_path):
     )
     assert effective.completed_by == completion.submission_id
     assert effective.completed_at == completion.recorded_at
-    rules = dict(
-        stage="discovery_screening",
-        population="distinct_trials_with_p",
-        alpha=0.05,
-        method="bh",
-        min_abs_t=1.0,
-        dedup_by="formula_hash",
-        dedup_keep="max_abs_t",
-        rank_by="abs_t_desc",
-        tie_break="trial_key_asc",
-        max_survivors=5,
-    )
-    assert [r.trial_key for r in select_survivors(reopened.test_set(), **rules)] == [
-        r.trial_key for r in select_survivors(baseline.test_set(), **rules)
+    rules = {
+        "stage": "discovery_screening",
+        "population": "distinct_trials_with_p",
+        "alpha": 0.05,
+        "method": "bh",
+        "min_abs_t": 1.0,
+        "dedup_by": "formula_hash",
+        "dedup_keep": "max_abs_t",
+        "rank_by": "abs_t_desc",
+        "tie_break": "trial_key_asc",
+        "max_survivors": 5,
+    }
+    actual = [
+        (r.trial_key, r.trial.params_hash) for r in select_survivors(reopened.test_set(), **rules)
     ]
+    expected = [
+        (r.trial_key, r.trial.params_hash) for r in select_survivors(baseline.test_set(), **rules)
+    ]
+    assert len(actual) == len(expected) == 5
+    assert actual == expected
 
 
 def test_new_run_does_not_reset_history(tmp_path):

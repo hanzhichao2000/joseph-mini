@@ -3,7 +3,7 @@ from dataclasses import replace
 from datetime import UTC, date, datetime
 
 from joseph_mini.experimental.hypothesis import HypothesisRegistry, HypothesisSpec
-from joseph_mini.experimental.trials import SelectionTask, Trial, TrialLedger
+from joseph_mini.experimental.trials import SelectionTask, Trial, TrialLedger, TrialResult
 
 
 def test_reopen_lower_budget_preserves_identity_and_history(tmp_path):
@@ -24,8 +24,7 @@ def test_reopen_lower_budget_preserves_identity_and_history(tmp_path):
         "5d",
         "1",
         "A",
-        0.1,
-        None,
+        TrialResult(0.1, 2.0, None),
         "t",
     )
     ledger.record(trial, recorded_at=now)
