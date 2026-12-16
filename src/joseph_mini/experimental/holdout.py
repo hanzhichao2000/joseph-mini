@@ -1,4 +1,8 @@
-"""Consumer-side discovery controls and one-time holdout confirmation."""
+"""Consumer-side discovery controls and one-time holdout confirmation.
+
+Receipt files and the log are writable by the same user. Comparing them detects
+inconsistent edits, not a deliberate forgery of both copies.
+"""
 
 import hashlib
 import json
@@ -210,20 +214,27 @@ class HoldoutRegistry:
 
     def _receipt_locked(self, family_id: str) -> Receipt | None:
         path = self.root / "families" / family_id / "receipt.json"
+        stored = None
         if path.exists():
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (ValueError, UnicodeDecodeError) as exc:
                 raise HoldoutError(f"holdout_receipt_mismatch:{family_id}") from exc
-            return self._validate_receipt(family_id, data)
+            stored = self._validate_receipt(family_id, data)
         log = self.root / "receipts.jsonl"
         with locked(log):
             entries = [entry for entry in read_jsonl(log) if entry.get("family_id") == family_id]
             if not entries:
+                if stored is not None:
+                    raise HoldoutError(f"holdout_receipt_mismatch:{family_id}")
                 return None
             receipt = self._validate_receipt(family_id, entries[0])
-            if any(self._validate_receipt(family_id, entry) != receipt for entry in entries[1:]):
+            if (stored is not None and stored != receipt) or any(
+                self._validate_receipt(family_id, entry) != receipt for entry in entries[1:]
+            ):
                 raise HoldoutError(f"holdout_receipt_mismatch:{family_id}")
+            if stored is not None:
+                return stored
             path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write(path, asdict(receipt))
             return replace(receipt, recovered_from_log=True)
