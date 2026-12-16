@@ -13,6 +13,8 @@ from numpy.typing import NDArray
 
 from joseph_mini.experimental._canonical import canonical_json, identity
 from joseph_mini.experimental._ledger import append_jsonl, atomic_write, locked, read_jsonl
+from joseph_mini.experimental.stats import select_survivors
+from joseph_mini.experimental.trials import TrialRecord
 
 T = TypeVar("T")
 
@@ -50,6 +52,12 @@ class FrozenManifest:
     data_pins: object
     frozen_at: str
     manifest_hash: str
+    population_digest: str | None = None
+
+
+def population_digest(population: Sequence[TrialRecord]) -> str:
+    keys = sorted(record.trial_key for record in population)
+    return hashlib.sha256(canonical_json(keys).encode()).hexdigest()[:32]
 
 
 @dataclass(frozen=True)
@@ -101,11 +109,15 @@ class HoldoutRegistry:
         data_pins: object,
         *,
         frozen_at: datetime,
+        population: Sequence[TrialRecord] | None = None,
     ) -> FrozenManifest:
         self._require_defined(family_id)
         directory = self._directory(family_id)
         path = directory / "frozen.json"
         content = {"candidates": candidates, "rules": rules, "data_pins": data_pins}
+        pop_digest = population_digest(population) if population is not None else None
+        if pop_digest is not None:
+            content["population_digest"] = pop_digest
         digest = hashlib.sha256(canonical_json(content).encode()).hexdigest()[:16]
         with locked(directory / "state"):
             if self._receipt_locked(family_id) is not None:
@@ -116,7 +128,7 @@ class HoldoutRegistry:
                     raise HoldoutError(f"holdout_already_frozen:{family_id}")
                 return existing
             manifest = FrozenManifest(
-                family_id, candidates, rules, data_pins, frozen_at.isoformat(), digest
+                family_id, candidates, rules, data_pins, frozen_at.isoformat(), digest, pop_digest
             )
             atomic_write(path, asdict(manifest))
             return manifest
@@ -133,6 +145,8 @@ class HoldoutRegistry:
             try:
                 manifest = json.loads(path.read_text(encoding="utf-8"))
                 content = {key: manifest[key] for key in ("candidates", "rules", "data_pins")}
+                if manifest.get("population_digest") is not None:
+                    content["population_digest"] = manifest["population_digest"]
                 manifest_hash = hashlib.sha256(canonical_json(content).encode()).hexdigest()[:16]
                 if manifest["family_id"] != family_id or manifest["manifest_hash"] != manifest_hash:
                     raise ValueError("hash mismatch")
@@ -155,6 +169,25 @@ class HoldoutRegistry:
                 append_jsonl(log, asdict(result))
             atomic_write(directory / "receipt.json", asdict(result))
             return result
+
+    def replay(self, family_id: str, population: Sequence[TrialRecord]) -> list[TrialRecord]:
+        self._require_defined(family_id)
+        directory = self._directory(family_id)
+        with locked(directory / "state"):
+            path = directory / "frozen.json"
+            if not path.exists():
+                raise HoldoutError(f"holdout_not_frozen:{family_id}")
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            if manifest.get("population_digest") != population_digest(population):
+                raise HoldoutError(f"population_mismatch:{family_id}")
+            content = {
+                key: manifest[key]
+                for key in ("candidates", "rules", "data_pins", "population_digest")
+            }
+            digest = hashlib.sha256(canonical_json(content).encode()).hexdigest()[:16]
+            if manifest.get("family_id") != family_id or manifest.get("manifest_hash") != digest:
+                raise HoldoutError(f"holdout_manifest_tampered:{family_id}")
+            return select_survivors(population, **manifest["rules"])
 
     def _validate_receipt(self, family_id: str, data: object) -> Receipt:
         try:

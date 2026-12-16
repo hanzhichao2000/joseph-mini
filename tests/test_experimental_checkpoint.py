@@ -11,8 +11,8 @@ from joseph_mini.experimental import stats
 from joseph_mini.experimental._canonical import canonical_json
 from joseph_mini.experimental.holdout import (
     DiscoveryView,
-    HoldoutError,
     FamilySpec,
+    HoldoutError,
     HoldoutRegistry,
     drop_cross_boundary_labels,
 )
