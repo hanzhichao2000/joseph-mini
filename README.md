@@ -82,6 +82,9 @@ integrity checks cannot authenticate the packet or establish acceptance.
 
 ## Gateway setting
 
+The reference order owner accepts fixed quantities only. It rejects cash budgets and funding
+references before registering or submitting an order.
+
 The `gateway` setting names an installed gateway plugin; it defaults to `gw-bar`, the bar gateway
 of `joseph-trading-gw`. An id that is not installed fails before any data is read, and the run
 record names the gateway that was attached. Mini imports the gateway host only: the bar plugin is

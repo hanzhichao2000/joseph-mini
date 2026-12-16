@@ -40,7 +40,7 @@ from joseph_mini.trading.economics import account_collateral_margin
 from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.hard_risk import SimpleMarginChecker
 from joseph_mini.trading.ledger import EntryType, LedgerEntry, LedgerStore
-from joseph_mini.trading.models import Bar, Fill, Order, Position
+from joseph_mini.trading.models import Bar, Fill, Order, Position, require_fixed_quantity
 from joseph_mini.trading.oms import OrderSnapshot, OrderStatus
 from joseph_mini.trading.position import PositionManager
 from joseph_mini.trading.settlement import settle_day
@@ -456,7 +456,7 @@ def replay_day(
                 physical.symbol,
                 physical.side,
                 physical.offset,
-                physical.quantity,
+                require_fixed_quantity(physical.quantity),
                 status,
                 reason=reason,
                 submitted_at=physical.as_of,
@@ -574,10 +574,13 @@ def replay_day(
                     fill.symbol,
                     fill.side,
                     fill.offset,
-                    physical.quantity if physical is not None else fill.fill_quantity,
+                    require_fixed_quantity(physical.quantity)
+                    if physical is not None
+                    else fill.fill_quantity,
                     (
                         "FILLED"
-                        if physical is None or fill.fill_quantity >= physical.quantity - 1e-9
+                        if physical is None
+                        or fill.fill_quantity >= require_fixed_quantity(physical.quantity) - 1e-9
                         else "PARTIAL"
                     ),
                     filled_quantity=fill.fill_quantity,
@@ -1079,7 +1082,7 @@ def replay_day(
                                 physical.symbol,
                                 physical.side,
                                 physical.offset,
-                                physical.quantity,
+                                require_fixed_quantity(physical.quantity),
                                 "ACCEPTED",
                                 submitted_at=bar.timestamp,
                             )

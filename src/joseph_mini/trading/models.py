@@ -572,3 +572,9 @@ class PhysicalAccount(BaseModel):
         if amount > self.frozen_cash:
             raise ValueError(f"Cannot release more than frozen cash: {amount} > {self.frozen_cash}")
         self.frozen_cash -= amount
+
+
+def require_fixed_quantity(quantity: float | None) -> float:
+    if quantity is None:
+        raise ValueError("fixed quantity required")
+    return quantity

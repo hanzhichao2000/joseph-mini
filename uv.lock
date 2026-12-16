@@ -146,7 +146,7 @@ wheels = [
 [[package]]
 name = "joseph-api"
 version = "0.2.1"
-source = { git = "https://github.com/hanzhichao2000/joseph-api.git?rev=d8d62b59fdae88456ca34804e0791f5ee248802b#d8d62b59fdae88456ca34804e0791f5ee248802b" }
+source = { git = "https://github.com/hanzhichao2000/joseph-api.git?rev=10596353c07b4ec1813d3d3f4fb40db817553645#10596353c07b4ec1813d3d3f4fb40db817553645" }
 dependencies = [
     { name = "pydantic" },
 ]
@@ -154,7 +154,7 @@ dependencies = [
 [[package]]
 name = "joseph-dal"
 version = "0.4.2"
-source = { git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=05a7a71940923864207ec80ee9089aaca68184e4#05a7a71940923864207ec80ee9089aaca68184e4" }
+source = { git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=bba8aaaa347a1b9c3ee5d8a88629fd063060a9b8#bba8aaaa347a1b9c3ee5d8a88629fd063060a9b8" }
 dependencies = [
     { name = "joseph-api" },
 ]
@@ -162,7 +162,7 @@ dependencies = [
 [[package]]
 name = "joseph-dal-universe-futures"
 version = "0.1.0"
-source = { git = "https://github.com/hanzhichao2000/joseph-dal.git?subdirectory=providers%2Funiverse-futures&rev=05a7a71940923864207ec80ee9089aaca68184e4#05a7a71940923864207ec80ee9089aaca68184e4" }
+source = { git = "https://github.com/hanzhichao2000/joseph-dal.git?subdirectory=providers%2Funiverse-futures&rev=bba8aaaa347a1b9c3ee5d8a88629fd063060a9b8#bba8aaaa347a1b9c3ee5d8a88629fd063060a9b8" }
 dependencies = [
     { name = "joseph-dal" },
 ]
@@ -170,7 +170,7 @@ dependencies = [
 [[package]]
 name = "joseph-exec"
 version = "0.1.0"
-source = { git = "https://github.com/hanzhichao2000/joseph-exec.git?rev=0a997c06cb0ad5e25cc8403a58f872a0182cc43a#0a997c06cb0ad5e25cc8403a58f872a0182cc43a" }
+source = { git = "https://github.com/hanzhichao2000/joseph-exec.git?rev=14dd7878c337a0113cd399330fdb4720b801947e#14dd7878c337a0113cd399330fdb4720b801947e" }
 dependencies = [
     { name = "joseph-api" },
     { name = "rfc8785" },
@@ -179,7 +179,7 @@ dependencies = [
 [[package]]
 name = "joseph-exec-immediate"
 version = "0.1.0"
-source = { git = "https://github.com/hanzhichao2000/joseph-exec.git?subdirectory=plugins%2Fimmediate&rev=0a997c06cb0ad5e25cc8403a58f872a0182cc43a#0a997c06cb0ad5e25cc8403a58f872a0182cc43a" }
+source = { git = "https://github.com/hanzhichao2000/joseph-exec.git?subdirectory=plugins%2Fimmediate&rev=14dd7878c337a0113cd399330fdb4720b801947e#14dd7878c337a0113cd399330fdb4720b801947e" }
 dependencies = [
     { name = "joseph-exec" },
 ]
@@ -217,13 +217,13 @@ ux = [
 
 [package.metadata]
 requires-dist = [
-    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=d8d62b59fdae88456ca34804e0791f5ee248802b" },
-    { name = "joseph-dal", git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=05a7a71940923864207ec80ee9089aaca68184e4" },
-    { name = "joseph-dal-universe-futures", marker = "extra == 'dev'", git = "https://github.com/hanzhichao2000/joseph-dal.git?subdirectory=providers%2Funiverse-futures&rev=05a7a71940923864207ec80ee9089aaca68184e4" },
-    { name = "joseph-exec", git = "https://github.com/hanzhichao2000/joseph-exec.git?rev=0a997c06cb0ad5e25cc8403a58f872a0182cc43a" },
-    { name = "joseph-exec-immediate", git = "https://github.com/hanzhichao2000/joseph-exec.git?subdirectory=plugins%2Fimmediate&rev=0a997c06cb0ad5e25cc8403a58f872a0182cc43a" },
-    { name = "joseph-trading-gw", git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?rev=ed8cd280bc3bd2e39e3d844c4b44c96dc95d56a8" },
-    { name = "joseph-trading-gw-bar", git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?subdirectory=plugins%2Fbar&rev=ed8cd280bc3bd2e39e3d844c4b44c96dc95d56a8" },
+    { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=10596353c07b4ec1813d3d3f4fb40db817553645" },
+    { name = "joseph-dal", git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=bba8aaaa347a1b9c3ee5d8a88629fd063060a9b8" },
+    { name = "joseph-dal-universe-futures", marker = "extra == 'dev'", git = "https://github.com/hanzhichao2000/joseph-dal.git?subdirectory=providers%2Funiverse-futures&rev=bba8aaaa347a1b9c3ee5d8a88629fd063060a9b8" },
+    { name = "joseph-exec", git = "https://github.com/hanzhichao2000/joseph-exec.git?rev=14dd7878c337a0113cd399330fdb4720b801947e" },
+    { name = "joseph-exec-immediate", git = "https://github.com/hanzhichao2000/joseph-exec.git?subdirectory=plugins%2Fimmediate&rev=14dd7878c337a0113cd399330fdb4720b801947e" },
+    { name = "joseph-trading-gw", git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?rev=43e323de66827038e99e9f76f44e9ea113c7ad1c" },
+    { name = "joseph-trading-gw-bar", git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?subdirectory=plugins%2Fbar&rev=43e323de66827038e99e9f76f44e9ea113c7ad1c" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=2.4.1" },
     { name = "pandas", marker = "extra == 'dev'", specifier = ">=2" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=3" },
@@ -241,7 +241,7 @@ provides-extras = ["dev", "ux"]
 [[package]]
 name = "joseph-trading-gw"
 version = "0.1.3"
-source = { git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?rev=ed8cd280bc3bd2e39e3d844c4b44c96dc95d56a8#ed8cd280bc3bd2e39e3d844c4b44c96dc95d56a8" }
+source = { git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?rev=43e323de66827038e99e9f76f44e9ea113c7ad1c#43e323de66827038e99e9f76f44e9ea113c7ad1c" }
 dependencies = [
     { name = "joseph-api" },
 ]
@@ -249,7 +249,7 @@ dependencies = [
 [[package]]
 name = "joseph-trading-gw-bar"
 version = "0.1.3"
-source = { git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?subdirectory=plugins%2Fbar&rev=ed8cd280bc3bd2e39e3d844c4b44c96dc95d56a8#ed8cd280bc3bd2e39e3d844c4b44c96dc95d56a8" }
+source = { git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?subdirectory=plugins%2Fbar&rev=43e323de66827038e99e9f76f44e9ea113c7ad1c#43e323de66827038e99e9f76f44e9ea113c7ad1c" }
 dependencies = [
     { name = "joseph-api" },
     { name = "joseph-trading-gw" },

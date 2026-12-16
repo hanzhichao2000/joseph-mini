@@ -185,3 +185,35 @@ def test_partially_filled_terminal_order_is_cancelled(kind):
     assert summary.status == "CANCELLED"
     assert summary.filled_quantity == 1
     assert summary.terminal_reason == "venue reason"
+
+
+@pytest.mark.parametrize("logical", [False, True])
+@pytest.mark.parametrize("amount", [{"cash_budget": 100}, {"funding_order_ids": ("x",)}])
+def test_amount_order_rejected_before_owner_mutation(logical, amount):
+    from datetime import datetime
+
+    from joseph_api.execution import LogicalOrder, PhysicalOrder
+
+    at = datetime(2025, 1, 1)
+    session = _RecordingSession()
+    owner = make_ref_owner(session=session, planner=None, policy={})
+    args = dict(
+        order_id="a",
+        symbol="ABC",
+        side="BUY",
+        offset="OPEN",
+        type="MARKET",
+        timing="same_close",
+        as_of=at,
+        **amount,
+    )
+    if logical:
+        order = LogicalOrder(decision_id="d", leg=0, **args)
+        submit = owner.submit_logical
+    else:
+        order = PhysicalOrder(**args)
+        submit = owner.submit_physical
+    with pytest.raises(ValueError, match="fixed quantity required"):
+        submit(order, marks={"ABC": 100}, at=at)
+    assert not session.submitted
+    assert not owner.marks and not owner.logical and not owner.physical
