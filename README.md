@@ -291,3 +291,17 @@ List halted symbols in `suspended` and provide a valuation mark for held
 units. A halt on either side skips the entire switch. The requested target
 stays in the log and the next review must issue a fresh decision.
 This in-memory path leaves the configured futures batch and order routing unchanged.
+
+### Experimental research analytics
+
+Use `joseph_mini.experimental.analytics` with aligned arrays. Each row is a
+review or trading session and columns follow the same asset order.
+
+- `evaluate_factor(scores, forward_returns)` computes Rank IC for each review.
+  Mark ineligible scores with NaN and supply complete forward windows.
+- `evaluate_portfolio(weights, returns)` compounds long-only closing weights
+  against the next session's returns. It assumes exact allocations, zero
+  costs and zero interest on residual cash. Provide weights at every close.
+- `evaluate_nav(dates, unit_nav)` reports risk, annual returns and drawdown
+  for either ideal weights or a funded account. Divide account equity by
+  initial capital to keep first-day fees in the result.
