@@ -254,3 +254,23 @@ Preparation reads cached observations by default. With a trusted source, explici
 `allow_acquire=True` to prepare missing observations. The result is the unannualized sample
 standard deviation (ddof 1) of daily simple returns on a daily-rebalanced equal-weight portfolio.
 This diagnostic leaves capital allocation, live risk limits and order routing unchanged.
+
+## Offline cash settlement
+
+For a single long position, call `joseph_mini.cash.settle` once per session
+with a target selected before that close. Pass the returned `cash`, `symbol`
+and `shares` into the next call. An empty symbol means cash.
+
+```python
+from joseph_mini.cash import settle
+
+day = settle(100, "", 0, "A", {"A": 10}, {}, {}, fee_bp=5)
+held = settle(day.cash, day.symbol, day.shares, "A", {"A": 5}, {"A": 0}, {"A": 2}, 5)
+```
+
+Provide unadjusted closing prices, dividends per prior share and positive integer
+split multipliers (use 0 and 1 for a held asset without actions). Distributions
+credit before the split. A switch sells all shares and buys whole shares with
+available cash. Unaffordable purchases leave cash. Fees and optional slippage
+are additive basis points on raw traded value per side. NAV includes residual
+cash. This helper assumes immediate settlement and never routes orders.

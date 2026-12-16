@@ -1,0 +1,38 @@
+import pytest
+
+from joseph_mini.cash import settle
+
+
+def test_distribution_and_split_precede_rotation():
+    day = settle(0, "A", 2, "B", {"A": 25, "B": 10}, {"A": 1}, {"A": 2}, 100, 50)
+    assert (day.dividend, day.sold, day.sale) == (2, 4, 100)
+    assert (day.bought, day.purchase, day.symbol, day.shares) == (9, 90, "B", 9)
+    assert (day.fee, day.slippage, day.cash, day.nav) == (1.9, 0.95, 9.15, 99.15)
+
+
+def test_hold_does_not_reinvest_or_charge_costs():
+    day = settle(50, "A", 2, "A", {"A": 20}, {"A": 1}, {"A": 2.0}, 5)
+    assert (day.shares, day.cash, day.nav) == (4, 52, 132)
+    assert (day.bought, day.sold, day.fee) == (0, 0, 0)
+    close = settle(day.cash, "A", day.shares, "", {"A": 20}, {"A": 0}, {"A": 1}, 5)
+    assert close.symbol == "" and close.nav == close.cash == 131.96
+
+
+@pytest.mark.parametrize("cash, quantity", [(10, 0), (10.01, 1), (20.02, 2)])
+def test_buy_includes_costs(cash, quantity):
+    day = settle(cash, "", 0, "A", {"A": 10}, {}, {}, 10)
+    assert day.symbol == ("A" if quantity else "")
+    assert day.shares == quantity and day.cash >= 0
+
+
+@pytest.mark.parametrize("price, ratio", [(0, 1), (float("nan"), 1), (10, 1.5)])
+def test_invalid_inputs(price, ratio):
+    with pytest.raises(ValueError):
+        settle(0, "A", 1, "", {"A": price}, {"A": 0}, {"A": ratio}, 0)
+
+
+def test_missing_action_or_price_fails_closed():
+    with pytest.raises(ValueError, match="A"):
+        settle(0, "A", 1, "", {"A": 10}, {}, {}, 0)
+    with pytest.raises(ValueError, match="B"):
+        settle(0, "A", 1, "B", {"A": 10}, {"A": 0}, {"A": 1}, 0)
