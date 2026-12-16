@@ -276,6 +276,15 @@ def test_fixed_trial_list_checkpoint(tmp_path):
         max_candidate_date = dates.max().astype(object)
         assert receipt.clipped and receipt.served[1] == max_candidate_date
         assert max_candidate_date < window[0]
+        discovery_fingerprint = hashlib.sha256(
+            canonical_json(
+                {
+                    "dates": dates.astype(str).tolist(),
+                    "scores": scores.tolist(),
+                    "forward_returns": returns.tolist(),
+                }
+            ).encode()
+        ).hexdigest()
         scores[4] = alpha_factor(dates, scores[4])
         formulas = series["formula_hashes"]
         discovery_dates = dates.astype(object)
@@ -334,7 +343,8 @@ def test_fixed_trial_list_checkpoint(tmp_path):
             family.family_id,
             candidates,
             rules,
-            {"series.npz": hashlib.sha256(series_path.read_bytes()).hexdigest()},
+            {"discovery": discovery_fingerprint},
+            source_fingerprint=hashlib.sha256(series_path.read_bytes()).hexdigest(),
             frozen_at=NOW,
             population=test_set,
         )

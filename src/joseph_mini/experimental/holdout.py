@@ -57,6 +57,7 @@ class FrozenManifest:
     frozen_at: str
     manifest_hash: str
     population_digest: str | None = None
+    source_fingerprint: str | None = None
 
 
 def population_digest(population: Sequence[TrialRecord]) -> str:
@@ -114,6 +115,7 @@ class HoldoutRegistry:
         *,
         frozen_at: datetime,
         population: Sequence[TrialRecord] | None = None,
+        source_fingerprint: str | None = None,
     ) -> FrozenManifest:
         self._require_defined(family_id)
         directory = self._directory(family_id)
@@ -132,7 +134,14 @@ class HoldoutRegistry:
                     raise HoldoutError(f"holdout_already_frozen:{family_id}")
                 return existing
             manifest = FrozenManifest(
-                family_id, candidates, rules, data_pins, frozen_at.isoformat(), digest, pop_digest
+                family_id,
+                candidates,
+                rules,
+                data_pins,
+                frozen_at.isoformat(),
+                digest,
+                pop_digest,
+                source_fingerprint,
             )
             atomic_write(path, asdict(manifest))
             return manifest
