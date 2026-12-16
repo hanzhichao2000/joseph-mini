@@ -16,7 +16,7 @@ FIXTURES = ROOT / "fixtures" / "experimental" / "research_governance"
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
-def make_ledger(root, one_batch=False, interrupt=False):
+def make_ledger(root, one_batch=False, interrupt=False, compute_result=None):
     registry = HypothesisRegistry(root / "registry")
     specs = json.loads((FIXTURES / "hypotheses.json").read_text())
     for spec in specs:
@@ -45,6 +45,8 @@ def make_ledger(root, one_batch=False, interrupt=False):
                 interrupted_key = trial.trial_key
             if interrupt and trial.trial_key == interrupted_key:
                 trial = replace(trial, result=None)
+            elif compute_result is not None and trial.result is not None:
+                trial = replace(trial, result=compute_result(trial))
             ledger.record(trial, recorded_at=NOW)
     return ledger
 
@@ -64,28 +66,35 @@ def test_incomplete_result_is_rejected(tmp_path, p_value, t_stat):
 
 
 def test_interrupted_result_replay_matches_uninterrupted_fixture(tmp_path):
-    baseline = make_ledger(tmp_path / "baseline")
-    interrupted = make_ledger(tmp_path / "interrupted", interrupt=True)
+    # Recompute both populations on this runner. Mixing one local statistic with
+    # stored values from another platform can break a tie between identical signals.
+    boundary = date(2024, 8, 1)
+    with np.load(FIXTURES / "series.npz") as series:
+        discovery = series["dates"] < np.datetime64(boundary)
+        dates = series["dates"][discovery].astype(object)
+        formulas = list(series["formula_hashes"])
+        scores = series["scores"][:, discovery]
+        returns = series["forward_returns"][discovery]
+
+    def compute_result(trial):
+        horizon = timedelta(days=int(trial.horizon.removesuffix("d")))
+        mask, _ = drop_cross_boundary_labels(dates, [horizon] * len(dates), boundary)
+        result = tsic_regression(scores[formulas.index(trial.formula_hash), mask], returns[mask])
+        assert result.p_value == pytest.approx(trial.p_value, rel=1e-9, abs=0)
+        assert result.t_stat == pytest.approx(trial.t_stat, rel=1e-9, abs=0)
+        return TrialResult(result.p_value, result.t_stat, trial.outcome)
+
+    baseline = make_ledger(tmp_path / "baseline", compute_result=compute_result)
+    interrupted = make_ledger(
+        tmp_path / "interrupted", interrupt=True, compute_result=compute_result
+    )
     original = baseline.test_set()[0].trial
     interrupted = TrialLedger(
         tmp_path / "interrupted" / "ledgers", interrupted.selection_task, interrupted.registry
     )
-    with np.load(FIXTURES / "series.npz") as series:
-        discovery = series["dates"] < np.datetime64("2024-08-01")
-        dates = series["dates"][discovery].astype(object)
-        mask, _ = drop_cross_boundary_labels(
-            dates, [timedelta(days=5)] * len(dates), date(2024, 8, 1)
-        )
-        index = list(series["formula_hashes"]).index(original.formula_hash)
-        result = tsic_regression(
-            series["scores"][index, discovery][mask], series["forward_returns"][discovery][mask]
-        )
+    assert len(interrupted.test_set()) == 95
     completion = interrupted.record(
-        replace(
-            original,
-            run_id="completion",
-            result=TrialResult(result.p_value, result.t_stat, original.outcome),
-        ),
+        replace(original, run_id="completion", result=compute_result(original)),
         recorded_at=NOW,
     )
     reopened = TrialLedger(
@@ -93,9 +102,9 @@ def test_interrupted_result_replay_matches_uninterrupted_fixture(tmp_path):
     )
     effective = next(item for item in reopened.test_set() if item.trial_key == original.trial_key)
     assert effective.trial.result == completion.trial.result
-    assert effective.trial.p_value == pytest.approx(original.p_value, rel=1e-9, abs=0)
-    assert effective.trial.t_stat == pytest.approx(original.t_stat, rel=1e-9, abs=0)
-    assert effective.trial.outcome == original.outcome
+    expected_results = {r.trial_key: r.trial.result for r in baseline.test_set()}
+    assert len(expected_results) == 96
+    assert {r.trial_key: r.trial.result for r in reopened.test_set()} == expected_results
     assert effective.completed_by == completion.submission_id
     assert effective.completed_at == completion.recorded_at
     rules = {
