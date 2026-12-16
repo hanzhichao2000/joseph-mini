@@ -1,0 +1,97 @@
+from dataclasses import replace
+from datetime import UTC, date, datetime
+
+import pytest
+
+from joseph_mini.experimental import search
+from joseph_mini.experimental.hypothesis import HypothesisRegistry, HypothesisSpec
+from joseph_mini.experimental.trials import SelectionTask, Trial, TrialLedger, TrialResult
+
+
+@pytest.mark.parametrize("args", [(0, 5, 0), (1, 2, 0), (True, 3, 0), (1, 3, -1)])
+def test_invalid_search(args):
+    rounds, budget, seed = args
+    with pytest.raises(ValueError):
+        search.search_simulation(rounds=rounds, budget=budget, seed=seed)
+
+
+def test_replay_and_intervals():
+    rows = search.search_simulation(rounds=8, budget=5, seed=42)
+    assert rows == search.search_simulation(rounds=8, budget=5, seed=42)
+    assert {(r.setting, r.strategy) for r in rows} == {
+        (s, m) for s in ("null", "weak") for m in ("fixed", "adaptive")
+    }
+    for row in rows:
+        assert (row.rounds, row.budget, row.seed) == (8, 5, 42)
+        assert (row.detection is None) == (row.setting == "null")
+        for outcome in (row.false_selection, row.detection):
+            if outcome:
+                assert 0 <= outcome.lower <= outcome.rate <= outcome.upper <= 1
+                assert outcome.rate == outcome.count / row.rounds
+    example = search._rate(2, 8)
+    assert (example.lower, example.upper) == pytest.approx((0.07147921, 0.59072457))
+
+
+def test_search_compares_the_same_first_batch_and_counts_mixed_selections(monkeypatch):
+    groups = []
+
+    def select(candidates):
+        groups.append(candidates)
+        # One noise feature and two variants only. Variant truth follows the anchor.
+        return [candidates[1], *candidates[3:]]
+
+    monkeypatch.setattr(search, "select_survivors", select)
+    rows = search.search_simulation(rounds=1, budget=5, seed=42)
+    assert len(groups) == 4
+    assert all(len({c.candidate_id for c in group}) == 5 for group in groups)
+    for fixed, adaptive in (groups[:2], groups[2:]):
+        assert fixed[:3] == adaptive[:3]
+        best = max(range(3), key=lambda i: abs(adaptive[i].t_stat))
+        assert best == 0
+        assert [c.candidate_id for c in adaptive[3:]] == ["variant:0:0", "variant:0:1"]
+        assert [c.candidate_id for c in fixed[3:]] == ["variant:1:0", "variant:1:1"]
+    assert [r.false_selection.count for r in rows] == [1, 1, 1, 1]
+    assert [r.detection.count for r in rows if r.detection] == [0, 1]
+
+
+def test_adaptive_batches_share_one_budget_across_runs(tmp_path, monkeypatch):
+    batches = []
+    select = search.select_survivors
+
+    def capture(candidates):
+        batches.append(candidates)
+        return select(candidates)
+
+    monkeypatch.setattr(search, "select_survivors", capture)
+    search.search_simulation(rounds=1, budget=5, seed=42)
+    candidates = batches[-1]
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    registry = HypothesisRegistry(tmp_path / "registry")
+    spec = HypothesisSpec(
+        "simulation", ("score",), "positive", "target", "1d", "fixed", ("miss",), ("power",)
+    )
+    hypothesis = registry.register(spec, registered_at=now)
+    task = SelectionTask(
+        "search", "target", "synthetic", (date(2025, 1, 1), date(2025, 2, 1)), (), "variants", 5
+    )
+    for run, group in (("A", candidates[:3]), ("B", candidates[3:])):
+        ledger = TrialLedger(tmp_path / "ledger", task, registry)
+        for c in group:
+            trial = Trial(
+                hypothesis.hypothesis_id,
+                c.candidate_id,
+                "seed42",
+                "positive",
+                (date(2024, 1, 1), date(2024, 12, 31)),
+                "1d",
+                f"batch-{run}",
+                run,
+                TrialResult(c.p_value, c.t_stat, None),
+                "target",
+            )
+            ledger.record(trial, recorded_at=now)
+    assert ledger.selection_count() == 5
+    assert [r.trial.formula_hash for r in ledger.test_set()] == [c.candidate_id for c in candidates]
+    assert [r.trial.run_id for r in ledger.test_set()] == ["A", "A", "A", "B", "B"]
+    with pytest.raises(ValueError, match="search_budget_exhausted"):
+        ledger.record(replace(trial, formula_hash="extra", run_id="C"), recorded_at=now)

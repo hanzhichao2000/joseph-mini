@@ -274,3 +274,29 @@ credit before the split. A switch sells all shares and buys whole shares with
 available cash. Unaffordable purchases leave cash. Fees and optional slippage
 are additive basis points on raw traded value per side. NAV includes residual
 cash. This helper assumes immediate settlement and never routes orders.
+
+## Experimental research statistics
+
+The optional analysis functions operate on arrays and require no trading runtime.
+Run the following with the package installed and NumPy available.
+
+```python
+from joseph_mini.experimental.paired import label_overlap_summary, paired_loss_comparison
+from joseph_mini.experimental.search import search_simulation
+
+result = paired_loss_comparison([2, 1, 3, 1], [2, 3, 2, 2], lag=1)
+print(result.mean_difference, result.lower, result.upper)
+for row in search_simulation(rounds=100, budget=20, seed=42):
+    print(row.setting, row.strategy, row.false_selection, row.detection)
+```
+
+Supply finite losses on identical dates in chronological order. Negative differences
+favor the model. The pointwise normal 95% interval uses Bartlett HAC with lag in rows.
+Use `label_overlap_summary(starts, ends)` with half-open date windows to count overlapping
+pairs and the largest disjoint subset. Neither count estimates independent observations.
+
+Each simulated round shares inputs between fixed and adaptive searches. The adaptive
+search makes variants of the strongest first-batch candidate by absolute t statistic.
+Both use the default whole-budget screen. A round can both select an unrelated candidate
+and detect the planted family. Rates include marginal Wilson 95% intervals and apply
+only to this simulation. See the function docstring for the generator and sampling rules.
