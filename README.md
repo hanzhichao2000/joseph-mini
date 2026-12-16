@@ -274,3 +274,14 @@ credit before the split. A switch sells all shares and buys whole shares with
 available cash. Unaffordable purchases leave cash. Fees and optional slippage
 are additive basis points on raw traded value per side. NAV includes residual
 cash. This helper assumes immediate settlement and never routes orders.
+
+### Offline cash strategies
+
+Use `joseph_mini.cash_batch.run_cash_batch` for a single holding at a time.
+Supply ordered CashSession rows with raw closes, per-opening-share dividends
+and split multipliers. The strategy receives the prior close date and next
+session date. Restrict its inputs to the prior close. Return a symbol to rotate,
+an empty string for cash or None to skip review. A missed purchase needs a new
+decision. For deferred distributions supply pay_dates on the ex-date and
+include payment sessions. Add CashDay.receivable to settlement.nav for equity.
+This in-memory path leaves the configured futures batch and order routing unchanged.

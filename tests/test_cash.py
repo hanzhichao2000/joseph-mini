@@ -36,3 +36,35 @@ def test_missing_action_or_price_fails_closed():
         settle(0, "A", 1, "", {"A": 10}, {}, {}, 0)
     with pytest.raises(ValueError, match="B"):
         settle(0, "A", 1, "B", {"A": 10}, {"A": 0}, {"A": 1}, 0)
+
+
+def test_batch_deferred_income_survives_switch_without_funding_it():
+    from datetime import date
+
+    from joseph_mini.cash_batch import CashSession, run_cash_batch
+
+    dates = [date(2025, 1, i) for i in range(1, 5)]
+    sessions = [
+        CashSession(dates[1], {"A": 10}, {}, {}),
+        CashSession(dates[2], {"A": 9, "B": 10}, {"A": 1}, {"A": 1}, {"A": dates[3]}),
+        CashSession(dates[3], {"B": 10}, {"B": 0}, {"B": 1}),
+    ]
+
+    def run(rows):
+        return run_cash_batch(
+            rows,
+            lambda prior, day: {dates[0]: "A", dates[1]: "B"}.get(prior),
+            previous_day=dates[0],
+            capital=100,
+            fee_bp=0,
+        )
+
+    buy, switch, hold = run(sessions)
+    assert buy.signal == dates[0] and buy.settlement.shares == 10
+    assert switch.settlement.bought == 9 and switch.receivable == 10
+    assert switch.settlement.cash == 0
+    assert hold.signal is None and hold.receivable == 0
+    assert hold.settlement.dividend == 10
+    assert hold.settlement.cash == 10 and hold.settlement.nav == 100
+    with pytest.raises(ValueError, match="increasing"):
+        run(sessions + sessions)
