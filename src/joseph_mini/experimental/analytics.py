@@ -91,3 +91,28 @@ def evaluate_nav(dates: Sequence[date], unit_nav: ArrayLike) -> NavReport:
     for day, change in zip(dates, daily, strict=True):
         annual[day.year] = annual.get(day.year, 1.0) * (1 + change)
     return NavReport(metrics, {year: growth - 1 for year, growth in annual.items()}, drawdown)
+
+
+def evaluate_equal_weight(eligible: ArrayLike, levels: ArrayLike) -> NDArray[np.float64]:
+    """Frictionless unit NAV. Reset at nonempty rows, drift between reviews.
+
+    Rows represent closing sessions. Mark eligible assets only at a rebalance
+    close. Use total-return levels, including one mark for each held asset.
+    """
+    pool = np.asarray(eligible)
+    prices = np.asarray(levels, dtype=float)
+    if pool.dtype != bool or pool.ndim != 2 or pool.shape != prices.shape or not pool.size:
+        raise ValueError("Expected aligned boolean membership and level matrices")
+    nav = np.ones(len(prices))
+    units = np.zeros(prices.shape[1])
+    for i, (members, row) in enumerate(zip(pool, prices, strict=True)):
+        held = units > 0
+        required = row[held | members]
+        if not np.isfinite(required).all() or (required <= 0).any():
+            raise ValueError("Missing mark for an eligible or held asset")
+        if held.any():
+            nav[i] = units[held] @ row[held]
+        if members.any():
+            units.fill(0)
+            units[members] = nav[i] / members.sum() / row[members]
+    return nav

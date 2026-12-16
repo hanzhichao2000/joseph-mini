@@ -305,3 +305,13 @@ review or trading session and columns follow the same asset order.
 - `evaluate_nav(dates, unit_nav)` reports risk, annual returns and drawdown
   for either ideal weights or a funded account. Divide account equity by
   initial capital to keep first-day fees in the result.
+
+### Equal-weight benchmarks
+
+Use `experimental.analytics.evaluate_equal_weight` on total-return levels
+for the frictionless benchmark. Set membership on execution rows only.
+For funded comparisons, `joseph_mini.cash_benchmark.run_equal_weight` takes
+the same cash sessions and an execution-date to eligible-symbols mapping.
+Both let weights drift between reviews. The funded benchmark sizes whole
+units against a common budget after reserving fees on net trades. It honors
+cash payment dates, conversions and suspensions.
