@@ -7,6 +7,7 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
+from joseph_mini.experimental._canonical import identity
 from joseph_mini.experimental.holdout import (
     DiscoveryView,
     FamilySpec,
@@ -155,6 +156,23 @@ def test_edited_receipt_is_refused_by_every_reader(setup, field):
     path = registry.root / "families" / family.family_id / "receipt.json"
     data = json.loads(path.read_text())
     data[field] = "changed"
+    path.write_text(json.dumps(data))
+    with pytest.raises(HoldoutError, match=f"^holdout_receipt_mismatch:{family.family_id}$"):
+        registry.receipt(family.family_id)
+    with pytest.raises(HoldoutError, match=f"^holdout_receipt_mismatch:{family.family_id}$"):
+        registry.open(family.family_id, run_id="B", opened_at=NOW)
+
+
+def test_coherent_receipt_edit_disagrees_with_log(setup):
+    registry, _, family = setup
+    freeze(registry, family)
+    registry.open(family.family_id, run_id="A", opened_at=NOW)
+    path = registry.root / "families" / family.family_id / "receipt.json"
+    data = json.loads(path.read_text())
+    data["run_id"] = "forged"
+    data["confirmation_id"] = identity(
+        "cfm_", {key: data[key] for key in ("family_id", "manifest_hash", "opened_at", "run_id")}
+    )
     path.write_text(json.dumps(data))
     with pytest.raises(HoldoutError, match=f"^holdout_receipt_mismatch:{family.family_id}$"):
         registry.receipt(family.family_id)
