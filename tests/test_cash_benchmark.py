@@ -5,6 +5,7 @@ import pytest
 
 from joseph_mini.cash_batch import CashSession
 from joseph_mini.cash_benchmark import run_equal_weight
+from joseph_mini.cash_weights import CashAccountPlan, run_cash_weights
 from joseph_mini.experimental.analytics import evaluate_equal_weight
 
 A, B, C, D = [date(2024, 1, i) for i in range(1, 5)]
@@ -51,3 +52,13 @@ def test_unknown_calendar_and_missing_marks():
         run_equal_weight([session(A, 1, 1)], {B: ["Y"]}, capital=10, fee_bp=0)
     with pytest.raises(ValueError):
         evaluate_equal_weight([[True], [False]], [[1], [np.nan]])
+
+
+def test_single_member_review_reinvests_cash():
+    rows = [session(A, 10, 10), session(B, 5, 10)]
+    result = run_equal_weight(rows, {A: ["X"], B: ["X"]}, capital=100, fee_bp=100)
+    # The benchmark reinvests residual cash on review; a repeated 100% target
+    # in run_cash_weights deliberately preserves the original shares.
+    assert result[B] == pytest.approx(54.05)
+    plan = CashAccountPlan(date(2023, 12, 31), 100, 100, lambda previous, day: {"X": 1})
+    assert run_cash_weights(rows, plan)[-1].nav == pytest.approx(54.1)

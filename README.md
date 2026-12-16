@@ -329,7 +329,8 @@ has no dependency on the factory's data provider or strategy package.
 
 For each session, `decide(previous_day, execution_day)` returns weights by symbol,
 `{}` to move to cash, or `None` to hold until a review. Weights are nonnegative
-and sum to at most one. The factory must use only information available by the
+and sum to at most one; machine-precision excess is normalized to one. The factory
+must use only information available by the
 previous close; Mini cannot inspect or enforce its data access. Decisions execute
 at the next supplied close. Whole units, turnover fees, dividend receivables,
 conversions and suspensions affect account NAV. A suspension of any held or

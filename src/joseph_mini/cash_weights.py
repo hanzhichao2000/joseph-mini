@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from sys import float_info
 
 from joseph_mini.cash import _amount, settle
 from joseph_mini.cash_batch import CashSession
@@ -56,8 +57,11 @@ def run_cash_weights(sessions: Iterable[CashSession], plan: CashAccountPlan) -> 
                 weight = _amount(value)
                 if weight:
                     weights[symbol] = weight
-            if sum(weights.values(), Decimal(0)) > 1:
-                raise ValueError("Weights exceed one")
+            total = sum(weights.values(), Decimal(0))
+            if total > 1:
+                if total - 1 > Decimal(str(8 * float_info.epsilon)):
+                    raise ValueError("Weights exceed one")
+                weights = {symbol: weight / total for symbol, weight in weights.items()}
         for symbol, count in list(units.items()):
             marked = settle(
                 0,
@@ -107,18 +111,21 @@ def run_cash_weights(sessions: Iterable[CashSession], plan: CashAccountPlan) -> 
                 invested = sum((prices[s] * n for s, n in target.items()), Decimal(0))  # noqa: B023
                 return invested, turnover * rate
 
-            low, high = Decimal(0), wealth
-            # Fixed iterations bound rounding error well below a share for ordinary inputs.
-            for _ in range(128):
-                mid = (low + high) / 2
-                invested, fee = cost(target_at(mid))
-                if invested + fee <= wealth:
-                    low = mid
-                else:
-                    high = mid
             full_target = target_at(wealth)
             full_invested, full_fee = cost(full_target)
-            target = full_target if full_invested + full_fee <= wealth else target_at(low)
+            if full_invested + full_fee <= wealth:
+                target = full_target
+            else:
+                low, high = Decimal(0), wealth
+                # Fixed iterations bound rounding error below a share for ordinary inputs.
+                for _ in range(128):
+                    mid = (low + high) / 2
+                    invested, fee = cost(target_at(mid))
+                    if invested + fee <= wealth:
+                        low = mid
+                    else:
+                        high = mid
+                target = target_at(low)
             invested, fees = cost(target)
             cash = wealth - invested - fees
             units = {s: n for s, n in target.items() if n}

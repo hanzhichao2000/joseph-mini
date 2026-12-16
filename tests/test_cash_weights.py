@@ -103,3 +103,17 @@ def test_conversion_and_weight_validation():
                 sessions,
                 CashAccountPlan(date(2023, 12, 31), 100, 0, lambda a, b, invalid=invalid: invalid),
             )
+
+
+def test_float_roundoff_weights_are_normalized_but_overallocation_is_rejected():
+    session = CashSession(date(2024, 1, 2), {"X": 10, "Y": 10}, {}, {})
+
+    def run(weights):
+        plan = CashAccountPlan(date(2024, 1, 1), 100, 0, lambda previous, day: weights)
+        return run_cash_weights([session], plan)[0]
+
+    row = run({"X": 0.6000000000000001, "Y": 0.4000000000000001})
+    assert row.cash >= 0
+    assert row.nav == 100
+    with pytest.raises(ValueError, match="Weights exceed one"):
+        run({"X": 0.6, "Y": 0.400000000001})
