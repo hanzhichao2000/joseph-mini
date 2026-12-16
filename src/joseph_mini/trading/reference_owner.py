@@ -802,6 +802,8 @@ class MiniReferenceOrderOwner:
                 reason = "physical order has incorrect logical order id"
             elif len(ids) != len(set(ids)) or any(oid in self._known_orders for oid in ids):
                 reason = "duplicate physical order id"
+            elif any(child.quantity is None for child in orders):
+                reason = "fixed quantity required"
             elif sum(require_fixed_quantity(child.quantity) for child in orders) > quantity + 1e-9:
                 reason = "physical quantity exceeds logical quantity"
             elif len(orders) != 1:
