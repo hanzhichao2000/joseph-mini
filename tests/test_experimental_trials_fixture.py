@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from joseph_mini.experimental.hypothesis import HypothesisRegistry, HypothesisSpec
-from joseph_mini.experimental.stats import fdr
+from joseph_mini.experimental.stats import fdr, select_survivors
 from joseph_mini.experimental.trials import SelectionTask, Trial, TrialLedger
 
 ROOT = Path(__file__).parent
@@ -39,6 +39,59 @@ def make_ledger(root, one_batch=False):
             )
             ledger.record(trial, recorded_at=NOW)
     return ledger
+
+
+@pytest.mark.parametrize(("p_value", "t_stat"), [(0.01, None), (None, 2.0)])
+def test_incomplete_result_is_rejected(tmp_path, p_value, t_stat):
+    ledger = make_ledger(tmp_path)
+    trial = replace(
+        ledger.test_set()[0].trial, params_hash="incomplete", p_value=p_value, t_stat=t_stat
+    )
+    before = ledger.selection_count()
+    with pytest.raises(ValueError, match=f"^incomplete_result:{trial.trial_key}$"):
+        ledger.record(trial, recorded_at=NOW)
+    assert ledger.selection_count() == before
+
+
+def test_interrupted_result_replay_matches_uninterrupted_fixture(tmp_path):
+    baseline = make_ledger(tmp_path / "baseline")
+    interrupted = make_ledger(tmp_path / "interrupted")
+    original = interrupted.test_set()[0].trial
+    # Recreate the ledger with one incomplete submission followed by its completed duplicate.
+    path = interrupted.root / "trials.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    first = next(item for item in records if item["trial_key"] == original.trial_key)
+    first["trial"]["p_value"] = None
+    first["trial"]["t_stat"] = None
+    first["trial"]["outcome"] = None
+    path.write_text("".join(json.dumps(item) + "\n" for item in records))
+    completion = interrupted.record(replace(original, run_id="completion"), recorded_at=NOW)
+    reopened = TrialLedger(
+        tmp_path / "interrupted" / "ledgers", interrupted.selection_task, interrupted.registry
+    )
+    effective = next(item for item in reopened.test_set() if item.trial_key == original.trial_key)
+    assert (effective.trial.p_value, effective.trial.t_stat, effective.trial.outcome) == (
+        original.p_value,
+        original.t_stat,
+        original.outcome,
+    )
+    assert effective.completed_by == completion.submission_id
+    assert effective.completed_at == completion.recorded_at
+    rules = dict(
+        stage="discovery_screening",
+        population="distinct_trials_with_p",
+        alpha=0.05,
+        method="bh",
+        min_abs_t=1.0,
+        dedup_by="formula_hash",
+        dedup_keep="max_abs_t",
+        rank_by="abs_t_desc",
+        tie_break="trial_key_asc",
+        max_survivors=5,
+    )
+    assert [r.trial_key for r in select_survivors(reopened.test_set(), **rules)] == [
+        r.trial_key for r in select_survivors(baseline.test_set(), **rules)
+    ]
 
 
 def test_new_run_does_not_reset_history(tmp_path):
