@@ -144,6 +144,16 @@ wheels = [
 ]
 
 [[package]]
+name = "joseph-alpha"
+version = "0.4.0"
+source = { git = "https://github.com/hanzhichao2000/joseph-alpha.git?rev=65f523fe042a4a4c2713824246e062147a369660#65f523fe042a4a4c2713824246e062147a369660" }
+dependencies = [
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "pyarrow" },
+]
+
+[[package]]
 name = "joseph-api"
 version = "0.2.1"
 source = { git = "https://github.com/hanzhichao2000/joseph-api.git?rev=10596353c07b4ec1813d3d3f4fb40db817553645#10596353c07b4ec1813d3d3f4fb40db817553645" }
@@ -195,6 +205,8 @@ dependencies = [
     { name = "joseph-exec-immediate" },
     { name = "joseph-trading-gw" },
     { name = "joseph-trading-gw-bar" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pyarrow" },
     { name = "pydantic-settings" },
     { name = "pyyaml" },
@@ -203,6 +215,7 @@ dependencies = [
 
 [package.optional-dependencies]
 dev = [
+    { name = "joseph-alpha" },
     { name = "joseph-dal-universe-futures" },
     { name = "mypy" },
     { name = "pandas" },
@@ -217,6 +230,7 @@ ux = [
 
 [package.metadata]
 requires-dist = [
+    { name = "joseph-alpha", marker = "extra == 'dev'", git = "https://github.com/hanzhichao2000/joseph-alpha.git?rev=65f523fe042a4a4c2713824246e062147a369660" },
     { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=10596353c07b4ec1813d3d3f4fb40db817553645" },
     { name = "joseph-dal", git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=bba8aaaa347a1b9c3ee5d8a88629fd063060a9b8" },
     { name = "joseph-dal-universe-futures", marker = "extra == 'dev'", git = "https://github.com/hanzhichao2000/joseph-dal.git?subdirectory=providers%2Funiverse-futures&rev=bba8aaaa347a1b9c3ee5d8a88629fd063060a9b8" },
@@ -225,6 +239,7 @@ requires-dist = [
     { name = "joseph-trading-gw", git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?rev=43e323de66827038e99e9f76f44e9ea113c7ad1c" },
     { name = "joseph-trading-gw-bar", git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?subdirectory=plugins%2Fbar&rev=43e323de66827038e99e9f76f44e9ea113c7ad1c" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=2.4.1" },
+    { name = "numpy", specifier = ">=2.4.6" },
     { name = "pandas", marker = "extra == 'dev'", specifier = ">=2" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=3" },
     { name = "pyarrow", specifier = ">=14" },

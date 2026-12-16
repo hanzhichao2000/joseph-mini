@@ -1,0 +1,666 @@
+[
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-00",
+    "params_hash": "10",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.02448731039227132,
+      "t_stat": 2.2493960390109775,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-01",
+    "params_hash": "11",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.015723937191563436,
+      "t_stat": 2.4152610168485595,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-02",
+    "params_hash": "12",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 2.5198372283180228e-08,
+      "t_stat": 5.57189469553861,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-03",
+    "params_hash": "13",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-04",
+    "params_hash": "14",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 3.4385717557463666e-31,
+      "t_stat": 11.6154786801961,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-00",
+    "params_hash": "70",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.02448731039227132,
+      "t_stat": 2.2493960390109775,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-01",
+    "params_hash": "71",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.015723937191563436,
+      "t_stat": 2.4152610168485595,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-02",
+    "params_hash": "72",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 2.5198372283180228e-08,
+      "t_stat": 5.57189469553861,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-03",
+    "params_hash": "73",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 2.3298828604089682e-17,
+      "t_stat": 8.476040196398658,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-04",
+    "params_hash": "74",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 3.4385717557463666e-31,
+      "t_stat": 11.6154786801961,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-05",
+    "params_hash": "75",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.03644072008880308,
+      "t_stat": -2.0919753580900013,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-06",
+    "params_hash": "76",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.5775860813592817,
+      "t_stat": 0.5569141573042056,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-07",
+    "params_hash": "77",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.5874027107672628,
+      "t_stat": -0.5426036711723552,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-08",
+    "params_hash": "78",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-09",
+    "params_hash": "79",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.2948756794391514,
+      "t_stat": -1.047485579989801,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-00",
+    "params_hash": "80",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.02448731039227132,
+      "t_stat": 2.2493960390109775,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-01",
+    "params_hash": "81",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.015723937191563436,
+      "t_stat": 2.4152610168485595,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-02",
+    "params_hash": "82",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 2.5198372283180228e-08,
+      "t_stat": 5.57189469553861,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-03",
+    "params_hash": "83",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 2.3298828604089682e-17,
+      "t_stat": 8.476040196398658,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-04",
+    "params_hash": "84",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 3.4385717557463666e-31,
+      "t_stat": 11.6154786801961,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-05",
+    "params_hash": "85",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.03644072008880308,
+      "t_stat": -2.0919753580900013,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-06",
+    "params_hash": "86",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.5775860813592817,
+      "t_stat": 0.5569141573042056,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-07",
+    "params_hash": "87",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.5874027107672628,
+      "t_stat": -0.5426036711723552,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-08",
+    "params_hash": "88",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.778135015195919,
+      "t_stat": -0.28175025721769337,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-09",
+    "params_hash": "89",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.2948756794391514,
+      "t_stat": -1.047485579989801,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-00",
+    "params_hash": "90",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.02448731039227132,
+      "t_stat": 2.2493960390109775,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-01",
+    "params_hash": "91",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": null
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-02",
+    "params_hash": "92",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 2.5198372283180228e-08,
+      "t_stat": 5.57189469553861,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-03",
+    "params_hash": "93",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 2.3298828604089682e-17,
+      "t_stat": 8.476040196398658,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-04",
+    "params_hash": "94",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 3.4385717557463666e-31,
+      "t_stat": 11.6154786801961,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-05",
+    "params_hash": "95",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.03644072008880308,
+      "t_stat": -2.0919753580900013,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-06",
+    "params_hash": "96",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.5775860813592817,
+      "t_stat": 0.5569141573042056,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-07",
+    "params_hash": "97",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.5874027107672628,
+      "t_stat": -0.5426036711723552,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-08",
+    "params_hash": "98",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.778135015195919,
+      "t_stat": -0.28175025721769337,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 0,
+    "formula_hash": "formula-09",
+    "params_hash": "99",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "5d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.2948756794391514,
+      "t_stat": -1.047485579989801,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 1,
+    "formula_hash": "formula-00",
+    "params_hash": "0",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "10d",
+    "prediction_target": "return",
+    "result": null
+  },
+  {
+    "hypothesis": 1,
+    "formula_hash": "formula-01",
+    "params_hash": "1",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "10d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 0.017997525040966286,
+      "t_stat": 2.365669041477546,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 1,
+    "formula_hash": "formula-02",
+    "params_hash": "2",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "10d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 4.2889955466039855e-08,
+      "t_stat": 5.478519406228128,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 1,
+    "formula_hash": "formula-03",
+    "params_hash": "3",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "10d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 6.957610829824861e-17,
+      "t_stat": 8.347749220396038,
+      "outcome": null
+    }
+  },
+  {
+    "hypothesis": 1,
+    "formula_hash": "formula-04",
+    "params_hash": "4",
+    "direction": "positive",
+    "window": [
+      "2024-01-01",
+      "2024-12-31"
+    ],
+    "horizon": "10d",
+    "prediction_target": "return",
+    "result": {
+      "p_value": 5.507484966825193e-29,
+      "t_stat": 11.173332779555983,
+      "outcome": null
+    }
+  }
+]

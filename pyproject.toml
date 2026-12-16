@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
 dependencies = [
+    "numpy>=2.4.6",
     "pydantic-settings>=2.13.1",
     "rfc8785>=0.1.4",
     "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@bba8aaaa347a1b9c3ee5d8a88629fd063060a9b8",
@@ -26,6 +27,7 @@ dependencies = [
 dev = [
     "pytest>=8", "ruff>=0.17.6", "mypy>=2.4.1", "pre-commit>=3", "pandas>=2", "types-PyYAML>=6",
     "joseph-dal-universe-futures @ git+https://github.com/hanzhichao2000/joseph-dal.git@bba8aaaa347a1b9c3ee5d8a88629fd063060a9b8#subdirectory=providers/universe-futures",
+    "joseph-alpha @ git+https://github.com/hanzhichao2000/joseph-alpha.git@65f523fe042a4a4c2713824246e062147a369660",
 ]
 ux = ["rich>=14.3.3"]
 

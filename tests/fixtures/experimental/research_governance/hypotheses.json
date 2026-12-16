@@ -1,0 +1,34 @@
+[
+  {
+    "mechanism": "momentum",
+    "field_semantics": [
+      "price"
+    ],
+    "direction": "positive",
+    "prediction_target": "return",
+    "horizon": "5d",
+    "baseline": "zero",
+    "failure_criteria": [
+      "negative"
+    ],
+    "evidence_requirements": [
+      "holdout"
+    ]
+  },
+  {
+    "mechanism": "revised momentum",
+    "field_semantics": [
+      "price"
+    ],
+    "direction": "positive",
+    "prediction_target": "return",
+    "horizon": "10d",
+    "baseline": "zero",
+    "failure_criteria": [
+      "negative"
+    ],
+    "evidence_requirements": [
+      "holdout"
+    ]
+  }
+]
