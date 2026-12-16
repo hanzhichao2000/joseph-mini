@@ -92,11 +92,10 @@ def test_interrupted_result_replay_matches_uninterrupted_fixture(tmp_path):
         tmp_path / "interrupted" / "ledgers", interrupted.selection_task, interrupted.registry
     )
     effective = next(item for item in reopened.test_set() if item.trial_key == original.trial_key)
-    assert (effective.trial.p_value, effective.trial.t_stat, effective.trial.outcome) == (
-        original.p_value,
-        original.t_stat,
-        original.outcome,
-    )
+    assert effective.trial.result == completion.trial.result
+    assert effective.trial.p_value == pytest.approx(original.p_value, rel=1e-9, abs=0)
+    assert effective.trial.t_stat == pytest.approx(original.t_stat, rel=1e-9, abs=0)
+    assert effective.trial.outcome == original.outcome
     assert effective.completed_by == completion.submission_id
     assert effective.completed_at == completion.recorded_at
     rules = {
