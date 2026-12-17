@@ -13,7 +13,7 @@ dependencies = [
     "numpy>=2.4.6",
     "pydantic-settings>=2.13.1",
     "rfc8785>=0.1.4",
-    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@ce241b88dc41cf3459bb5a8e403dc7a1bdf73b52",
+    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@f4ab0026185aebe1fdcec99afed4d8ccecf44eec",
     "joseph-exec @ git+https://github.com/hanzhichao2000/joseph-exec.git@14dd7878c337a0113cd399330fdb4720b801947e",
     "joseph-exec-immediate @ git+https://github.com/hanzhichao2000/joseph-exec.git@14dd7878c337a0113cd399330fdb4720b801947e#subdirectory=plugins/immediate",
     "joseph-trading-gw @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@919f461f4803cf50eb1f0f930b6709f219a6d261",
@@ -26,7 +26,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8", "ruff>=0.17.6", "mypy>=2.4.1", "pre-commit>=3", "pandas>=2", "types-PyYAML>=6",
-    "joseph-dal-universe-futures @ git+https://github.com/hanzhichao2000/joseph-dal.git@ce241b88dc41cf3459bb5a8e403dc7a1bdf73b52#subdirectory=providers/universe-futures",
+    "joseph-dal-universe-futures @ git+https://github.com/hanzhichao2000/joseph-dal.git@f4ab0026185aebe1fdcec99afed4d8ccecf44eec#subdirectory=providers/universe-futures",
     "joseph-alpha @ git+https://github.com/hanzhichao2000/joseph-alpha.git@f3d529ebb0aaf4dc57a3d280d75d3bac3fae7631",
 ]
 ux = ["rich>=14.3.3"]

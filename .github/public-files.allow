@@ -34,6 +34,7 @@ src/joseph_mini/cash_config.py
 src/joseph_mini/cash_weights.py
 src/joseph_mini/cli.py
 src/joseph_mini/comparison.py
+src/joseph_mini/daily_futures.py
 src/joseph_mini/experimental/__init__.py
 src/joseph_mini/experimental/_canonical.py
 src/joseph_mini/experimental/_ledger.py
@@ -119,6 +120,7 @@ tests/test_clock_admission.py
 tests/test_composite_candidate.py
 tests/test_composite_multiselector.py
 tests/test_cross_day_external_fills.py
+tests/test_daily_futures_clock.py
 tests/test_direct_execution_bypass.py
 tests/test_execution_batch_invariants.py
 tests/test_execution_capabilities.py

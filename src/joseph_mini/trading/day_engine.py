@@ -289,6 +289,7 @@ def replay_day(
     _target: tuple[Sequence[tuple[str, float, set[str], Mapping[str, Bar]]], set[str]]
     | None = None,
     _next_open: bool = False,
+    _decision_bars_to_feed: bool = True,
     _bars: Sequence[Mapping[str, Bar]] | None = None,
     _economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
     _on_opportunity: TargetCallback | None = None,
@@ -690,7 +691,12 @@ def replay_day(
             for _, (_, _, _, opportunity) in decisions.get(batch_stamp, ()):
                 for bar in opportunity.values():
                     if bar.timestamp == batch_stamp:
-                        moment[bar.symbol] = bar
+                        if _decision_bars_to_feed:
+                            moment[bar.symbol] = bar
+                        else:
+                            getattr(owner, "observe_bar", lambda b: latest.update({b.symbol: b}))(
+                                bar
+                            )
             for observed in moment.values():
                 _feed.push(observed)
                 getattr(owner, "observe_bar", lambda bar: latest.update({bar.symbol: bar}))(
@@ -1356,6 +1362,7 @@ class TradingDayEngine:
         margin_rates: Mapping[str, float] | None = None,
         finalize: bool = False,
         next_open: bool = True,
+        decision_bars_to_feed: bool = True,
         contract_bars: Sequence[Mapping[str, Bar]] | None = None,
         economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
         portfolio_transfer: float = 0.0,
@@ -1506,6 +1513,7 @@ class TradingDayEngine:
                 _liquidation_timestamp=self._liquidation_timestamp,
                 _target=(opportunities, used_ids),
                 _next_open=next_open,
+                _decision_bars_to_feed=decision_bars_to_feed,
                 _bars=contract_bars,
                 _economic_updates=economic_updates,
                 _on_opportunity=on_opportunity,
