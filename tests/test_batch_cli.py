@@ -16,16 +16,16 @@ def config():
         "plugins": ["example_plugin"],
         "start": "2025-01-02",
         "end": "2025-01-03",
-        "portfolio": {
-            "accounts": [
-                {
-                    "initial_capital": 200000,
-                    "kind": "virtual",
-                }
-            ],
-            "allocation": "equal_notional",
-        },
-        "strategies": [{"klass": "Example", "params": {"quantity": 2}}],
+        "portfolios": [{"id": "equal", "klass": "EqualNotional"}],
+        "accounts": [{"id": "main", "initial_capital": 200000}],
+        "strategies": [
+            {
+                "id": "strategy-1",
+                "portfolio": "equal",
+                "klass": "Example",
+                "params": {"quantity": 2},
+            }
+        ],
         "dal": {"sources": {"bars": ["example"]}},
     }
 
@@ -209,19 +209,18 @@ def test_money_in_strategy_params_is_rejected_before_data(tmp_path, monkeypatch,
 @pytest.mark.parametrize(
     ("invalid", "error", "message"),
     [
-        ("accounts", ConfigError, "exactly one account is supported in a portfolio, got 2"),
-        ("allocations", ValidationError, "Input should be 'equal_notional'"),
-        ("portfolios", ValidationError, "Extra inputs are not permitted"),
+        ("accounts", ConfigError, "duplicate or invalid account"),
+        ("allocations", ValidationError, "Extra inputs are not permitted"),
+        ("portfolios", ConfigError, "duplicate or invalid portfolio"),
     ],
 )
 def test_unsupported_portfolio_shapes_are_rejected(tmp_path, config, invalid, error, message):
     if invalid == "accounts":
-        config["portfolio"]["accounts"] *= 2
+        config["accounts"] *= 2
     elif invalid == "allocations":
-        config["portfolio"]["allocation"] = ["equal_notional", "equal_notional"]
+        config["portfolios"][0]["allocation"] = ["equal_notional", "equal_notional"]
     else:
-        config["portfolios"] = [config["portfolio"], config["portfolio"]]
-        del config["portfolio"]
+        config["portfolios"] *= 2
     path = tmp_path / "config.json"
     path.write_text(json.dumps(config))
     with pytest.raises(error, match=message):
@@ -231,8 +230,8 @@ def test_unsupported_portfolio_shapes_are_rejected(tmp_path, config, invalid, er
 @pytest.mark.parametrize(
     ("mutate", "message"),
     [
-        (lambda c: c["portfolio"]["accounts"].append(dict(c["portfolio"]["accounts"][0])), "got 2"),
-        (lambda c: c["strategies"][0]["params"].update({"initial_capital": 5}), "portfolio"),
+        (lambda c: c["accounts"].append(dict(c["accounts"][0])), "duplicate"),
+        (lambda c: c["strategies"][0]["params"].update({"initial_capital": 5}), "accounts"),
     ],
 )
 def test_cli_names_safe_configuration_errors(tmp_path, config, capsys, mutate, message):

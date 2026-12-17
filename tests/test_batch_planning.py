@@ -35,7 +35,7 @@ def test_calendar_planning_and_run_metadata(tmp_path, fixture_config):
     run = json.loads((output / "run.json").read_text())
     assert manifest["run"] == "run.json"
     assert run["date_source"] == "cli"
-    assert run["configuration"]["gateway"] == "gw-bar"
+    assert run["configuration"]["trading_gateway"]["klass"] == "gw-bar"
     assert run["strategies"][0]["sessions"] == ["2025-01-02", "2025-01-03"]
     assert len(run["strategies"][0]["warmup_dates"]) == 2
     assert manifest["instances"][0]["provenance"][0]["capability"] == "trading_calendar"
@@ -227,11 +227,13 @@ def test_batch_does_not_publish_when_second_strategy_cannot_finalize(
 
 
 def test_a_batch_run_names_the_gateway_it_was_given(tmp_path, fixture_config):
-    explicit = fixture_config.model_copy(update={"gateway": "gw-bar"})
+    explicit = type(fixture_config).model_validate(
+        {**fixture_config.model_dump(), "trading_gateway": {"klass": "gw-bar"}}
+    )
     output = tmp_path / "out"
     run_batch(explicit, base_dir=tmp_path, output=output, date_source="cli")
     run = json.loads((output / "run.json").read_text())
-    assert run["configuration"]["gateway"] == "gw-bar"
+    assert run["configuration"]["trading_gateway"]["klass"] == "gw-bar"
 
 
 def test_a_strategy_can_be_bound_to_its_account_before_it_prepares(tmp_path, monkeypatch):
@@ -267,7 +269,7 @@ def test_a_strategy_can_be_bound_to_its_account_before_it_prepares(tmp_path, mon
     config = yaml.safe_load((fixture / "config.yaml").read_text())
     config["plugins"] = [stub_name, "batch_fixture"]
     config["strategies"][0]["klass"] = "Bound"
-    account = config["portfolio"]["accounts"][0]
+    account = config["accounts"][0]
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     run_batch(
@@ -325,9 +327,7 @@ def _bound_batch(tmp_path, monkeypatch, strategies, stub_body=""):
         output=tmp_path / "out",
         date_source="cli",
     )
-    return importlib.import_module(name).BOUND, config["portfolio"]["accounts"][0][
-        "initial_capital"
-    ]
+    return importlib.import_module(name).BOUND, config["accounts"][0]["initial_capital"]
 
 
 def test_each_instance_is_bound_to_its_own_share(tmp_path, monkeypatch):
@@ -341,6 +341,8 @@ def test_two_instances_are_bound_to_half_the_account_each(tmp_path, monkeypatch)
         monkeypatch,
         strategies=[
             {
+                "id": "strategy-2",
+                "portfolio": "equal",
                 "klass": "Bound",
                 "params": yaml.safe_load(
                     (
@@ -405,7 +407,7 @@ def test_binding_failure_stops_the_batch_before_planning(
         assert captured.err == "joseph batch: execution or output publication failed\n"
         assert captured.out == ""
 
-    share = fixture_config.portfolio.accounts[0].initial_capital / 2
+    share = fixture_config.accounts[0].initial_capital / 2
     assert bound == [(1, share), (2, share)]
     assert not provider_calls.exists()
     assert not output.exists()

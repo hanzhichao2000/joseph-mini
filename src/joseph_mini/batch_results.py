@@ -11,14 +11,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from importlib.metadata import PackageNotFoundError, version
-from math import fsum, isfinite
+from math import fsum, isfinite, sqrt
 from pathlib import Path
+from statistics import stdev
 from typing import Any, Literal, TextIO
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
+from joseph_mini.batch_config import valid_instance_id
 from joseph_mini.oms import LogicalOrderSummary, RemainderRecord
 from joseph_mini.trading.day_engine import DayResult
 from joseph_mini.trading.ledger import EntryType
@@ -664,6 +666,71 @@ def _project_execution_params(params: dict[str, Any]) -> dict[str, Any]:
     return projected
 
 
+def _account_results(config: Any, daily: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """Include idle capital once. Only aggregate simultaneous end-of-session marks."""
+
+    by_account: dict[str, list[str]] = {a.id: [] for a in config.accounts}
+    for strategy in config.strategies:
+        by_account[strategy.account].append(strategy.id)
+    dates = sorted({row["trading_date"] for rows in daily.values() for row in rows})
+    by_day = {
+        instance: {item["trading_date"]: item for item in rows} for instance, rows in daily.items()
+    }
+    rows = []
+    total = []
+    for day in dates:
+        account_equity = []
+        timestamps = set()
+        for account in config.accounts:
+            ids = by_account[account.id]
+            if not all(day in by_day[i] for i in ids):
+                continue
+            entries = [by_day[i][day] for i in ids]
+            marks = {r["settlement_timestamp"] for r in entries}
+            if len(marks) > 1 or None in marks:
+                continue
+            timestamps.update(marks)
+            idle = account.initial_capital - fsum(r["funded"] for r in entries)
+            equity = idle + fsum(r["equity"] for r in entries)
+            margin = fsum(r["account_margin"] for r in entries)
+            account_equity.append(equity)
+            rows.append(
+                {
+                    "account": account.id,
+                    "settlement_timestamp": next(iter(marks)).isoformat() if marks else None,
+                    "idle_capital": idle,
+                    "trading_date": day.isoformat(),
+                    "equity": equity,
+                    "margin": margin,
+                    "available": equity - margin,
+                    "fees": fsum(r["fees"] for r in entries),
+                    "fill_count": sum(r["fill_count"] for r in entries),
+                    "margin_basis": sorted({r["margin_basis"] for r in entries}),
+                }
+            )
+        if len(account_equity) == len(config.accounts) and len(timestamps) == 1:
+            total.append({"trading_date": day.isoformat(), "equity": fsum(account_equity)})
+    initial = fsum(a.initial_capital for a in config.accounts)
+    metrics = None
+    if initial > 0 and len(total) == len(dates) and total and all(r["equity"] > 0 for r in total):
+        previous = peak = initial
+        returns = []
+        drawdown = 0.0
+        for item in total:
+            equity = item["equity"]
+            returns.append(equity / previous - 1.0)
+            previous = equity
+            peak = max(peak, equity)
+            drawdown = min(drawdown, equity / peak - 1.0)
+        volatility = stdev(returns) if len(returns) > 1 else 0
+        metrics = {
+            "total_return": previous / initial - 1.0,
+            "max_drawdown": drawdown,
+            "sharpe": fsum(returns) * sqrt(252) / len(returns) / volatility if volatility else None,
+        }
+    return {"account_daily": rows, "total_daily": total, "total_metrics": metrics}
+
+
 def _run_document(
     start: date,
     end: date,
@@ -690,6 +757,19 @@ def _run_document(
         dumped = {key: value for key, value in dumped.items() if key != "execution_params"}
     elif isinstance(dumped, dict) and "execution_params" in dumped:
         dumped["execution_params"] = _project_execution_params(dumped["execution_params"])
+    strategy_record: dict[str, dict[str, Any]] = {}
+    if hasattr(configuration, "accounts"):
+        accounts = {a.id: a for a in configuration.accounts}
+        for entry in configuration.strategies:
+            n = sum(st.account == entry.account for st in configuration.strategies)
+            strategy_record[entry.id] = {
+                "account": entry.account,
+                "portfolio": entry.portfolio,
+                "budget": accounts[entry.account].initial_capital / n,
+                "integer_lots": not accounts[entry.account].fractional_diagnostic,
+                "leverage_limit": accounts[entry.account].leverage_limit,
+                "execution_scope": "independent_subledger",
+            }
     return {
         "format_version": 1,
         "start": start.isoformat(),
@@ -697,12 +777,22 @@ def _run_document(
         "date_source": date_source,
         "configuration": _project(dumped, base_dir),
         "runtime": runtime_config,
+        **(
+            {
+                "effective_gateway_params": _project(
+                    configuration.trading_gateway.effective, base_dir
+                )
+            }
+            if hasattr(configuration, "trading_gateway")
+            else {}
+        ),
         **({"contract_authority": contract_authority} if contract_authority else {}),
         "strategies": [
             {
                 "instance_id": instance.instance_id,
                 "klass": instance.klass,
                 "identity": instance.identity,
+                **strategy_record.get(instance.instance_id, {}),
                 "sessions": [day.isoformat() for day in instance.sessions],
                 "warmup_dates": [day.isoformat() for day in instance.warmup_dates],
                 "planning": instance.planning,
@@ -758,14 +848,34 @@ def write_results(
             for instance in instances
         ],
     )
-    for index, (instance, registration) in enumerate(zip(instances, manifest.instances), start=1):
-        if instance.instance_id != f"strategy-{index}":
+    daily: dict[str, list[dict[str, Any]]] = {}
+    for instance, registration in zip(instances, manifest.instances, strict=True):
+        if not trace and instance.instance_id != f"strategy-{len(daily) + 1}":
+            raise ValueError("invalid legacy batch instance ID")
+        if not valid_instance_id(instance.instance_id) or instance.instance_id in daily:
             raise ValueError("invalid batch instance ID")
         dates = [day for day, _ in instance.days]
         if not dates or dates != sorted(set(dates)) or dates[0] < start or dates[-1] > end:
             raise ValueError(f"invalid replay days for {instance.instance_id}")
         (path / instance.instance_id).mkdir()
         rows = _instance_rows(instance, trace)
+        transfers: dict[date, float] = {}
+        for entry in rows["ledger"]:
+            if entry["entry_type"] in (EntryType.INIT, EntryType.PORTFOLIO_TRANSFER):
+                day = entry["trading_date"]
+                transfers[day] = transfers.get(day, 0.0) + entry["amount"]
+        funded = 0.0
+        daily[instance.instance_id] = []
+        for row, (day, result) in zip(rows["daily"], instance.days, strict=True):
+            funded += transfers.get(day, 0.0)
+            daily[instance.instance_id].append(
+                dict(
+                    row,
+                    funded=funded,
+                    settlement_timestamp=result.settlement_timestamp,
+                    margin_basis=result.margin_basis,
+                )
+            )
         summary = _Summary(
             terminal_equity=instance.days[-1][1].capital,
             total_fees=fsum(row["fee"] for row in rows["fills"]),
@@ -784,16 +894,23 @@ def write_results(
     if date_source is not None:
         _write_json(
             path / _RUN,
-            _run_document(
-                start,
-                end,
-                date_source,
-                configuration,
-                instances,
-                base_dir,
-                runtime_config,
-                contract_authority,
-            ),
+            {
+                **_run_document(
+                    start,
+                    end,
+                    date_source,
+                    configuration,
+                    instances,
+                    base_dir,
+                    runtime_config,
+                    contract_authority,
+                ),
+                **(
+                    _account_results(configuration, daily)
+                    if hasattr(configuration, "accounts")
+                    else {}
+                ),
+            },
         )
     temporary_manifest = path / ".manifest.json.tmp"
     _write_json(temporary_manifest, _manifest_document(manifest))
@@ -862,13 +979,24 @@ def read_results(path: Path) -> PublishedBatch:
     if trace != (manifest.run == _RUN) or (manifest.date_source is None) != (not trace):
         raise ValueError("inconsistent result format version")
     run = json.loads(_required_file(path / manifest.run).read_bytes()) if manifest.run else None
+    if manifest.format_version == "v3" and isinstance(run, dict) and "strategies" in run:
+        identities = run["strategies"]
+        if (
+            not isinstance(identities, list)
+            or any(not isinstance(item, dict) for item in identities)
+            or [item.get("instance_id") for item in identities]
+            != [inst.instance_id for inst in manifest.instances]
+        ):
+            raise ValueError("inconsistent batch instance IDs")
     instances = {}
     for index, instance in enumerate(manifest.instances, start=1):
-        instance_id = f"strategy-{index}"
+        instance_id = instance.instance_id
+        if not valid_instance_id(instance_id) or instance_id in instances:
+            raise ValueError("invalid batch instance ID or result paths")
+        if manifest.format_version != "v3" and instance_id != f"strategy-{index}":
+            raise ValueError("invalid legacy batch instance ID")
         split_trace = "logical_orders" in instance.files or "remainders" in instance.files
-        if instance.instance_id != instance_id or instance.files != _files(
-            instance_id, trace, split_trace
-        ):
+        if instance.files != _files(instance_id, trace, split_trace):
             raise ValueError("invalid batch instance ID or result paths")
         if (path / instance_id).is_symlink():
             raise ValueError(f"invalid batch instance directory: {instance_id}")

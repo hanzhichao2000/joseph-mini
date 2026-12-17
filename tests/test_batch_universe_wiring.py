@@ -443,6 +443,62 @@ def _selector_config(build, data):
     return config_path
 
 
+@pytest.mark.parametrize(
+    "unavailable", [None, "missing", "late", "unknown", "late_holiday", "late_field", "hole"]
+)
+def test_expiry_calendar_extends_past_last_session_only_for_selection(
+    tmp_path, monkeypatch, unavailable
+):
+    build = env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    data = _selector_data_with_null_on(None)
+    for row in data["contract-catalog"]:
+        if row["symbol"] == "CFFEX.IF2502":
+            row["maturity_date"] = "2025-01-06"
+    calendar = data["trading_calendar"]
+    published = "2024-12-30T00:00:00+00:00"
+    for row in calendar:
+        row["known_at"] = published
+    for n in (4, 5, 6, 7):
+        if n == 7 and unavailable == "missing":
+            continue
+        day = f"2025-01-0{n}"
+        calendar.append(
+            {
+                "day": day,
+                "subject": None,
+                "timestamp": day + "T00:00:00+00:00",
+                "is_trading": n >= 6,
+                "known_at": published,
+            }
+        )
+    if unavailable == "late":
+        calendar[-1]["known_at"] = "2025-01-03T22:00:00+00:00"
+    if unavailable == "late_holiday":
+        calendar[-3]["known_at"] = "2025-01-03T22:00:00+00:00"
+    if unavailable == "late_field":
+        calendar[-1]["availability"] = {"is_trading": "2025-01-03T22:00:00+00:00"}
+    if unavailable == "hole":
+        del calendar[-3]
+    if unavailable == "unknown":
+        del calendar[-1]["known_at"]
+    config_path = _selector_config(build, data)
+    config = yaml.safe_load(config_path.read_text())
+    config["universe"]["filters"] = {"futures": {"min_sessions_before_expiry": 1}}
+    config_path.write_text(yaml.safe_dump(config))
+    if unavailable:
+        with pytest.raises(BatchError, match="calendar"):
+            run(tmp_path, config_path)
+        return
+    result = run(tmp_path, config_path)
+    strategy = result.run["strategies"][0]
+    assert strategy["sessions"] == ["2025-01-02", "2025-01-03"]
+    assert {(entry["day"], entry["contract"]) for entry in strategy["universe"]} == {
+        ("2025-01-02", "CFFEX.IF2502"),
+        ("2025-01-03", "CFFEX.IF2503"),
+    }
+
+
 @pytest.mark.parametrize("missing", [None, "bar", "settlement"])
 def test_null_universe_exits_existing_position(tmp_path, monkeypatch, missing):
     build = env_builder(tmp_path, monkeypatch)
@@ -572,8 +628,11 @@ def test_null_universe_without_holdings_has_no_exit(tmp_path, monkeypatch):
     assert null_entries[0]["receipt"]["selector"] == "CFFEX.IF%1"
 
 
-@pytest.mark.parametrize(("weight", "requested"), [(0.6, 2.0), (1.2, 4.0)])
-def test_null_instance_does_not_consume_opening_share(tmp_path, monkeypatch, weight, requested):
+@pytest.mark.parametrize(
+    ("weight", "requested", "active"),
+    [(0.6, 2.0, True), (1.2, 4.0, True), (0.6, 1.0, False), (1.2, 2.0, False)],
+)
+def test_null_instance_and_opening_share(tmp_path, monkeypatch, weight, requested, active):
     build = env_builder(tmp_path, monkeypatch)
     _activate_selector_fixture(monkeypatch)
     data = _selector_data_with_null_on(None)
@@ -608,8 +667,13 @@ def test_null_instance_does_not_consume_opening_share(tmp_path, monkeypatch, wei
     config_path = _selector_config(build, data)
     config = yaml.safe_load(config_path.read_text())
     config["strategies"][0]["params"]["weight"] = weight
+    if not active:
+        config["portfolios"][0]["klass"] = "EqualNotional"
+        config["accounts"][0]["fractional_diagnostic"] = False
     config["strategies"].append(
         {
+            "id": "strategy-2",
+            "portfolio": "equal",
             "klass": "WeightStub",
             "params": {"products": ["IM"], "primary_instrument": "CFFEX.IM%1"},
         }
@@ -627,10 +691,12 @@ def test_null_instance_does_not_consume_opening_share(tmp_path, monkeypatch, wei
     monkeypatch.setattr(WeightStub, "__init__", init)
     result = run(tmp_path, config_path)
     allocations = result.instances["strategy-1"].tables["allocations"].to_pylist()
-    assert [row["share"] for row in allocations] == [3_000_000] * 4
+    assert [row["share"] for row in allocations] == [3_000_000 if active else 1_500_000] * 4
     assert [row["requested_quantity"] for row in allocations] == [requested] * 4
     fills = result.instances["strategy-1"].tables["fills"].to_pylist()
-    if requested == 2.0:
+    if not active:
+        assert fills[0]["fill_quantity"] == 1.0
+    elif requested == 2.0:
         assert fills[0]["fill_quantity"] == 2.0
     else:
         assert fills[0]["fill_quantity"] == pytest.approx(3.333, abs=0.001)
@@ -643,7 +709,7 @@ def test_null_instance_does_not_consume_opening_share(tmp_path, monkeypatch, wei
         (None, None),
         ("market", r"missing contract-bars-5m for CFFEX.IM2502 on 2025-01-03"),
         ("catalog", r"insufficient coverage for contract-catalog.*2024-12-31"),
-        ("selector", r"invalid or unregistered Universe selector 'CFFEX.IM\*9'"),
+        ("selector", r"invalid or unregistered Universe selector 'CFFEX.IM\*0'"),
     ],
 )
 def test_prelisting_market_admission(tmp_path, monkeypatch, missing, diagnosis):
@@ -696,10 +762,12 @@ def test_prelisting_market_admission(tmp_path, monkeypatch, missing, diagnosis):
     config["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF*1"
     config["strategies"].append(
         {
+            "id": "strategy-2",
+            "portfolio": "equal",
             "klass": "WeightStub",
             "params": {
                 "products": ["IM"],
-                "primary_instrument": "CFFEX.IM*9" if missing == "selector" else "CFFEX.IM*1",
+                "primary_instrument": "CFFEX.IM*0" if missing == "selector" else "CFFEX.IM*1",
             },
         }
     )
@@ -757,6 +825,8 @@ def test_session_funding_moves_only_idle_principal(tmp_path, monkeypatch, first_
     config["strategies"][0]["params"]["weight"] = first_weight
     config["strategies"].append(
         {
+            "id": "strategy-2",
+            "portfolio": "equal",
             "klass": "WeightStub",
             "params": {
                 "products": ["IM"],
@@ -803,7 +873,9 @@ def test_weight_account_rejects_mismatched_session_plans(tmp_path, monkeypatch):
     build = env_builder(tmp_path, monkeypatch)
     config_path = build(rows(), universe=None)
     config = yaml.safe_load(config_path.read_text())
-    config["strategies"].append({"klass": "WeightStub", "params": {"weight": 0.5}})
+    config["strategies"].append(
+        {"id": "strategy-2", "portfolio": "equal", "klass": "WeightStub", "params": {"weight": 0.5}}
+    )
     config_path.write_text(yaml.safe_dump(config))
     original_plan = WeightStub.plan
 
@@ -839,7 +911,8 @@ def test_filled_flat_reopens_at_current_session_share(tmp_path, monkeypatch):
                 continue
             clone = dict(row)
             if capability == "contract-catalog" and row["day"] == "2025-01-02":
-                clone["listing_date"] = "2025-06-01"
+                # Not yet listed on Jan 2, but still before the February maturity.
+                clone["listing_date"] = "2025-01-06"
             for key in ("subject", "symbol", "product"):
                 if clone.get(key) is not None:
                     clone[key] = clone[key].replace("IF", "IM")
@@ -850,6 +923,8 @@ def test_filled_flat_reopens_at_current_session_share(tmp_path, monkeypatch):
     config = yaml.safe_load(config_path.read_text())
     config["strategies"].append(
         {
+            "id": "strategy-2",
+            "portfolio": "equal",
             "klass": "WeightStub",
             "params": {"products": ["IM"], "primary_instrument": "CFFEX.IM%1"},
         }

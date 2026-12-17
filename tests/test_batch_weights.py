@@ -164,12 +164,14 @@ def env_builder(tmp_path, monkeypatch):
         credentials.chmod(0o600)
         config = {
             "plugins": ["weight_stub", "batch_fixture"],
-            "portfolio": {
-                "accounts": [{"initial_capital": 3_000_000}],
-                "allocation": "equal_notional",
-            },
+            "portfolios": [{"id": "equal", "klass": "ActiveEqualNotional"}],
+            "accounts": [
+                {"id": "main", "initial_capital": 3_000_000, "fractional_diagnostic": True}
+            ],
             "strategies": [
                 {
+                    "id": "strategy-1",
+                    "portfolio": "equal",
                     "klass": "WeightStub",
                     "params": {
                         "weight": weight,
@@ -553,7 +555,7 @@ def test_batch_decides_all_instances_by_trading_day(tmp_path, env, monkeypatch):
     config = yaml.safe_load(config_path.read_text())
     other = {**config["strategies"][0], "params": {**config["strategies"][0]["params"]}}
     other["params"]["weight"] = 0.4
-    config["strategies"].append(other)
+    config["strategies"].append(dict(other, id="strategy-2"))
     config_path.write_text(yaml.safe_dump(config))
 
     run(tmp_path, config_path)
@@ -1221,7 +1223,14 @@ def test_run_metadata_distinguishes_weight_and_direct_inputs(tmp_path, env):
         )
     config = env(data)
     content = yaml.safe_load(config.read_text())
-    content["strategies"].append({"klass": "FixtureStrategy", "params": {"quantity": 1}})
+    content["strategies"].append(
+        {
+            "id": "strategy-2",
+            "portfolio": "equal",
+            "klass": "FixtureStrategy",
+            "params": {"quantity": 1},
+        }
+    )
     config.write_text(yaml.safe_dump(content))
     result = run(tmp_path, config)
     assert [entry["input_bounds"] for entry in result.run["strategies"]] == [
@@ -1496,7 +1505,7 @@ def test_late_multiplier_does_not_change_morning_admission(tmp_path, env, monkey
 
     def limited_capital(config):
         content = yaml.safe_load(config.read_text())
-        content["portfolio"]["accounts"][0]["initial_capital"] = 200_000
+        content["accounts"][0]["initial_capital"] = 200_000
         config.write_text(yaml.safe_dump(content))
         return config
 

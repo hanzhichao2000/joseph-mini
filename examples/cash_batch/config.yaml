@@ -1,0 +1,23 @@
+start: 2024-01-02
+end: 2024-01-03
+plugins: [plugin]
+dal:
+  sources:
+    daily_bars: [synthetic]
+universe:
+  - {symbol: A, name: Asset A}
+  - {symbol: B, name: Asset B}
+factors:
+  - {id: trend, klass: Momentum, params: {lookback: 1}}
+portfolios:
+  - {id: equal, klass: EqualWeight}
+accounts:
+  - {id: simulation, initial_capital: 100000}
+strategies:
+  - id: top assets
+    klass: TopK
+    portfolio: equal
+    params: {factor: trend, k: 2, threshold: 0, rebalance_interval: 5}
+trading_gateway:
+  klass: CashBarGateway
+  params: {fill_timing: next_close, commission_bp: 5, slippage_bp: 0}

@@ -289,10 +289,12 @@ def _config(build, data, name, revisions=None, strategies=STRATEGIES, selectors=
         )
     config["strategies"] = [
         {
+            "id": f"strategy-{i}",
+            "portfolio": "equal",
             "klass": klass,
             "params": {"weight": weight, "products": ["IF"], "primary_instrument": primary},
         }
-        for primary, weight, klass in strategies
+        for i, (primary, weight, klass) in enumerate(strategies, 1)
     ]
     if revisions is not None:
         config["dal"].pop("cache_dir")

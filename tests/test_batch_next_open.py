@@ -159,7 +159,7 @@ def test_two_instances_at_one_timestamp_fill_before_the_later_decision(tmp_path,
     config = yaml.safe_load(config_path.read_text())
     other = deepcopy(config["strategies"][0])
     other["params"].update(products=["IH"], primary_instrument="CFFEX.IH2502")
-    config["strategies"].append(other)
+    config["strategies"].append(dict(other, id="strategy-2"))
     config_path.write_text(yaml.safe_dump(config))
     result = run(tmp_path, config_path)
     for instance_id in ("strategy-1", "strategy-2"):
@@ -866,7 +866,7 @@ def test_execution_receives_its_own_strategy_view(tmp_path, env, monkeypatch):
     config = yaml.safe_load(path.read_text())
     other = deepcopy(config["strategies"][0])
     other["params"].update(products=["IH"], primary_instrument="CFFEX.IH2502")
-    config["strategies"].append(other)
+    config["strategies"].append(dict(other, id="strategy-2"))
     path.write_text(yaml.safe_dump(config))
     run(tmp_path, path)
     assert {symbol[6:8] for symbol, _ in probes} == {"IF", "IH"}

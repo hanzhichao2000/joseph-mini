@@ -1,6 +1,7 @@
 """Plan and replay configured strategies through the settled-day engine."""
 
 import json
+import logging
 import re
 from bisect import bisect_left, bisect_right
 from collections import Counter
@@ -43,6 +44,7 @@ from joseph_mini.as_of import (
 )
 from joseph_mini.batch_authority import AUTHORITY, Authority, resolve_authority
 from joseph_mini.batch_config import (
+    AccountConfig,
     BatchConfig,
     ConfigError,
     open_configured_execution,
@@ -171,6 +173,7 @@ class _PlannedStrategy:
     uses_selector: bool
     execution: joseph_exec.Execution | None
     settings: _DecisionSettings
+    expiry_schedule: dict[date, tuple[bool, datetime | None]]
 
 
 @dataclass
@@ -277,6 +280,7 @@ def _replay(
     initial_capital: float,
     cost_inputs: CostInputs,
     settings: _DecisionSettings,
+    account: AccountConfig,
 ) -> tuple[tuple[date, DayResult], ...]:
     start, end = _window(config)
     plans = strategy.prepare(start, end, events)
@@ -293,7 +297,11 @@ def _replay(
         cost_inputs=cost_inputs,
         session_admission=strategy.session_admission,
         order_owner=config.order_owner,
-        gateway=joseph_trading_gw.open_session(config.gateway, feed=feed, cost_inputs=cost_inputs),
+        integer_lots=not account.fractional_diagnostic,
+        leverage_limit=account.leverage_limit,
+        gateway=joseph_trading_gw.open_session(
+            config.gateway, feed=feed, cost_inputs=cost_inputs, **config.trading_gateway.params
+        ),
         feed=feed,
         route=False,
     )
@@ -340,14 +348,24 @@ def _run_direct_days(
 def _load_plugins(names: Sequence[str]) -> tuple[list[ModuleType], dict[str, type[Any]]]:
     modules: list[ModuleType] = []
     strategies: dict[str, type[Any]] = {}
+    factors: dict[str, Any] = {}
     for name in names:
         try:
             module = import_module(name)
         except Exception as exc:
             raise BatchError(f"cannot import plugin {name}") from exc
         exports = vars(module)
-        if "STRATEGIES" not in exports and "DAL_PROVIDERS" not in exports:
+        if not {"STRATEGIES", "DAL_PROVIDERS", "FACTORS"}.intersection(exports):
             raise BatchError(f"plugin {name} declares neither strategies nor providers")
+        if "FACTORS" in exports:
+            from joseph_mini.batch_signals import register
+
+            try:
+                found = register({"FACTORS": factors}, name, module)
+            except ConfigError as exc:
+                raise BatchError(str(exc)) from None
+            if not found and not (exports.get("STRATEGIES") or exports.get("DAL_PROVIDERS")):
+                raise BatchError("empty FACTORS registry")
         registrations = exports.get("STRATEGIES", {})
         if not isinstance(registrations, Mapping):
             raise BatchError(f"invalid strategy registrations in plugin {name}")
@@ -357,6 +375,8 @@ def _load_plugins(names: Sequence[str]) -> tuple[list[ModuleType], dict[str, typ
             if key in strategies:
                 raise BatchError(f"duplicate strategy registration in plugin {name}")
             strategies[key] = strategy
+            logging.getLogger(__name__).info("Registered strategy %s from %s", key, name)
+        logging.getLogger(__name__).info("Loaded batch plugin %s", name)
         modules.append(module)
     return modules, strategies
 
@@ -790,7 +810,7 @@ def _prepare_window_admissions(
             primary = strategy.primary_instrument  # type: ignore[attr-defined]
             plugin = require_filter(dict(universe_plugins), primary)
             name = next(key for key, value in universe_plugins.items() if value is plugin)
-            options = config.universe.filters.get(name, {}) if config.universe else {}
+            options = config.filters.filters.get(name, {}) if config.filters else {}
             previous = [history[history.index(day) - 1] for day in days if history.index(day) > 0]
             demands.setdefault("contract-catalog", set()).update(
                 plugin.expand([primary], previous, options).items
@@ -904,13 +924,15 @@ def _prepare_pinned_calendar(
         return
     start, end = _window(config)
     first = start
+    last = end
     for strategy in planning:
+        last = max(last, _calendar_end(config, strategy, end))
         if count := _warmup_sessions(strategy):
             first = min(first, start - timedelta(days=max(21, 3 * count)))
     admission_cache.pinned[CALENDAR] = _admit_pinned(
         config,
         CALENDAR,
-        _calendar_cells(first, end),
+        _calendar_cells(first, last),
         required=(),
         providers=providers,
         work_dir=work_dir / CALENDAR,
@@ -969,7 +991,7 @@ def _prepare_pinned_admissions(
                 # The first session still reports a selector no activated plugin owns.
                 continue
             name = next(key for key, value in universe_plugins.items() if value is plugin)
-            options = config.universe.filters.get(name, {}) if config.universe else {}
+            options = config.filters.filters.get(name, {}) if config.filters else {}
             days = tuple(getattr(strategy, "sessions", ()))
             history = (*getattr(strategy, "warmup_dates", ()), *days)
             # A session demands the catalog of the session before it, as in the automatic path.
@@ -1115,9 +1137,50 @@ def _execution_cost_inputs(
     return _ZonedCostInputs(combined, getattr(strategy, "timezone", "Asia/Shanghai"))
 
 
-def _calendar_days(events: Iterable[Any]) -> set[date]:
+def _calendar_end(config: BatchConfig, strategy: Strategy, end: date) -> date:
+    primary = getattr(strategy, "primary_instrument", None)
+    if not config.filters or not isinstance(primary, str) or not any(m in primary for m in "%@$*"):
+        return end
+    limits = [
+        options["min_sessions_before_expiry"]
+        for options in config.filters.filters.values()
+        if "min_sessions_before_expiry" in options
+    ]
+    # Like warm-up planning, allow for weekends and exchange holidays.
+    return end + timedelta(days=max(21, 3 * (max(limits) + 1))) if limits else end
+
+
+def _expiry_calendar(
+    day: date, cutoff: datetime, limit: int, schedule: Mapping[date, tuple[bool, datetime | None]]
+) -> tuple[date, ...]:
+    # A future closure is just as informative as a scheduled trading day.
+    # Never skip an unknown civil day to reach a later published session.
+    sessions: list[date] = []
+    current = day
+    while len(sessions) < limit + 2 and current in schedule:
+        trading, known_at = schedule[current]
+        if known_at is None or known_at > cutoff:
+            raise BatchError(f"trading calendar unavailable at decision for {current}")
+        if trading:
+            sessions.append(current)
+        current += timedelta(days=1)
+    return tuple(sessions)
+
+
+def _calendar_days(
+    events: Iterable[Any], schedule: dict[date, tuple[bool, datetime | None]] | None = None
+) -> set[date]:
     days = set()
     for row in events:
+        if schedule is not None:
+            day = _record_date(row.get("trade_date", row.get("day")))
+            if day in schedule or type(row.get("is_trading")) is not bool:
+                raise BatchError(f"ambiguous trading calendar for {day}")
+            known_at = _instant(row.get("known_at"))
+            if "availability" in row:
+                field_time = _instant(row["availability"].get("is_trading"))
+                known_at = max(known_at, field_time) if known_at and field_time else None
+            schedule[day] = (row["is_trading"], known_at)
         if not row.get("is_trading", True):
             continue
         days.add(_record_date(row.get("trade_date", row.get("day"))))
@@ -1148,12 +1211,14 @@ def _plan(
     manifests: Mapping[str, Mapping[str, Any]],
     revisions: tuple[Path, ...],
     admission_cache: _AdmissionCache,
+    expiry_schedule: dict[date, tuple[bool, datetime | None]],
 ) -> list[dict[str, Any]]:
     """Derive sessions and warm-up from the admitted calendar before data demands exist."""
     count = _warmup_sessions(strategy)
     start, end = _window(config)
     first = start - timedelta(days=max(21, 3 * count)) if count else start
-    cells = _calendar_cells(first, end)
+    last = _calendar_end(config, strategy, end)
+    cells = _calendar_cells(first, last)
 
     def admit_calendar(requested: set[CoverageCell]) -> tuple[str, PreflightResult]:
         window = admission_cache.pinned.get(CALENDAR)
@@ -1175,23 +1240,23 @@ def _plan(
         provider, result = admit_calendar(cells)
     except BatchError as error:
         gap = error.__cause__
-        # The requested prefix is an estimate. Older missing dates can be dropped
-        # only at the edge, and the admitted suffix must still supply every warm-up session.
-        if not count or not isinstance(gap, GapError) or not gap.gaps:
+        # Trim estimated calendar edges only. Never admit a gap inside the interval.
+        if not isinstance(gap, GapError) or not gap.gaps:
             raise
         suffix = cells - gap.gaps
         suffix_days = sorted(cell.day for cell in suffix if cell.day is not None)
         if (
             not suffix_days
             or suffix_days[0] > start
-            or ((end - suffix_days[0]).days + 1 != len(suffix_days))
+            or suffix_days[-1] < end
+            or ((suffix_days[-1] - suffix_days[0]).days + 1 != len(suffix_days))
         ):
             raise
         missing_prefix = error
         provider, result = admit_calendar(suffix)
     events, source = _decode(CALENDAR, provider, result)
     with closing(events):
-        days = _calendar_days(events)
+        days = _calendar_days(events, expiry_schedule if last > end else None)
     sessions = sorted(day for day in days if start <= day <= end)
     warmup = sorted(day for day in days if day < start)[-count:] if count else []
     if not sessions:
@@ -1225,19 +1290,43 @@ def run_batch(
     """Validate registrations, plan sessions, resolve demands, then replay and publish a batch."""
     owners = discover_order_owners()
     try:
+        routes = config.validate_routes()
         validate_execution_config(config, owners=owners)
+        config.trading_gateway.validate_pricing()
     except ConfigError as exc:
         raise BatchError(str(exc)) from None
     start, end = _window(config)
-    account = config.portfolio.accounts[0]
-    share = EqualNotionalAllocation(account.initial_capital).share(len(config.strategies))
+    accounts = {routes[account.id]: account for account in config.accounts}
+    bindings = [routes[cast(str, entry.account)] for entry in config.strategies]
+    counts = Counter(bindings)
+    shares = [
+        EqualNotionalAllocation(accounts[account].initial_capital).share(counts[account])
+        for account in bindings
+    ]
+    logging.getLogger(__name__).info(
+        "Using gateway %s and allocation policies %s",
+        config.gateway,
+        sorted({p.klass for p in config.portfolios}),
+    )
+    for entry in config.strategies:
+        logging.getLogger(__name__).info(
+            "Bound strategy %s to portfolio %s and account %s",
+            entry.id,
+            entry.portfolio,
+            entry.account,
+        )
+    attach = None
+    if config.factors or any("factor" in entry.params for entry in config.strategies):
+        from joseph_mini.batch_signals import prepare_signals
+
+        attach = prepare_signals(config, base_dir)
     modules, registrations = _load_plugins(config.plugins)
     universe_plugins: dict[str, Any] = {}
-    if config.universe is not None:
+    if config.filters is not None:
         try:
             from joseph_dal.universe_filter import activate_filters
 
-            universe_plugins = activate_filters(config.universe.plugins)
+            universe_plugins = activate_filters(config.filters.plugins)
         except Exception as exc:
             raise BatchError("cannot activate Universe plugins") from exc
     providers = cast(Any, discover_batch_providers)(
@@ -1261,6 +1350,8 @@ def run_batch(
             raise BatchError("unregistered strategy class")
         try:
             strategy = registrations[entry.klass](**entry.params)
+            if attach is not None:
+                attach(strategy, entry)
             if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
                 raise TypeError("strategy must not declare capital or commission")
             weights = getattr(strategy, "target_kind", None) == "weights"
@@ -1343,6 +1434,24 @@ def run_batch(
                 f"algorithm {getattr(declared_execution, 'algo_id', config.execution)!r}"
             )
 
+    # No shared order book yet. Physical simulation can only partition known,
+    # disjoint product sets. Direct strategies have no verified product universe.
+    for physical_id, account in accounts.items():
+        if account.kind != "physical" or counts[physical_id] < 2:
+            continue
+        occupied: set[str] = set()
+        for bound, (_, strategy, declaration, _) in zip(bindings, validated, strict=True):
+            if bound != physical_id:
+                continue
+            if declaration is None:
+                raise BatchError("shared physical simulation requires disjoint declared products")
+            declared_products = {
+                product.rsplit(".", 1)[-1].upper() for product in _weight_products(strategy, config)
+            }
+            if occupied.intersection(declared_products):
+                raise BatchError("overlapping products in a simulated physical account")
+            occupied.update(declared_products)
+
     manifests: dict[str, Mapping[str, Any]] = {}
     for capability, path in config.dal.replay_manifests.items():
         try:
@@ -1355,7 +1464,7 @@ def run_batch(
     if output.exists() and (output.is_symlink() or any(output.iterdir())):
         raise BatchError("output directory must be new or empty")
 
-    for _, strategy, declaration, _ in validated:
+    for share, (_, strategy, declaration, _) in zip(shares, validated, strict=True):
         if declaration is None:
             bind = getattr(strategy, "bind_account", None)
             if bind is not None:
@@ -1384,6 +1493,7 @@ def run_batch(
             )
         for klass, strategy, declaration, settings in validated:
             planning: list[dict[str, Any]] = []
+            expiry_schedule: dict[date, tuple[bool, datetime | None]] = {}
             if getattr(strategy, "planning", "none") == "calendar":
                 try:
                     planning = _plan(
@@ -1397,6 +1507,7 @@ def run_batch(
                             base_dir / p for p in config.dal.revisions.get(CALENDAR, ())
                         ),
                         admission_cache=admission_cache,
+                        expiry_schedule=expiry_schedule,
                     )
                 except BatchError:
                     raise
@@ -1473,18 +1584,18 @@ def run_batch(
                     uses_selector,
                     execution,
                     settings,
+                    expiry_schedule,
                 )
             )
 
-        weight_sessions = {
-            tuple(sorted(set(getattr(instance.strategy, "sessions", ()))))
-            for instance in instances
-            if instance.declaration is not None
-        }
-        if len(weight_sessions) > 1:
-            raise BatchError(
-                "weight strategies sharing an account require the same trading sessions"
-            )
+        weight_sessions: dict[str | None, tuple[date, ...]] = {}
+        for account_id, instance in zip(bindings, instances, strict=True):
+            if instance.declaration is not None:
+                sessions = tuple(sorted(set(getattr(instance.strategy, "sessions", ()))))
+                if weight_sessions.setdefault(account_id, sessions) != sessions:
+                    raise BatchError(
+                        "weight strategies sharing an account require the same trading sessions"
+                    )
 
         if authority is not None:
             authority_days = {
@@ -1550,12 +1661,12 @@ def run_batch(
             raise BatchError("output directory must be new or empty") from exc
         published: list[BatchInstanceResult] = []
         pending_weights: list[tuple[int, Any, Any]] = []
-        weight_capital = share * sum(instance.declaration is not None for instance in instances)
+        # Each instance is budgeted within its own account.
         prepared = []
         for index, instance in enumerate(instances, start=1):
             strategy = instance.strategy
             declaration = instance.declaration
-            instance_id = f"strategy-{index}"
+            instance_id = config.strategies[index - 1].id
             events: dict[str, Sequence[Any]] = {}
             admitted_inputs: dict[str, PreflightResult] = {}
             provenance = list(instance.planning)
@@ -1570,7 +1681,7 @@ def run_batch(
                     cells,
                     providers,
                     admission_cache,
-                    work_dir=Path(temp) / instance_id / str(demand_index),
+                    work_dir=Path(temp) / "replay" / instance_id / str(demand_index),
                     cache_dir=cache,
                     manifests=manifests,
                     revisions=tuple(base_dir / p for p in config.dal.revisions.get(capability, ())),
@@ -1594,7 +1705,7 @@ def run_batch(
                 end,
                 providers,
                 admission_cache,
-                work_dir=Path(temp) / instance_id / "cost-inputs",
+                work_dir=Path(temp) / "replay" / instance_id / "cost-inputs",
                 cache_dir=cache,
                 manifests=manifests,
                 base_dir=base_dir,
@@ -1615,7 +1726,26 @@ def run_batch(
                 ),
             )
 
+        # Only active allocation can redistribute idle cash, and only among the
+        # weight strategies bound to that account. Direct quantities keep fixed budgets.
+        policies = {p.id: p.klass for p in config.portfolios}
+        active = {
+            i
+            for i, entry in enumerate(config.strategies)
+            if policies[entry.portfolio] == "ActiveEqualNotional"
+            and instances[i].declaration is not None
+        }
+        pools = {
+            i: (bindings[i] if i in active else i)
+            for i, instance in enumerate(instances)
+            if instance.declaration is not None
+        }
+        pool_sizes = Counter(pools.values())
+        funding = {key: SessionFunding(shares[i] * pool_sizes[key]) for i, key in pools.items()}
         for instance_id, instance, events, admitted_inputs, provenance, cost_inputs in prepared:
+            index = len(published)
+            share = shares[index]
+            account = accounts[bindings[index]]
             klass, strategy = instance.klass, instance.strategy
             declaration = instance.declaration
             extra: dict[str, Any] = {}
@@ -1652,15 +1782,17 @@ def run_batch(
                         instance_id,
                         universe_plugins,
                         providers,
-                        Path(temp) / instance_id / "universe",
+                        Path(temp) / "replay" / instance_id / "universe",
                         cache,
                         manifests,
                         base_dir,
                         admission_cache,
-                        weight_capital,
+                        funding[pools[index]].capital,
+                        account=account,
                         decision_timing=instance.settings.timing,
                         execution=instance.execution,
                         uses_selector=instance.uses_selector,
+                        expiry_schedule=instance.expiry_schedule,
                     )
                     pending_weights.append((len(published), worker, strategy))
                     days = ()
@@ -1672,6 +1804,7 @@ def run_batch(
                         share,
                         cost_inputs,
                         instance.settings,
+                        account,
                     )
             except BatchError:
                 raise
@@ -1696,7 +1829,6 @@ def run_batch(
                     **extra,
                 )
             )
-        funding = SessionFunding(weight_capital)
         scheduled: dict[int, date] = {}
 
         def advance(index: int, worker: Any, strategy: Any, allocation: Any = None) -> None:
@@ -1736,7 +1868,7 @@ def run_batch(
             except BatchError:
                 raise
             except Exception as exc:
-                raise BatchError(f"replay failed for strategy-{index + 1}") from exc
+                raise BatchError(f"replay failed for {config.strategies[index].id}") from exc
             else:
                 scheduled[index] = day
 
@@ -1755,23 +1887,38 @@ def run_batch(
                         except BatchError:
                             raise
                         except Exception as exc:
-                            raise BatchError(f"replay failed for strategy-{index + 1}") from exc
-                cutoff = min(
-                    (stamp for stamp in cutoffs.values() if stamp is not None), default=None
-                )
+                            raise BatchError(
+                                f"replay failed for {config.strategies[index].id}"
+                            ) from exc
                 states = {}
                 for index in cutoffs:
                     worker, _ = workers[index]
                     try:
+                        cutoff = min(
+                            (
+                                stamp
+                                for other, stamp in cutoffs.items()
+                                if bindings[other] == bindings[index] and stamp is not None
+                            ),
+                            default=None,
+                        )
                         states[index] = worker.send(cutoff)
                     except BatchError:
                         raise
                     except Exception as exc:
-                        raise BatchError(f"replay failed for strategy-{index + 1}") from exc
-                count, changes = funding.allocate(states)
-                for index in states:
-                    worker, strategy = workers[index]
-                    advance(index, worker, strategy, (count, changes.get(index, 0.0)))
+                        raise BatchError(
+                            f"replay failed for {config.strategies[index].id}"
+                        ) from exc
+                grouped: dict[str | int, dict[int, SessionCapital]] = {}
+                for index, state in states.items():
+                    grouped.setdefault(pools[index], {})[index] = (
+                        state if index in active else replace(state, eligible=True)
+                    )
+                for key, pool in grouped.items():
+                    count, changes = funding[key].allocate(pool)
+                    for index in pool:
+                        worker, strategy = workers[index]
+                        advance(index, worker, strategy, (count, changes.get(index, 0.0)))
         finally:
             for worker, _ in workers.values():
                 worker.close()
@@ -2200,9 +2347,11 @@ def _replay_weights(
     admission_cache: dict[tuple[str, frozenset[CoverageCell]], tuple[str, PreflightResult]],
     weight_capital: float,
     *,
+    account: AccountConfig,
     decision_timing: str,
     execution: joseph_exec.Execution,
     uses_selector: bool,
+    expiry_schedule: Mapping[date, tuple[bool, datetime | None]],
 ) -> Generator[
     date | datetime | SessionCapital | None,
     datetime | tuple[int, float] | None,
@@ -2246,7 +2395,11 @@ def _replay_weights(
         cost_inputs=cost_inputs,
         session_admission=strategy.session_admission,
         order_owner=config.order_owner,
-        gateway=joseph_trading_gw.open_session(config.gateway, feed=feed, cost_inputs=cost_inputs),
+        integer_lots=not account.fractional_diagnostic,
+        leverage_limit=account.leverage_limit,
+        gateway=joseph_trading_gw.open_session(
+            config.gateway, feed=feed, cost_inputs=cost_inputs, **config.trading_gateway.params
+        ),
         feed=feed,
         execution=execution,
     )
@@ -2275,7 +2428,7 @@ def _replay_weights(
                 ) from exc
             try:
                 name = next(key for key, value in universe_plugins.items() if value is plugin)
-                options = config.universe.filters.get(name, {}) if config.universe else {}
+                options = config.filters.filters.get(name, {}) if config.filters else {}
                 catalog_demand = plugin.expand([primary], [previous_day], options)
                 capability = "contract-catalog"
                 provider, catalog = _admit_cached(
@@ -2291,6 +2444,13 @@ def _replay_weights(
                 )
                 provenance.append(_read_provenance(capability, provider, catalog, admission_cache))
                 admitted_inputs["catalog"] = catalog
+                admitted_inputs["calendar"] = (
+                    _expiry_calendar(
+                        day, cutoff, options["min_sessions_before_expiry"], expiry_schedule
+                    )
+                    if "min_sessions_before_expiry" in options
+                    else calendar
+                )
                 demand = plugin.observation_demand(day, previous_day, catalog, cutoff, primary)
                 if demand.items:
                     capability = "contract-observation"

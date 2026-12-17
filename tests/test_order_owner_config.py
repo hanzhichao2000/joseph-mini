@@ -18,6 +18,8 @@ def config_path(tmp_path, order_owner=None):
     config = yaml.safe_load((ROOT / "examples/batch-fixture/config.yaml").read_text())
     if order_owner is not None:
         config["order_owner"] = order_owner
+        # Third-party owner does not implement whole-lot sizing.
+        config["accounts"][0]["fractional_diagnostic"] = True
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     return path

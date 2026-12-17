@@ -6,6 +6,7 @@ from typing import Any
 from joseph_api.execution import ExecutionReport
 
 from joseph_mini.trading.accounting import FuturesFillAccounting
+from joseph_mini.trading.economics import AccountMarginBasis
 from joseph_mini.trading.ledger import LedgerStore
 from joseph_mini.trading.models import Bar, Fill, Order, PhysicalAccount
 from joseph_mini.trading.oms import OrderSnapshot
@@ -80,3 +81,11 @@ class MiniDayContext:
     reports: list[ExecutionReport] = field(default_factory=list)
     report_cursor: int = 0
     action_cursor: int = 0
+    integer_lots: bool = False
+    leverage_limit: float | None = None
+    margin_basis: AccountMarginBasis = "cffex_index_larger_side"
+
+    def collateral(self, long_margin: float, short_margin: float) -> float:
+        if self.margin_basis == "gross":
+            return long_margin + short_margin
+        return max(long_margin, short_margin)

@@ -33,7 +33,7 @@ def test_default_gateway_when_unset(tmp_path):
 
 def test_unknown_gateway_fails_before_data_access(tmp_path, monkeypatch):
     config = yaml.safe_load((ROOT / "examples/batch-fixture/config.yaml").read_text())
-    config["gateway"] = "/private/password"
+    config["trading_gateway"] = {"klass": "/private/password"}
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     monkeypatch.setattr(
