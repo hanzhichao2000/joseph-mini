@@ -12,11 +12,16 @@ def config():
         "plugins": ["example"],
         "start": "2025-01-02",
         "end": "2025-01-03",
-        "portfolio": {
-            "accounts": [{"initial_capital": 1}],
-            "allocation": "equal_notional",
-        },
-        "strategies": [{"klass": "Example", "params": {"primary_instrument": "CFFEX.IF*1"}}],
+        "portfolios": [{"id": "equal", "klass": "EqualNotional"}],
+        "accounts": [{"id": "main", "initial_capital": 1}],
+        "strategies": [
+            {
+                "id": "strategy-1",
+                "portfolio": "equal",
+                "klass": "Example",
+                "params": {"primary_instrument": "CFFEX.IF*1"},
+            }
+        ],
         "dal": {"sources": {"bars": ["example"]}},
     }
 
@@ -28,7 +33,7 @@ def load(tmp_path, data):
 
 
 def test_legacy_account_commission_is_rejected_with_execution_cost_guidance(tmp_path, config):
-    config["portfolio"]["accounts"][0]["commission"] = {}
+    config["accounts"][0]["commission"] = {}
     config["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF2502"
     with pytest.raises(ConfigError, match="(?i)commission.*execution-costs"):
         load(tmp_path, config)

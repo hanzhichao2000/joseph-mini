@@ -102,7 +102,7 @@ def test_later_unadmitted_strategy_prevents_all_market_acquisition(tmp_path, mon
     monkeypatch.setattr(joseph_exec, "open_execution", factory)
     path = env_builder(tmp_path, monkeypatch)(rows())
     data = yaml.safe_load(path.read_text())
-    data["strategies"].append(data["strategies"][0].copy())
+    data["strategies"].append(dict(data["strategies"][0], id="strategy-2"))
     path.write_text(yaml.safe_dump(data))
     admissions = []
     original = batch._admit

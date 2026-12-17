@@ -18,11 +18,16 @@ def _config(tmp_path):
                 "plugins": ["example_plugin"],
                 "start": "2025-01-02",
                 "end": "2025-01-03",
-                "portfolio": {
-                    "accounts": [{"initial_capital": 200000, "kind": "virtual"}],
-                    "allocation": "equal_notional",
-                },
-                "strategies": [{"klass": "Example", "params": {"quantity": 2}}],
+                "portfolios": [{"id": "equal", "klass": "EqualNotional"}],
+                "accounts": [{"id": "main", "initial_capital": 200000}],
+                "strategies": [
+                    {
+                        "id": "strategy-1",
+                        "portfolio": "equal",
+                        "klass": "Example",
+                        "params": {"quantity": 2},
+                    }
+                ],
                 "dal": {"sources": {"bars": ["example"]}},
             }
         )

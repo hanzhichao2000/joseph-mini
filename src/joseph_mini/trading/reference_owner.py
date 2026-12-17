@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime
-from math import fsum, isfinite, nextafter
+from math import floor, fsum, isfinite, nextafter
 from typing import Any, cast
 
 from joseph_api.execution import (
@@ -134,6 +134,19 @@ class MiniReferenceOrderOwner:
         self, exclude: str | None = None, pending_released: bool = False
     ) -> tuple[list[Position], float, float, float, float]:
         held = self.held_positions()
+        day = self._day
+        if day is not None:
+            # A short fill below the observed mark must not free collateral.
+            # Keep the ledger's actual position untouched until settlement.
+            for index, position in enumerate(held):
+                symbol = position.symbol
+                if symbol in day.latest_bars:
+                    gross = (
+                        day.latest_bars[symbol].close * position.quantity * day.multipliers[symbol]
+                    )
+                    required = gross * day.fill_rates[symbol]
+                    if required > position.margin:
+                        held[index] = position.model_copy(update={"margin": required})
         long_hold = short_hold = 0.0
         for candidate, _, _ in self._held_orders.values():
             if (
@@ -149,6 +162,52 @@ class MiniReferenceOrderOwner:
         long_margin = fsum((fsum(p.margin for p in held if p.direction == "LONG"), long_hold))
         short_margin = fsum((fsum(p.margin for p in held if p.direction == "SHORT"), short_hold))
         return held, long_hold, short_hold, long_margin, short_margin
+
+    def estimate_price(self, side: str, mark: float) -> float:
+        estimate = getattr(self.session, "estimate_execution_price", None)
+        price = mark if estimate is None else float(estimate(side=side, price=mark))
+        if not isfinite(price) or price <= 0:
+            raise ValueError("invalid gateway price estimate")
+        return price
+
+    def _opening_capacity(
+        self,
+        day: MiniDayContext,
+        held: list[Position],
+        at: datetime,
+        exclude: str | None = None,
+        pending_released: bool = False,
+    ) -> tuple[float, float]:
+        """Cash before collateral and gross headroom, net of unbooked costs."""
+        losses = pending = 0.0
+        used = 0.0
+        for p in held:
+            mark = day.latest_bars[p.symbol].close if p.symbol in day.latest_bars else p.avg_price
+            scale = day.multipliers[p.symbol] * p.quantity
+            used += mark * scale
+            pnl = (mark - p.avg_price) * scale * (1 if p.direction == "LONG" else -1)
+            losses += max(0.0, -pnl)
+        for order, bar, _ in self._held_orders.values():
+            if (
+                order.offset != "OPEN"
+                or order.order_id == exclude
+                or (pending_released and order.order_id in self._cancel_reasons)
+            ):
+                continue
+            state = self._oms.snapshot(order.order_id)
+            remaining = state.quantity - state.filled_quantity
+            scale = remaining * day.multipliers[order.symbol]
+            mark = day.latest_bars.get(order.symbol, bar).close
+            price = self.estimate_price(order.side, mark)
+            used += max(mark, price) * scale
+            config = day.cost_inputs.cost(order.symbol, day.trading_date, at)
+            pending += self.estimate_fee(config, at, price, remaining) + abs(price - mark) * scale
+        # Realized P&L and fill fees are already booked. Unrealized gains
+        # cannot finance new positions, and pending closes release nothing.
+        equity = day.ledger.balance() - losses - pending
+        if day.leverage_limit is None:
+            return equity, float("inf")
+        return equity, max(0.0, day.leverage_limit * equity - used)
 
     def estimate_fee(self, config: Any, at: datetime, price: float, quantity: float) -> float:
         raw = price * quantity * config.multiplier * config.rate + quantity * config.fixed_per_lot
@@ -185,27 +244,34 @@ class MiniReferenceOrderOwner:
         held, long_hold, short_hold, long_margin, short_margin = self.margin_state(
             exclude, pending_released=pending_released
         )
+        mark = price
+        price = self.estimate_price(order.side, mark)
+        risk_price = max(mark, price)
+        decision_price = max(decision_price, self.estimate_price(order.side, decision_price))
+        equity, headroom = self._opening_capacity(
+            day, held, order.timestamp, exclude, pending_released
+        )
         checker = SimpleMarginChecker(
-            margin_basis="cffex_index_larger_side",
-            reserved_open_long_margin=long_hold,
-            reserved_open_short_margin=short_hold,
+            margin_basis=day.margin_basis,
+            reserved_open_long_margin=long_hold if day.margin_basis != "gross" else 0,
+            reserved_open_short_margin=short_hold if day.margin_basis != "gross" else 0,
         )
         account = PhysicalAccount(
-            balance=day.ledger.balance(),
-            frozen_margin=max(long_margin, short_margin),
+            balance=equity,
+            frozen_margin=day.collateral(long_margin, short_margin),
             frozen_cash=0.0,
         )
         if record is None:
             record = opening_margin(
                 order,
                 decision_price,
-                price,
+                risk_price,
                 day.multipliers[order.symbol],
                 day.fill_rates[order.symbol],
                 account,
             )
         decision = checker.check_margin(
-            order.model_copy(update={"price": price}),
+            order.model_copy(update={"price": risk_price}),
             account,
             day.multipliers[order.symbol],
             day.fill_rates[order.symbol],
@@ -213,13 +279,19 @@ class MiniReferenceOrderOwner:
         )
         config = day.cost_inputs.cost(order.symbol, day.trading_date, order.timestamp)
         fee = self.estimate_fee(config, order.timestamp, price, order.quantity)
+        scale = order.quantity * day.multipliers[order.symbol]
+        adverse_cost = fee + abs(price - mark) * scale
+        if day.leverage_limit is not None and (
+            risk_price * scale + adverse_cost * day.leverage_limit > headroom
+        ):
+            return "gross leverage limit", record
         collateral_after = account.frozen_margin + decision.required_margin
         if not isfinite(fee) or not isfinite(collateral_after):
             raise ValueError("opening requires finite economics")
         if (
             not decision.approved
             or record.available_margin < decision.required_margin
-            or account.balance - fee < collateral_after
+            or account.balance - adverse_cost < collateral_after
         ):
             return decision.reason or "Insufficient funds for opening fee", record
         return None, record
@@ -232,9 +304,9 @@ class MiniReferenceOrderOwner:
             raise OrderOwnerError("no Mini day is bound")
         waiting_symbols = {order.symbol for order, _, _ in self._held_orders.values()}
         held, _, _, long_margin, short_margin = self.margin_state()
-        balance = day.ledger.balance()
-        capital = max(0.0, balance - max(long_margin, short_margin))
-        margin = max(0.0, balance - max(long_margin, short_margin))
+        balance, headroom = self._opening_capacity(day, held, at)
+        capital = max(0.0, balance - day.collateral(long_margin, short_margin))
+        margin = capital
         admitted: list[WeightAdmission] = []
         for request in targets:
             index, symbol, quantity = request.opportunity_index, request.symbol, request.quantity
@@ -246,10 +318,14 @@ class MiniReferenceOrderOwner:
             covered = fsum(
                 p.quantity for p in held if p.symbol == symbol and p.direction == direction
             )
-            price = marks[symbol]
-            unit_margin = price * day.multipliers[symbol] * day.fill_rates[symbol]
+            mark = marks[symbol]
+            price = self.estimate_price("BUY" if quantity > 0 else "SELL", mark)
+            unit_notional = max(price, mark) * day.multipliers[symbol]
+            unit_margin = unit_notional * day.fill_rates[symbol]
+            slip = abs(price - mark) * day.multipliers[symbol]
+            limit = day.leverage_limit or 0.0
             config = day.cost_inputs.cost(symbol, day.trading_date, at)
-            unit_fee = self.estimate_fee(config, at, price, 1)
+            unit_fee = self.estimate_fee(config, at, price, 1) + slip
             if not all(
                 isfinite(value) for value in (unit_margin, unit_fee, unit_margin + unit_fee)
             ):
@@ -257,10 +333,39 @@ class MiniReferenceOrderOwner:
             same, opposite = (
                 (long_margin, short_margin) if quantity > 0 else (short_margin, long_margin)
             )
-            offset = max(0.0, opposite - same)
+            offset = 0.0 if day.margin_basis == "gross" else max(0.0, opposite - same)
             if quantity and unit_margin <= 0:
                 raise ValueError("allocation requires positive opening margin")
-            if quantity:
+            reason = "capital, fee or margin allocation"
+            if quantity and day.integer_lots:
+                # Exact fee rounding applies per fill. Repricing the candidate lots
+                # avoids multiplying a rounded one-lot fee by the contract count.
+                low, high = 0, max(0, floor(abs(quantity) - covered))
+                while low < high:
+                    lots = (low + high + 1) // 2
+                    expense = self.estimate_fee(config, at, price, lots) + lots * slip
+                    debit = max(0.0, lots * unit_margin - offset)
+                    if lots * unit_notional + limit * expense > headroom:
+                        reason = "gross leverage limit"
+                        high = lots - 1
+                    elif debit + expense > capital:
+                        reason = "capital, fee or margin allocation"
+                        high = lots - 1
+                    else:
+                        low = lots
+                accepted = min(floor(abs(quantity)), covered + low)
+                if accepted == floor(abs(quantity)) and accepted != abs(quantity):
+                    reason = "whole lots"
+                if low:
+                    expense = self.estimate_fee(config, at, price, low) + low * slip
+                    capital -= max(0.0, low * unit_margin - offset) + expense
+                    headroom -= low * unit_notional + limit * expense
+                    if quantity > 0:
+                        long_margin += low * unit_margin
+                    else:
+                        short_margin += low * unit_margin
+                quantity = float(accepted if quantity > 0 else -accepted)
+            elif quantity:
                 free = offset / unit_margin
                 opening = (
                     capital / unit_fee
@@ -269,7 +374,8 @@ class MiniReferenceOrderOwner:
                 )
                 opening = min(opening, (margin + offset) / unit_margin)
                 if opening > 0:
-                    opening_fee = self.estimate_fee(config, at, price, opening)
+                    opening = min(opening, headroom / (unit_notional + limit * unit_fee))
+                    opening_fee = self.estimate_fee(config, at, price, opening) + slip * opening
                     opening = min(opening, max(0.0, (capital + offset - opening_fee) / unit_margin))
                 if balance < max(same, opposite):
                     opening = 0.0
@@ -279,22 +385,24 @@ class MiniReferenceOrderOwner:
                         break
                     new = target - covered
                     debit = max(0.0, new * unit_margin - offset)
-                    gross = price * new * day.multipliers[symbol]
+                    gross = max(price, mark) * new * day.multipliers[symbol]
                     gross_margin = gross * day.fill_rates[symbol]
-                    fee = self.estimate_fee(config, at, price, new)
+                    fee = self.estimate_fee(config, at, price, new) + slip * new
                     side_after = fsum((same, gross_margin))
                     collateral_after = max(side_after, opposite)
                     if (
                         debit + new * unit_fee <= capital
                         and debit <= margin
                         and balance - fee >= collateral_after
+                        and gross + limit * fee <= headroom
                     ):
                         break
                     target = nextafter(target, 0.0)
                 else:
                     raise ValueError("allocation cannot safely represent finite economics")
                 new = max(0.0, target - covered)
-                fee = self.estimate_fee(config, at, price, new)
+                fee = self.estimate_fee(config, at, price, new) + slip * new
+                headroom = max(0.0, headroom - new * unit_notional - limit * fee)
                 debit = max(0.0, new * unit_margin - offset)
                 balance -= fee
                 capital = max(0.0, capital - debit - fee)
@@ -308,7 +416,7 @@ class MiniReferenceOrderOwner:
                 WeightAdmission(
                     index,
                     quantity,
-                    None if quantity == requested else "capital, fee or margin allocation",
+                    None if quantity == requested else reason,
                 )
             )
         return tuple(admitted)
@@ -338,19 +446,22 @@ class MiniReferenceOrderOwner:
                 reserved += state.quantity - state.filled_quantity
         return max(0.0, held - reserved)
 
-    def refresh_margins(self) -> None:
+    def refresh_margins(self, at: datetime) -> None:
         if self._day is None:
             raise OrderOwnerError("no Mini day is bound")
         day = self._day
         for order, bar, _ in self._held_orders.values():
             if order.offset == "OPEN" and order.order_id not in self._cancel_reasons:
                 price = day.latest_bars.get(order.symbol, bar).close
-                _, _, _, long_margin, short_margin = self.margin_state(
+                held, _, _, long_margin, short_margin = self.margin_state(
                     order.order_id, pending_released=True
                 )
+                equity, _ = self._opening_capacity(
+                    day, held, at, order.order_id, pending_released=True
+                )
                 account = PhysicalAccount(
-                    balance=day.ledger.balance(),
-                    frozen_margin=max(long_margin, short_margin),
+                    balance=equity,
+                    frozen_margin=day.collateral(long_margin, short_margin),
                     frozen_cash=0.0,
                 )
                 state = self._oms.snapshot(order.order_id)
@@ -359,8 +470,8 @@ class MiniReferenceOrderOwner:
                 )
                 self._reserved_margins[order.order_id] = opening_margin(
                     remaining,
-                    bar.close,
-                    price,
+                    max(bar.close, self.estimate_price(order.side, bar.close)),
+                    max(price, self.estimate_price(order.side, price)),
                     day.multipliers[order.symbol],
                     day.fill_rates[order.symbol],
                     account,
@@ -370,7 +481,7 @@ class MiniReferenceOrderOwner:
         if self._day is None:
             raise OrderOwnerError("no Mini day is bound")
         day = self._day
-        self.refresh_margins()
+        self.refresh_margins(stamp)
         cancelled = False
         marked = sorted(
             (
@@ -386,7 +497,7 @@ class MiniReferenceOrderOwner:
             record = self._reserved_margins[order_id]
             state = self._oms.snapshot(order_id)
             remaining = order.model_copy(
-                update={"quantity": state.quantity - state.filled_quantity}
+                update={"quantity": state.quantity - state.filled_quantity, "timestamp": stamp}
             )
             reason, _ = self.admit_opening(
                 remaining,
@@ -399,7 +510,7 @@ class MiniReferenceOrderOwner:
             if reason is not None:
                 self.session.cancel(order_id)
                 self._cancel_reasons[order_id] = reason
-                self.refresh_margins()
+                self.refresh_margins(stamp)
                 cancelled = True
                 decision_day, index = decision
                 day.actions.append(
@@ -435,6 +546,8 @@ class MiniReferenceOrderOwner:
                 if report.trading_day != day.trading_date:
                     raise ValueError("fill trading date differs from the replayed day")
                 assert report.price is not None and report.quantity is not None
+                if day.integer_lots and not float(report.quantity).is_integer():
+                    raise ValueError("fractional fill on a whole-lot account")
                 fee = getattr(report, "fee", None)
                 if fee is None:
                     raise ValueError("fill fee is required")
@@ -720,7 +833,9 @@ class MiniReferenceOrderOwner:
         self._oms.submit(mini)
         reason = None
         record = None
-        if order.offset == "OPEN":
+        if day.integer_lots and not float(quantity).is_integer():
+            reason = "whole lots required"
+        elif order.offset == "OPEN":
             reason, record = self.admit_opening(mini, bar.close, bar.close)
         else:
             available = self.available_to_close(
@@ -753,7 +868,7 @@ class MiniReferenceOrderOwner:
             self._held_orders[order.order_id] = (mini, bar, decision)
             if record is not None:
                 self._reserved_margins[order.order_id] = record
-                self.refresh_margins()
+                self.refresh_margins(order.as_of)
         if day.has_target and state.status != "FILLED" and 0 < state.filled_quantity < quantity:
             raise ValueError("partial target order cannot be safely replanned")
         return AdmissionResult(admitted=(order,))

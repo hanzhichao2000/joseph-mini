@@ -1,7 +1,10 @@
 """Configuration shared by the JSON and YAML batch entry points."""
 
 import json
+import os
+import re
 from datetime import date, datetime
+from math import isfinite
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal, Self, cast
@@ -13,6 +16,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     StringConstraints,
     ValidationError,
     field_validator,
@@ -191,11 +195,24 @@ def validate_execution_config(
         raise ConfigError(str(exc)) from None
 
 
-class StrategyConfig(BaseModel):
+class ComponentConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    id: str = Field(min_length=1)
     klass: Name
     params: dict[str, Any] = Field(default_factory=dict)
+
+
+class StrategyConfig(ComponentConfig):
+    portfolio: str = Field(min_length=1)
+    account: str | None = None
+
+    @field_validator("portfolio", mode="before")
+    @classmethod
+    def reject_inline(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            raise ConfigError("strategy portfolio must reference portfolios[].id")
+        return value
 
     @field_validator("params")
     @classmethod
@@ -208,37 +225,63 @@ class StrategyConfig(BaseModel):
             or key.lower() == "fixed_per_lot"
             for key in value
         ):
-            raise ConfigError("capital and commission belong in the portfolio")
+            raise ConfigError(
+                "capital and fees belong in accounts[].initial_capital and trading_gateway.params"
+            )
         return value
 
 
 class AccountConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
-    initial_capital: float = Field(ge=0)
+    id: str = Field(min_length=1)
+    initial_capital: float = Field(ge=0, strict=True)
+    fractional_diagnostic: bool = Field(default=False, strict=True)
+    leverage_limit: float | None = Field(default=None, gt=0, strict=True)
     kind: Literal["virtual", "physical"] = "virtual"
 
     @model_validator(mode="before")
     @classmethod
     def reject_commission(cls, value: Any) -> Any:
         if isinstance(value, dict) and "commission" in value:
-            raise ConfigError("portfolio commission is no longer supported; use execution-costs")
+            raise ConfigError(
+                "account commission is no longer supported; use trading_gateway.params or DAL execution-costs"
+            )
         return value
 
 
-class PortfolioConfig(BaseModel):
+class GatewayConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    accounts: list[AccountConfig] = Field(min_length=1)
-    allocation: Literal["equal_notional"]
+    _effective: dict[str, Any] = PrivateAttr(default_factory=dict)
+    klass: str = "gw-bar"
+    params: dict[str, Any] = Field(default_factory=dict)
 
-    @model_validator(mode="after")
-    def check_accounts(self) -> Self:
-        if len(self.accounts) != 1:
-            raise ConfigError(
-                f"exactly one account is supported in a portfolio, got {len(self.accounts)}"
-            )
-        return self
+    @property
+    def effective(self) -> dict[str, Any]:
+        return self._effective.copy()
+
+    def validate_pricing(self) -> None:
+        try:
+            self._effective = joseph_trading_gw.validate_gateway_params(self.klass, self.params)
+        except (joseph_trading_gw.GatewayError, ValueError, TypeError):
+            raise ConfigError("invalid trading_gateway.params") from None
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_nested_costs(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "execution_costs" in value:
+            raise ConfigError("move execution_costs into trading_gateway.params")
+        return value
+
+
+class UniverseItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    index: str | None = None
+    role: str | None = None
 
 
 class UniverseConfig(BaseModel):
@@ -256,8 +299,23 @@ class UniverseConfig(BaseModel):
         if self.filters.keys() - set(self.plugins):
             raise ValueError("filters require an activated Universe plugin")
         for options in self.filters.values():
-            for key in ("min_volume", "min_open_interest", "min_days_before_expiry"):
-                if key in options and (type(options[key]) not in (int, float) or options[key] < 0):
+            for key in (
+                "min_volume",
+                "min_open_interest",
+                "min_days_before_expiry",
+                "min_sessions_before_expiry",
+            ):
+                if (
+                    key == "min_sessions_before_expiry"
+                    and key in options
+                    and type(options[key]) is not int
+                ):
+                    raise ValueError("min_sessions_before_expiry must be a non-negative integer")
+                if key in options and (
+                    type(options[key]) not in (int, float)
+                    or options[key] < 0
+                    or (type(options[key]) is float and not isfinite(options[key]))
+                ):
                     raise ValueError(f"{key} must be a non-negative number")
         return self
 
@@ -300,20 +358,50 @@ class DalConfig(BaseModel):
 class BatchConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    plugins: list[ModuleName] = Field(min_length=1)
+    plugins: list[ModuleName] = Field(default_factory=list)
     start: date | None = None
     end: date | None = None
-    portfolio: PortfolioConfig
+    portfolios: list[ComponentConfig] = Field(min_length=1)
+    factors: list[ComponentConfig] = Field(default_factory=list)
+    accounts: list[AccountConfig] = Field(min_length=1)
     strategies: list[StrategyConfig] = Field(min_length=1)
     dal: DalConfig
-    universe: UniverseConfig | None = None
-    gateway: str = "gw-bar"
+    universe: UniverseConfig | list[UniverseItem] | None = None
+    trading_gateway: GatewayConfig = Field(default_factory=GatewayConfig)
     execution: str = "immediate"
     execution_params: dict[str, Any] = Field(default_factory=dict)
     order_owner: str = "mini-reference"
     required_execution_features: tuple[str, ...] = ()
     settlement_cutoffs: dict[date, datetime] | None = None
     session_close: dict[date, datetime] | None = None
+
+    @property
+    def is_cash(self) -> bool:
+        return isinstance(self.universe, list)
+
+    @property
+    def gateway(self) -> str:
+        return self.trading_gateway.klass
+
+    @property
+    def filters(self) -> UniverseConfig | None:
+        return self.universe if isinstance(self.universe, UniverseConfig) else None
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_legacy_shape(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            for key, replacement in (
+                ("portfolio", "portfolios and accounts"),
+                ("account", "accounts"),
+                ("gateway", "trading_gateway.klass"),
+                ("execution_costs", "trading_gateway.params"),
+                ("batch", "one batch configuration without batch.mode"),
+                ("batch.mode", "one batch configuration without batch.mode"),
+            ):
+                if key in value:
+                    raise ConfigError(f"unsupported {key}, use {replacement}")
+        return value
 
     @field_validator("settlement_cutoffs", "session_close")
     @classmethod
@@ -337,14 +425,84 @@ class BatchConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_window(self) -> Self:
-        validate_execution_config(self)
+        for name, items in (
+            ("strategy", self.strategies),
+            ("account", self.accounts),
+            ("portfolio", self.portfolios),
+            ("factor", self.factors),
+        ):
+            ids = [item.id for item in items]
+            if len(set(ids)) != len(ids) or any(not item or item.strip() != item for item in ids):
+                raise ConfigError(f"duplicate or invalid {name} ID")
+        accounts = {a.id for a in self.accounts}
+        portfolios = {p.id for p in self.portfolios}
+        for strategy in self.strategies:
+            if strategy.portfolio not in portfolios:
+                raise ConfigError("unknown strategy portfolio reference")
+            if (
+                strategy.account is None
+                and "account" not in strategy.model_fields_set
+                and len(accounts) == 1
+            ):
+                strategy.account = self.accounts[0].id
+            if strategy.account not in accounts:
+                raise ConfigError("each strategy must reference a declared account")
+        for portfolio in self.portfolios:
+            if any(
+                "capital" in k.lower()
+                or "commission" in k.lower()
+                or k.lower() in {"fixed_per_lot", "slippage_bp"}
+                for k in portfolio.params
+            ):
+                raise ConfigError(
+                    "put capital in accounts[].initial_capital and fees in trading_gateway.params"
+                )
+        if isinstance(self.universe, list):
+            symbols = [item.symbol for item in self.universe]
+            if (
+                not symbols
+                or len(set(symbols)) != len(symbols)
+                or any(not s.strip() for s in symbols)
+            ):
+                raise ConfigError("empty or duplicate universe symbol")
+            if not self.dal.sources.get("daily_bars"):
+                raise ConfigError("cash instruments require dal.sources.daily_bars")
+            if any(a.fractional_diagnostic for a in self.accounts):
+                raise ConfigError("cash accounts do not support fractional_diagnostic")
+            if any(a.leverage_limit is not None for a in self.accounts):
+                raise ConfigError("cash accounts do not support leverage_limit")
+            if any(a.initial_capital <= 0 for a in self.accounts):
+                raise ConfigError("cash accounts require positive capital")
+        else:
+            for strategy in self.strategies:
+                if not valid_instance_id(strategy.id):
+                    raise ConfigError("invalid strategy ID for result directory")
+            policies = {p.id: p.klass for p in self.portfolios}
+            if any(
+                p.klass not in ("EqualNotional", "ActiveEqualNotional") or p.params
+                for p in self.portfolios
+            ):
+                raise ConfigError("unknown futures allocation or unexpected portfolio parameters")
+            for account in accounts:
+                if (
+                    len({policies[s.portfolio] for s in self.strategies if s.account == account})
+                    > 1
+                ):
+                    raise ConfigError("an account must use a single allocation policy")
+            validate_execution_config(self)
+            if self.order_owner != "mini-reference" and any(
+                not a.fractional_diagnostic or a.leverage_limit is not None for a in self.accounts
+            ):
+                raise ConfigError("whole-lot sizing and leverage require the reference owner")
+            self.trading_gateway.validate_pricing()
+        self.validate_routes()
         if len(self.plugins) != len(set(self.plugins)):
             raise ValueError("plugins contains a duplicate module name")
         for strategy in self.strategies:
             primary = strategy.params.get("primary_instrument")
             if (
                 isinstance(primary, str)
-                and any(marker in primary for marker in ("*", "%"))
+                and any(marker in primary for marker in "%@$*")
                 and self.universe is None
             ):
                 raise ValueError("selector requires an activated Universe plugin")
@@ -353,6 +511,38 @@ class BatchConfig(BaseModel):
         if self.start > self.end:
             raise ValueError("start must be on or before end")
         return self
+
+    def validate_routes(self) -> dict[str, str]:
+        """Bind each physical account to its own local simulator, never a broker."""
+        physical = {a.id for a in self.accounts if a.kind == "physical"}
+        if any(a.id in physical and a.fractional_diagnostic for a in self.accounts):
+            raise ConfigError("fractional_diagnostic is restricted to virtual accounts")
+        keys = {a.id: f"virtual:{a.id}" for a in self.accounts}
+        if not physical:
+            return keys
+        try:
+            routes = json.loads(
+                os.environ.get("JOSEPH_MINI_SIMULATED_ROUTES", "{}"),
+                object_pairs_hook=_unique_pairs,
+            )
+            if not isinstance(routes, dict):
+                raise TypeError
+            assigned = [routes[key] for key in physical]
+            if any(
+                not isinstance(r, str) or not r.strip() or r.strip() != r for r in assigned
+            ) or len(set(assigned)) != len(assigned):
+                raise ValueError
+        except (KeyError, ValueError, TypeError):
+            raise ConfigError("physical accounts require unique simulated routes") from None
+        keys.update({key: f"physical:{routes[key]}" for key in physical})
+        return keys
+
+
+def valid_instance_id(value: str) -> bool:
+    return bool(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", value)) and value.lower() not in {
+        "run.json",
+        "manifest.json",
+    }
 
 
 def _unique_pairs(pairs: list[tuple[Any, Any]]) -> dict[Any, Any]:
@@ -370,7 +560,8 @@ class _UniqueLoader(yaml.SafeLoader):
         return _unique_pairs(self.construct_pairs(node, deep=deep))
 
 
-def load_config(path: Path, *, start: str | None = None, end: str | None = None) -> BatchConfig:
+def read_config(path: Path, *, start: str | None = None, end: str | None = None) -> Any:
+    """Read one YAML or JSON document and apply optional date overrides."""
     suffix = path.suffix.lower()
     if suffix not in {".yaml", ".yml", ".json"}:
         raise ValueError("expected a YAML or JSON configuration")
@@ -384,6 +575,11 @@ def load_config(path: Path, *, start: str | None = None, end: str | None = None)
         raise ValueError("start and end must be supplied together")
     if start is not None and isinstance(data, dict):
         data = {**data, "start": start, "end": end}
+    return data
+
+
+def validate_batch_config(data: Any) -> BatchConfig:
+    """Validate a parsed batch document."""
     config_error: ConfigError | None = None
     try:
         return BatchConfig.model_validate(data)
@@ -396,3 +592,8 @@ def load_config(path: Path, *, start: str | None = None, end: str | None = None)
         if config_error is None:
             raise
     raise ConfigError(str(config_error))
+
+
+def load_config(path: Path, *, start: str | None = None, end: str | None = None) -> BatchConfig:
+    """Read and validate a batch configuration."""
+    return validate_batch_config(read_config(path, start=start, end=end))

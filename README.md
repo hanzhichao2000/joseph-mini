@@ -46,14 +46,35 @@ configuration's dates are used. The output directory must be new or empty. See t
 batch invocation and result contract in the public documentation repository at
 `packages/joseph-mini/contracts/batch-results.md`.
 
-JSON and YAML accept the same fields. Provide an inclusive `start` and `end`, in the
-configuration or on the command line, a `plugins` list of Python import names such as `batch_fixture`, and ordered `strategies`
-entries with a registered `klass` and its `params`. Supply one `portfolio` with one
-account (`initial_capital`, `kind`, and `commission` with `rate` and/or
-`fixed_per_lot`) and `allocation: equal_notional`. The account capital is divided
-equally among all configured instances; capital and commission do not belong in
-strategy parameters. Under `dal.sources`, list
-provider IDs in priority order for each requested capability. DAL checks and
+JSON and YAML use the same model. Supply inclusive dates, optional plugin import
+names, named `portfolios`, `accounts` and ordered `strategies`. A strategy
+references one portfolio ID and one account ID. Omit the account reference only
+when there is exactly one. Capital belongs to the account. Supply costs through
+`trading_gateway.params` or use the gateway defaults. Old singular portfolio
+and account commission fields are rejected.
+
+For futures, `EqualNotional` reserves a fixed share per instance.
+`ActiveEqualNotional` splits the budget among active instances. Use one
+allocation policy per account. The reference owner uses whole lots and accepts
+an optional positive account `leverage_limit`. Only a virtual account can opt
+into `fractional_diagnostic: true`. These are hypothetical units.
+Each instance has a separate execution ledger, without order netting.
+A physical account here is a local simulation. Map each logical ID to a distinct
+simulation route via the JSON object `JOSEPH_MINI_SIMULATED_ROUTES`. Overlapping
+or unverified futures products on a shared physical route are rejected.
+The route identifies a local funding pool. Cash simulations also instantiate
+a separate quote gateway per route. Route names stay out of the result files.
+
+Opening checks deduct marked losses per position and reserve the remaining
+cost of pending opens. Gains on other open positions cannot offset those
+losses until realized or settled. This restriction applies to admission only.
+Daily settlement books the actual gains and losses.
+
+Declare factors by ID, class and parameters. Install the matching Alpha package
+for built-in factors. A strategy referencing a factor must implement
+`bind_factors(registry)`. Paths for `ExternalForecast` resolve relative to
+the configuration file. Use the actual execution calendar when checking
+availability. Under `dal.sources`, list provider IDs in priority order for each requested capability. DAL checks and
 fetches coverage for the preferred provider before considering a lower priority.
 Only unsupported demands or insufficient coverage allow fallback. Operational
 and data errors fail the run.
@@ -85,7 +106,7 @@ integrity checks cannot authenticate the packet or establish acceptance.
 The reference order owner accepts fixed quantities only. It rejects cash budgets and funding
 references before registering or submitting an order.
 
-The `gateway` setting names an installed gateway plugin; it defaults to `gw-bar`, the bar gateway
+The `trading_gateway.klass` setting names an installed gateway plugin; it defaults to `gw-bar`, the bar gateway
 of `joseph-trading-gw`. An id that is not installed fails before any data is read, and the run
 record names the gateway that was attached. Mini imports the gateway host only: the bar plugin is
 a dependency so that the default is installed, and a test fails on any import of a plugin.
@@ -165,8 +186,7 @@ activation when acquisition is needed. A strategy implements
 `bind_account(share)`: the batch calls it with the strategy's capital share (the account's
 capital over the number of instances) before planning or data admission, and the strategy sizes
 against that share. A weight strategy is never bound, and no strategy is handed the account or
-the commission schedule. A strategy declares neither capital nor commission itself; both live in
-`portfolio`. It declares DAL coverage cells and prepares day
+the commission schedule. A strategy declares neither capital nor commission itself; the account and gateway own those settings. It declares DAL coverage cells and prepares day
 plans from validated data. A strategy with `planning = "calendar"` and an integer
 `warmup_sessions` has its sessions derived from an admitted `trading_calendar` before
 its data demands. Mini owns date ordering, day replay, finalization and result
@@ -174,7 +194,7 @@ publication; a result records its run metadata and the orders, decisions and
 allocations behind each fill. The `actions` trace table records risk cancellations with
 `trading_date`, `timestamp`, `order_id`, `decision_id`, `action`, `reason`,
 `required_margin`, and `available_margin`. The precomputed target path runs through the day
-engine with fractional quantities; a weight strategy's `decision_timing` selects `same_close` or
+engine with the configured lot policy; a weight strategy's `decision_timing` selects `same_close` or
 `next_open` as described under Gateway setting. Use `joseph-mini runtime-check` for the existing runtime
 diagnostic.
 
@@ -224,6 +244,12 @@ and unfinished orders still require their execution and settlement data. Strateg
 inputs remain subject to preflight. Missing catalog evidence or sessions without bars for a
 selected contract produce a batch error.
 
+With `min_sessions_before_expiry`, supply the published trading calendar
+beyond the replay end for the requested expiry test. Every required day,
+including closures, needs an explicit `is_trading` and a `known_at` by
+the selection cutoff. Field availability also applies. Extra calendar days
+do not extend replay or expose future bars.
+
 Weight replay uses the latest positive settlement published for that contract and trading day
 by the engine's settlement cutoff. If a required price is unavailable at that cutoff, replay
 reports a settlement gap. Settlement also requires the contract multiplier and margin rate
@@ -268,12 +294,104 @@ day = settle(100, "", 0, "A", {"A": 10}, {}, {}, fee_bp=5)
 held = settle(day.cash, day.symbol, day.shares, "A", {"A": 5}, {"A": 0}, {"A": 2}, 5)
 ```
 
-Provide unadjusted closing prices, dividends per prior share and positive integer
+Provide unadjusted closing prices, dividends per prior share and by default positive integer
 split multipliers (use 0 and 1 for a held asset without actions). Distributions
 credit before the split. A switch sells all shares and buys whole shares with
 available cash. Unaffordable purchases leave cash. Fees and optional slippage
 are additive basis points on raw traded value per side. NAV includes residual
 cash. This helper assumes immediate settlement and never routes orders.
+
+### Offline cash strategies
+
+Use `joseph_mini.cash_batch.run_cash_batch` for a single holding at a time.
+Supply ordered CashSession rows with raw closes, per-opening-share dividends
+and split multipliers. The strategy receives the prior close date and next
+session date. Restrict its inputs to the prior close. Return a symbol to rotate,
+an empty string for cash or None to skip review. A missed purchase needs a new
+decision. For deferred distributions supply pay_dates on the ex-date and
+include payment sessions. Add CashDay.receivable to settlement.nav for equity.
+For a fractional conversion, set the symbol's ratio in `splits` and its
+`split_rounding` entry to `"up"` or `"down"`. Rounding applies to the total
+opening units after multiplication. No cash compensation is modeled.
+List halted symbols in `suspended` and provide a valuation mark for held
+units. A halt on either side skips the entire switch. The requested target
+stays in the log and the next review must issue a fresh decision.
+This in-memory path leaves the configured futures batch and order routing unchanged.
+
+### Experimental research analytics
+
+Use `joseph_mini.experimental.analytics` with aligned arrays. Each row is a
+review or trading session and columns follow the same asset order.
+
+- `evaluate_factor(scores, forward_returns)` computes Rank IC for each review.
+  Mark ineligible scores with NaN and supply complete forward windows.
+- `evaluate_portfolio(weights, returns)` compounds long-only closing weights
+  against the next session's returns. It assumes exact allocations, zero
+  costs and zero interest on residual cash. Provide weights at every close.
+- `evaluate_nav(dates, unit_nav)` reports risk, annual returns and drawdown
+  for either ideal weights or a funded account. Divide account equity by
+  initial capital to keep first-day fees in the result.
+
+### Equal-weight benchmarks
+
+Use `experimental.analytics.evaluate_equal_weight` on total-return levels
+for the frictionless benchmark. Set membership on execution rows only.
+For funded comparisons, `joseph_mini.cash_benchmark.run_equal_weight` takes
+the same cash sessions and an execution-date to eligible-symbols mapping.
+Both let weights drift between reviews. The funded benchmark sizes whole
+units against a common budget after reserving fees on net trades. It honors
+cash payment dates, conversions and suspensions.
+
+### Cash accounts with external strategy plans
+
+The batch command accepts the composable cash configuration shown in
+`examples/cash_batch/config.yaml`. It declares dates, explicit plugin modules,
+DAL capability provider lists, a named universe, factors, strategies and their
+portfolios, initial capital, and a cash trading gateway with execution costs.
+IDs may contain spaces. Strategy and portfolio `params.factor` values reference
+factor IDs. Put `commission_bp`, `slippage_bp` and `fill_timing` under
+`trading_gateway.params`. The gateway validates costs. Plugins extend the
+`FACTORS`, `STRATEGIES`, `PORTFOLIOS` and `DAILY_INPUTS` registries.
+Cash gateways are discovered by the gateway host. Duplicate registrations
+and unknown classes or references fail validation.
+
+A single `dal.sources.daily_bars` provider selects a `DAILY_INPUTS` builder.
+It receives the normalized configuration dictionary and instantiated factors,
+strategies, and portfolios keyed by ID (portfolios by strategy ID). It returns
+`(sessions, previous_day, decisions)`, including every strategy ID and any
+additional benchmark accounts. Each decision is a callable; every account starts
+with the configured capital. Strategies sharing a cash account
+must rebalance together. Mini averages their target weights before settlement.
+Benchmark accounts require one unambiguous starting capital. This adapter
+rejects cache and replay overrides. The adapter owns data access, calendar completeness,
+provider validation and scheduling. The gateway's `quote` prices each signed
+quantity and returns signed notional and commission; sizing and settlement use
+those same quotes. The included plugin is synthetic and needs no external data.
+
+For each session, `decide(previous_day, execution_day)` returns weights by symbol,
+`{}` to move to cash, or `None` to hold until a review. Weights are nonnegative
+and sum to at most one; machine-precision excess is normalized to one. The adapter
+must use only information available by the
+previous close; Mini cannot inspect or enforce its data access. Decisions execute
+at the next supplied close. Whole units, turnover fees, dividend receivables,
+conversions and suspensions affect account NAV. A suspension of any held or
+targeted instrument skips that day's rebalance; a repeated single-asset 100%
+target holds its units. Pay-date sessions must be included in the calendar.
+The existing single-position and futures interfaces remain available.
+
+Run the included synthetic plugin with:
+
+```sh
+PYTHONPATH=examples/cash_batch joseph batch \
+  --path-config examples/cash_batch/config.yaml --dir-output /tmp/cash-example
+```
+
+`cash_run.json` records bindings, references, sources and effective gateway settings.
+The output `cash_daily.json` maps account names to daily records containing
+`trading_date`, `equity`, `cash`, `receivable`, and `fees`. It contains no
+market history or individual trades. Python callers can run the identical logic
+with `joseph_mini.cash_cli.run_cash_plans` and use the returned daily records
+for P&L analysis. The output directory must be new or empty.
 
 ## Experimental research statistics
 

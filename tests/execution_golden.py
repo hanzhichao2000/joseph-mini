@@ -114,7 +114,7 @@ def risk_recheck_cancel(tmp_path, monkeypatch):
     )
     config_path = _selector_config(build, data)
     config = yaml.safe_load(config_path.read_text())
-    config["portfolio"]["accounts"][0]["initial_capital"] = 100_000
+    config["accounts"][0]["initial_capital"] = 100_000
     config_path.write_text(yaml.safe_dump(config))
     tables = run(tmp_path, config_path).instances["strategy-1"].tables
     actions = tables["actions"].to_pylist()

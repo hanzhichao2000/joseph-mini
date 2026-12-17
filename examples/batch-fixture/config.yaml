@@ -1,13 +1,16 @@
 plugins: [batch_fixture]
-portfolio:
-  accounts:
-    - initial_capital: 200000
-      kind: virtual
-  allocation: equal_notional
+portfolios:
+  - {id: equal, klass: EqualNotional}
+accounts:
+  - {id: main, initial_capital: 200000}
 strategies:
-  - klass: FixtureStrategy
+  - id: strategy-1
+    portfolio: equal
+    klass: FixtureStrategy
     params: {quantity: 1}
-  - klass: FixtureStrategy
+  - id: strategy-2
+    portfolio: equal
+    klass: FixtureStrategy
     params: {quantity: 2}
 dal:
   cache_dir: cache

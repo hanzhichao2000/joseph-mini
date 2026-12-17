@@ -36,7 +36,7 @@ from joseph_mini.trading.day_context import (
     OrderAction,
     opening_margin,
 )
-from joseph_mini.trading.economics import account_collateral_margin
+from joseph_mini.trading.economics import AccountMarginBasis, account_collateral_margin
 from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.hard_risk import SimpleMarginChecker
 from joseph_mini.trading.ledger import EntryType, LedgerEntry, LedgerStore
@@ -183,6 +183,10 @@ class _CountingSession:
         self.calls += 1
         self._session.cancel(order_id)
 
+    def estimate_execution_price(self, *, side: str, price: float) -> float:
+        estimator = getattr(self._session, "estimate_execution_price", None)
+        return price if estimator is None else float(estimator(side=side, price=price))
+
     def estimate_opening_fee(
         self, *, symbol: str, trading_day: date, at: datetime, price: float, quantity: float
     ) -> float | None:
@@ -225,6 +229,8 @@ class DayResult:
     logical_orders: tuple[LogicalOrderSummary, ...] = ()
     remainders: tuple[RemainderRecord, ...] = ()
     physical_logical_ids: Mapping[str, str | None] = field(default_factory=dict)
+    margin_basis: AccountMarginBasis = "cffex_index_larger_side"
+    settlement_timestamp: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,6 +299,8 @@ def replay_day(
     _logical_ids: list[str] | None = None,
     _planner: _ExecutionPlanningPort | None = None,
     _fill_history: dict[str, OrderSnapshot] | None = None,
+    _integer_lots: bool = False,
+    _leverage_limit: float | None = None,
 ) -> DayResult:
     """Replay index futures with scalar or per-contract fill economics."""
     if not isfinite(initial_capital) or initial_capital < 0:
@@ -332,8 +340,12 @@ def replay_day(
         for value in updates.values()
     ):
         raise ValueError("invalid economics")
+    basis: AccountMarginBasis = "cffex_index_larger_side"
     if any(re.fullmatch(r"CFFEX\.(?:IF|IH|IC|IM)[0-9]{4}", symbol) is None for symbol in symbols):
-        raise ValueError("unsupported symbol for CFFEX index margin")
+        if not _integer_lots:
+            raise ValueError("unsupported symbol for CFFEX index margin")
+        # No cross-contract offsets assumed for other or mixed futures books.
+        basis = "gross"
     if isinstance(settlement_price, Mapping):
         prices = settlement_price
     elif len(symbols) <= 1:
@@ -392,7 +404,9 @@ def replay_day(
         )
     )
     positions = _positions if _positions is not None else PositionManager()
-    accounting = FuturesFillAccounting(ledger=ledger, position_manager=positions)
+    accounting = FuturesFillAccounting(
+        ledger=ledger, position_manager=positions, margin_basis=basis
+    )
     planner = _planner or (_ExecutionPlanningPort(_execution) if _execution is not None else None)
     if planner is not None:
         planner.features = getattr(_execution, "features", ("single-physical",))
@@ -418,6 +432,9 @@ def replay_day(
         _next_open,
         _session_admission,
         _target is not None,
+        integer_lots=_integer_lots,
+        leverage_limit=_leverage_limit,
+        margin_basis=basis,
     )
     begin_day = getattr(owner, "begin_day", None)
     bind_batch_account = getattr(owner, "bind_batch_account", None)
@@ -1156,9 +1173,7 @@ def replay_day(
         settlement_timestamp,
         margin_rates=margin_rates,
     )
-    account_margin = account_collateral_margin(
-        positions.get_all_positions(), margin_basis="cffex_index_larger_side"
-    )
+    account_margin = account_collateral_margin(positions.get_all_positions(), margin_basis=basis)
     if ledger.balance() < account_margin:
         raise ValueError("settlement would create an account deficit")
     if _fill_history is not None:
@@ -1180,11 +1195,18 @@ def replay_day(
         tuple(owner.logical_status(logical_id) for logical_id in logical_ids),
         tuple(remainders),
         physical_logical_ids,
+        basis,
+        settlement_timestamp,
     )
 
 
 class TradingDayEngine:
-    """Preserve settled index-futures state between synchronous day replays.
+    """Preserve settled futures state between synchronous day replays.
+
+    Whole-lot mode admits futures using per-contract inputs. A day containing contracts
+    outside the qualified index group uses gross collateral for the account, a conservative
+    simulation without exchange offsets. The optional leverage limit applies to gross
+    marked exposure against equity after estimated opening costs at admission.
 
     A day that fails leaves the carried state at the previous successful day, but its orders have
     reached the gateway session: the next replay on this engine raises, and a new engine is needed.
@@ -1204,9 +1226,25 @@ class TradingDayEngine:
         route: bool = True,
         owner: OrderOwner | None = None,
         order_owner: str = "mini-reference",
+        integer_lots: bool = False,
+        leverage_limit: float | None = None,
     ) -> None:
         """Carry settled state between day replays. Without a session, the bar gateway `gw-bar`
         is opened on a fresh feed."""
+        if not isinstance(integer_lots, bool):
+            raise TypeError("integer_lots must be a boolean")
+        if leverage_limit is not None and (
+            type(leverage_limit) not in (int, float)
+            or not isfinite(leverage_limit)
+            or leverage_limit <= 0
+        ):
+            raise ValueError("leverage limit must be finite and positive")
+        if (integer_lots or leverage_limit is not None) and (
+            owner is not None or order_owner != "mini-reference"
+        ):
+            raise ValueError("whole-lot and leverage settings require the reference owner")
+        self._integer_lots = integer_lots
+        self._leverage_limit = leverage_limit
         self._execution = (
             (execution if execution is not None else joseph_exec.open_execution("immediate"))
             if route
@@ -1459,6 +1497,8 @@ class TradingDayEngine:
                 _gateway=self._session_counter,
                 _feed=self._feed,
                 _owner=self._owner,
+                _integer_lots=self._integer_lots,
+                _leverage_limit=self._leverage_limit,
                 _owner_touched=owner_touched,
                 _fill_history=fill_history,
                 _session_admission=self._session_admission,
@@ -1554,6 +1594,8 @@ class TradingDayEngine:
                 _gateway=self._session_counter,
                 _feed=self._feed,
                 _owner=self._owner,
+                _integer_lots=self._integer_lots,
+                _leverage_limit=self._leverage_limit,
                 _owner_touched=owner_touched,
                 _fill_history=fill_history,
             )

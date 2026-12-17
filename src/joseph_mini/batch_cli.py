@@ -1,6 +1,7 @@
 """Installed command for batch replay."""
 
 import argparse
+import logging
 import sys
 from pathlib import Path
 
@@ -8,7 +9,8 @@ import yaml
 from joseph_dal import ProviderDiscoveryError
 
 from joseph_mini.batch import BatchError, _load_plugins, run_batch
-from joseph_mini.batch_config import ConfigError, load_config
+from joseph_mini.batch_config import ConfigError, read_config, validate_batch_config
+from joseph_mini.cash_cli import run_cash_cli
 from joseph_mini.runtime import bootstrap_context
 
 
@@ -21,10 +23,32 @@ def main(argv: list[str] | None = None) -> int:
     batch.add_argument("--start")
     batch.add_argument("--end")
     args = parser.parse_args(argv)
+    log = logging.getLogger("joseph_mini")
+    handler = None if log.hasHandlers() else logging.StreamHandler()
+    if handler:
+        log.addHandler(handler)
+    level = log.level
+    log.setLevel(logging.INFO)
     try:
-        if (args.start is None) != (args.end is None):
-            raise ValueError("start and end must be supplied together")
-        config = load_config(args.path_config, start=args.start, end=args.end)
+        return _run(args)
+    finally:
+        log.setLevel(level)
+        if handler:
+            log.removeHandler(handler)
+            handler.close()
+
+
+def _run(args: argparse.Namespace) -> int:
+    try:
+        raw = read_config(args.path_config, start=args.start, end=args.end)
+        config = validate_batch_config(raw)
+        if config.is_cash:
+            try:
+                run_cash_cli(config, args.dir_output, base_dir=args.path_config.absolute().parent)
+            except (Exception, KeyboardInterrupt):  # noqa: BLE001
+                print("joseph batch: execution or output publication failed", file=sys.stderr)
+                return 1
+            return 0
     except ConfigError as exc:
         print(f"joseph batch: {exc}", file=sys.stderr)
         return 1
@@ -42,7 +66,7 @@ def main(argv: list[str] | None = None) -> int:
                     declarations.append(declaration)
                     reservations.add((declaration.owner, f"JOSEPH_{declaration.owner.upper()}_"))
         context = bootstrap_context(declarations=declarations, reservations=sorted(reservations))
-    except BatchError as exc:
+    except (BatchError, ConfigError) as exc:
         print(f"joseph batch: {exc}", file=sys.stderr)
         return 1
     except (ValueError, KeyboardInterrupt):
@@ -57,7 +81,7 @@ def main(argv: list[str] | None = None) -> int:
             date_source="cli" if args.start is not None else "config",
             runtime=context,
         )
-    except BatchError as exc:
+    except (BatchError, ConfigError) as exc:
         print(f"joseph batch: {exc}", file=sys.stderr)
         return 1
     except ProviderDiscoveryError:
