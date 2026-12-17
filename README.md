@@ -360,7 +360,9 @@ selector receipts. Strategies may declare `additional_instruments` as a tuple
 of distinct selectors alongside `primary_instrument`; each selector requires
 an admitted snapshot at the same cutoff. Signals resolving to one contract
 are combined, while different contracts retain separate targets and share the
-same account budget. A missing or conflicting mapping fails before sizing.
+same account budget. An unchanged weight keeps that contract's original
+quantity even if another leg changes or closes. A missing or conflicting
+mapping fails before sizing.
 A fixed physical leg requires a verified catalog scope containing that exact
 contract and a visible contract-day product at the same cutoff. Dynamic
 selectors provide their catalog scopes; an all-fixed strategy may declare a

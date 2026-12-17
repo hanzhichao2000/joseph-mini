@@ -562,6 +562,8 @@ class WeightReplay:
         if snapshot is None and decisions:
             raise WeightStrategyError("missing daily snapshot")
         held = {position.symbol for position in positions}
+        # Overnight orders can fill before today's first target is executed.
+        carried = held | set(unfinished_contracts)
         opportunities: list[tuple[str, float, set[str], dict[str, Bar]]] = []
         consumed = 0
         if snapshot is not None and any(
@@ -598,7 +600,7 @@ class WeightReplay:
                 }
             )
             earliest = self._local(snapshot.cutoff)
-            for symbol in sorted(held & known):
+            for symbol in sorted(carried & known):
                 stamp = min(
                     (
                         bar.timestamp
@@ -689,7 +691,7 @@ class WeightReplay:
                 if contract is not None and quantity is None:
                     raise WeightStrategyError("a sized target must carry the allocation's quantity")
                 if contract is not None and quantity is not None:
-                    sizing = self._sizing_inputs.get(product)
+                    sizing = self._sizing_inputs.get(contract)
                     if sizing is None or sizing[:2] != (contract, weight):
                         sizing = (
                             contract,
@@ -697,7 +699,7 @@ class WeightReplay:
                             context.price(contract, as_of),
                             context.multiplier(contract, as_of),
                         )
-                        self._sizing_inputs[product] = sizing
+                        self._sizing_inputs[contract] = sizing
                     episode_share = self.allocation.episode_share(product, self.instance)
                     expected = episode_share * weight / (sizing[2] * sizing[3])
                     if not isclose(quantity, expected):
@@ -790,7 +792,7 @@ class WeightReplay:
                     and item.selector in source_selectors
                     and item.contract is not None
                 }
-                old_contracts = ((held & known) - current_contracts) - claimed_old
+                old_contracts = ((carried & known) - current_contracts) - claimed_old
                 claimed_old.update(old_contracts)
                 managed = {contract} | old_contracts
                 opportunities.append(
@@ -809,11 +811,7 @@ class WeightReplay:
         stamps.update(
             bar.timestamp for bars in self.bars_by_day.get(day, {}).values() for bar in bars
         )
-        required = (
-            held
-            | set(unfinished_contracts)
-            | {name for _, _, managed, _ in opportunities for name in managed}
-        )
+        required = carried | {name for _, _, managed, _ in opportunities for name in managed}
         economic_updates = {
             stamp: {
                 name: float(self._economic_field(day, name, "multiplier", self._aware(stamp)))

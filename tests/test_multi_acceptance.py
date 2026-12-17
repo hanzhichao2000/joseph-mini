@@ -153,3 +153,15 @@ def test_selector_roll_charges_each_executed_leg_once(tmp_path, monkeypatch):
         assert row["fees"] == pytest.approx(
             sum(f["fee"] for f in fills if f["trading_date"] == row["trading_date"])
         )
+
+
+def test_first_decision_retains_both_contract_sizes_after_price_change(tmp_path, monkeypatch):
+    data = _selector_data_with_null_on(None)
+    for row in data["contract-bars-5m"]:
+        if row["day"] == "2025-01-02" and "T07:00" in row["timestamp"]:
+            row.update(open=3300.0, high=3300.0, low=3300.0, close=3300.0)
+    cfg, _ = configured(tmp_path, monkeypatch, "CFFEX.IF%2", data)
+    result = run(tmp_path, cfg)
+    orders = result.instances["strategy-1"].tables["allocations"].to_pylist()
+    first = [r["requested_quantity"] for r in orders if r["trading_date"] == date(2025, 1, 2)]
+    assert first == pytest.approx([1, 2 / 3, 1, 2 / 3])

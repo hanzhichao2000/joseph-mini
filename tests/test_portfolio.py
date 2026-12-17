@@ -49,3 +49,16 @@ def test_negative_weight():
     policy = EqualNotionalAllocation(9_000_000)
     policy.share(3)
     assert policy.target("A", "A1", -0.6, 3000, 300) == -2
+
+
+def test_release_clears_only_this_instances_legs():
+    policy = EqualNotionalAllocation(3000)
+    policy.share(1)
+    for instance in ("one", "two"):
+        for leg in ("A1", "A2"):
+            assert policy.target("A", leg, 0.3, 100, 1, instance=instance) == 9
+    policy.release("one")
+    policy.share(2)
+    for leg in ("A1", "A2"):
+        assert policy.target("A", leg, 0.3, 150, 1, instance="one") == 3
+        assert policy.target("A", leg, 0.3, 150, 1, instance="two") == 9

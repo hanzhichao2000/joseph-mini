@@ -2831,6 +2831,8 @@ def _replay_weights(
                 multiplier.update(plan.multiplier)
                 margin_rates.update(plan.fill_margin_rates)
 
+                last_resize: datetime | None = None
+
                 def resize_target(
                     index: int,
                     symbol: str,
@@ -2839,23 +2841,35 @@ def _replay_weights(
                     pending: bool,
                     *,
                     session: date = day,
+                    current_plan: ReplayDay = plan,
                     current_policy: EqualNotionalAllocation = runtime_policy,
                     sizing_inputs: dict[
                         str, tuple[str, float, float, float]
                     ] = runtime_sizing_inputs,
                 ) -> float:
+                    nonlocal last_resize
                     sizing = replay.opportunity_sizing.get((session, index))
                     if sizing is None:
                         return quantity
                     product, weight, price, contract_multiplier = sizing
-                    if not active and not pending and instance_id in current_policy._episode_shares:
-                        current_policy.release(instance_id)
-                        sizing_inputs.pop(product, None)
-                    if product not in sizing_inputs or sizing_inputs[product][:2] != (
-                        symbol,
-                        weight,
+                    _, _, managed, bars = current_plan.opportunities[index]
+                    stamp = bars[symbol].timestamp
+                    # Simultaneous legs see the same pre-trade balances. Start the
+                    # episode once, before sizing the first leg of a flat account.
+                    if (
+                        stamp != last_resize
+                        and not active
+                        and not pending
+                        and instance_id in current_policy._episode_shares
                     ):
-                        sizing_inputs[product] = (symbol, weight, price, contract_multiplier)
+                        current_policy.release(instance_id)
+                        sizing_inputs.clear()
+                    last_resize = stamp
+                    for old in managed - {symbol}:
+                        current_policy.sizings.pop((instance_id, old), None)
+                        sizing_inputs.pop(old, None)
+                    if symbol not in sizing_inputs or sizing_inputs[symbol][1] != weight:
+                        sizing_inputs[symbol] = (symbol, weight, price, contract_multiplier)
                     quantity = current_policy.target(
                         product, symbol, weight, price, contract_multiplier, instance=instance_id
                     )
@@ -2915,6 +2929,7 @@ def _replay_weights(
                 and (positions or unfinished or plan.opportunities)
             ):
                 policy.release(instance_id)
+                replay._sizing_inputs.clear()
             positions = result.positions
     finally:
         ordered.close()

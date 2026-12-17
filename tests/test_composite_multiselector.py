@@ -2,7 +2,7 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from joseph_alpha._composite_strategy import CompositeWeightStrategy
-from joseph_dal.universe_filter import Receipt, Resolved
+from joseph_dal.universe_filter import NormalNull, Receipt, Resolved
 from test_batch_weights import rows
 
 from joseph_mini.portfolio import EqualNotionalAllocation
@@ -24,10 +24,11 @@ class Plugin:
         receipt = Receipt(
             "futures", "rule", selector, instance, (), (), day, previous, inputs["cutoff"], "1"
         )
-        return Resolved(self.mappings[selector], receipt)
+        contract = self.mappings[selector]
+        return NormalNull("empty", receipt) if contract is None else Resolved(contract, receipt)
 
 
-def prepared(mappings):
+def prepared(mappings, calendar=(DAY,)):
     replay = WeightReplay(
         ("IF",),
         "Asia/Shanghai",
@@ -38,8 +39,8 @@ def prepared(mappings):
         instance="instance",
     )
     replay.allocation.share(1)
-    bars = replay.load(rows(), [DAY])
-    replay.retain_bar_window(DAY, 0, [DAY], bars)
+    bars = replay.load(rows(), calendar)
+    replay.retain_bar_window(DAY, 0, calendar, bars)
     plugin = Plugin(mappings)
     for selector in mappings:
         replay.prepare_snapshot(DAY, PREVIOUS, CUTOFF, selector, plugin, {}, {})
@@ -227,8 +228,129 @@ def test_roll_closes_old_and_opens_new_once_with_costs():
     assert result2.capital == pytest.approx(3_000_000 - 330)
 
 
+@pytest.mark.parametrize("replacement", ["CFFEX.IF2503", None], ids=["roll", "null"])
+def test_next_open_exits_contract_filled_after_overnight_plan(replacement):
+    from cost_stub import Costs
+    from gateway_stub import gateway_engine
+
+    old = "CFFEX.IF2502"
+    selectors = ("CFFEX.IF*1", "CFFEX.IF@1")
+    next_day = DAY + timedelta(days=1)
+    calendar = [DAY, next_day]
+    replay = prepared(dict.fromkeys(selectors, old), calendar)
+    engine = gateway_engine(
+        initial_capital=3_000_000,
+        multiplier=300,
+        margin_rate=0.1,
+        cost_inputs=Costs(rate=0.0001, multiplier=300),
+    )
+
+    def run(day, stamp, positions):
+        signals = tuple(
+            dict(signal(name, selector, 0.15), as_of=stamp)
+            for name, selector in zip(("a", "b"), selectors, strict=True)
+        )
+        plan = replay.plan(
+            day,
+            [WeightDecision(stamp, (), signals)] if stamp is not None else [],
+            positions,
+            unfinished_contracts=engine.unfinished_contracts,
+        )
+        return engine.replay_target_day(
+            trading_date=day,
+            opportunities=plan.opportunities,
+            contract_bars=plan.bars,
+            settlement_price=plan.settlement_price,
+            settlement_timestamp=plan.settlement_timestamp,
+            margin_rates=plan.margin_rates,
+            next_open=True,
+        )
+
+    first = run(DAY, STAMP.replace(hour=7, minute=0), ())
+    assert not first.positions and not first.fills
+    assert engine.unfinished_contracts == {old}
+    bars = replay.load_bars(rows()["contract-bars-5m"])
+    replay.retain_bar_window(next_day, 0, calendar, bars)
+    plugin = Plugin(dict.fromkeys(selectors, replacement))
+    for selector in selectors:
+        replay.prepare_snapshot(next_day, DAY, CUTOFF + timedelta(days=1), selector, plugin, {}, {})
+    second = run(next_day, STAMP + timedelta(days=1) if replacement else None, first.positions)
+    expected = [(old, "OPEN"), (old, "CLOSE")]
+    if replacement:
+        expected.append((replacement, "OPEN"))
+    assert [(fill.symbol, fill.offset) for fill in second.fills] == expected
+    assert [(p.symbol, p.quantity) for p in second.positions] == (
+        [(replacement, 1)] if replacement else []
+    )
+    assert not engine.unfinished_contracts
+
+
 def test_fixed_contract_without_catalog_authority_fails_closed():
     r = prepared({"CFFEX.IF2502": "CFFEX.IF2502"})
     with pytest.raises(WeightStrategyError, match="authority receipt"):
         r.plan(DAY, [WeightDecision(STAMP, (), (signal("a", "CFFEX.IF2502", 0.3),))], ())
     assert not r.allocation.sizings
+
+
+def replay_two_stamps(order="ab", *, cross_product=False, close_second=False):
+    events = rows()
+    later = STAMP.replace(hour=7, minute=0)
+    for row in events["contract-bars-5m"]:
+        if datetime.fromisoformat(row["timestamp"]) == later:
+            row.update(open=3300.0, high=3300.0, low=3300.0, close=3300.0)
+    if cross_product:
+        for capability in ("contract-bars-5m", "contract-day"):
+            for row in events[capability]:
+                if row["symbol"] == "CFFEX.IF2503":
+                    row.update(symbol="CFFEX.IH2503", subject="IH")
+                    if capability == "contract-day":
+                        row["product"] = "IH"
+    replay = WeightReplay(
+        ("IF", "IH") if cross_product else ("IF",),
+        "Asia/Shanghai",
+        EqualNotionalAllocation(3_000_000),
+        3_000_000,
+        "instance",
+        CompositeWeightStrategy(),
+        instance="instance",
+    )
+    replay.allocation.share(1)
+    bars = replay.load(events, [DAY])
+    replay.retain_bar_window(DAY, 0, [DAY], bars)
+    selectors = {"a": "CFFEX.IF*1", "b": "CFFEX.IH*1" if cross_product else "CFFEX.IF*2"}
+    contracts = {"a": "CFFEX.IF2502", "b": "CFFEX.IH2503" if cross_product else "CFFEX.IF2503"}
+    plugin = Plugin({selectors[key]: contracts[key] for key in "ab"})
+    for selector in selectors.values():
+        replay.prepare_snapshot(DAY, PREVIOUS, CUTOFF, selector, plugin, {}, {})
+
+    def decide(stamp, keys):
+        signals = tuple(
+            {
+                "signal": key,
+                "as_of": stamp,
+                "selector": selectors[key],
+                "weight": 0.0 if close_second and stamp == later and key == "b" else 0.3,
+            }
+            for key in keys
+        )
+        return WeightDecision(stamp, (), signals)
+
+    plan = replay.plan(DAY, [decide(STAMP, "ab"), decide(later, order)], ())
+    assert len(plan.opportunities) == 4
+    return [
+        {symbol: quantity for symbol, quantity, *_ in plan.opportunities[start : start + 2]}
+        for start in (0, 2)
+    ]
+
+
+@pytest.mark.parametrize("order", ["ab", "ba"])
+@pytest.mark.parametrize("cross_product", [False, True])
+def test_unchanged_legs_keep_quantity(order, cross_product):
+    initial, later = replay_two_stamps(order, cross_product=cross_product)
+    assert sorted(initial.values()) == pytest.approx([1.0, 1.0])
+    assert later == pytest.approx(initial)
+
+
+def test_closing_a_leg_does_not_reprice_the_other():
+    initial, later = replay_two_stamps("ba", close_second=True)
+    assert later == pytest.approx({"CFFEX.IF2502": initial["CFFEX.IF2502"], "CFFEX.IF2503": 0.0})
