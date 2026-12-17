@@ -248,6 +248,7 @@ class _BarInput(NamedTuple):
     low: float
     close: float
     volume: float
+    point: bool
 
 
 @dataclass
@@ -455,6 +456,7 @@ class WeightReplay:
                     row["low"],
                     row["close"],
                     row["volume"],
+                    row.get("_point_observation", False),
                 )
                 for key, row in session_rows
             ]
@@ -492,7 +494,7 @@ class WeightReplay:
             for row in rows_by_day.get(session, ()):
                 bar = Bar(
                     timestamp=row.timestamp,
-                    open_time=row.timestamp - timedelta(minutes=5),
+                    open_time=row.timestamp if row.point else row.timestamp - timedelta(minutes=5),
                     trading_date=session,
                     symbol=row.symbol,
                     open=row.open,

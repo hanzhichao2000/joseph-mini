@@ -458,3 +458,30 @@ search makes variants of the strongest first-batch candidate by absolute t stati
 Both use the default whole-budget screen. A round can both select an unrelated candidate
 and detect the planted family. Rates include marginal Wilson 95% intervals and apply
 only to this simulation. See the function docstring for the generator and sampling rules.
+
+### Daily futures at the next open
+
+A fixed-contract weight strategy with a `futures_bars` clock and `next_open`
+uses native daily bars keyed by trading date and physical contract. Their fields
+become visible at the supplied bar end. For mainland Chinese futures, the
+exchange must match the contract prefix and the close must fall on the
+declared trading date in Asia/Shanghai. CFFEX bars must also start on that
+date. Commodity night sessions may start on an earlier date. The provider
+is responsible for supplying the correct session schedule. The same Batch requires an independently
+admitted `futures_open` observation for every replay day and the physical contract.
+The observation contains `day`, `subject`, `symbol`, `timestamp`, `known_at`,
+`session_open`, `tradable`, `price`, and `capacity`; times are UTC and the
+opening timestamp and session boundary must match the explicitly supplied daily
+bar start. Tradability and positive opening capacity must be known at that time.
+The daily high, low, close, and total volume never supply opening liquidity.
+
+Configure sources for both capabilities, use one physical contract and an
+integer-lot account, and explicitly set the bar gateway's `participation` to a
+value in `(0, 1]`. For example, a test plugin can provide
+`dal.sources.futures_bars: [fixture]`, `dal.sources.futures_open: [fixture]`,
+`strategies[].accounts: [simulation]`, and
+`trading_gateway: {klass: gw-bar, params: {participation: 1.0}}` alongside the
+usual calendar, contract-day and execution-cost sources. The names are plugin
+examples, not ready-to-use market data. At the final settlement, an open
+position requires an eligible closing observation; this opening-only path fails
+closed instead of fabricating a closing fill.

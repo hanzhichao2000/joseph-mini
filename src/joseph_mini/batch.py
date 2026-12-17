@@ -10,6 +10,7 @@ from contextlib import ExitStack, closing
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
+from functools import partial
 from heapq import merge
 from importlib import import_module
 from inspect import signature
@@ -194,6 +195,11 @@ def _stamped_events(stream: Stream[AdmittedRevision, Any]) -> Iterable[tuple[dat
 def _merged_events(
     capability: str, result: PreflightResult, cells: set[CoverageCell] | None = None
 ) -> Generator[tuple[datetime, Any], None, None]:
+    if capability == "futures_bars":
+        from joseph_mini.daily_futures import daily_events
+
+        yield from daily_events(result, cells)
+        return
     with ExitStack() as stack:
         streams = []
         for revision in sorted(result.revisions, key=lambda item: item.revision.record.revision_id):
@@ -1582,9 +1588,31 @@ def run_batch(
                     products = _weight_products(strategy, config)
                     sessions = tuple(getattr(strategy, "sessions", ()))
                     history = (*getattr(strategy, "warmup_dates", ()), *sessions)
+                    daily_open = (
+                        declaration.clock == "futures_bars" and settings.timing == "next_open"
+                    )
+                    if daily_open:
+                        participation = config.trading_gateway.params.get("participation")
+                        if (
+                            isinstance(participation, bool)
+                            or not isinstance(participation, (int, float))
+                            or not 0 < participation <= 1
+                        ):
+                            raise BatchError(
+                                "daily next_open requires gateway participation in (0, 1]"
+                            )
+                        instruments = _instruments(strategy)
+                        if uses_selector or len(instruments) != 1 or len(products) != 1:
+                            raise BatchError("daily next_open requires one fixed physical contract")
+                        from joseph_mini.daily_futures import validate_fixed_contract
+
+                        validate_fixed_contract(instruments[0], products[0])
+                        demands.setdefault("futures_open", set()).update(
+                            CoverageCell("futures_open", day, instruments[0]) for day in sessions
+                        )
                     for product in products:
                         for cell in _framework_cells(
-                            history, () if uses_selector else sessions, product
+                            history, () if uses_selector or daily_open else sessions, product
                         ):
                             demands.setdefault(cell.capability_id, set()).add(cell)
             except _WeightDeclarationError as exc:
@@ -2435,6 +2463,9 @@ def _replay_weights(
             "a weight strategy needs planned replay days within the configured interval"
         )
     calendar = tuple(sorted({*getattr(strategy, "warmup_dates", ()), *days}))
+    daily_open = declaration.clock == "futures_bars" and decision_timing == "next_open"
+    if daily_open and account.fractional_diagnostic:
+        raise BatchError("daily next_open requires whole lots")
     policy = EqualNotionalAllocation(weight_capital)
     policy.share(1)
     identity = ",".join(
@@ -2746,6 +2777,24 @@ def _replay_weights(
                     )
                 ):
                     stamped = list(stream)
+            if daily_open:
+                from joseph_mini.daily_futures import execution_points
+
+                symbol = _instruments(strategy)[0]
+                with closing(
+                    stream := _weight_events(
+                        inputs, "futures_bars", {CoverageCell("futures_bars", day, symbol)}
+                    )
+                ):
+                    daily_rows = [row for _, row in stream]
+                with closing(
+                    stream := _weight_events(
+                        inputs, "futures_open", {CoverageCell("futures_open", day, symbol)}
+                    )
+                ):
+                    opening_rows = list(stream)
+                points = execution_points(day, symbol, daily_rows, opening_rows)
+                stamped = [(datetime.fromisoformat(row["timestamp"]), row) for row in points]
             unfinished = engine.unfinished_contracts
             carried = {position.symbol for position in positions} | set(unfinished)
             market_loaded = uses_selector and cutoff is None and bool(carried)
@@ -2898,10 +2947,17 @@ def _replay_weights(
                     if config.settlement_cutoffs is not None
                     else None
                 )
-                result = engine.replay_target_day(
+                replay_day = engine.replay_target_day
+                if daily_open:
+                    replay_day = partial(engine.replay_batch_day, decision_bars_to_feed=False)
+                result = replay_day(
                     trading_date=day,
                     opportunities=plan.opportunities,
-                    contract_bars=plan.bars,
+                    contract_bars=(
+                        [group for group in plan.bars if next(iter(group.values())).volume > 0]
+                        if daily_open
+                        else plan.bars
+                    ),
                     economic_updates=plan.economic_updates,
                     settlement_price=plan.settlement_price,
                     margin_rates=plan.margin_rates,
