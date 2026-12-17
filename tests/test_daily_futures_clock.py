@@ -242,17 +242,42 @@ def test_daily_open_rejects_unverified_gateway(tmp_path, monkeypatch):
     from joseph_mini.batch import BatchError
     from joseph_mini.trading.reference_owner import MiniReferenceOrderOwner
 
+    class UnverifiedGateway:
+        gateway_id = "unverified"
+
+        def __init__(self, feed, *, participation):
+            self.feed = feed
+            self.participation = participation
+
+        @staticmethod
+        def validate_params(params):
+            return dict(params)
+
+        def submit(self, command):
+            pass
+
+        def cancel(self, order_id):
+            pass
+
+        def poll(self):
+            return iter(())
+
     gateways = joseph_trading_gw.discover_gateways()
     monkeypatch.setattr(
         joseph_trading_gw,
         "discover_gateways",
-        lambda: {**gateways, "unverified": gateways["gw-bar"]},
+        lambda: {**gateways, "unverified": UnverifiedGateway},
     )
+    assert isinstance(UnverifiedGateway(None, participation=0.5), joseph_trading_gw.GatewayPlugin)
     validate = joseph_trading_gw.validate_gateway_params
     monkeypatch.setattr(
         joseph_trading_gw,
         "validate_gateway_params",
-        lambda _name, params: validate("gw-bar", params),
+        lambda name, params: (
+            UnverifiedGateway.validate_params(params)
+            if name == "unverified"
+            else validate(name, params)
+        ),
     )
     monkeypatch.setattr(MiniReferenceOrderOwner, "admitted_gateways", ("gw-bar", "unverified"))
     with pytest.raises(BatchError, match="daily next_open requires gw-bar"):
