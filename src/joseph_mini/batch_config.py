@@ -12,6 +12,8 @@ from typing import Annotated, Any, Literal, Self, cast
 import joseph_exec
 import joseph_trading_gw
 import yaml
+from joseph_api.enums import Exchange
+from joseph_api.symbol_utils import validate_symbol_contract
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -295,6 +297,14 @@ class UniverseItem(BaseModel):
     name: str = Field(min_length=1)
     index: str | None = None
     role: str | None = None
+
+    @field_validator("symbol")
+    @classmethod
+    def validate_symbol(cls, value: str) -> str:
+        exchange, suffix = validate_symbol_contract(value)
+        if exchange == Exchange.UNKNOWN or not suffix.strip() or suffix != suffix.strip():
+            raise ValueError("symbol requires a known exchange and a nonblank, unpadded suffix")
+        return value
 
 
 class UniverseConfig(BaseModel):
