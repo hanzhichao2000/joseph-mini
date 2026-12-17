@@ -86,7 +86,6 @@ class BatchError(ValueError):
 def _enter_replay_verification(
     replay_scope: ExitStack, revisions: Iterable[AdmittedRevision]
 ) -> None:
-    # Older DAL versions keep the same per-stream verification behavior.
     from joseph_dal import verify as dal_verify
 
     verify_replay = getattr(dal_verify, "replay_verification", None)
