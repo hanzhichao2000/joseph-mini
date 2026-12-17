@@ -4,8 +4,9 @@ repos:
   - repo: local
     hooks:
       - id: public-boundary
-        name: public-boundary (pre-push; needs locally installed joseph-dev, warns otherwise)
-        entry: 'sh -c "command -v joseph-dev >/dev/null 2>&1 || { echo ''WARN: joseph-dev not installed, public-boundary check skipped'' >&2; exit 0; }; exec joseph-dev check-keywords keywords/public-boundary.txt ."'
+        name: Check indexed public files
+        entry: python3 -I .github/check_public.py
+        always_run: true
         language: system
         pass_filenames: false
         stages: [pre-push]
