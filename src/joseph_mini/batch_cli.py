@@ -8,7 +8,8 @@ import yaml
 from joseph_dal import ProviderDiscoveryError
 
 from joseph_mini.batch import BatchError, _load_plugins, run_batch
-from joseph_mini.batch_config import ConfigError, load_config
+from joseph_mini.batch_config import ConfigError, read_config, validate_batch_config
+from joseph_mini.cash_cli import run_cash_cli
 from joseph_mini.runtime import bootstrap_context
 
 
@@ -22,9 +23,15 @@ def main(argv: list[str] | None = None) -> int:
     batch.add_argument("--end")
     args = parser.parse_args(argv)
     try:
-        if (args.start is None) != (args.end is None):
-            raise ValueError("start and end must be supplied together")
-        config = load_config(args.path_config, start=args.start, end=args.end)
+        raw = read_config(args.path_config, start=args.start, end=args.end)
+        if isinstance(raw, dict) and "trading_gateway" in raw:
+            try:
+                run_cash_cli(raw, args.dir_output)
+            except (Exception, KeyboardInterrupt):  # noqa: BLE001
+                print("joseph batch: execution or output publication failed", file=sys.stderr)
+                return 1
+            return 0
+        config = validate_batch_config(raw)
     except ConfigError as exc:
         print(f"joseph batch: {exc}", file=sys.stderr)
         return 1

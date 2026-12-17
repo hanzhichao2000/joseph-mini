@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from math import isfinite
 
 
@@ -41,11 +41,13 @@ def settle(
     splits: Mapping[str, float],
     fee_bp: float,
     slip_bp: float = 0,
+    *,
+    split_rounding: str | None = None,
 ) -> Settlement:
     """Settle a previously selected target at today's unadjusted close.
 
     Empty symbols represent cash. Credit dividends per opening share, then
-    apply an integer forward split. An unchanged target holds without trading.
+    apply a split. Fractional ratios require explicit up/down rounding. An unchanged target holds without trading.
     Charge both costs on gross turnover and mark closing holdings at raw prices.
     """
     if not isinstance(symbol, str) or not isinstance(target, str):
@@ -74,9 +76,15 @@ def settle(
             raise ValueError(f"Missing actions for {symbol}, supply explicit dividend and split")
         dividend = _amount(dividends[symbol]) * shares
         ratio = _amount(splits[symbol])
-        if ratio < 1 or ratio != int(ratio):
-            raise ValueError("Expected a positive integer split multiplier")
-        shares *= int(ratio)
+        if split_rounding is None:
+            if ratio < 1 or ratio != int(ratio):
+                raise ValueError("Expected a positive integer split multiplier")
+            shares *= int(ratio)
+        else:
+            if ratio <= 0 or split_rounding not in ("up", "down"):
+                raise ValueError("Expected a positive ratio and up or down rounding")
+            rounding = ROUND_CEILING if split_rounding == "up" else ROUND_FLOOR
+            shares = int((shares * ratio).to_integral_value(rounding=rounding))
         balance += dividend
 
     sold = bought = 0

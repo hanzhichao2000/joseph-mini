@@ -268,12 +268,100 @@ day = settle(100, "", 0, "A", {"A": 10}, {}, {}, fee_bp=5)
 held = settle(day.cash, day.symbol, day.shares, "A", {"A": 5}, {"A": 0}, {"A": 2}, 5)
 ```
 
-Provide unadjusted closing prices, dividends per prior share and positive integer
+Provide unadjusted closing prices, dividends per prior share and by default positive integer
 split multipliers (use 0 and 1 for a held asset without actions). Distributions
 credit before the split. A switch sells all shares and buys whole shares with
 available cash. Unaffordable purchases leave cash. Fees and optional slippage
 are additive basis points on raw traded value per side. NAV includes residual
 cash. This helper assumes immediate settlement and never routes orders.
+
+### Offline cash strategies
+
+Use `joseph_mini.cash_batch.run_cash_batch` for a single holding at a time.
+Supply ordered CashSession rows with raw closes, per-opening-share dividends
+and split multipliers. The strategy receives the prior close date and next
+session date. Restrict its inputs to the prior close. Return a symbol to rotate,
+an empty string for cash or None to skip review. A missed purchase needs a new
+decision. For deferred distributions supply pay_dates on the ex-date and
+include payment sessions. Add CashDay.receivable to settlement.nav for equity.
+For a fractional conversion, set the symbol's ratio in `splits` and its
+`split_rounding` entry to `"up"` or `"down"`. Rounding applies to the total
+opening units after multiplication. No cash compensation is modeled.
+List halted symbols in `suspended` and provide a valuation mark for held
+units. A halt on either side skips the entire switch. The requested target
+stays in the log and the next review must issue a fresh decision.
+This in-memory path leaves the configured futures batch and order routing unchanged.
+
+### Experimental research analytics
+
+Use `joseph_mini.experimental.analytics` with aligned arrays. Each row is a
+review or trading session and columns follow the same asset order.
+
+- `evaluate_factor(scores, forward_returns)` computes Rank IC for each review.
+  Mark ineligible scores with NaN and supply complete forward windows.
+- `evaluate_portfolio(weights, returns)` compounds long-only closing weights
+  against the next session's returns. It assumes exact allocations, zero
+  costs and zero interest on residual cash. Provide weights at every close.
+- `evaluate_nav(dates, unit_nav)` reports risk, annual returns and drawdown
+  for either ideal weights or a funded account. Divide account equity by
+  initial capital to keep first-day fees in the result.
+
+### Equal-weight benchmarks
+
+Use `experimental.analytics.evaluate_equal_weight` on total-return levels
+for the frictionless benchmark. Set membership on execution rows only.
+For funded comparisons, `joseph_mini.cash_benchmark.run_equal_weight` takes
+the same cash sessions and an execution-date to eligible-symbols mapping.
+Both let weights drift between reviews. The funded benchmark sizes whole
+units against a common budget after reserving fees on net trades. It honors
+cash payment dates, conversions and suspensions.
+
+### Cash accounts with external strategy plans
+
+The batch command accepts the composable cash configuration shown in
+`examples/cash_batch/config.yaml`. It declares dates, explicit plugin modules,
+DAL capability provider lists, a named universe, factors, strategies and their
+portfolios, initial capital, and a cash trading gateway with execution costs.
+IDs may contain spaces. Strategy and portfolio `params.factor` values reference
+factor IDs. Put `commission_bp` and `slippage_bp` only under `execution_costs`;
+these rates must be numeric, nonnegative, and below 10000 basis points. Put
+`fill_timing` under gateway `params`. Each plugin exports any of `FACTORS`, `STRATEGIES`, `PORTFOLIOS`,
+`CASH_GATEWAYS`, and `DAILY_INPUTS` dictionaries. Duplicate registrations and
+unknown classes or references fail validation.
+
+The first `dal.sources.daily_bars` provider selects a `DAILY_INPUTS` builder.
+It receives the normalized configuration dictionary and instantiated factors,
+strategies, and portfolios keyed by ID (portfolios by strategy ID). It returns
+`(sessions, previous_day, decisions)`, including every strategy ID and any
+additional benchmark accounts. Each decision is a callable; every account starts
+with the configured capital. The adapter owns data access, calendar completeness,
+provider validation and scheduling. The gateway's `quote` prices each signed
+quantity and returns signed notional and commission; sizing and settlement use
+those same quotes. The included plugin is synthetic and needs no external data.
+
+For each session, `decide(previous_day, execution_day)` returns weights by symbol,
+`{}` to move to cash, or `None` to hold until a review. Weights are nonnegative
+and sum to at most one; machine-precision excess is normalized to one. The adapter
+must use only information available by the
+previous close; Mini cannot inspect or enforce its data access. Decisions execute
+at the next supplied close. Whole units, turnover fees, dividend receivables,
+conversions and suspensions affect account NAV. A suspension of any held or
+targeted instrument skips that day's rebalance; a repeated single-asset 100%
+target holds its units. Pay-date sessions must be included in the calendar.
+The existing single-position and futures interfaces remain available.
+
+Run the included synthetic plugin with:
+
+```sh
+PYTHONPATH=examples/cash_batch joseph batch \
+  --path-config examples/cash_batch/config.yaml --dir-output /tmp/cash-example
+```
+
+The output `cash_daily.json` maps account names to daily records containing
+`trading_date`, `equity`, `cash`, `receivable`, and `fees`. It contains no
+market history or individual trades. Python callers can run the identical logic
+with `joseph_mini.cash_cli.run_cash_plans` and use the returned daily records
+for P&L analysis. The output directory must be new or empty.
 
 ## Experimental research statistics
 

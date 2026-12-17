@@ -370,7 +370,8 @@ class _UniqueLoader(yaml.SafeLoader):
         return _unique_pairs(self.construct_pairs(node, deep=deep))
 
 
-def load_config(path: Path, *, start: str | None = None, end: str | None = None) -> BatchConfig:
+def read_config(path: Path, *, start: str | None = None, end: str | None = None) -> Any:
+    """Read one YAML or JSON document and apply optional date overrides."""
     suffix = path.suffix.lower()
     if suffix not in {".yaml", ".yml", ".json"}:
         raise ValueError("expected a YAML or JSON configuration")
@@ -384,6 +385,11 @@ def load_config(path: Path, *, start: str | None = None, end: str | None = None)
         raise ValueError("start and end must be supplied together")
     if start is not None and isinstance(data, dict):
         data = {**data, "start": start, "end": end}
+    return data
+
+
+def validate_batch_config(data: Any) -> BatchConfig:
+    """Validate a parsed futures batch document."""
     config_error: ConfigError | None = None
     try:
         return BatchConfig.model_validate(data)
@@ -396,3 +402,8 @@ def load_config(path: Path, *, start: str | None = None, end: str | None = None)
         if config_error is None:
             raise
     raise ConfigError(str(config_error))
+
+
+def load_config(path: Path, *, start: str | None = None, end: str | None = None) -> BatchConfig:
+    """Read and validate a futures batch configuration."""
+    return validate_batch_config(read_config(path, start=start, end=end))
