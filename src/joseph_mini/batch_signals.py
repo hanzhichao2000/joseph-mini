@@ -27,7 +27,7 @@ def register(registries: dict[str, dict[str, Any]], name: str, module: Any) -> b
                 raise ConfigError(f"invalid or duplicate {kind} registration")
             registry[key] = factory
             registered = True
-            _LOG.info("registered %s %s from %s", kind, key, name)
+            _LOG.info("registered %s from %s", kind, name)
     return registered
 
 

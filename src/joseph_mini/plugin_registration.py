@@ -19,5 +19,5 @@ def registration_conflict(modules: Sequence[ModuleType], module: ModuleType) -> 
                 continue
             for name in current:
                 if name in entries:
-                    return f"duplicate {kind} registration {name!r} from {previous.__name__} and {module.__name__}"
+                    return "duplicate plugin registration"
     return None

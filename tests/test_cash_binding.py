@@ -143,7 +143,7 @@ def test_multiple_valid_accounts_are_not_implemented(monkeypatch):
 
 
 @pytest.mark.parametrize("kind", ["STRATEGIES", "DAILY_INPUTS"])
-def test_cash_duplicate_registrations_name_both_modules(monkeypatch, kind):
+def test_cash_duplicate_registrations_are_rejected(monkeypatch, kind):
     import sys
     from types import ModuleType
 
@@ -153,11 +153,13 @@ def test_cash_duplicate_registrations_name_both_modules(monkeypatch, kind):
         setattr(module, kind, {"duplicate": type("Component", (), {})})
         monkeypatch.setitem(sys.modules, module.__name__, module)
     cfg["plugins"] = [module.__name__ for module in modules]
-    with pytest.raises(ValueError, match="cash_first.*cash_second"):
+    with pytest.raises(ValueError, match="duplicate plugin registration"):
         instantiate(BatchConfig.model_validate(cfg))
 
 
-def test_cash_cli_reports_both_duplicate_sources(monkeypatch, tmp_path, capsys):
+def test_cash_cli_conflict_hint_does_not_expose_registration_key(
+    monkeypatch, tmp_path, capsys, caplog
+):
     import sys
     from types import ModuleType
 
@@ -166,14 +168,16 @@ def test_cash_cli_reports_both_duplicate_sources(monkeypatch, tmp_path, capsys):
     cfg = example(monkeypatch)
     modules = [ModuleType("cash_first"), ModuleType("cash_second")]
     for module in modules:
-        module.STRATEGIES = {"duplicate": type("Component", (), {})}
+        module.STRATEGIES = {"sensitive-text\x1b[31m": type("Component", (), {})}
         monkeypatch.setitem(sys.modules, module.__name__, module)
     cfg["plugins"] = [module.__name__ for module in modules]
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(cfg))
     assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 1
     error = capsys.readouterr().err
-    assert "cash_first" in error and "cash_second" in error
+    assert error == "joseph batch: conflicting plugin registrations\n"
+    assert "sensitive-text" not in caplog.text
+    assert "\x1b" not in caplog.text
     assert not (tmp_path / "out").exists()
 
 
@@ -402,7 +406,7 @@ def test_cash_cli_admission_message_hides_plugin_details(
         assert sentinel not in captured.out
         assert sentinel not in captured.err
         assert sentinel not in caplog.text
-    assert source in caplog.text
+    assert "registered DAILY_INPUTS from plugin" in caplog.text
     if mode == "plugin_failure":
         assert "execution or output publication failed" in captured.err
         assert "validate_cash_universe" not in captured.err

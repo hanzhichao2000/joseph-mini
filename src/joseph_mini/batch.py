@@ -388,7 +388,7 @@ def _load_plugins(names: Sequence[str]) -> tuple[list[ModuleType], dict[str, typ
             if key in strategies:
                 raise BatchError(f"duplicate strategy registration in plugin {name}")
             strategies[key] = strategy
-            logging.getLogger(__name__).info("Registered strategy %s from %s", key, name)
+            logging.getLogger(__name__).info("Registered strategy from %s", name)
         logging.getLogger(__name__).info("Loaded batch plugin %s", name)
         modules.append(module)
     return modules, strategies
@@ -1352,12 +1352,12 @@ def run_batch(
             entry.portfolio,
             entry.account,
         )
+    modules, registrations = _load_plugins(config.plugins)
     attach = None
     if config.factors or any("factor" in entry.params for entry in config.strategies):
         from joseph_mini.batch_signals import prepare_signals
 
         attach = prepare_signals(config, base_dir)
-    modules, registrations = _load_plugins(config.plugins)
     universe_plugins: dict[str, Any] = {}
     if config.filters is not None:
         try:

@@ -54,8 +54,8 @@ def _run(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 1
-            except RegistrationConflict as exc:
-                print(f"joseph batch: {exc}", file=sys.stderr)
+            except RegistrationConflict:
+                print("joseph batch: conflicting plugin registrations", file=sys.stderr)
                 return 1
             except (Exception, KeyboardInterrupt):  # noqa: BLE001
                 print("joseph batch: execution or output publication failed", file=sys.stderr)
