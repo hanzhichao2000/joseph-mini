@@ -106,6 +106,17 @@ def run_cash_cli(config: BatchConfig, output: Path, *, base_dir: Path | None = N
             )
     results = run_cash_plans(CashBatchInput(sessions, accounts))
     metadata = {
+        "configuration": {
+            "strategies": [
+                {
+                    "id": strategy.id,
+                    "klass": strategy.klass,
+                    "portfolio": strategy.portfolio,
+                    "accounts": strategy.accounts,
+                }
+                for strategy in config.strategies
+            ]
+        },
         "accounts": {
             a.id: {
                 "initial_capital": a.initial_capital,

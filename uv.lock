@@ -146,7 +146,7 @@ wheels = [
 [[package]]
 name = "joseph-alpha"
 version = "0.4.0"
-source = { git = "https://github.com/hanzhichao2000/joseph-alpha.git?rev=bed5fd7066f91945086028399c376669581c7fb3#bed5fd7066f91945086028399c376669581c7fb3" }
+source = { git = "https://github.com/hanzhichao2000/joseph-alpha.git?rev=f3d529ebb0aaf4dc57a3d280d75d3bac3fae7631#f3d529ebb0aaf4dc57a3d280d75d3bac3fae7631" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -230,7 +230,7 @@ ux = [
 
 [package.metadata]
 requires-dist = [
-    { name = "joseph-alpha", marker = "extra == 'dev'", git = "https://github.com/hanzhichao2000/joseph-alpha.git?rev=bed5fd7066f91945086028399c376669581c7fb3" },
+    { name = "joseph-alpha", marker = "extra == 'dev'", git = "https://github.com/hanzhichao2000/joseph-alpha.git?rev=f3d529ebb0aaf4dc57a3d280d75d3bac3fae7631" },
     { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=10596353c07b4ec1813d3d3f4fb40db817553645" },
     { name = "joseph-dal", git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=ce241b88dc41cf3459bb5a8e403dc7a1bdf73b52" },
     { name = "joseph-dal-universe-futures", marker = "extra == 'dev'", git = "https://github.com/hanzhichao2000/joseph-dal.git?subdirectory=providers%2Funiverse-futures&rev=ce241b88dc41cf3459bb5a8e403dc7a1bdf73b52" },

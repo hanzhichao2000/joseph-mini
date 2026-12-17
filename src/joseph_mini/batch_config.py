@@ -205,7 +205,18 @@ class ComponentConfig(BaseModel):
 
 class StrategyConfig(ComponentConfig):
     portfolio: str = Field(min_length=1)
-    account: str | None = None
+    accounts: list[str] = Field(min_length=1)
+
+    @property
+    def account(self) -> str:
+        return self.accounts[0]
+
+    @field_validator("accounts")
+    @classmethod
+    def unique_accounts(cls, value: list[str]) -> list[str]:
+        if any(not item or item.strip() != item for item in value) or len(set(value)) != len(value):
+            raise ValueError("invalid or duplicate strategy account reference")
+        return value
 
     @field_validator("portfolio", mode="before")
     @classmethod
@@ -439,14 +450,10 @@ class BatchConfig(BaseModel):
         for strategy in self.strategies:
             if strategy.portfolio not in portfolios:
                 raise ConfigError("unknown strategy portfolio reference")
-            if (
-                strategy.account is None
-                and "account" not in strategy.model_fields_set
-                and len(accounts) == 1
-            ):
-                strategy.account = self.accounts[0].id
-            if strategy.account not in accounts:
+            if any(account not in accounts for account in strategy.accounts):
                 raise ConfigError("each strategy must reference a declared account")
+            if len(strategy.accounts) > 1:
+                raise NotImplementedError("multiple accounts per strategy are not implemented")
         for portfolio in self.portfolios:
             if any(
                 "capital" in k.lower()
@@ -500,10 +507,16 @@ class BatchConfig(BaseModel):
             raise ValueError("plugins contains a duplicate module name")
         for strategy in self.strategies:
             primary = strategy.params.get("primary_instrument")
-            if (
-                isinstance(primary, str)
-                and any(marker in primary for marker in "%@$*")
-                and self.universe is None
+            additional = strategy.params.get("additional_instruments", ())
+            if not isinstance(additional, (tuple, list)) or any(
+                not isinstance(item, str) or not item or item.strip() != item for item in additional
+            ):
+                raise ValueError("additional_instruments must be a sequence of instruments")
+            names = ([primary] if isinstance(primary, str) else []) + list(additional)
+            if len(names) != len(set(names)):
+                raise ValueError("instrument declarations must be unique")
+            if self.universe is None and any(
+                any(marker in value for marker in "%@$*") for value in names
             ):
                 raise ValueError("selector requires an activated Universe plugin")
         if self.start is None or self.end is None:

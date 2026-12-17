@@ -291,6 +291,7 @@ def _config(build, data, name, revisions=None, strategies=STRATEGIES, selectors=
         {
             "id": f"strategy-{i}",
             "portfolio": "equal",
+            "accounts": ["main"],
             "klass": klass,
             "params": {"weight": weight, "products": ["IF"], "primary_instrument": primary},
         }

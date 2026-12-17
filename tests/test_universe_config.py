@@ -18,6 +18,7 @@ def config():
             {
                 "id": "strategy-1",
                 "portfolio": "equal",
+                "accounts": ["main"],
                 "klass": "Example",
                 "params": {"primary_instrument": "CFFEX.IF*1"},
             }

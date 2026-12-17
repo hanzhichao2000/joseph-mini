@@ -674,6 +674,7 @@ def test_null_instance_and_opening_share(tmp_path, monkeypatch, weight, requeste
         {
             "id": "strategy-2",
             "portfolio": "equal",
+            "accounts": ["main"],
             "klass": "WeightStub",
             "params": {"products": ["IM"], "primary_instrument": "CFFEX.IM%1"},
         }
@@ -764,6 +765,7 @@ def test_prelisting_market_admission(tmp_path, monkeypatch, missing, diagnosis):
         {
             "id": "strategy-2",
             "portfolio": "equal",
+            "accounts": ["main"],
             "klass": "WeightStub",
             "params": {
                 "products": ["IM"],
@@ -827,6 +829,7 @@ def test_session_funding_moves_only_idle_principal(tmp_path, monkeypatch, first_
         {
             "id": "strategy-2",
             "portfolio": "equal",
+            "accounts": ["main"],
             "klass": "WeightStub",
             "params": {
                 "products": ["IM"],
@@ -874,7 +877,13 @@ def test_weight_account_rejects_mismatched_session_plans(tmp_path, monkeypatch):
     config_path = build(rows(), universe=None)
     config = yaml.safe_load(config_path.read_text())
     config["strategies"].append(
-        {"id": "strategy-2", "portfolio": "equal", "klass": "WeightStub", "params": {"weight": 0.5}}
+        {
+            "id": "strategy-2",
+            "portfolio": "equal",
+            "accounts": ["main"],
+            "klass": "WeightStub",
+            "params": {"weight": 0.5},
+        }
     )
     config_path.write_text(yaml.safe_dump(config))
     original_plan = WeightStub.plan
@@ -925,6 +934,7 @@ def test_filled_flat_reopens_at_current_session_share(tmp_path, monkeypatch):
         {
             "id": "strategy-2",
             "portfolio": "equal",
+            "accounts": ["main"],
             "klass": "WeightStub",
             "params": {"products": ["IM"], "primary_instrument": "CFFEX.IM%1"},
         }

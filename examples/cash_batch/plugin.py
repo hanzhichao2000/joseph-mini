@@ -1,4 +1,5 @@
 """A local input adapter using only prices observed by the previous close."""
+
 from datetime import date
 
 from joseph_mini.cash_batch import CashSession
@@ -18,7 +19,8 @@ def build(config, factors, strategies, portfolios):
                 return None
             trend = factors[rule.factor]
             scores = {s: trend.compute(values) for s, values in history.items()}
-            return portfolios[name].allocate(rule.select(scores), {})
+            return portfolios[name].allocate(rule.select(scores, granularity="asset"), {})
+
         return decide
 
     return sessions, prior, {name: callback(name, rule) for name, rule in strategies.items()}

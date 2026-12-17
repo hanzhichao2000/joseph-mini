@@ -48,10 +48,13 @@ batch invocation and result contract in the public documentation repository at
 
 JSON and YAML use the same model. Supply inclusive dates, optional plugin import
 names, named `portfolios`, `accounts` and ordered `strategies`. A strategy
-references one portfolio ID and one account ID. Omit the account reference only
-when there is exactly one. Capital belongs to the account. Supply costs through
+references one portfolio ID and explicitly lists one account ID, for example
+`accounts: [simulation]`. Multiple account IDs per strategy are not implemented. Capital belongs to the account. Supply costs through
 `trading_gateway.params` or use the gateway defaults. Old singular portfolio
-and account commission fields are rejected.
+and account commission fields are rejected. A strategy must explicitly provide
+`accounts: [simulation]` even when only one account is declared. Replace the old
+`account: simulation` or omitted account binding with that list; both old forms
+are rejected.
 
 For futures, `EqualNotional` reserves a fixed share per instance.
 `ActiveEqualNotional` splits the budget among active instances. Use one
@@ -146,8 +149,12 @@ when that session requires it. With DAL replay verification, an eligible immutab
 checked before replay and again before the results are published. Its actual file reads retain
 the DAL verification rules. For a strategy that demands only its verified incremental clock,
 Mini can reuse the admitted clock history when all fields are visible at each bar and trading
-days arrive in order. Otherwise it uses the general as-of path. Replay manifests keep their
-exact-demand validation on every read.
+days arrive in order. Otherwise it uses the general as-of path. Replay manifests retain DAL's
+exact-demand and source validation. For contract catalog and observation selector reads, Mini
+validates the complete manifest demand and uses it only when it covers the requested session cells.
+Selector plugins receive a scoped view of the verified revisions and manifest demand for each
+request; the run provenance retains the original admission. This constrains supported scoped reads,
+not direct filesystem access by in-process plugins.
 
 Published-only providers of contract days, contract or index five-minute bars, contract
 catalogs or observations require one file provider in `dal.sources.contract-authority`.
@@ -342,6 +349,33 @@ Both let weights drift between reviews. The funded benchmark sizes whole
 units against a common budget after reserving fees on net trades. It honors
 cash payment dates, conversions and suspensions.
 
+### Composite weight decisions
+
+A weight strategy may expose `decide_composite(as_of, view)` and return mappings
+with `signal`, `as_of`, `selector`, and `weight`. The host requires a current,
+visible mapping from its admitted data, combines contributions for the same
+contract and instant, and invokes the strategy's `build_composite_targets`.
+The run record's universe entries retain individual contributions and their
+selector receipts. Strategies may declare `additional_instruments` as a tuple
+of distinct selectors alongside `primary_instrument`; each selector requires
+an admitted snapshot at the same cutoff. Signals resolving to one contract
+are combined, while different contracts retain separate targets and share the
+same account budget. An unchanged weight keeps that contract's original
+quantity even if another leg changes or closes. A missing or conflicting
+mapping fails before sizing.
+A fixed physical leg requires a verified catalog scope containing that exact
+contract and a visible contract-day product at the same cutoff. Dynamic
+selectors provide their catalog scopes; an all-fixed strategy may declare a
+unique `catalog_products` tuple of catalog IDs, or use its `products` tuple
+when those IDs already match the catalog. Catalog scopes select data only;
+they do not assert product identity. The run records the catalog receipt.
+Missing, expired, conflicting or late evidence fails without inferring product
+identity from a contract name.
+
+The synthetic cash example declares its two symbols to be assets when calling
+Alpha's selector. It requires an Alpha version with the `granularity` argument;
+update and lock the compatible dependency before using that example.
+
 ### Cash accounts with external strategy plans
 
 The batch command accepts the composable cash configuration shown in
@@ -362,6 +396,9 @@ strategies, and portfolios keyed by ID (portfolios by strategy ID). It returns
 additional benchmark accounts. Each decision is a callable; every account starts
 with the configured capital. Strategies sharing a cash account
 must rebalance together. Mini averages their target weights before settlement.
+This existing multi-strategy behavior differs from a composite strategy that first
+combines its child signals into one target and then uses one account budget; it
+does not establish composite-strategy or futures order-netting behavior.
 Benchmark accounts require one unambiguous starting capital. This adapter
 rejects cache and replay overrides. The adapter owns data access, calendar completeness,
 provider validation and scheduling. The gateway's `quote` prices each signed
@@ -387,6 +424,9 @@ PYTHONPATH=examples/cash_batch joseph batch \
 ```
 
 `cash_run.json` records bindings, references, sources and effective gateway settings.
+Its `configuration.strategies` lists each strategy's ID, class, portfolio ID and
+account ID list. It omits strategy parameters and is not a full configuration echo.
+The existing account-to-strategy mapping remains under `accounts`.
 The output `cash_daily.json` maps account names to daily records containing
 `trading_date`, `equity`, `cash`, `receivable`, and `fees`. It contains no
 market history or individual trades. Python callers can run the identical logic

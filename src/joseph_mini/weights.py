@@ -52,6 +52,170 @@ class DailySnapshot:
 class WeightDecision:
     as_of: datetime
     weights: tuple[tuple[str, float], ...]
+    composite: tuple[Mapping[str, Any], ...] | None = None
+
+
+def _prepare_composite(
+    builder: Any,
+    as_of: datetime,
+    signals: Sequence[Mapping[str, Any]],
+    context: Any,
+    products: tuple[str, ...],
+) -> tuple[list[Any], list[Any], list[Any]]:
+    """Resolve all contributions before asking the strategy to allocate."""
+    from joseph_alpha.identity import SignalTarget, compose_targets  # type: ignore[import-untyped]
+
+    resolved = []
+    product_map: dict[str, str] = {}
+    source_map: dict[str, list[dict[str, Any]]] = {}
+    for item in signals:
+        if not isinstance(item, Mapping) or set(item) != {"signal", "as_of", "selector", "weight"}:
+            raise WeightStrategyError("invalid composite signal")
+        stamp, selector, weight = item["as_of"], item["selector"], item["weight"]
+        if (
+            not isinstance(stamp, datetime)
+            or stamp.utcoffset() is None
+            or stamp.astimezone(UTC) != as_of.astimezone(UTC)
+            or not isinstance(selector, str)
+            or not selector.strip()
+            or isinstance(weight, bool)
+            or not isinstance(weight, (int, float))
+            or not isfinite(weight)
+        ):
+            raise WeightStrategyError("invalid composite signal")
+        contract, product = context.composite_identity(selector, as_of)
+        if product not in products or (
+            contract in product_map and product_map[contract] != product
+        ):
+            raise WeightStrategyError("ambiguous composite product mapping")
+        product_map[contract] = product
+        resolved.append(SignalTarget(item["signal"], stamp, contract, weight))
+        source_map.setdefault(contract, []).append(dict(item))
+    combined = compose_targets(resolved)
+    for item in combined:
+        price, multiplier = (
+            context.price(item.contract, as_of),
+            context.multiplier(item.contract, as_of),
+        )
+        if any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) or not isfinite(v) or v <= 0
+            for v in (price, multiplier)
+        ):
+            raise WeightStrategyError("invalid composite sizing inputs")
+    build = getattr(builder, "build_composite_targets", None)
+    if not callable(build):
+        raise WeightStrategyError("composite strategy requires build_composite_targets")
+    pairs = list(build(as_of, resolved, product_map, context))
+    if len(pairs) != len(combined):
+        raise WeightStrategyError("invalid composite target count")
+    weights, targets, sources = [], [], []
+    for pair, expected in zip(pairs, combined, strict=True):
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise WeightStrategyError("invalid composite target")
+        target, actual = pair
+        product = product_map[expected.contract]
+        qty = getattr(target, "quantity", None)
+        if (
+            actual != expected
+            or getattr(target, "as_of", None) != as_of
+            or getattr(target, "contract", None) != expected.contract
+            or getattr(target, "product", None) != product
+            or getattr(target, "weight", None) != expected.weight
+            or isinstance(qty, bool)
+            or not isinstance(qty, (int, float))
+            or not isfinite(qty)
+        ):
+            raise WeightStrategyError("invalid composite target")
+        weights.append((product, expected.weight))
+        targets.append(target)
+        sources.append(source_map[expected.contract])
+    return weights, targets, sources
+
+
+def _fixed_catalog_receipt(
+    selector: str,
+    day: date,
+    previous_day: date,
+    cutoff: datetime,
+    instance: str,
+    catalogs: Sequence[tuple[Any, Any]],
+) -> Any:
+    """Bind an exact physical ID to verified, causally complete catalog evidence."""
+    import json
+    from importlib.metadata import version
+
+    from joseph_dal.universe_filter import Receipt, admitted_catalog
+
+    matches: list[tuple[Mapping[str, Any], tuple[str, ...], tuple[str, ...]]] = []
+    seen: dict[str, Mapping[str, Any]] = {}
+    if not catalogs:
+        raise WeightStrategyError("fixed composite requires an admitted catalog scope")
+    try:
+        for cell, result in catalogs:
+            if (
+                getattr(cell, "capability_id", None) != "contract-catalog"
+                or getattr(cell, "day", None) != previous_day
+                or not isinstance(getattr(cell, "symbol", None), str)
+            ):
+                raise ValueError("invalid catalog scope")
+            rows, identities = admitted_catalog(result, cell, cutoff)
+            cell_matches: list[Mapping[str, Any]] = []
+            eligible_symbols: list[str] = []
+            for row in rows:
+                if not isinstance(row, Mapping) or row.get("product") != cell.symbol:
+                    raise ValueError("invalid catalog product")
+                symbol, listing, maturity, known = (
+                    row.get(k) for k in ("symbol", "listing_date", "maturity_date", "known_at")
+                )
+                clocks = row.get("field_known_at")
+                if (
+                    not isinstance(symbol, str)
+                    or not symbol
+                    or type(listing) is not date
+                    or type(maturity) is not date
+                    or maturity < listing
+                    or not isinstance(known, datetime)
+                    or known.utcoffset() is None
+                    or known > cutoff
+                    or not isinstance(clocks, Mapping)
+                ):
+                    raise ValueError("invalid catalog metadata")
+                for name in ("symbol", "product", "listing_date", "maturity_date"):
+                    clock = clocks.get(name)
+                    if (
+                        not isinstance(clock, datetime)
+                        or clock.utcoffset() is None
+                        or clock > cutoff
+                    ):
+                        raise ValueError("invalid catalog metadata clock")
+                if symbol in seen and seen[symbol] != row:
+                    raise ValueError("conflicting catalog contract")
+                seen[symbol] = row
+                if listing <= previous_day and maturity >= day:
+                    eligible_symbols.append(symbol)
+                    if symbol == selector:
+                        cell_matches.append(row)
+            for row in cell_matches:
+                matches.append((row, identities, tuple(sorted(set(eligible_symbols)))))
+        if len(matches) != 1 or not matches[0][1]:
+            raise ValueError("missing or ambiguous fixed contract")
+    except (TypeError, ValueError) as exc:
+        raise WeightStrategyError(f"fixed composite catalog evidence: {exc}") from exc
+    return Receipt(
+        "catalog",
+        "fixed",
+        selector,
+        instance,
+        (
+            ("catalog_product", str(matches[0][0]["product"])),
+            ("catalog_peers", json.dumps(matches[0][2], separators=(",", ":"))),
+        ),
+        matches[0][1],
+        day,
+        previous_day,
+        cutoff,
+        version("joseph-dal"),
+    )
 
 
 def _universe_evidence(
@@ -138,6 +302,9 @@ class WeightReplay:
             raise WeightStrategyError("invalid strategy timezone") from exc
 
     _daily_snapshots: dict[date, DailySnapshot] = field(default_factory=dict, init=False)
+    _selector_snapshots: dict[tuple[date, str], DailySnapshot] = field(
+        default_factory=dict, init=False
+    )
 
     def prepare_snapshot(
         self,
@@ -149,13 +316,19 @@ class WeightReplay:
         admitted_inputs: Mapping[str, Any],
         config: Mapping[str, Any],
     ) -> DailySnapshot:
-        if day in self._daily_snapshots:
-            snapshot = self._daily_snapshots[day]
-            if snapshot.selector != selector or snapshot.previous_day != previous_day:
-                raise WeightStrategyError("daily snapshot identity changed")
-            return snapshot
         if previous_day >= day or cutoff.utcoffset() is None or not selector:
             raise WeightStrategyError("invalid daily snapshot inputs")
+        key = (day, selector)
+        if key in self._selector_snapshots:
+            snapshot = self._selector_snapshots[key]
+            if snapshot.previous_day != previous_day or snapshot.cutoff != cutoff:
+                raise WeightStrategyError("daily snapshot identity changed")
+            return snapshot
+        primary = self._daily_snapshots.get(day)
+        if primary is not None and (
+            primary.previous_day != previous_day or primary.cutoff != cutoff
+        ):
+            raise WeightStrategyError("daily snapshot identity changed")
         if any(marker in selector for marker in "%@$*"):
             from joseph_dal.universe_filter import DataError, NormalNull, Resolved
 
@@ -182,8 +355,19 @@ class WeightReplay:
         elif any(marker in selector for marker in ("%", "@", "$", "*")):
             raise WeightStrategyError("invalid Universe selector")
         else:
-            snapshot = DailySnapshot(day, previous_day, selector, cutoff, selector)
-        self._daily_snapshots[day] = snapshot
+            receipt = None
+            if "fixed_catalogs" in admitted_inputs:
+                receipt = _fixed_catalog_receipt(
+                    selector,
+                    day,
+                    previous_day,
+                    cutoff,
+                    self.instance or self.identity,
+                    admitted_inputs["fixed_catalogs"],
+                )
+            snapshot = DailySnapshot(day, previous_day, selector, cutoff, selector, receipt=receipt)
+        self._selector_snapshots[key] = snapshot
+        self._daily_snapshots.setdefault(day, snapshot)
         return snapshot
 
     def load(
@@ -361,7 +545,10 @@ class WeightReplay:
         unfinished_contracts: Iterable[str] = (),
     ) -> "ReplayDay":
         """Build the engine's day using its prepared daily snapshot."""
-        self.target_counts[day] = sum(len(decision.weights) for decision in decisions)
+        self.target_counts[day] = sum(
+            len(decision.composite) if decision.composite is not None else len(decision.weights)
+            for decision in decisions
+        )
         span = self._contract_ranges.get(day)
         snapshot = self._daily_snapshots.get(day)
         # No contract-day rows today is legitimate only when the Universe resolved
@@ -375,6 +562,8 @@ class WeightReplay:
         if snapshot is None and decisions:
             raise WeightStrategyError("missing daily snapshot")
         held = {position.symbol for position in positions}
+        # Overnight orders can fill before today's first target is executed.
+        carried = held | set(unfinished_contracts)
         opportunities: list[tuple[str, float, set[str], dict[str, Bar]]] = []
         consumed = 0
         if snapshot is not None and any(
@@ -384,6 +573,8 @@ class WeightReplay:
             raise WeightStrategyError("decision precedes daily snapshot cutoff")
         decision_stamps = {self._local(decision.as_of) for decision in decisions}
         if snapshot is not None and snapshot.contract is None:
+            if any(decision.composite for decision in decisions):
+                raise WeightStrategyError("composite selector has no authoritative mapping")
             known = (
                 {snapshot.selector}
                 if not any(marker in snapshot.selector for marker in ("%", "@", "$", "*"))
@@ -409,7 +600,7 @@ class WeightReplay:
                 }
             )
             earliest = self._local(snapshot.cutoff)
-            for symbol in sorted(held & known):
+            for symbol in sorted(carried & known):
                 stamp = min(
                     (
                         bar.timestamp
@@ -425,23 +616,56 @@ class WeightReplay:
         for weight_decision in decisions:
             as_of, weights = weight_decision.as_of, weight_decision.weights
             stamp = self._local(as_of)
+            context = _Context(self, day, as_of, snapshot)
+            sources = None
+            composite_targets = None
+            if weight_decision.composite is not None:
+                combined_weights, composite_targets, sources = _prepare_composite(
+                    self.builder, as_of, weight_decision.composite, context, self.products
+                )
+                weights = tuple(combined_weights)
             if not weights:
                 continue
-            context = _Context(self, day, as_of, snapshot)
             # A resolved contract with no bar at the decision time cannot be priced; its
             # weight stays visible as a gap instead of reaching the builder.
             unpriced = {
                 index
                 for index, (product, _) in enumerate(weights)
-                if (resolved := context.main(product, as_of)) is not None
+                if (
+                    resolved := (
+                        composite_targets[index].contract
+                        if composite_targets is not None
+                        else context.main(product, as_of)
+                    )
+                )
+                is not None
                 and not self._has_price(day, stamp, resolved, as_of)
             }
             priced = [weight for index, weight in enumerate(weights) if index not in unpriced]
-            built = list(self.builder.build_targets(as_of, priced, context)) if priced else []
+            if composite_targets is not None and unpriced:
+                raise WeightStrategyError("composite contract has no admissible price")
+            built = (
+                composite_targets
+                if composite_targets is not None
+                else list(self.builder.build_targets(as_of, priced, context))
+                if priced
+                else []
+            )
             if len(built) != len(priced):
                 raise WeightStrategyError("a target builder must return one target per weight")
+            current_contracts = (
+                {target.contract for target in composite_targets}
+                if composite_targets is not None
+                else set()
+            )
+            built = list(built)
+            claimed_old: set[str] = set()
             for offset, (product, weight) in enumerate(weights):
-                index = consumed + offset
+                index = consumed + (
+                    weight_decision.composite.index(sources[offset][0])
+                    if sources is not None and weight_decision.composite is not None
+                    else offset
+                )
                 if offset in unpriced:
                     resolved = context.main(product, as_of)
                     self.gaps.append(
@@ -455,7 +679,11 @@ class WeightReplay:
                 target = built.pop(0)
                 contract = getattr(target, "contract", None)
                 quantity = getattr(target, "quantity", None)
-                expected_contract = context.main(product, as_of)
+                expected_contract = (
+                    context.composite_identity(sources[offset][0]["selector"], as_of)[0]
+                    if sources is not None
+                    else context.main(product, as_of)
+                )
                 if contract != expected_contract:
                     raise WeightStrategyError(
                         "a target's contract must be the one the host resolved"
@@ -463,7 +691,7 @@ class WeightReplay:
                 if contract is not None and quantity is None:
                     raise WeightStrategyError("a sized target must carry the allocation's quantity")
                 if contract is not None and quantity is not None:
-                    sizing = self._sizing_inputs.get(product)
+                    sizing = self._sizing_inputs.get(contract)
                     if sizing is None or sizing[:2] != (contract, weight):
                         sizing = (
                             contract,
@@ -471,14 +699,31 @@ class WeightReplay:
                             context.price(contract, as_of),
                             context.multiplier(contract, as_of),
                         )
-                        self._sizing_inputs[product] = sizing
+                        self._sizing_inputs[contract] = sizing
                     episode_share = self.allocation.episode_share(product, self.instance)
                     expected = episode_share * weight / (sizing[2] * sizing[3])
                     if not isclose(quantity, expected):
                         raise WeightStrategyError(
                             "a target's quantity must come from the injected allocation"
                         )
-                rule, receipt = _universe_evidence(snapshot)
+                rule, receipt = _universe_evidence(snapshot if sources is None else None)
+                receipts = []
+                if sources is not None:
+                    for item in sources[offset]:
+                        source = self._selector_snapshots.get((day, item["selector"]))
+                        matching = (
+                            [source]
+                            if source is not None
+                            else [
+                                candidate
+                                for (source_day, _), candidate in self._selector_snapshots.items()
+                                if source_day == day and candidate.contract == contract
+                            ]
+                        )
+                        for candidate in matching:
+                            _, evidence = _universe_evidence(candidate)
+                            if evidence is not None and evidence not in receipts:
+                                receipts.append(evidence)
                 self.universe.append(
                     {
                         "day": day.isoformat(),
@@ -491,6 +736,17 @@ class WeightReplay:
                         "gaps": [],
                         "rule": rule,
                         "receipt": receipt,
+                        **(
+                            {
+                                "contributions": [
+                                    dict(item, as_of=item["as_of"].isoformat())
+                                    for item in sources[offset]
+                                ],
+                                "receipts": receipts,
+                            }
+                            if sources is not None
+                            else {}
+                        ),
                     }
                 )
                 if contract is None or quantity is None:
@@ -516,16 +772,37 @@ class WeightReplay:
                     "decision_id": f"{day.isoformat()}#{index}",
                 }
                 assert snapshot is not None
+                source_selectors = (
+                    {item["selector"] for item in sources[offset]}
+                    if sources is not None
+                    else {snapshot.selector}
+                )
+                if sources is not None and any(
+                    (day, selector) not in self._selector_snapshots for selector in source_selectors
+                ):
+                    source_selectors.update(
+                        item.selector
+                        for (source_day, _), item in self._selector_snapshots.items()
+                        if source_day == day and item.contract == contract
+                    )
                 known = {
                     item.contract
-                    for item in self._daily_snapshots.values()
-                    if item.selector == snapshot.selector and item.contract is not None
+                    for (snapshot_day, _), item in self._selector_snapshots.items()
+                    if snapshot_day <= day
+                    and item.selector in source_selectors
+                    and item.contract is not None
                 }
-                managed = {contract} | (held & known)
+                old_contracts = ((carried & known) - current_contracts) - claimed_old
+                claimed_old.update(old_contracts)
+                managed = {contract} | old_contracts
                 opportunities.append(
                     (contract, quantity, managed, self._opportunity(day, stamp, managed))
                 )
-            consumed += len(weights)
+            consumed += (
+                len(weight_decision.composite)
+                if weight_decision.composite is not None
+                else len(weights)
+            )
         from joseph_mini.batch import ReplayDay
 
         day_rows = tuple(self._day_rows(day))
@@ -534,11 +811,7 @@ class WeightReplay:
         stamps.update(
             bar.timestamp for bars in self.bars_by_day.get(day, {}).values() for bar in bars
         )
-        required = (
-            held
-            | set(unfinished_contracts)
-            | {name for _, _, managed, _ in opportunities for name in managed}
-        )
+        required = carried | {name for _, _, managed, _ in opportunities for name in managed}
         economic_updates = {
             stamp: {
                 name: float(self._economic_field(day, name, "multiplier", self._aware(stamp)))
@@ -782,6 +1055,105 @@ class _Context:
                 return None
             return self._snapshot.contract
         return None
+
+    def composite_identity(self, selector: str, as_of: datetime) -> tuple[str, str]:
+        self._require_cutoff(as_of)
+        snapshot = self._replay._selector_snapshots.get((self._day, selector))
+        if snapshot is None and self._snapshot is not None:
+            # Backward-compatible product alias is allowed only when exactly one
+            # resolved selector is backed by an admitted product row.
+            matches = []
+            for (day, name), candidate in self._replay._selector_snapshots.items():
+                if day == self._day and candidate.contract is not None:
+                    try:
+                        contract, product = self.composite_identity(name, as_of)
+                    except WeightStrategyError:
+                        continue
+                    if selector == product:
+                        matches.append((contract, product))
+            if len(set(matches)) == 1:
+                return matches[0]
+        if snapshot is None or snapshot.contract is None:
+            raise WeightStrategyError("composite selector has no authoritative mapping")
+        resolved_product = self._snapshot_product(snapshot, as_of)
+        if snapshot.receipt is not None and snapshot.receipt.rule == "fixed":
+            import json
+
+            fields = dict(snapshot.receipt.filters)
+            catalog_product = fields.get("catalog_product")
+            try:
+                peers = json.loads(fields["catalog_peers"])
+            except (KeyError, ValueError, TypeError) as exc:
+                raise WeightStrategyError("invalid fixed catalog receipt") from exc
+            if (
+                not isinstance(catalog_product, str)
+                or not catalog_product
+                or not isinstance(peers, list)
+                or snapshot.contract not in peers
+                or any(not isinstance(item, str) or not item for item in peers)
+            ):
+                raise WeightStrategyError("invalid fixed catalog receipt")
+            for (snapshot_day, _), other in self._replay._selector_snapshots.items():
+                if (
+                    snapshot_day != self._day
+                    or other is snapshot
+                    or other.receipt is None
+                    or other.contract is None
+                ):
+                    continue
+                other_product = self._snapshot_product(other, as_of)
+                if other.receipt.rule == "fixed":
+                    other_catalog = dict(other.receipt.filters).get("catalog_product")
+                    if not other_catalog:
+                        raise WeightStrategyError("invalid fixed catalog receipt")
+                    if (other_catalog == catalog_product) != (other_product == resolved_product):
+                        raise WeightStrategyError(
+                            "fixed contract product conflicts with catalog authority"
+                        )
+                elif (
+                    other.contract in peers
+                    and set(snapshot.receipt.input_identities).intersection(
+                        other.receipt.input_identities
+                    )
+                    and other_product != resolved_product
+                ):
+                    raise WeightStrategyError(
+                        "fixed contract product conflicts with catalog authority"
+                    )
+        return snapshot.contract, resolved_product
+
+    def _snapshot_product(self, snapshot: DailySnapshot, as_of: datetime) -> str:
+        if snapshot.contract is None or snapshot.cutoff > as_of:
+            raise WeightStrategyError("composite selector is not yet available")
+        receipt = snapshot.receipt
+        if receipt is None:
+            raise WeightStrategyError("composite selector lacks authority receipt")
+        if (
+            receipt.day != snapshot.day
+            or receipt.previous_day != snapshot.previous_day
+            or receipt.selector != snapshot.selector
+            or receipt.instance != (self._replay.instance or self._replay.identity)
+            or receipt.cutoff != snapshot.cutoff
+        ):
+            raise WeightStrategyError("composite selector receipt conflicts with snapshot")
+        rows = [
+            visible
+            for day, index in self._replay._contract_indices.get(snapshot.contract, ())
+            if day <= self._day
+            and (
+                visible := _visible_row(
+                    self._replay._contract_rows[index], snapshot.cutoff.astimezone(UTC), True
+                )
+            )
+            is not None
+        ]
+        products = {row.get("product") for row in rows}
+        if len(products) != 1:
+            raise WeightStrategyError("missing or conflicting contract product evidence")
+        product = next(iter(products))
+        if not isinstance(product, str) or product not in self._replay.products:
+            raise WeightStrategyError("invalid contract product evidence")
+        return product
 
     def price(self, contract: str, as_of: datetime) -> float:
         self._require_cutoff(as_of)

@@ -27,7 +27,7 @@ dependencies = [
 dev = [
     "pytest>=8", "ruff>=0.17.6", "mypy>=2.4.1", "pre-commit>=3", "pandas>=2", "types-PyYAML>=6",
     "joseph-dal-universe-futures @ git+https://github.com/hanzhichao2000/joseph-dal.git@ce241b88dc41cf3459bb5a8e403dc7a1bdf73b52#subdirectory=providers/universe-futures",
-    "joseph-alpha @ git+https://github.com/hanzhichao2000/joseph-alpha.git@bed5fd7066f91945086028399c376669581c7fb3",
+    "joseph-alpha @ git+https://github.com/hanzhichao2000/joseph-alpha.git@f3d529ebb0aaf4dc57a3d280d75d3bac3fae7631",
 ]
 ux = ["rich>=14.3.3"]
 

@@ -116,6 +116,8 @@ tests/test_cash_benchmark.py
 tests/test_cash_binding.py
 tests/test_cash_weights.py
 tests/test_clock_admission.py
+tests/test_composite_candidate.py
+tests/test_composite_multiselector.py
 tests/test_cross_day_external_fills.py
 tests/test_direct_execution_bypass.py
 tests/test_execution_batch_invariants.py
@@ -141,6 +143,8 @@ tests/test_experimental_stats.py
 tests/test_experimental_trials.py
 tests/test_experimental_trials_fixture.py
 tests/test_field_clock_boundary.py
+tests/test_fixed_composite.py
+tests/test_fixed_replay_integration.py
 tests/test_frozen_capture.py
 tests/test_frozen_capture_replay.py
 tests/test_gateway_feed.py
@@ -150,6 +154,9 @@ tests/test_gateway_pricing.py
 tests/test_intraday_callback.py
 tests/test_margin_release_points.py
 tests/test_missing_snapshot.py
+tests/test_multi_acceptance.py
+tests/test_multi_selector_integration.py
+tests/test_multi_selector_planning.py
 tests/test_named_accounts.py
 tests/test_oms_compatibility.py
 tests/test_oms_docs.py
@@ -166,10 +173,12 @@ tests/test_portfolio.py
 tests/test_portfolio_risk.py
 tests/test_reference_owner.py
 tests/test_replay_frozen_20d.py
+tests/test_replay_manifest_multiselector.py
 tests/test_reported_fill_fee.py
 tests/test_retained_view_cleanup.py
 tests/test_runtime_context.py
 tests/test_runtime_guard.py
+tests/test_selector_manifest_scope.py
 tests/test_trading_accounting.py
 tests/test_trading_batch_allocation.py
 tests/test_trading_day_engine.py
@@ -188,6 +197,7 @@ tests/test_weight_daily_snapshot.py
 tests/test_window_admission.py
 tests/test_window_batch.py
 tests/test_window_dal_preview.py
+tests/test_window_pinned_multi.py
 tests/test_window_production_route.py
 tests/weight_stub.py
 tools/replay_frozen_20d.py

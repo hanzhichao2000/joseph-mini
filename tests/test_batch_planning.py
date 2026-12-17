@@ -343,6 +343,7 @@ def test_two_instances_are_bound_to_half_the_account_each(tmp_path, monkeypatch)
             {
                 "id": "strategy-2",
                 "portfolio": "equal",
+                "accounts": ["main"],
                 "klass": "Bound",
                 "params": yaml.safe_load(
                     (

@@ -87,7 +87,7 @@ class SessionFunding:
 class EqualNotionalAllocation:
     account_capital: float
     _share: float | None = field(default=None, init=False)
-    sizings: dict[str, Sizing] = field(default_factory=dict, init=False)
+    sizings: dict[tuple[str, str], Sizing] = field(default_factory=dict, init=False)
     _episode_shares: dict[str, float] = field(default_factory=dict, init=False)
 
     def share(self, instance_count: int) -> float:
@@ -108,17 +108,20 @@ class EqualNotionalAllocation:
         instance: str | None = None,
     ) -> float:
         key = instance if instance is not None else product
+        # One budget per instance, one sticky quantity per physical leg.
+        # Standalone product sizing keeps its original single-contract behavior.
+        leg = (key, contract if instance is not None else product)
         if weight == 0:
-            self.sizings.pop(key, None)
+            self.sizings.pop(leg, None)
             return 0.0
-        previous = self.sizings.get(key)
+        previous = self.sizings.get(leg)
         if previous is not None and (previous.contract, previous.weight) == (contract, weight):
             return previous.target_quantity
         if self._share is None:
             raise ValueError("instance share must be configured before sizing")
         share = self._episode_shares.setdefault(key, self._share)
         quantity = share * weight / (price * multiplier)
-        self.sizings[key] = Sizing(contract, weight, quantity)
+        self.sizings[leg] = Sizing(contract, weight, quantity)
         return quantity
 
     def episode_share(self, product: str, instance: str | None = None) -> float:
@@ -130,4 +133,6 @@ class EqualNotionalAllocation:
 
     def release(self, instance: str) -> None:
         self._episode_shares.pop(instance, None)
-        self.sizings.pop(instance, None)
+        for leg in tuple(self.sizings):
+            if leg[0] == instance:
+                del self.sizings[leg]

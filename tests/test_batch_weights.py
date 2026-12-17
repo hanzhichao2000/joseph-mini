@@ -172,6 +172,7 @@ def env_builder(tmp_path, monkeypatch):
                 {
                     "id": "strategy-1",
                     "portfolio": "equal",
+                    "accounts": ["main"],
                     "klass": "WeightStub",
                     "params": {
                         "weight": weight,
@@ -1227,6 +1228,7 @@ def test_run_metadata_distinguishes_weight_and_direct_inputs(tmp_path, env):
         {
             "id": "strategy-2",
             "portfolio": "equal",
+            "accounts": ["main"],
             "klass": "FixtureStrategy",
             "params": {"quantity": 1},
         }
