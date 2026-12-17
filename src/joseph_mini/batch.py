@@ -1592,6 +1592,8 @@ def run_batch(
                         declaration.clock == "futures_bars" and settings.timing == "next_open"
                     )
                     if daily_open:
+                        if config.gateway != "gw-bar":
+                            raise BatchError("daily next_open requires gw-bar")
                         participation = config.trading_gateway.params.get("participation")
                         if (
                             isinstance(participation, bool)

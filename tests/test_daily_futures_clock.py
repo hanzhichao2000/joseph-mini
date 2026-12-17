@@ -47,6 +47,9 @@ def run_daily_batch(
     weight=0.3,
     exit=True,
     late=False,
+    gateway="gw-bar",
+    participation=1.0,
+    capacity=1,
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     build = env_builder(tmp_path, monkeypatch)
@@ -114,7 +117,7 @@ def run_daily_batch(
             "session_open": shanghai(day, "09:30"),
             "known_at": shanghai(day, "09:30"),
             "tradable": True,
-            "capacity": 1,
+            "capacity": capacity,
             "price": 3000,
         }
         for day in ("2025-01-02", "2025-01-03", "2025-01-06")
@@ -164,7 +167,7 @@ def run_daily_batch(
 
     cfg = yaml.safe_load(config.read_text())
     cfg["accounts"][0]["fractional_diagnostic"] = False
-    cfg["trading_gateway"] = {"klass": "gw-bar", "params": {"participation": 1.0}}
+    cfg["trading_gateway"] = {"klass": gateway, "params": {"participation": participation}}
     config.write_text(yaml.safe_dump(cfg))
     from joseph_mini.batch import run_batch
     from joseph_mini.batch_config import load_config
@@ -231,6 +234,37 @@ def test_opening_observation_requires_its_fields(tmp_path, monkeypatch, field):
 
     with pytest.raises(BatchError, match="replay failed"):
         run_daily_batch(tmp_path, monkeypatch, bad=field)
+
+
+def test_daily_open_rejects_unverified_gateway(tmp_path, monkeypatch):
+    import joseph_trading_gw
+
+    from joseph_mini.batch import BatchError
+    from joseph_mini.trading.reference_owner import MiniReferenceOrderOwner
+
+    gateways = joseph_trading_gw.discover_gateways()
+    monkeypatch.setattr(
+        joseph_trading_gw,
+        "discover_gateways",
+        lambda: {**gateways, "unverified": gateways["gw-bar"]},
+    )
+    validate = joseph_trading_gw.validate_gateway_params
+    monkeypatch.setattr(
+        joseph_trading_gw,
+        "validate_gateway_params",
+        lambda _name, params: validate("gw-bar", params),
+    )
+    monkeypatch.setattr(MiniReferenceOrderOwner, "admitted_gateways", ("gw-bar", "unverified"))
+    with pytest.raises(BatchError, match="daily next_open requires gw-bar"):
+        run_daily_batch(tmp_path, monkeypatch, gateway="unverified", participation=0.5)
+
+
+def test_daily_open_participation_caps_fills(tmp_path, monkeypatch):
+    tables = run_daily_batch(tmp_path, monkeypatch, weight=0.6, capacity=2, participation=0.5)
+    order = tables["orders"].to_pylist()[0]
+    fills = tables["fills"].to_pylist()
+    assert (order["quantity"], order["filled_quantity"], order["reason"]) == (2, 1, "participation")
+    assert fills[0]["fill_quantity"] == 1
 
 
 def test_open_capacity_never_fills_remainder_at_close(tmp_path, monkeypatch):
