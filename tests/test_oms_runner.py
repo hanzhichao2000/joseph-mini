@@ -9,14 +9,14 @@ def test_compatibility_case_validates_owner_capabilities(tmp_path):
     class Owner:
         owner_id = "test"
         features = ("bar",)
-        admitted_gateways = ("gw-bar",)
+        admitted_gateways = ("NaiveBarGateway",)
 
     case = {
         "name": "unsupported",
         "kind": "compatibility",
         "required_features": [],
         "input": {
-            "gateway_id": "gw-bar",
+            "gateway_id": "NaiveBarGateway",
             "algo_id": "algo",
             "algo_features": ["split"],
             "algo_owner_needs": ["stepping"],

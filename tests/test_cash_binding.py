@@ -117,6 +117,7 @@ def test_shared_cash_rejects_different_rebalance_dates(monkeypatch, tmp_path):
         decisions["second"] = lambda before, now: None
         return sessions, previous, decisions
 
+    staggered.validate_cash_universe = original.validate_cash_universe
     monkeypatch.setitem(plugin.DAILY_INPUTS, "synthetic", staggered)
     with pytest.raises(ValueError, match="share review dates"):
         run_cash_cli(BatchConfig.model_validate(cfg), tmp_path / "out")
@@ -139,3 +140,273 @@ def test_multiple_valid_accounts_are_not_implemented(monkeypatch):
     cfg["strategies"][0]["accounts"] = ["a", "b"]
     with pytest.raises(NotImplementedError):
         BatchConfig.model_validate(cfg)
+
+
+@pytest.mark.parametrize("kind", ["STRATEGIES", "DAILY_INPUTS"])
+def test_cash_duplicate_registrations_name_both_modules(monkeypatch, kind):
+    import sys
+    from types import ModuleType
+
+    cfg = example(monkeypatch)
+    modules = [ModuleType("cash_first"), ModuleType("cash_second")]
+    for module in modules:
+        setattr(module, kind, {"duplicate": type("Component", (), {})})
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    cfg["plugins"] = [module.__name__ for module in modules]
+    with pytest.raises(ValueError, match="cash_first.*cash_second"):
+        instantiate(BatchConfig.model_validate(cfg))
+
+
+def test_cash_cli_reports_both_duplicate_sources(monkeypatch, tmp_path, capsys):
+    import sys
+    from types import ModuleType
+
+    from joseph_mini.batch_cli import main
+
+    cfg = example(monkeypatch)
+    modules = [ModuleType("cash_first"), ModuleType("cash_second")]
+    for module in modules:
+        module.STRATEGIES = {"duplicate": type("Component", (), {})}
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    cfg["plugins"] = [module.__name__ for module in modules]
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 1
+    error = capsys.readouterr().err
+    assert "cash_first" in error and "cash_second" in error
+    assert not (tmp_path / "out").exists()
+
+
+def test_cash_accepts_separate_dal_provider_module_but_uses_daily_adapter(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    cfg = example(monkeypatch)
+    module = ModuleType("dal_only")
+    module.DAL_PROVIDERS = {"futures": type("Provider", (), {})}
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    cfg["plugins"].append(module.__name__)
+    *_, adapter = instantiate(BatchConfig.model_validate(cfg))
+    assert adapter is sys.modules["plugin"].DAILY_INPUTS["synthetic"]
+
+
+def test_cash_dal_provider_is_not_a_daily_adapter(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    cfg = example(monkeypatch)
+    module = ModuleType("dal_only")
+    module.DAL_PROVIDERS = {"futures": type("Provider", (), {})}
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    cfg["plugins"].append(module.__name__)
+    cfg["dal"]["sources"]["daily_bars"] = ["futures"]
+    with pytest.raises(ValueError, match="single registered daily input adapter"):
+        instantiate(BatchConfig.model_validate(cfg))
+
+
+def test_cash_daily_adapter_and_strategy_can_be_separate_modules(monkeypatch):
+    import importlib
+    import sys
+    from types import ModuleType
+
+    cfg = example(monkeypatch)
+    original = importlib.import_module("plugin")
+    strategy, provider = ModuleType("cash_strategy"), ModuleType("cash_adapter")
+    from joseph_alpha.components import STRATEGIES
+
+    strategy.STRATEGIES = {"TopCustom": STRATEGIES["TopK"]}
+    cfg["strategies"][0]["klass"] = "TopCustom"
+    provider.DAILY_INPUTS = original.DAILY_INPUTS
+    monkeypatch.setitem(sys.modules, strategy.__name__, strategy)
+    monkeypatch.setitem(sys.modules, provider.__name__, provider)
+    cfg["plugins"] = [strategy.__name__, provider.__name__]
+    *_, adapter = instantiate(BatchConfig.model_validate(cfg))
+    assert adapter is original.DAILY_INPUTS["synthetic"]
+
+
+def test_cash_mixed_strategy_and_dal_provider_uses_daily_adapter(monkeypatch):
+    import importlib
+    import sys
+    from types import ModuleType
+
+    from joseph_alpha.components import STRATEGIES
+
+    cfg = example(monkeypatch)
+    adapter = importlib.import_module("plugin").DAILY_INPUTS["synthetic"]
+    module = ModuleType("mixed_cash_strategy")
+    module.STRATEGIES = {"TopCustom": STRATEGIES["TopK"]}
+    module.DAL_PROVIDERS = {"futures": type("Provider", (), {})}
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    cfg["plugins"].append(module.__name__)
+    cfg["strategies"][0]["klass"] = "TopCustom"
+    *_, actual = instantiate(BatchConfig.model_validate(cfg))
+    assert actual is adapter
+
+
+@pytest.mark.parametrize(
+    "mode", ["missing", "noncallable", "none", "one", "raise", "property", "async"]
+)
+def test_cash_admission_fails_safely_before_gateway_or_builder(monkeypatch, mode):
+    import joseph_trading_gw
+
+    from joseph_mini.batch_config import ConfigError
+
+    cfg = example(monkeypatch)
+    import plugin
+
+    calls = []
+
+    class Adapter:
+        @property
+        def validate_cash_universe(self):
+            if mode == "property":
+                raise RuntimeError("secret property")
+            if mode == "missing":
+                raise AttributeError("secret missing")
+            if mode == "noncallable":
+                return 1
+            if mode == "async":
+
+                async def validate(config):
+                    return True
+
+                return validate
+
+            def validate(config):
+                if mode == "raise":
+                    raise RuntimeError("secret exception")
+                return {"none": None, "one": 1}.get(mode)
+
+            return validate
+
+        def __call__(self, *args):
+            calls.append("builder")
+
+    monkeypatch.setitem(plugin.DAILY_INPUTS, "synthetic", Adapter())
+    monkeypatch.setattr(
+        joseph_trading_gw,
+        "discover_cash_gateways",
+        lambda: {"CashBarGateway": lambda **kwargs: calls.append("gateway")},
+    )
+    with pytest.raises(ConfigError) as exc:
+        instantiate(BatchConfig.model_validate(cfg))
+    assert "synthetic" in str(exc.value) and "validate_cash_universe" in str(exc.value)
+    assert "secret" not in str(exc.value) and exc.value.__cause__ is None
+    assert not calls
+
+
+def test_cash_rejects_unknown_catalog_member_before_gateway(monkeypatch):
+    import joseph_trading_gw
+
+    cfg = example(monkeypatch)
+    cfg["universe"].append({"symbol": "unknown", "name": "unknown"})
+    calls = []
+    monkeypatch.setattr(
+        joseph_trading_gw,
+        "discover_cash_gateways",
+        lambda: {"CashBarGateway": lambda **kwargs: calls.append("gateway")},
+    )
+    with pytest.raises(ValueError):
+        instantiate(BatchConfig.model_validate(cfg))
+    assert not calls
+
+
+@pytest.mark.parametrize("benchmark", [False, True])
+def test_cash_rejects_unadmitted_zero_weight_before_quote(monkeypatch, tmp_path, benchmark):
+    import joseph_trading_gw
+
+    cfg = example(monkeypatch)
+    import plugin
+
+    original = plugin.DAILY_INPUTS["synthetic"]
+    quoted = []
+    real = joseph_trading_gw.discover_cash_gateways()["CashBarGateway"]
+
+    class Gateway(real):
+        def quote(self, **kwargs):
+            quoted.append(kwargs["symbol"])
+            return super().quote(**kwargs)
+
+    def builder(*args):
+        sessions, previous, decisions = original(*args)
+        key = "benchmark" if benchmark else cfg["strategies"][0]["id"]
+        decisions[key] = lambda before, now: {"outside": 0}
+        return sessions, previous, decisions
+
+    builder.validate_cash_universe = original.validate_cash_universe
+    monkeypatch.setitem(plugin.DAILY_INPUTS, "synthetic", builder)
+    monkeypatch.setattr(
+        joseph_trading_gw, "discover_cash_gateways", lambda: {"CashBarGateway": Gateway}
+    )
+    with pytest.raises(ValueError, match="universe"):
+        run_cash_cli(BatchConfig.model_validate(cfg), tmp_path / "out")
+    assert "outside" not in quoted
+
+
+@pytest.mark.parametrize("weights", [[], [("A", 1.0)]])
+@pytest.mark.parametrize("benchmark", [False, True])
+def test_cash_rejects_non_mapping_decisions(monkeypatch, tmp_path, weights, benchmark):
+    cfg = example(monkeypatch)
+    import plugin
+
+    original = plugin.DAILY_INPUTS["synthetic"]
+
+    def builder(*args):
+        sessions, previous, decisions = original(*args)
+        key = "benchmark" if benchmark else cfg["strategies"][0]["id"]
+        decisions[key] = lambda before, now: weights
+        return sessions, previous, decisions
+
+    builder.validate_cash_universe = original.validate_cash_universe
+    monkeypatch.setitem(plugin.DAILY_INPUTS, "synthetic", builder)
+    with pytest.raises((TypeError, ValueError)):
+        run_cash_cli(BatchConfig.model_validate(cfg), tmp_path / "out")
+
+
+@pytest.mark.parametrize("mode", ["legacy", "hook_failure", "plugin_failure"])
+def test_cash_cli_admission_message_hides_plugin_details(
+    monkeypatch, tmp_path, capsys, caplog, mode
+):
+    from joseph_mini.batch_cli import main
+    from joseph_mini.batch_config import ConfigError
+
+    cfg = example(monkeypatch)
+    import plugin
+
+    source = "public_cash_adapter"
+    exception_sentinel = "private_exception_sentinel"
+    config_sentinel = "private_config_sentinel"
+    cfg["dal"]["sources"]["daily_bars"] = [source]
+    cfg["universe"][0]["name"] = config_sentinel
+
+    def builder(*args):
+        raise ConfigError(exception_sentinel)
+
+    if mode == "hook_failure":
+
+        def check(config):
+            raise RuntimeError(exception_sentinel)
+
+        builder.validate_cash_universe = check
+    elif mode == "plugin_failure":
+        builder.validate_cash_universe = lambda config: True
+    monkeypatch.setitem(plugin.DAILY_INPUTS, source, builder)
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(yaml.safe_dump(cfg))
+    assert (
+        main(["batch", "--path-config", str(config_file), "--dir-output", str(tmp_path / "out")])
+        == 1
+    )
+    captured = capsys.readouterr()
+    for sentinel in (exception_sentinel, config_sentinel):
+        assert sentinel not in captured.out
+        assert sentinel not in captured.err
+        assert sentinel not in caplog.text
+    assert source in caplog.text
+    if mode == "plugin_failure":
+        assert "execution or output publication failed" in captured.err
+        assert "validate_cash_universe" not in captured.err
+    else:
+        assert "validate_cash_universe" in captured.err
+        assert "True" in captured.err
+    assert not (tmp_path / "out").exists()

@@ -60,7 +60,7 @@ def carried_engine(monkeypatch):
                         report_id=f"fill-{at.day}",
                         order_id="carried",
                         kind="fill",
-                        gateway_id="gw-bar",
+                        gateway_id="NaiveBarGateway",
                         venue_clock=at,
                         trading_day=at.date(),
                         quantity=quantity,

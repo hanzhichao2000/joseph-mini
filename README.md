@@ -18,7 +18,7 @@ Boundaries:
 - `joseph-api` supplies the shared data model; `joseph-dal` supplies pinned revisions;
   `joseph-alpha` supplies factor/strategy definitions and the pure-Python backend.
 - The trading gateway protocol is public and lives in `joseph-trading-gw`; bar fills are its
-  `gw-bar` plugin, and tick fills are the private tick kernel, a plugin of the same protocol.
+  `NaiveBarGateway` plugin, and tick fills are the private tick kernel, a plugin of the same protocol.
 - A live venue is a gateway plugin; none ships yet, and a plugin never owns JO orders.
 - Evidence attaches to GitHub Issues as run manifests; no report trees in this repository.
 
@@ -109,7 +109,7 @@ integrity checks cannot authenticate the packet or establish acceptance.
 The reference order owner accepts fixed quantities only. It rejects cash budgets and funding
 references before registering or submitting an order.
 
-The `trading_gateway.klass` setting names an installed gateway plugin; it defaults to `gw-bar`, the bar gateway
+The `trading_gateway.klass` setting names an installed gateway plugin; it defaults to `NaiveBarGateway`, the bar gateway
 of `joseph-trading-gw`. An id that is not installed fails before any data is read, and the run
 record names the gateway that was attached. Mini imports the gateway host only: the bar plugin is
 a dependency so that the default is installed, and a test fails on any import of a plugin.
@@ -185,10 +185,12 @@ by DAL for each row. Scoped reads share the admitted receipt in memory. The publ
 manifest continues to include the full receipt and the scope for each read. This path
 requires DAL and provider implementations supporting partial published-only admission.
 
-Each listed plugin module exports `STRATEGIES`, `DAL_PROVIDERS`, or both. Each
+For futures, each listed plugin module exports `STRATEGIES`, `DAL_PROVIDERS`, or both. Each
 mapping gives stable IDs and their classes. A package can expose these mappings
 from `__init__.py`. Importing only declares registrations. DAL handles provider
-activation when acquisition is needed. A strategy implements
+activation when acquisition is needed. Multiple modules may register distinct strategies
+and providers; duplicate IDs are rejected with both module names before acquisition.
+Provider selection follows the order configured in `dal.sources`. A strategy implements
 `joseph_mini.batch.Strategy`. A strategy that sizes its own targets may define
 `bind_account(share)`: the batch calls it with the strategy's capital share (the account's
 capital over the number of instances) before planning or data admission, and the strategy sizes
@@ -385,11 +387,24 @@ portfolios, initial capital, and a cash trading gateway with execution costs.
 IDs may contain spaces. Strategy and portfolio `params.factor` values reference
 factor IDs. Put `commission_bp`, `slippage_bp` and `fill_timing` under
 `trading_gateway.params`. The gateway validates costs. Plugins extend the
-`FACTORS`, `STRATEGIES`, `PORTFOLIOS` and `DAILY_INPUTS` registries.
-Cash gateways are discovered by the gateway host. Duplicate registrations
-and unknown classes or references fail validation.
+`FACTORS`, `STRATEGIES`, `PORTFOLIOS` and `DAILY_INPUTS` registries. A module may
+also declare `DAL_PROVIDERS`, but those providers do not become cash daily adapters.
+Cash gateways are discovered by the gateway host. The selected gateway registration
+determines the supported execution path; a universe list alone does not select cash
+execution. The existing cash gateway requires a universe list and a cash-compatible
+account. Duplicate registrations and unknown classes or references fail validation.
 
 A single `dal.sources.daily_bars` provider selects a `DAILY_INPUTS` builder.
+Attach a synchronous `validate_cash_universe(config)` to that callable; it receives a
+separate normalized configuration and must use its authoritative offline catalog to
+confirm every instrument and dataset restriction without data requests or credentials.
+Only the literal `True` admits the configuration, before gateway construction or the
+builder call. Missing hooks, errors and other results fail closed. Plain functions can
+assign `build.validate_cash_universe = validate_cash_universe`; callable objects can
+expose a method. Wrappers must check the dataset they actually build. Legacy builders
+must migrate, and a DAL provider alone does not satisfy this contract. Catalog accuracy
+belongs to the adapter. Every strategy and benchmark weight key, including zero weights,
+must be in the configured universe.
 It receives the normalized configuration dictionary and instantiated factors,
 strategies, and portfolios keyed by ID (portfolios by strategy ID). It returns
 `(sessions, previous_day, decisions)`, including every strategy ID and any
@@ -461,27 +476,77 @@ only to this simulation. See the function docstring for the generator and sampli
 
 ### Daily futures at the next open
 
-A fixed-contract weight strategy with a `futures_bars` clock and `next_open`
-uses native daily bars keyed by trading date and physical contract. Their fields
+A weight strategy with a `futures_bars` clock and `next_open` uses native daily
+bars keyed by trading date and physical contract. Their fields
 become visible at the supplied bar end. For mainland Chinese futures, the
 exchange must match the contract prefix and the close must fall on the
 declared trading date in Asia/Shanghai. CFFEX bars must also start on that
 date. Commodity night sessions may start on an earlier date. The provider
 is responsible for supplying the correct session schedule. The same Batch requires an independently
-admitted `futures_open` observation for every replay day and the physical contract.
+admitted `futures_open` observation for every replay day and executable physical contract.
 The observation contains `day`, `subject`, `symbol`, `timestamp`, `known_at`,
 `session_open`, `tradable`, `price`, and `capacity`; times are UTC and the
 opening timestamp and session boundary must match the explicitly supplied daily
 bar start. Tradability and positive opening capacity must be known at that time.
 The daily high, low, close, and total volume never supply opening liquidity.
 
-Configure sources for both capabilities, use one physical contract and an
-integer-lot account, and explicitly set the bar gateway's `participation` to a
+Declare one physical contract or one registered Universe selector as
+`primary_instrument`, one product, and an integer-lot account. A selector resolves
+from the previous session's admitted catalog and observations at the decision
+clock. The strategy still declares its own physical `futures_bars` signal-clock
+cells through `demands`; a selector is not a physical daily-bar cell. The strategy
+must provide a suitable signal series across the entire replay. For execution,
+Batch separately admits daily bars and opening observations for the selected
+contract, held contracts, and contracts with unfinished orders. A target decided
+at the daily close is executed no earlier than the next opening; the next day's
+selection cannot change an already submitted order. Missing observations fail
+the replay. A roll closes the old physical contract and opens the new one,
+subject to opening capacity and account admission, and fees apply to actual fills.
+
+Configure sources for both capabilities and the selector's catalog and observation
+capabilities when used, and explicitly set the bar gateway's `participation` to a
 value in `(0, 1]`. For example, a test plugin can provide
 `dal.sources.futures_bars: [fixture]`, `dal.sources.futures_open: [fixture]`,
 `strategies[].accounts: [simulation]`, and
-`trading_gateway: {klass: gw-bar, params: {participation: 1.0}}` alongside the
+`trading_gateway: {klass: NaiveBarGateway, params: {participation: 1.0}}` alongside the
 usual calendar, contract-day and execution-cost sources. The names are plugin
 examples, not ready-to-use market data. At the final settlement, an open
 position requires an eligible closing observation; this opening-only path fails
 closed instead of fabricating a closing fill.
+
+A daily selector strategy may opt into history with `selection_history = True` and
+set `lookback_sessions` to the number of return segments. Its `demands()` must
+include exactly one physical `futures_bars` clock cell for each warm-up and replay
+session, including the first session used as the initial price endpoint. In
+`decide(as_of, view)`, `view.selection_history()` returns an immutable tuple of
+rows limited to that lookback. Each row contains `day`, `previous_day`, `selector`,
+`contract`, the selection `cutoff`, `reason`, `previous_close`, `close`, and
+`previous_close_known_at` / `close_known_at`. A missing selection or price has a
+reason and must not be treated as a return. Both closes in a row belong to the
+same physical contract. The strategy can pass the mapped `(day, contract)` closes
+and their known times to its trend calculation, and must use only rows without a
+reason. The host resolves each warm-up selection at that session's own clock; it
+never recomputes a past selection at the current decision time.
+
+For example, a strategy can assemble the inputs for a same-contract trend function
+from those rows:
+
+```python
+history = view.selection_history()
+mapping = {}
+closes = {}
+for row in history:
+    if row["reason"] is not None:
+        continue
+    contract = row["contract"]
+    mapping[row["day"]] = (contract, row["cutoff"])
+    closes[(row["previous_day"], contract)] = (
+        row["previous_close"], row["previous_close_known_at"]
+    )
+    closes[(row["day"], contract)] = (row["close"], row["close_known_at"])
+# trend_weights(sessions, {product: mapping}, {product: closes}, as_of, window)
+```
+
+Use the planned trading sessions for `sessions`; the trend calculation should
+return an inactive weight if any segment is absent. This interface supplies
+engineering observations, not a continuous price or a market-data completeness claim.

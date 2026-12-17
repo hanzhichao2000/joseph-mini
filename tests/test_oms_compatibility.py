@@ -24,8 +24,10 @@ def check(**changes):
 def test_happy_paths():
     check()
     check(
-        owner=SimpleNamespace(owner_id="bar", features=("bar",), admitted_gateways=("gw-bar",)),
-        gateway_id="gw-bar",
+        owner=SimpleNamespace(
+            owner_id="bar", features=("bar",), admitted_gateways=("NaiveBarGateway",)
+        ),
+        gateway_id="NaiveBarGateway",
         algo_features=("single-physical",),
         algo_owner_needs=(),
     )

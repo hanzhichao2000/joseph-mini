@@ -20,7 +20,7 @@ def test_entry_point_discovery():
     assert isinstance(owner, MiniReferenceOrderOwner)
     assert isinstance(owner, OrderOwner)
     assert owner.features == ("bar",)
-    assert owner.admitted_gateways == ("gw-bar",)
+    assert owner.admitted_gateways == ("NaiveBarGateway",)
 
 
 def test_baseline_vectors():
@@ -111,7 +111,7 @@ def _report(at, report_id, order_id, kind, **kwargs):
             "report_id": report_id,
             "order_id": order_id,
             "kind": kind,
-            "gateway_id": "gw-bar",
+            "gateway_id": "NaiveBarGateway",
             "venue_clock": at,
             **kwargs,
         }

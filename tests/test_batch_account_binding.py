@@ -75,7 +75,7 @@ def test_external_owner_with_batch_capability_passes_config(monkeypatch, tmp_pat
     class BoundOwner:
         features = ("bar",)
         batch_features = ("direct-quantity",)
-        admitted_gateways = ("gw-bar",)
+        admitted_gateways = ("NaiveBarGateway",)
 
         def __init__(self, *, session, planner=None):
             self.session = session
@@ -109,7 +109,7 @@ def test_weight_batch_rejects_direct_only_external_owner_before_data(monkeypatch
     class BoundOwner:
         features = ("bar",)
         batch_features = ("direct-quantity",)
-        admitted_gateways = ("gw-bar",)
+        admitted_gateways = ("NaiveBarGateway",)
 
         def __init__(self, *, session, planner=None):
             self.session = session
@@ -151,7 +151,7 @@ def test_direct_declaration_without_binding_hooks_fails_during_config(monkeypatc
     class MissingHooks:
         features = ("bar",)
         batch_features = ("direct-quantity",)
-        admitted_gateways = ("gw-bar",)
+        admitted_gateways = ("NaiveBarGateway",)
 
         def __init__(self, *, session, planner=None):
             pass
@@ -245,7 +245,7 @@ def test_weight_only_owner_requires_admission_and_cannot_run_direct(monkeypatch,
 
     class WeightOnly:
         features = ("bar",)
-        admitted_gateways = ("gw-bar",)
+        admitted_gateways = ("NaiveBarGateway",)
         batch_features = ("weight-target",)
 
         def __init__(self, **kwargs):

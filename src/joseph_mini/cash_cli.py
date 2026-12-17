@@ -65,6 +65,11 @@ def _shared_decision(callbacks: list[Any]) -> Any:
 
 def run_cash_cli(config: BatchConfig, output: Path, *, base_dir: Path | None = None) -> None:
     """Only declared accounts share capital. Reference series remain outside the ledger."""
+    admitted = (
+        frozenset(item.symbol for item in config.universe)
+        if isinstance(config.universe, list)
+        else frozenset()
+    )
     factors, strategies, portfolios, (gateways, open_gateway), builder = instantiate(
         config, base_dir
     )
@@ -88,6 +93,22 @@ def run_cash_cli(config: BatchConfig, output: Path, *, base_dir: Path | None = N
         raise ValueError("invalid daily decisions")
     if any(not config.start <= row.day <= config.end for row in sessions):
         raise ValueError("session outside date window")
+
+    def checked(callback: Any) -> Any:
+        def decide(previous: date, day: date) -> dict[str, float] | None:
+            weights = callback(previous, day)
+            if weights is None:
+                return None
+            if not isinstance(weights, Mapping):
+                raise TypeError("cash decision must be a mapping or None")
+            snapshot = dict(weights)
+            if not snapshot.keys() <= admitted:
+                raise ValueError("cash decision contains a symbol outside the admitted universe")
+            return snapshot
+
+        return decide
+
+    decisions = {key: checked(callback) for key, callback in decisions.items()}
     accounts = {}
     for account in config.accounts:
         group = [decisions[s.id] for s in config.strategies if s.account == account.id]

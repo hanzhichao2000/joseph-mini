@@ -26,4 +26,9 @@ def build(config, factors, strategies, portfolios):
     return sessions, prior, {name: callback(name, rule) for name, rule in strategies.items()}
 
 
+def validate_cash_universe(config):
+    return all(item["symbol"] in {"A", "B"} for item in config["universe"])
+
+
+build.validate_cash_universe = validate_cash_universe
 DAILY_INPUTS = {"synthetic": build}

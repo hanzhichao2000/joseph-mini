@@ -35,7 +35,7 @@ def test_defaults_and_explicit_bindings(data):
     parsed = validate_batch_config(data)
     assert parsed.strategies[0].account == "a"
     assert parsed.plugins == []
-    assert parsed.gateway == "gw-bar"
+    assert parsed.gateway == "NaiveBarGateway"
     assert parsed.trading_gateway.params == {}
     data["accounts"].append({"id": "b", "initial_capital": 20})
     data["strategies"][0]["accounts"] = ["b"]
@@ -71,9 +71,9 @@ def test_invalid_references_and_names(data, field, value):
     [
         ("account", {}, "accounts"),
         ("portfolio", {"accounts": []}, "portfolios"),
-        ("gateway", "gw-bar", "trading_gateway"),
+        ("gateway", "NaiveBarGateway", "trading_gateway"),
         ("batch", {"mode": "cash"}, "mode"),
-        ("trading_gateway", {"klass": "gw-bar", "execution_costs": {}}, "params"),
+        ("trading_gateway", {"klass": "NaiveBarGateway", "execution_costs": {}}, "params"),
     ],
 )
 def test_reject_obsolete_fields(data, field, value, replacement):

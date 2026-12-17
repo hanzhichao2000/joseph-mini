@@ -289,3 +289,67 @@ def _freeze(value: object) -> object:
     if isinstance(value, (list, tuple)):
         return tuple(_freeze(item) for item in value)
     raise ValueError(f"unsupported as-of row value: {type(value).__name__}")
+
+
+class _DecisionView(AsOfView):
+    __slots__ = ("__weakref__", "_selection_history")
+    _selection_history: tuple[Mapping[str, object], ...]
+
+    def selection_history(self) -> tuple[Mapping[str, object], ...]:
+        if not hasattr(self, "_selection_history"):
+            raise ValueError("strategy did not request selection history")
+        return self._selection_history
+
+
+def decision_view(view: AsOfView, validate: object) -> AsOfView:
+    assert callable(validate)
+    rows = {}
+    for capability, records in view._rows.items():
+        filtered = []
+        for row in records:
+            if "availability" not in row:
+                filtered.append(row)
+                continue
+            availability = row.get("availability")
+            known = availability if isinstance(availability, Mapping) else {}
+            identity = {"day", "timestamp", "known_at", "availability", "subject"}
+            if capability == "contract-day":
+                validate(capability, (row,))
+                identity.update(("symbol", "product"))
+            filtered.append(
+                MappingProxyType(
+                    {key: value for key, value in row.items() if key in identity or key in known}
+                )
+            )
+        rows[capability] = tuple(filtered)
+    result = object.__new__(_DecisionView)
+    object.__setattr__(result, "as_of", view.as_of)
+    object.__setattr__(result, "verified_clock", view.verified_clock)
+    object.__setattr__(result, "_ordered_clock", view._ordered_clock)
+    object.__setattr__(result, "_rows", MappingProxyType(rows))
+    object.__setattr__(result, "_timestamps", view._timestamps)
+    return result
+
+
+def validate_decision_rows(capability: str, rows: Iterable[Mapping[str, object]]) -> None:
+    if capability != "contract-day":
+        return
+    from joseph_api.symbol_utils import extract_variety_and_date, validate_symbol_contract
+
+    for row in rows:
+        if "availability" not in row:
+            continue
+        symbol, product = row.get("symbol"), row.get("product")
+        if not isinstance(symbol, str) or not isinstance(product, str):
+            raise ValueError("invalid contract-day identity")  # noqa: TRY004
+        try:
+            exchange, exchange_symbol = validate_symbol_contract(symbol)
+            variety, month = extract_variety_and_date(exchange_symbol)
+            if not 1 <= int(month[-2:]) <= 12:
+                raise ValueError
+            if product not in (variety, f"{exchange.value}.{variety}"):
+                raise ValueError
+            if "subject" in row and row["subject"] != product:
+                raise ValueError
+        except ValueError:
+            raise ValueError("invalid contract-day identity") from None

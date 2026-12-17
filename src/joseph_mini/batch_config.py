@@ -31,6 +31,8 @@ from joseph_mini.oms import (
     validate_compatibility,
 )
 
+DEFAULT_BAR_GATEWAY = "NaiveBarGateway"
+
 Name = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", strict=True)]
 
 
@@ -265,7 +267,7 @@ class GatewayConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     _effective: dict[str, Any] = PrivateAttr(default_factory=dict)
-    klass: str = "gw-bar"
+    klass: str = DEFAULT_BAR_GATEWAY
     params: dict[str, Any] = Field(default_factory=dict)
 
     @property
@@ -388,7 +390,7 @@ class BatchConfig(BaseModel):
 
     @property
     def is_cash(self) -> bool:
-        return isinstance(self.universe, list)
+        return self.gateway in joseph_trading_gw.discover_cash_gateways()
 
     @property
     def gateway(self) -> str:
@@ -464,7 +466,9 @@ class BatchConfig(BaseModel):
                 raise ConfigError(
                     "put capital in accounts[].initial_capital and fees in trading_gateway.params"
                 )
-        if isinstance(self.universe, list):
+        if self.is_cash:
+            if not isinstance(self.universe, list):
+                raise ConfigError("cash gateway requires a universe list")
             symbols = [item.symbol for item in self.universe]
             if (
                 not symbols
@@ -481,6 +485,8 @@ class BatchConfig(BaseModel):
             if any(a.initial_capital <= 0 for a in self.accounts):
                 raise ConfigError("cash accounts require positive capital")
         else:
+            if isinstance(self.universe, list):
+                raise ConfigError("universe list requires a cash gateway")
             for strategy in self.strategies:
                 if not valid_instance_id(strategy.id):
                     raise ConfigError("invalid strategy ID for result directory")

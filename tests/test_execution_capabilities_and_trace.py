@@ -151,7 +151,7 @@ def test_foreign_gateway_rejected(tmp_path, monkeypatch):
         batch_config, "discover_order_owners", lambda: {**original(), "tick-owner": TickOwner}
     )
     path = config_path(tmp_path, "tick-owner")
-    with pytest.raises(ConfigError, match="tick-owner.*gw-bar"):
+    with pytest.raises(ConfigError, match="tick-owner.*NaiveBarGateway"):
         load_config(path, start="2025-01-02", end="2025-01-03")
 
 
@@ -191,7 +191,7 @@ def test_split_same_close_rejected_before_market_data(tmp_path, monkeypatch):
 
     class CapableOwner(MiniReferenceOrderOwner):
         features = ("bar", "stepping", "deadline-cancel")
-        admitted_gateways = ("gw-bar",)
+        admitted_gateways = ("NaiveBarGateway",)
 
     algorithms = joseph_exec.discover_execution_algos
     monkeypatch.setattr(
@@ -245,7 +245,7 @@ def test_split_views_refused_before_calendar_admission(tmp_path, monkeypatch, de
 
     class CapableOwner(MiniReferenceOrderOwner):
         features = ("bar", "stepping", "deadline-cancel")
-        admitted_gateways = ("gw-bar",)
+        admitted_gateways = ("NaiveBarGateway",)
 
     def factory():
         return Split()
@@ -308,7 +308,7 @@ def test_capable_split_owner_refuses_dependent_roll_before_submission(monkeypatc
 
     class CapableOwner(MiniReferenceOrderOwner):
         features = ("bar", "stepping", "deadline-cancel")
-        admitted_gateways = ("gw-bar",)
+        admitted_gateways = ("NaiveBarGateway",)
 
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
@@ -700,7 +700,7 @@ def test_unconfirmed_stepped_child_and_overnight_fill_round_trip(
                     report_id="overnight-fill",
                     order_id="carried",
                     kind="fill",
-                    gateway_id="gw-bar",
+                    gateway_id="NaiveBarGateway",
                     venue_clock=at,
                     trading_day=at.date(),
                     quantity=1,
@@ -773,7 +773,7 @@ def test_batch_rejects_external_owner_without_account_binding(tmp_path, monkeypa
     class UnboundBarOwner(ContractTestOwner):
         owner_id = "unbound-bar"
         features = ("bar", "stepping", "deadline-cancel")
-        admitted_gateways = ("gw-bar",)
+        admitted_gateways = ("NaiveBarGateway",)
 
     original = batch_config.discover_order_owners
     monkeypatch.setattr(
@@ -937,7 +937,7 @@ def test_overnight_partial_cancel_and_step_refusal_recorded(monkeypatch):
                     report_id="day2-partial",
                     order_id="carried-partial",
                     kind="fill",
-                    gateway_id="gw-bar",
+                    gateway_id="NaiveBarGateway",
                     venue_clock=at,
                     trading_day=at.date(),
                     quantity=1,

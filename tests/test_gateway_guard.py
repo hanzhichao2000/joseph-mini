@@ -28,7 +28,7 @@ def test_default_gateway_when_unset(tmp_path):
     config = yaml.safe_load((ROOT / "examples/batch-fixture/config.yaml").read_text())
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
-    assert load_config(path, start="2025-01-02", end="2025-01-03").gateway == "gw-bar"
+    assert load_config(path, start="2025-01-02", end="2025-01-03").gateway == "NaiveBarGateway"
 
 
 def test_unknown_gateway_fails_before_data_access(tmp_path, monkeypatch):
@@ -42,3 +42,12 @@ def test_unknown_gateway_fails_before_data_access(tmp_path, monkeypatch):
     with pytest.raises(ConfigError, match="unknown gateway") as exc:
         load_config(path, start="2025-01-02", end="2025-01-03")
     assert "/private/password" not in str(exc.value)
+
+
+def test_futures_gateway_rejects_cash_universe_without_selecting_cash_route(tmp_path):
+    config = yaml.safe_load((ROOT / "examples/batch-fixture/config.yaml").read_text())
+    config["universe"] = [{"symbol": "CFFEX.IF2502", "name": "Example"}]
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ConfigError, match="universe list requires a cash gateway"):
+        load_config(path, start="2025-01-02", end="2025-01-03")

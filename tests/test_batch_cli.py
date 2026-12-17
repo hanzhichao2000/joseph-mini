@@ -280,3 +280,18 @@ def test_account_bindings_fail_before_provider_access(
     if case == "multiple":
         assert "NotImplemented" in error
     assert not output.exists()
+
+
+@pytest.mark.parametrize("kind", ["STRATEGIES", "DAL_PROVIDERS"])
+def test_duplicate_plugin_registration_reports_both_sources_before_data(monkeypatch, kind):
+    class Component:
+        provider_id = "shared"
+
+    first, second = ModuleType("first_plugin"), ModuleType("second_plugin")
+    setattr(first, kind, {"shared": Component})
+    setattr(second, kind, {"shared": Component})
+    monkeypatch.setattr(
+        batch, "import_module", lambda name: {first.__name__: first, second.__name__: second}[name]
+    )
+    with pytest.raises(batch.BatchError, match="first_plugin.*second_plugin"):
+        batch._load_plugins(["first_plugin", "second_plugin"])

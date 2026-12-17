@@ -45,7 +45,7 @@ class Planner:
 class FakeOwner:
     owner_id = "fake"
     features = ("bar",)
-    admitted_gateways = ("gw-bar",)
+    admitted_gateways = ("NaiveBarGateway",)
 
     def __init__(self):
         self.calls = []
@@ -71,7 +71,7 @@ class FakeOwner:
                     report_id="r",
                     order_id="o",
                     kind="fill",
-                    gateway_id="gw-bar",
+                    gateway_id="NaiveBarGateway",
                     venue_clock=at,
                     trading_day=at.date(),
                     quantity=1,

@@ -1235,7 +1235,7 @@ class TradingDayEngine:
         integer_lots: bool = False,
         leverage_limit: float | None = None,
     ) -> None:
-        """Carry settled state between day replays. Without a session, the bar gateway `gw-bar`
+        """Carry settled state between day replays. Without a session, the bar gateway `NaiveBarGateway`
         is opened on a fresh feed."""
         if not isinstance(integer_lots, bool):
             raise TypeError("integer_lots must be a boolean")
@@ -1263,7 +1263,7 @@ class TradingDayEngine:
             import joseph_trading_gw
 
             session = joseph_trading_gw.open_session(
-                "gw-bar", feed=self._feed, cost_inputs=cost_inputs
+                "NaiveBarGateway", feed=self._feed, cost_inputs=cost_inputs
             )
         self._session_counter = _CountingSession(session)
         self._decision_views: dict[datetime, joseph_exec.AsOfView] = {}

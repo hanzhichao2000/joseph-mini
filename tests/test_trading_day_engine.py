@@ -173,7 +173,7 @@ def test_partial_target_fill_fails_closed_and_rolls_back() -> None:
     limited = day_engine.TradingDayEngine(
         **economics,
         gateway=joseph_trading_gw.open_session(
-            "gw-bar", feed=feed, participation=0.1, cost_inputs=economics["cost_inputs"]
+            "NaiveBarGateway", feed=feed, participation=0.1, cost_inputs=economics["cost_inputs"]
         ),
         feed=feed,
     )

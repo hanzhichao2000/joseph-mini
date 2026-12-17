@@ -1,14 +1,21 @@
 """Resolve cash components from the shared batch schema before opening a data source."""
 
 import importlib
+import inspect
 import logging
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import joseph_trading_gw
 
 from joseph_mini.batch_config import BatchConfig, ComponentConfig, ConfigError
 from joseph_mini.batch_signals import build_factors, register
+from joseph_mini.plugin_registration import RegistrationConflict, registration_conflict
+
+
+class CashUniverseAdmissionError(ConfigError):
+    """The selected daily input did not admit the configured universe."""
 
 
 def instantiate(
@@ -17,12 +24,18 @@ def instantiate(
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], Any, Any]:
     routes = config.validate_routes()
     registries: dict[str, dict[str, Any]] = {
-        kind: {} for kind in ("FACTORS", "STRATEGIES", "PORTFOLIOS", "DAILY_INPUTS")
+        kind: {}
+        for kind in ("FACTORS", "STRATEGIES", "PORTFOLIOS", "DAILY_INPUTS", "DAL_PROVIDERS")
     }
     registries["CASH_GATEWAYS"] = dict(joseph_trading_gw.discover_cash_gateways())
+    modules: list[ModuleType] = []
     for module_name in ["joseph_alpha.components", *config.plugins]:
-        if not register(registries, module_name, importlib.import_module(module_name)):
+        module = importlib.import_module(module_name)
+        if conflict := registration_conflict(modules, module):
+            raise RegistrationConflict(conflict)
+        if not register(registries, module_name, module):
             raise ConfigError("plugin exports no supported registry")
+        modules.append(module)
     if config.dal.revisions or config.dal.replay_manifests or config.dal.cache_dir is not None:
         raise ConfigError("daily input adapters do not support cache or replay overrides")
     providers = config.dal.sources["daily_bars"]
@@ -31,6 +44,24 @@ def instantiate(
     gateway = config.trading_gateway
     if gateway.klass not in registries["CASH_GATEWAYS"]:
         raise ConfigError("unknown cash gateway")
+
+    adapter = registries["DAILY_INPUTS"][providers[0]]
+    admitted = False
+    try:
+        check = getattr(adapter, "validate_cash_universe", None)
+        if callable(check) and not inspect.iscoroutinefunction(check):
+            result = check(config.model_dump())
+            if inspect.iscoroutine(result):
+                result.close()
+            else:
+                admitted = result is True
+    except Exception:  # noqa: BLE001 - adapter failures must not expose their details
+        admitted = False
+    if not admitted:
+        raise CashUniverseAdmissionError(
+            f"daily input {providers[0]!r} must provide a synchronous "
+            "validate_cash_universe(config) that returns True for the configured universe"
+        ) from None
 
     def open_gateway() -> Any:
         instance = registries["CASH_GATEWAYS"][gateway.klass](**gateway.params)
@@ -70,5 +101,5 @@ def instantiate(
         strategies,
         portfolios,
         (by_account, open_gateway),
-        registries["DAILY_INPUTS"][providers[0]],
+        adapter,
     )
