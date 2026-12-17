@@ -17,16 +17,11 @@ UV_PROJECT_ENVIRONMENT="$dev_env" uv sync --locked --extra dev --extra ux
 "$dev_env/bin/pytest" -q
 ```
 
-CI also runs `.venv/bin/pre-commit run --all-files` after installing the development dependencies.
-
-The local pre-push hook runs `joseph-dev check-keywords keywords/public-boundary.txt .`
-for publishable boundary rules, warning and skipping if joseph-dev is not installed. CI does not run this check.
-Private-side scanning of public PRs is manual from the hub (`joseph-dev scan-pr`), plus the nightly default-branch scan.
+Run `pre-commit run --all-files` and `pre-commit run --hook-stage pre-push --all-files`
+as in CI. The public file check reads the Git index using Python 3 and Git. Update
+`.github/public-files.allow` with file additions and removals. Keep files within 3,000
+lines. Include the nonempty public wordlist. Review unpublished material separately.
 Keep internal roadmap and tracker details out of public documentation and examples.
-
-Run the checker from a clean checkout. It reads paths from the
-Git index and content from the working tree. A run with local changes cannot
-verify the staged snapshot.
 
 For packaging verification, build the repository wheel and install it with its dependencies
 into a separate, clean venv. Run the installed CLI from outside the checkout.
