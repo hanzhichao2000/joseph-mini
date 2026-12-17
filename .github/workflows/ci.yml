@@ -22,10 +22,13 @@ jobs:
       - run: pre-commit run --hook-stage pre-push --all-files
   check:
     needs: public-files
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: always() && (needs.public-files.result != 'success' || github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - name: Require publication checks
+        if: needs.public-files.result != 'success'
+        run: exit 1
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
