@@ -316,6 +316,21 @@ def test_conflict_precedes_factor_construction(tmp_path, config, monkeypatch, ki
     config["factors"] = [{"id": "record", "klass": "RecordingFactor"}]
     path = tmp_path / "config.json"
     path.write_text(json.dumps(config))
+    loaded = load_config(path).model_copy(update={"execution_params": {"test": True}})
+    from joseph_mini import batch_config
+
+    executions = []
+
+    def record_execution(_config):
+        executions.append(True)
+        raise RuntimeError("execution constructed")
+
+    monkeypatch.setattr(batch_config, "open_configured_execution", record_execution)
+    with pytest.raises(RuntimeError, match="execution constructed"):
+        batch_config.validate_execution_config(loaded)
+    assert executions == [True]
+    executions.clear()
     with pytest.raises(batch.BatchError, match="duplicate"):
-        batch.run_batch(load_config(path), base_dir=tmp_path, output=tmp_path / "out")
+        batch.run_batch(loaded, base_dir=tmp_path, output=tmp_path / "out")
     assert constructed == []
+    assert executions == []

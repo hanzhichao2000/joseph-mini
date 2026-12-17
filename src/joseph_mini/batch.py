@@ -1325,6 +1325,7 @@ def run_batch(
     runtime: RuntimeContext | None = None,
 ) -> None:
     """Validate registrations, plan sessions, resolve demands, then replay and publish a batch."""
+    modules, registrations = _load_plugins(config.plugins)
     owners = discover_order_owners()
     try:
         routes = config.validate_routes()
@@ -1352,7 +1353,6 @@ def run_batch(
             entry.portfolio,
             entry.account,
         )
-    modules, registrations = _load_plugins(config.plugins)
     attach = None
     if config.factors or any("factor" in entry.params for entry in config.strategies):
         from joseph_mini.batch_signals import prepare_signals

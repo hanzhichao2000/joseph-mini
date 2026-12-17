@@ -174,8 +174,10 @@ def test_cash_cli_conflict_hint_does_not_expose_registration_key(
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(cfg))
     assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 1
-    error = capsys.readouterr().err
-    assert error == "joseph batch: conflicting plugin registrations\n"
+    captured = capsys.readouterr()
+    assert captured.err == "joseph batch: conflicting plugin registrations\n"
+    assert "sensitive-text" not in captured.out
+    assert "\x1b" not in captured.out
     assert "sensitive-text" not in caplog.text
     assert "\x1b" not in caplog.text
     assert not (tmp_path / "out").exists()
