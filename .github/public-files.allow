@@ -55,6 +55,7 @@ src/joseph_mini/oms/py.typed
 src/joseph_mini/oms/vectors.py
 src/joseph_mini/oms/vectors/baseline.json
 src/joseph_mini/oms/vectors/extensions.json
+src/joseph_mini/plugin_registration.py
 src/joseph_mini/portfolio.py
 src/joseph_mini/portfolio_risk.py
 src/joseph_mini/runtime.py
@@ -121,6 +122,7 @@ tests/test_composite_candidate.py
 tests/test_composite_multiselector.py
 tests/test_cross_day_external_fills.py
 tests/test_daily_futures_clock.py
+tests/test_daily_dynamic_roll.py
 tests/test_direct_execution_bypass.py
 tests/test_execution_batch_invariants.py
 tests/test_execution_capabilities.py

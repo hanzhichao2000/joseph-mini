@@ -15,6 +15,7 @@ from joseph_dal import CoverageCell
 from joseph_dal.preflight import PreflightResult
 
 from joseph_mini.as_of import AsOfView, _instant, _ParsedRow, _trading_day, _visible_parsed
+from joseph_mini.as_of import validate_decision_rows as _validate_decision_rows
 from joseph_mini.batch import _merged_events
 
 
@@ -147,8 +148,6 @@ def _admit_incremental_clock(
                 visible = _instant(availability["subject"])
                 if visible is None or visible > clock:
                     raise ValueError("required signal field subject is late")
-            from joseph_mini.batch import _validate_decision_rows
-
             _validate_decision_rows(capability, (row,))
             seen.add(coordinate)
             if keep_history:

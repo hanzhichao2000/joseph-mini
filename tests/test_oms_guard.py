@@ -80,7 +80,7 @@ def test_boundary():
 @pytest.mark.parametrize(
     "source",
     [
-        'x = "gw-bar"',
+        'x = "NaiveBarGateway"',
         'x = "immediate"',
         'x = "joseph_oms.owners"',
         "from joseph_api.execution import OrderCommand",

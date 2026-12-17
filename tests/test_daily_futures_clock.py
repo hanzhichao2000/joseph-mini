@@ -47,7 +47,7 @@ def run_daily_batch(
     weight=0.3,
     exit=True,
     late=False,
-    gateway="gw-bar",
+    gateway="NaiveBarGateway",
     participation=1.0,
     capacity=1,
 ):
@@ -279,8 +279,10 @@ def test_daily_open_rejects_unverified_gateway(tmp_path, monkeypatch):
             else validate(name, params)
         ),
     )
-    monkeypatch.setattr(MiniReferenceOrderOwner, "admitted_gateways", ("gw-bar", "unverified"))
-    with pytest.raises(BatchError, match="daily next_open requires gw-bar"):
+    monkeypatch.setattr(
+        MiniReferenceOrderOwner, "admitted_gateways", ("NaiveBarGateway", "unverified")
+    )
+    with pytest.raises(BatchError, match="daily next_open requires NaiveBarGateway"):
         run_daily_batch(tmp_path, monkeypatch, gateway="unverified", participation=0.5)
 
 

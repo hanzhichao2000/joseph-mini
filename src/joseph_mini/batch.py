@@ -43,8 +43,12 @@ from joseph_mini.as_of import (
     _WeightDecisionDeclaration,
     _WeightDeclarationError,
 )
+from joseph_mini.as_of import (
+    validate_decision_rows as _validate_decision_rows,
+)
 from joseph_mini.batch_authority import AUTHORITY, Authority, resolve_authority
 from joseph_mini.batch_config import (
+    DEFAULT_BAR_GATEWAY,
     AccountConfig,
     BatchConfig,
     ConfigError,
@@ -82,7 +86,6 @@ class BatchError(ValueError):
 def _enter_replay_verification(
     replay_scope: ExitStack, revisions: Iterable[AdmittedRevision]
 ) -> None:
-    # Older DAL versions keep the same per-stream verification behavior.
     from joseph_dal import verify as dal_verify
 
     verify_replay = getattr(dal_verify, "replay_verification", None)
@@ -360,6 +363,10 @@ def _load_plugins(names: Sequence[str]) -> tuple[list[ModuleType], dict[str, typ
             module = import_module(name)
         except Exception as exc:
             raise BatchError(f"cannot import plugin {name}") from exc
+        from joseph_mini.plugin_registration import registration_conflict
+
+        if conflict := registration_conflict(modules, module):
+            raise BatchError(conflict)
         exports = vars(module)
         if not {"STRATEGIES", "DAL_PROVIDERS", "FACTORS"}.intersection(exports):
             raise BatchError(f"plugin {name} declares neither strategies nor providers")
@@ -381,7 +388,7 @@ def _load_plugins(names: Sequence[str]) -> tuple[list[ModuleType], dict[str, typ
             if key in strategies:
                 raise BatchError(f"duplicate strategy registration in plugin {name}")
             strategies[key] = strategy
-            logging.getLogger(__name__).info("Registered strategy %s from %s", key, name)
+            logging.getLogger(__name__).info("Registered strategy from %s", name)
         logging.getLogger(__name__).info("Loaded batch plugin %s", name)
         modules.append(module)
     return modules, strategies
@@ -1318,6 +1325,7 @@ def run_batch(
     runtime: RuntimeContext | None = None,
 ) -> None:
     """Validate registrations, plan sessions, resolve demands, then replay and publish a batch."""
+    modules, registrations = _load_plugins(config.plugins)
     owners = discover_order_owners()
     try:
         routes = config.validate_routes()
@@ -1350,7 +1358,6 @@ def run_batch(
         from joseph_mini.batch_signals import prepare_signals
 
         attach = prepare_signals(config, base_dir)
-    modules, registrations = _load_plugins(config.plugins)
     universe_plugins: dict[str, Any] = {}
     if config.filters is not None:
         try:
@@ -1592,8 +1599,8 @@ def run_batch(
                         declaration.clock == "futures_bars" and settings.timing == "next_open"
                     )
                     if daily_open:
-                        if config.gateway != "gw-bar":
-                            raise BatchError("daily next_open requires gw-bar")
+                        if config.gateway != DEFAULT_BAR_GATEWAY:
+                            raise BatchError(f"daily next_open requires {DEFAULT_BAR_GATEWAY}")
                         participation = config.trading_gateway.params.get("participation")
                         if (
                             isinstance(participation, bool)
@@ -1603,14 +1610,10 @@ def run_batch(
                             raise BatchError(
                                 "daily next_open requires gateway participation in (0, 1]"
                             )
-                        instruments = _instruments(strategy)
-                        if uses_selector or len(instruments) != 1 or len(products) != 1:
-                            raise BatchError("daily next_open requires one fixed physical contract")
-                        from joseph_mini.daily_futures import validate_fixed_contract
+                        from joseph_mini.daily_futures import plan_execution_inputs
 
-                        validate_fixed_contract(instruments[0], products[0])
-                        demands.setdefault("futures_open", set()).update(
-                            CoverageCell("futures_open", day, instruments[0]) for day in sessions
+                        plan_execution_inputs(
+                            config, strategy, products, sessions, uses_selector, demands
                         )
                     for product in products:
                         for cell in _framework_cells(
@@ -2191,61 +2194,10 @@ class _ParsedWindow:
         }
 
 
-class _DecisionView(AsOfView):
-    __slots__ = ("__weakref__",)
-
-
-def _validate_decision_rows(capability: str, rows: Iterable[Mapping[str, object]]) -> None:
-    if capability != CONTRACT_DAY:
-        return
-    from joseph_api.symbol_utils import extract_variety_and_date, validate_symbol_contract
-
-    for row in rows:
-        if "availability" not in row:
-            continue
-        symbol, product = row.get("symbol"), row.get("product")
-        if not isinstance(symbol, str) or not isinstance(product, str):
-            raise ValueError("invalid contract-day identity")  # noqa: TRY004
-        try:
-            exchange, exchange_symbol = validate_symbol_contract(symbol)
-            variety, month = extract_variety_and_date(exchange_symbol)
-            if not 1 <= int(month[-2:]) <= 12:
-                raise ValueError
-            if product not in (variety, f"{exchange.value}.{variety}"):
-                raise ValueError
-            if "subject" in row and row["subject"] != product:
-                raise ValueError
-        except ValueError:
-            raise ValueError("invalid contract-day identity") from None
-
-
 def _decision_view(view: AsOfView) -> AsOfView:
-    rows = {}
-    for capability, records in view._rows.items():
-        filtered = []
-        for row in records:
-            if "availability" not in row:
-                filtered.append(row)
-                continue
-            availability = row.get("availability")
-            known = availability if isinstance(availability, Mapping) else {}
-            identity = {"day", "timestamp", "known_at", "availability", "subject"}
-            if capability == CONTRACT_DAY:
-                _validate_decision_rows(capability, (row,))
-                identity.update(("symbol", "product"))
-            filtered.append(
-                MappingProxyType(
-                    {key: value for key, value in row.items() if key in identity or key in known}
-                )
-            )
-        rows[capability] = tuple(filtered)
-    result = object.__new__(_DecisionView)
-    object.__setattr__(result, "as_of", view.as_of)
-    object.__setattr__(result, "verified_clock", view.verified_clock)
-    object.__setattr__(result, "_ordered_clock", view._ordered_clock)
-    object.__setattr__(result, "_rows", MappingProxyType(rows))
-    object.__setattr__(result, "_timestamps", view._timestamps)
-    return result
+    from joseph_mini.as_of import decision_view, validate_decision_rows
+
+    return decision_view(view, validate_decision_rows)
 
 
 def _call_weight_decision(strategy: _WeightStrategy, stamp: datetime, view: Any) -> WeightDecision:
@@ -2268,6 +2220,7 @@ def _weight_decisions(
     cache: dict[date, _ParsedWindow],
     verified_clock: str | None = None,
     views: dict[datetime, AsOfView] | None = None,
+    selection_history: list[Any] | None = None,
 ) -> WeightDecision:
     window = _window_days(day, calendar, declaration.lookback_sessions)
     if day not in cache:
@@ -2288,6 +2241,8 @@ def _weight_decisions(
     view = _decision_view(
         cache[day].view_at(stamp, dated_capabilities={CONTRACT_DAY}, verified_clock=verified_clock)
     )
+    if selection_history is not None:
+        object.__setattr__(view, "_selection_history", tuple(selection_history))
     decision = _call_weight_decision(strategy, stamp, view)
     if views is not None:
         if stamp in views:
@@ -2322,6 +2277,7 @@ def _ordered_weight_days(
     days: tuple[date, ...],
     calendar: tuple[date, ...],
     keep_views: bool = False,
+    selection_history: list[Any] | None = None,
 ) -> Generator[datetime | tuple[list[WeightDecision], dict[datetime, AsOfView]] | None, None, None]:
     """Deliver each trading day's decisions to the settled-day engine in session order."""
     clock = declaration.clock
@@ -2331,7 +2287,7 @@ def _ordered_weight_days(
     history = None
     window_clock_provenance: list[dict[str, Any]] = []
     clock_request = getattr(strategy, "incremental_clock_request", None)
-    if clock_request is not None:
+    if clock_request is not None and selection_history is None:
         from joseph_mini._clock_admission import _admit_incremental_clock
 
         try:
@@ -2421,6 +2377,7 @@ def _ordered_weight_days(
                             cache,
                             verified_clock,
                             day_views if keep_views else None,
+                            selection_history,
                         )
                     )
             except BaseException:
@@ -2755,8 +2712,25 @@ def _replay_weights(
             names = ", ".join(sorted(missing))
             raise BatchError(f"missing {CONTRACT_BARS} for {names} on {day}")
 
+    requested_history = getattr(strategy, "selection_history", False)
+    if type(requested_history) is not bool or (
+        requested_history and not (daily_open and uses_selector)
+    ):
+        raise BatchError("selection history requires a daily selector strategy")
+    history_view: list[Any] | None = [] if requested_history else None
+    history_records: dict[date, list[Any]] = {}
+    if requested_history:
+        from joseph_mini.daily_futures import validate_history_clock
+
+        validate_history_clock(inputs.strategy_cells["futures_bars"], calendar)
     ordered = _ordered_weight_days(
-        strategy, declaration, inputs, days, calendar, keep_views=bool(execution.capabilities)
+        strategy,
+        declaration,
+        inputs,
+        days,
+        calendar,
+        keep_views=bool(execution.capabilities),
+        selection_history=history_view,
     )
     previous_window: set[date] = set()
     replay._incremental_bars = True
@@ -2779,26 +2753,14 @@ def _replay_weights(
                     )
                 ):
                     stamped = list(stream)
-            if daily_open:
-                from joseph_mini.daily_futures import execution_points
+            if daily_open and not uses_selector:
+                from joseph_mini.daily_futures import fixed_execution_points
 
-                symbol = _instruments(strategy)[0]
-                with closing(
-                    stream := _weight_events(
-                        inputs, "futures_bars", {CoverageCell("futures_bars", day, symbol)}
-                    )
-                ):
-                    daily_rows = [row for _, row in stream]
-                with closing(
-                    stream := _weight_events(
-                        inputs, "futures_open", {CoverageCell("futures_open", day, symbol)}
-                    )
-                ):
-                    opening_rows = list(stream)
-                points = execution_points(day, symbol, daily_rows, opening_rows)
-                stamped = [(datetime.fromisoformat(row["timestamp"]), row) for row in points]
+                stamped = fixed_execution_points(inputs, day, _instruments(strategy)[0])
             unfinished = engine.unfinished_contracts
             carried = {position.symbol for position in positions} | set(unfinished)
+            if daily_open and cutoff is None:
+                raise BatchError(f"missing daily decision clock on {day}")
             market_loaded = uses_selector and cutoff is None and bool(carried)
             if uses_selector and cutoff is None:
                 if market_loaded:
@@ -2838,11 +2800,49 @@ def _replay_weights(
                     item.contract for item in current_snapshots[day] if item.contract is not None
                 }
                 if required:
-                    execution_bars(day, required, stamped, market_loaded=market_loaded)
+                    if daily_open:
+                        from joseph_mini.daily_futures import dynamic_execution_points
+
+                        stamped.extend(
+                            dynamic_execution_points(
+                                day,
+                                required,
+                                config,
+                                providers,
+                                admission_cache,
+                                work_dir,
+                                cache,
+                                manifests,
+                                base_dir,
+                                provenance,
+                            )
+                        )
+                    else:
+                        execution_bars(day, required, stamped, market_loaded=market_loaded)
                     if session_cutoff is None:
                         session_cutoff = min(
                             stamp for stamp, row in stamped if WeightReplay._row_day(row) == day
                         )
+            if history_view is not None:
+                from joseph_mini.daily_futures import selection_history
+
+                history_view[:] = selection_history(
+                    day,
+                    calendar,
+                    declaration.lookback_sessions,
+                    inputs,
+                    before_day,
+                    current_snapshots,
+                    history_records,
+                    config,
+                    providers,
+                    admission_cache,
+                    work_dir,
+                    cache,
+                    manifests,
+                    base_dir,
+                    provenance,
+                )
             bar_arrivals = {
                 (
                     WeightReplay._row_day(row),

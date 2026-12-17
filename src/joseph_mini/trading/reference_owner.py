@@ -77,7 +77,7 @@ class _Physical:
 class MiniReferenceOrderOwner:
     owner_id = "mini-reference"
     features = ("bar",)
-    admitted_gateways = ("gw-bar",)
+    admitted_gateways = ("NaiveBarGateway",)
 
     def __init__(
         self,

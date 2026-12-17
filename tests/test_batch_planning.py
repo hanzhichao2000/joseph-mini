@@ -35,7 +35,7 @@ def test_calendar_planning_and_run_metadata(tmp_path, fixture_config):
     run = json.loads((output / "run.json").read_text())
     assert manifest["run"] == "run.json"
     assert run["date_source"] == "cli"
-    assert run["configuration"]["trading_gateway"]["klass"] == "gw-bar"
+    assert run["configuration"]["trading_gateway"]["klass"] == "NaiveBarGateway"
     assert run["strategies"][0]["sessions"] == ["2025-01-02", "2025-01-03"]
     assert len(run["strategies"][0]["warmup_dates"]) == 2
     assert manifest["instances"][0]["provenance"][0]["capability"] == "trading_calendar"
@@ -228,12 +228,12 @@ def test_batch_does_not_publish_when_second_strategy_cannot_finalize(
 
 def test_a_batch_run_names_the_gateway_it_was_given(tmp_path, fixture_config):
     explicit = type(fixture_config).model_validate(
-        {**fixture_config.model_dump(), "trading_gateway": {"klass": "gw-bar"}}
+        {**fixture_config.model_dump(), "trading_gateway": {"klass": "NaiveBarGateway"}}
     )
     output = tmp_path / "out"
     run_batch(explicit, base_dir=tmp_path, output=output, date_source="cli")
     run = json.loads((output / "run.json").read_text())
-    assert run["configuration"]["trading_gateway"]["klass"] == "gw-bar"
+    assert run["configuration"]["trading_gateway"]["klass"] == "NaiveBarGateway"
 
 
 def test_a_strategy_can_be_bound_to_its_account_before_it_prepares(tmp_path, monkeypatch):

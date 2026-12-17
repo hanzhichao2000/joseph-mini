@@ -14,7 +14,7 @@ def test_run_record_hash_ignores_attached_algorithm_owner_and_interpreter(tmp_pa
     def record(**changes):
         document = {
             "configuration": {
-                "gateway": "gw-bar",
+                "gateway": "NaiveBarGateway",
                 "execution": "immediate",
                 "order_owner": "mini-reference",
             },

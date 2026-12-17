@@ -53,7 +53,7 @@ class ContractTestOwner:
         policy: Mapping[str, Any],
         owner_id: str = "contract-test",
         features: tuple[str, ...] = ("bar",),
-        admitted_gateways: tuple[str, ...] = ("gw-bar",),
+        admitted_gateways: tuple[str, ...] = ("NaiveBarGateway",),
     ) -> None:
         self.owner_id, self.features, self.admitted_gateways = owner_id, features, admitted_gateways
         self.session, self.planner, self.policy = session, planner, dict(policy)

@@ -164,3 +164,204 @@ def validate_fixed_contract(symbol: str, product: str) -> None:
     variety, month = extract_variety_and_date(exchange_symbol)
     if not 1 <= int(month[-2:]) <= 12 or product not in (variety, f"{exchange.value}.{variety}"):
         raise ValueError("daily next_open requires a physical contract of the declared product")
+
+
+def fixed_execution_points(inputs: Any, day: Any, symbol: str) -> list[tuple[datetime, Any]]:
+    """Read the preplanned physical execution observations for a fixed instrument."""
+    from joseph_mini.batch import _weight_events
+
+    with closing(
+        stream := _weight_events(inputs, CAPABILITY, {CoverageCell(CAPABILITY, day, symbol)})
+    ):
+        daily = [row for _, row in stream]
+    with closing(
+        stream := _weight_events(
+            inputs, OPEN_CAPABILITY, {CoverageCell(OPEN_CAPABILITY, day, symbol)}
+        )
+    ):
+        opens = list(stream)
+    return [
+        (datetime.fromisoformat(row["timestamp"]), row)
+        for row in execution_points(day, symbol, daily, opens)
+    ]
+
+
+def dynamic_execution_points(
+    day: Any,
+    contracts: set[str],
+    config: Any,
+    providers: Any,
+    admission_cache: Any,
+    work_dir: Any,
+    cache: Any,
+    manifests: Any,
+    base_dir: Any,
+    provenance: Any,
+) -> list[tuple[datetime, Any]]:
+    """Admit each selected, held or pending physical contract independently."""
+    from joseph_mini.batch import _admit_cached, _merged_events, _read_provenance
+
+    stamped: list[tuple[datetime, Any]] = []
+    for symbol in sorted(contracts):
+        rows: dict[str, list[Any]] = {}
+        for capability in (CAPABILITY, OPEN_CAPABILITY):
+            cells = {CoverageCell(capability, day, symbol)}
+            provider, admitted = _admit_cached(
+                config,
+                capability,
+                cells,
+                providers,
+                admission_cache,
+                work_dir=work_dir / day.isoformat() / capability,
+                cache_dir=cache,
+                manifests=manifests,
+                revisions=tuple(base_dir / p for p in config.dal.revisions.get(capability, ())),
+                allow_manifest_subset=True,
+            )
+            provenance.append(_read_provenance(capability, provider, admitted, admission_cache))
+            with closing(stream := _merged_events(capability, admitted, cells)):
+                rows[capability] = list(stream)
+        points = execution_points(
+            day, symbol, [row for _, row in rows[CAPABILITY]], rows[OPEN_CAPABILITY]
+        )
+        stamped.extend((datetime.fromisoformat(row["timestamp"]), row) for row in points)
+    return stamped
+
+
+def plan_execution_inputs(
+    config: Any, strategy: Any, products: Any, sessions: Any, uses_selector: bool, demands: Any
+) -> None:
+    """Validate the daily execution configuration before data admission."""
+    from joseph_mini.batch import BatchError, _instruments
+
+    participation = config.trading_gateway.params.get("participation")
+    if (
+        isinstance(participation, bool)
+        or not isinstance(participation, (int, float))
+        or not 0 < participation <= 1
+    ):
+        raise BatchError("daily next_open requires gateway participation in (0, 1]")
+    instruments = _instruments(strategy)
+    if len(instruments) != 1 or len(products) != 1:
+        raise BatchError("daily next_open requires one instrument and product")
+    if uses_selector:
+        if not config.dal.sources.get(OPEN_CAPABILITY):
+            raise BatchError("configure sources for futures_open")
+    else:
+        validate_fixed_contract(instruments[0], products[0])
+        demands.setdefault(OPEN_CAPABILITY, set()).update(
+            CoverageCell(OPEN_CAPABILITY, day, instruments[0]) for day in sessions
+        )
+
+
+def validate_history_clock(cells: Any, calendar: Any) -> None:
+    """Require a single declared physical clock for every mapping session."""
+    from joseph_mini.batch import BatchError
+
+    for day in calendar[1:]:
+        selected = [cell for cell in cells if cell.day == day]
+        if len(selected) != 1 or not selected[0].symbol:
+            raise BatchError(f"selection history requires one physical daily clock on {day}")
+
+
+def selection_history(
+    day: Any,
+    calendar: Any,
+    lookback: int,
+    inputs: Any,
+    before_day: Any,
+    snapshots: Any,
+    records: Any,
+    config: Any,
+    providers: Any,
+    admission_cache: Any,
+    work_dir: Any,
+    cache: Any,
+    manifests: Any,
+    base_dir: Any,
+    provenance: Any,
+) -> list[Any]:
+    """Resolve each requested segment at its own admitted daily decision clock."""
+    from math import isfinite
+    from types import MappingProxyType
+
+    from joseph_dal.preflight import GapError
+
+    from joseph_mini.batch import (
+        BatchError,
+        _admit_cached,
+        _merged_events,
+        _read_provenance,
+        _weight_events,
+    )
+
+    index = calendar.index(day)
+    start = max(1, index - lookback + 1)
+    for position in range(start, index + 1):
+        current, previous = calendar[position], calendar[position - 1]
+        if current in records:
+            continue
+        if current not in snapshots:
+            cells = {cell for cell in inputs.strategy_cells[CAPABILITY] if cell.day == current}
+            with closing(stream := _weight_events(inputs, CAPABILITY, cells)):
+                clocks = {stamp for stamp, _ in stream}
+            if len(clocks) != 1:
+                raise BatchError(f"missing or ambiguous daily history clock on {current}")
+            before_day(current, clocks.pop())
+        for snapshot in snapshots[current]:
+            item = {
+                "day": current,
+                "previous_day": previous,
+                "selector": snapshot.selector,
+                "contract": snapshot.contract,
+                "cutoff": snapshot.cutoff,
+                "reason": snapshot.reason,
+                "previous_close": None,
+                "close": None,
+                "previous_close_known_at": None,
+                "close_known_at": None,
+            }
+            if snapshot.contract is not None:
+                for bar_day, field in ((previous, "previous_close"), (current, "close")):
+                    cells = {CoverageCell(CAPABILITY, bar_day, snapshot.contract)}
+                    try:
+                        provider, admitted = _admit_cached(
+                            config,
+                            CAPABILITY,
+                            cells,
+                            providers,
+                            admission_cache,
+                            work_dir=work_dir / current.isoformat() / "history",
+                            cache_dir=cache,
+                            manifests=manifests,
+                            revisions=tuple(
+                                base_dir / p for p in config.dal.revisions.get(CAPABILITY, ())
+                            ),
+                            allow_manifest_subset=True,
+                        )
+                    except BatchError as exc:
+                        if not isinstance(exc.__cause__, GapError):
+                            raise
+                        item["reason"] = "missing daily close"
+                        break
+                    provenance.append(
+                        _read_provenance(CAPABILITY, provider, admitted, admission_cache)
+                    )
+                    with closing(stream := _merged_events(CAPABILITY, admitted, cells)):
+                        rows = list(stream)
+                    if len(rows) != 1 or rows[0][0] > snapshot.cutoff:
+                        item["reason"] = "daily close unavailable at cutoff"
+                        break
+                    close = rows[0][1].get("close")
+                    if (
+                        isinstance(close, bool)
+                        or not isinstance(close, (int, float))
+                        or not isfinite(close)
+                        or close <= 0
+                    ):
+                        item["reason"] = "invalid daily close"
+                        break
+                    item[field] = close
+                    item[field + "_known_at"] = rows[0][0]
+            records.setdefault(current, []).append(MappingProxyType(item))
+    return [item for position in range(start, index + 1) for item in records[calendar[position]]]

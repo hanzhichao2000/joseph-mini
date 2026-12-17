@@ -51,7 +51,7 @@ def plugin(tmp_path, monkeypatch):
     (tmp_path / "fake_owner_plugin.py").write_text("""class FakeOwner:
     owner_id = "fake"
     features = ("bar",)
-    admitted_gateways = ("gw-bar",)
+    admitted_gateways = ("NaiveBarGateway",)
     def __init__(self, session, planner): self.session, self.planner = session, planner
     def submit_logical(self, *args, **kwargs): pass
     def submit_physical(self, *args, **kwargs): pass

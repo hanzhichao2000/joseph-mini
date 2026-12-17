@@ -251,7 +251,7 @@
                 "report_id": "fill3",
                 "order_id": "child",
                 "kind": "fill",
-                "gateway_id": "gw-bar",
+                "gateway_id": "NaiveBarGateway",
                 "venue_clock": "2025-01-01T09:00:00",
                 "quantity": 3,
                 "price": 100,
@@ -274,7 +274,7 @@
                 "report_id": "fill1",
                 "order_id": "child",
                 "kind": "fill",
-                "gateway_id": "gw-bar",
+                "gateway_id": "NaiveBarGateway",
                 "venue_clock": "2025-01-01T09:01:00",
                 "quantity": 1,
                 "price": 100,
@@ -293,14 +293,14 @@
                 "report_id": "cancel",
                 "order_id": "child",
                 "kind": "cancel",
-                "gateway_id": "gw-bar",
+                "gateway_id": "NaiveBarGateway",
                 "venue_clock": "2025-01-01T09:02:00"
               },
               {
                 "report_id": "cancel",
                 "order_id": "child",
                 "kind": "cancel",
-                "gateway_id": "gw-bar",
+                "gateway_id": "NaiveBarGateway",
                 "venue_clock": "2025-01-01T09:02:00"
               }
             ]
@@ -368,7 +368,7 @@
             "report_id": "fill3",
             "order_id": "child",
             "kind": "fill",
-            "gateway_id": "gw-bar",
+            "gateway_id": "NaiveBarGateway",
             "venue_clock": "2025-01-01T09:00:00",
             "quantity": 3,
             "price": 100,
@@ -378,7 +378,7 @@
             "report_id": "fill1",
             "order_id": "child",
             "kind": "fill",
-            "gateway_id": "gw-bar",
+            "gateway_id": "NaiveBarGateway",
             "venue_clock": "2025-01-01T09:01:00",
             "quantity": 1,
             "price": 100,
@@ -471,7 +471,7 @@
                 "report_id": "cancel",
                 "order_id": "child",
                 "kind": "cancel",
-                "gateway_id": "gw-bar",
+                "gateway_id": "NaiveBarGateway",
                 "venue_clock": "2025-01-01T09:02:00"
               }
             ]
@@ -586,7 +586,7 @@
                 "report_id": "cancel",
                 "order_id": "child",
                 "kind": "cancel",
-                "gateway_id": "gw-bar",
+                "gateway_id": "NaiveBarGateway",
                 "venue_clock": "2025-01-01T09:02:00"
               }
             ]
@@ -715,7 +715,7 @@
                 "report_id": "cancel",
                 "order_id": "child",
                 "kind": "cancel",
-                "gateway_id": "gw-bar",
+                "gateway_id": "NaiveBarGateway",
                 "venue_clock": "2025-01-01T09:02:00"
               }
             ]
@@ -825,7 +825,7 @@
                 "report_id": "cancel",
                 "order_id": "child",
                 "kind": "cancel",
-                "gateway_id": "gw-bar",
+                "gateway_id": "NaiveBarGateway",
                 "venue_clock": "2025-01-01T09:03:00"
               }
             ]
@@ -934,7 +934,7 @@
                 "report_id": "cancel",
                 "order_id": "child",
                 "kind": "cancel",
-                "gateway_id": "gw-bar",
+                "gateway_id": "NaiveBarGateway",
                 "venue_clock": "2025-01-01T09:03:00"
               }
             ]
@@ -1081,7 +1081,7 @@
                 "report_id": "f1",
                 "order_id": "s1",
                 "kind": "fill",
-                "gateway_id": "gw-bar",
+                "gateway_id": "NaiveBarGateway",
                 "venue_clock": "2025-01-01T09:01:00",
                 "quantity": 4,
                 "price": 100,
@@ -1126,7 +1126,7 @@
                 "report_id": "f2",
                 "order_id": "s2",
                 "kind": "fill",
-                "gateway_id": "gw-bar",
+                "gateway_id": "NaiveBarGateway",
                 "venue_clock": "2025-01-01T09:02:30",
                 "quantity": 2,
                 "price": 100,
@@ -1154,7 +1154,7 @@
                 "report_id": "f2b",
                 "order_id": "s2",
                 "kind": "fill",
-                "gateway_id": "gw-bar",
+                "gateway_id": "NaiveBarGateway",
                 "venue_clock": "2025-01-01T09:03:00",
                 "quantity": 1,
                 "price": 100,
@@ -1182,7 +1182,7 @@
                 "report_id": "f3",
                 "order_id": "s3",
                 "kind": "fill",
-                "gateway_id": "gw-bar",
+                "gateway_id": "NaiveBarGateway",
                 "venue_clock": "2025-01-01T09:04:00",
                 "quantity": 3,
                 "price": 100,
@@ -1249,7 +1249,7 @@
             "report_id": "f1",
             "order_id": "s1",
             "kind": "fill",
-            "gateway_id": "gw-bar",
+            "gateway_id": "NaiveBarGateway",
             "venue_clock": "2025-01-01T09:01:00",
             "quantity": 4,
             "price": 100,
@@ -1259,7 +1259,7 @@
             "report_id": "f2",
             "order_id": "s2",
             "kind": "fill",
-            "gateway_id": "gw-bar",
+            "gateway_id": "NaiveBarGateway",
             "venue_clock": "2025-01-01T09:02:30",
             "quantity": 2,
             "price": 100,
@@ -1269,7 +1269,7 @@
             "report_id": "f2b",
             "order_id": "s2",
             "kind": "fill",
-            "gateway_id": "gw-bar",
+            "gateway_id": "NaiveBarGateway",
             "venue_clock": "2025-01-01T09:03:00",
             "quantity": 1,
             "price": 100,
@@ -1279,7 +1279,7 @@
             "report_id": "f3",
             "order_id": "s3",
             "kind": "fill",
-            "gateway_id": "gw-bar",
+            "gateway_id": "NaiveBarGateway",
             "venue_clock": "2025-01-01T09:04:00",
             "quantity": 3,
             "price": 100,
@@ -1449,7 +1449,7 @@
                 "report_id": "cancel",
                 "order_id": "child",
                 "kind": "cancel",
-                "gateway_id": "gw-bar",
+                "gateway_id": "NaiveBarGateway",
                 "venue_clock": "2025-01-01T09:03:00"
               }
             ]
@@ -1489,15 +1489,15 @@
   ],
   "digests": {
     "deadline_cancel_and_distinct_reasons": "48acd4c8fe6e4ee660365f100b619547f026694525e8e0865f317e1eeaf464b2",
-    "deadline_delta_race_and_duplicate_confirm": "1c938ee68639b85930e9068d51525d291e15580efac62513e93d764cbcb308bb",
-    "deadline_delta_refusals_and_abandonment": "4d03ec4d4dc74a5bc735dda8680ac10d81d03a661ec2fca67d47e8ee9d1fdeed",
-    "deadline_delta_empty": "016f6b548e6b5d1eb7ba5b2198cf83e7dac1890f61d233d97f214c54c271da6a",
-    "deadline_delta_risk_refusal": "5004c945405c451bd3869f533853ea94c3a6ef97d71c492fc9fbf736e5bf38d1",
-    "deadline_no_gap_fill": "952700cdbdfd081535b9dd3d5b04f71f2989f19160c38be0a1d2f5c3e8db25d8",
-    "deadline_window_overtakes": "1d52830915651cdf491c6211063c0728ad14cc4860bea3615abe6482ceb58a34",
-    "stepping_wakeup_and_event_order": "84f3219dbc2e3dcefcaa04686af054411726549029b7a4e8ba93942a867a9333",
+    "deadline_delta_race_and_duplicate_confirm": "ff83a1ccbe2f47b53edd2d4b517fe75ff3b1a1fdcc44e053a8512be5290d80e7",
+    "deadline_delta_refusals_and_abandonment": "1b8d2d144304669de5b05b16b1379fea3a0b7167ccf760516aec023aa9694223",
+    "deadline_delta_empty": "3c4596e7e9f755e5f0733b50b0636775872cba6fdda82cba9eab9dc26e0062eb",
+    "deadline_delta_risk_refusal": "a01cf2bea334eda11986e78db42a310dfe7eca8574698aca10952545fe8edf6c",
+    "deadline_no_gap_fill": "6e289665cf3c8bd0bcb92c0a54467950b278c787ea42a0b97b7df7c37c917725",
+    "deadline_window_overtakes": "ac9bc480a4c8d75a32fa9f8c1ee67c4c77739c7491e33ab57a196c89815d0682",
+    "stepping_wakeup_and_event_order": "4d77a8ffd431603cc4508437ecd53c146845263fb2191044d88c675d1cced1f7",
     "unsupported_owner_capabilities_refused": "9daba3ba84c85a9b7528a565191004e550a0c8389550949cb3f55adac9eab5c7",
     "invalid_algo_and_timing_combinations_refused": "9024d3c437d6a5cf4830f533cf64cb907f522ffbed209003c42aa88d83e7c432",
-    "window_cancel_without_delta": "f103680b416c851bb23470f582eb7561cef5365afa63b7f7ae90e173f159047f"
+    "window_cancel_without_delta": "3d872e600c6f5748e272cf0f19ac282b5e23df08f19db4e6b2ca0cb391c95163"
   }
 }

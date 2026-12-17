@@ -280,3 +280,57 @@ def test_account_bindings_fail_before_provider_access(
     if case == "multiple":
         assert "NotImplemented" in error
     assert not output.exists()
+
+
+@pytest.mark.parametrize("kind", ["STRATEGIES", "DAL_PROVIDERS"])
+def test_duplicate_plugin_registration_rejected_before_data(monkeypatch, kind):
+    class Component:
+        provider_id = "shared"
+
+    first, second = ModuleType("first_plugin"), ModuleType("second_plugin")
+    setattr(first, kind, {"shared": Component})
+    setattr(second, kind, {"shared": Component})
+    monkeypatch.setattr(
+        batch, "import_module", lambda name: {first.__name__: first, second.__name__: second}[name]
+    )
+    with pytest.raises(batch.BatchError, match="duplicate plugin registration"):
+        batch._load_plugins(["first_plugin", "second_plugin"])
+
+
+@pytest.mark.parametrize("kind", ["STRATEGIES", "DAL_PROVIDERS"])
+def test_conflict_precedes_factor_construction(tmp_path, config, monkeypatch, kind):
+    import sys
+
+    constructed = []
+
+    class Factor:
+        def __init__(self):
+            constructed.append(True)
+
+    first, second = ModuleType("first_plugin"), ModuleType("second_plugin")
+    first.FACTORS = {"RecordingFactor": Factor}
+    for module in (first, second):
+        setattr(module, kind, {"shared": type("Component", (), {})})
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    config["plugins"] = [first.__name__, second.__name__]
+    config["factors"] = [{"id": "record", "klass": "RecordingFactor"}]
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    loaded = load_config(path).model_copy(update={"execution_params": {"test": True}})
+    from joseph_mini import batch_config
+
+    executions = []
+
+    def record_execution(_config):
+        executions.append(True)
+        raise RuntimeError("execution constructed")
+
+    monkeypatch.setattr(batch_config, "open_configured_execution", record_execution)
+    with pytest.raises(RuntimeError, match="execution constructed"):
+        batch_config.validate_execution_config(loaded)
+    assert executions == [True]
+    executions.clear()
+    with pytest.raises(batch.BatchError, match="duplicate"):
+        batch.run_batch(loaded, base_dir=tmp_path, output=tmp_path / "out")
+    assert constructed == []
+    assert executions == []
