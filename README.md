@@ -149,8 +149,12 @@ when that session requires it. With DAL replay verification, an eligible immutab
 checked before replay and again before the results are published. Its actual file reads retain
 the DAL verification rules. For a strategy that demands only its verified incremental clock,
 Mini can reuse the admitted clock history when all fields are visible at each bar and trading
-days arrive in order. Otherwise it uses the general as-of path. Replay manifests keep their
-exact-demand validation on every read.
+days arrive in order. Otherwise it uses the general as-of path. Replay manifests retain DAL's
+exact-demand and source validation. For contract catalog and observation selector reads, Mini
+validates the complete manifest demand and uses it only when it covers the requested session cells.
+Selector plugins receive a scoped view of the verified revisions and manifest demand for each
+request; the run provenance retains the original admission. This constrains supported scoped reads,
+not direct filesystem access by in-process plugins.
 
 Published-only providers of contract days, contract or index five-minute bars, contract
 catalogs or observations require one file provider in `dal.sources.contract-authority`.
@@ -344,6 +348,31 @@ the same cash sessions and an execution-date to eligible-symbols mapping.
 Both let weights drift between reviews. The funded benchmark sizes whole
 units against a common budget after reserving fees on net trades. It honors
 cash payment dates, conversions and suspensions.
+
+### Composite weight decisions
+
+A weight strategy may expose `decide_composite(as_of, view)` and return mappings
+with `signal`, `as_of`, `selector`, and `weight`. The host requires a current,
+visible mapping from its admitted data, combines contributions for the same
+contract and instant, and invokes the strategy's `build_composite_targets`.
+The run record's universe entries retain individual contributions and their
+selector receipts. Strategies may declare `additional_instruments` as a tuple
+of distinct selectors alongside `primary_instrument`; each selector requires
+an admitted snapshot at the same cutoff. Signals resolving to one contract
+are combined, while different contracts retain separate targets and share the
+same account budget. A missing or conflicting mapping fails before sizing.
+A fixed physical leg requires a verified catalog scope containing that exact
+contract and a visible contract-day product at the same cutoff. Dynamic
+selectors provide their catalog scopes; an all-fixed strategy may declare a
+unique `catalog_products` tuple of catalog IDs, or use its `products` tuple
+when those IDs already match the catalog. Catalog scopes select data only;
+they do not assert product identity. The run records the catalog receipt.
+Missing, expired, conflicting or late evidence fails without inferring product
+identity from a contract name.
+
+The synthetic cash example declares its two symbols to be assets when calling
+Alpha's selector. It requires an Alpha version with the `granularity` argument;
+update and lock the compatible dependency before using that example.
 
 ### Cash accounts with external strategy plans
 

@@ -1,0 +1,234 @@
+from datetime import UTC, date, datetime, timedelta
+
+import pytest
+from joseph_alpha._composite_strategy import CompositeWeightStrategy
+from joseph_dal.universe_filter import Receipt, Resolved
+from test_batch_weights import rows
+
+from joseph_mini.portfolio import EqualNotionalAllocation
+from joseph_mini.weights import WeightDecision, WeightReplay, WeightStrategyError
+
+DAY = date(2025, 1, 2)
+PREVIOUS = date(2024, 12, 31)
+CUTOFF = datetime(2025, 1, 2, 1, 30, tzinfo=UTC)
+STAMP = CUTOFF + timedelta(minutes=5)
+
+
+class Plugin:
+    def __init__(self, mappings):
+        self.mappings = mappings
+        self.calls = []
+
+    def resolve(self, day, previous, inputs, selector, instance, config):
+        self.calls.append(selector)
+        receipt = Receipt(
+            "futures", "rule", selector, instance, (), (), day, previous, inputs["cutoff"], "1"
+        )
+        return Resolved(self.mappings[selector], receipt)
+
+
+def prepared(mappings):
+    replay = WeightReplay(
+        ("IF",),
+        "Asia/Shanghai",
+        EqualNotionalAllocation(3_000_000),
+        3_000_000,
+        "instance",
+        CompositeWeightStrategy(),
+        instance="instance",
+    )
+    replay.allocation.share(1)
+    bars = replay.load(rows(), [DAY])
+    replay.retain_bar_window(DAY, 0, [DAY], bars)
+    plugin = Plugin(mappings)
+    for selector in mappings:
+        replay.prepare_snapshot(DAY, PREVIOUS, CUTOFF, selector, plugin, {}, {})
+    return replay
+
+
+def signal(name, selector, weight):
+    return {"signal": name, "selector": selector, "as_of": STAMP, "weight": weight}
+
+
+def test_two_selectors_and_aliases_resolve_before_one_portfolio_allocation():
+    r = prepared(
+        {"CFFEX.IF*1": "CFFEX.IF2502", "CFFEX.IF*2": "CFFEX.IF2503", "CFFEX.IF@1": "CFFEX.IF2502"}
+    )
+    decision = WeightDecision(
+        STAMP,
+        (),
+        (
+            signal("a", "CFFEX.IF*1", 0.4),
+            signal("b", "CFFEX.IF@1", -0.1),
+            signal("c", "CFFEX.IF*2", 0.2),
+        ),
+    )
+    plan = r.plan(DAY, [decision], ())
+    assert [entry[0] for entry in plan.opportunities] == ["CFFEX.IF2502", "CFFEX.IF2503"]
+    assert [entry[1] for entry in plan.opportunities] == pytest.approx([1, 2 / 3])
+    assert [[v["signal"] for v in u["contributions"]] for u in r.universe] == [["a", "b"], ["c"]]
+    assert [len(u["receipts"]) for u in r.universe] == [2, 1]
+
+
+def test_cached_snapshot_cutoff_must_not_change():
+    r = prepared({"CFFEX.IF*1": "CFFEX.IF2502"})
+    with pytest.raises(WeightStrategyError):
+        r.prepare_snapshot(
+            DAY, PREVIOUS, CUTOFF + timedelta(minutes=1), "CFFEX.IF*1", Plugin({}), {}, {}
+        )
+
+
+def test_receipt_conflict_is_rejected_before_allocation():
+    from dataclasses import replace
+
+    selector = "CFFEX.IF*1"
+    r = prepared({selector: "CFFEX.IF2502"})
+    snapshot = r._selector_snapshots[(DAY, selector)]
+    r._selector_snapshots[(DAY, selector)] = replace(
+        snapshot, receipt=replace(snapshot.receipt, selector="CFFEX.IF*2")
+    )
+    with pytest.raises(WeightStrategyError, match="receipt"):
+        r.plan(DAY, [WeightDecision(STAMP, (), (signal("a", selector, 0.3),))], ())
+    assert not r.allocation.sizings
+
+
+def test_rolling_one_selector_does_not_close_another_current_contract():
+    from joseph_mini.trading.models import Position
+
+    s1, s2 = "CFFEX.IF*1", "CFFEX.IF*2"
+    r = prepared({s1: "CFFEX.IF2502", s2: "CFFEX.IF2503"})
+    previous_cutoff = CUTOFF - timedelta(days=1)
+    r.prepare_snapshot(
+        PREVIOUS,
+        PREVIOUS - timedelta(days=1),
+        previous_cutoff,
+        s1,
+        Plugin({s1: "CFFEX.IF2503"}),
+        {},
+        {},
+    )
+    position = Position(
+        symbol="CFFEX.IF2503",
+        direction="LONG",
+        quantity=1,
+        yd_quantity=1,
+        avg_price=3000,
+        open_trading_date=PREVIOUS,
+        margin=90000,
+    )
+    plan = r.plan(
+        DAY, [WeightDecision(STAMP, (), (signal("a", s1, 0.3), signal("b", s2, 0.2)))], (position,)
+    )
+    assert plan.opportunities[0][2] == {"CFFEX.IF2502"}
+    assert plan.opportunities[1][2] == {"CFFEX.IF2503"}
+
+
+def test_an_ambiguous_product_alias_and_wrong_timestamp_fail():
+    from joseph_mini.weights import _Context
+
+    s1, s2 = "CFFEX.IF*1", "CFFEX.IF*2"
+    r = prepared({s1: "CFFEX.IF2502", s2: "CFFEX.IF2503"})
+    context = _Context(r, DAY, STAMP, r._daily_snapshots[DAY])
+    with pytest.raises(WeightStrategyError):
+        context.composite_identity("IF", STAMP)
+    with pytest.raises(WeightStrategyError):
+        context.composite_identity(s1, STAMP + timedelta(minutes=1))
+
+
+def test_two_contracts_use_one_account_and_charge_each_fill_once():
+    from cost_stub import Costs
+    from gateway_stub import gateway_engine
+
+    s1, s2 = "CFFEX.IF*1", "CFFEX.IF*2"
+    r = prepared({s1: "CFFEX.IF2502", s2: "CFFEX.IF2503"})
+    plan = r.plan(
+        DAY, [WeightDecision(STAMP, (), (signal("a", s1, 0.3), signal("b", s2, 0.2)))], ()
+    )
+    engine = gateway_engine(
+        initial_capital=3_000_000,
+        multiplier=300,
+        margin_rate=0.1,
+        cost_inputs=Costs(rate=0.0001, multiplier=300),
+    )
+    result = engine.replay_target_day(
+        trading_date=DAY,
+        opportunities=plan.opportunities,
+        settlement_price=plan.settlement_price,
+        settlement_timestamp=plan.settlement_timestamp,
+        margin_rates=plan.margin_rates,
+    )
+    assert len(result.fills) == 2
+    assert sum(fill.fee for fill in result.fills) == pytest.approx(150)
+    assert result.capital == pytest.approx(3_000_000 - 150)
+    assert sum(
+        fill.fill_quantity * fill.fill_price * 300 for fill in result.fills
+    ) == pytest.approx(1_500_000)
+
+
+def test_roll_closes_old_and_opens_new_once_with_costs():
+    from cost_stub import Costs
+    from gateway_stub import gateway_engine
+
+    next_day = date(2025, 1, 3)
+    next_cutoff = CUTOFF + timedelta(days=1)
+    next_stamp = STAMP + timedelta(days=1)
+    s1, s2 = "CFFEX.IF*1", "CFFEX.IF*2"
+    r = WeightReplay(
+        ("IF",),
+        "Asia/Shanghai",
+        EqualNotionalAllocation(3_000_000),
+        3_000_000,
+        "instance",
+        CompositeWeightStrategy(),
+        instance="instance",
+    )
+    r.allocation.share(1)
+    bars = r.load(rows(), [DAY, next_day])
+    r.retain_bar_window(DAY, 0, [DAY, next_day], bars)
+    r.prepare_snapshot(DAY, PREVIOUS, CUTOFF, s1, Plugin({s1: "CFFEX.IF2502"}), {}, {})
+    first = r.plan(DAY, [WeightDecision(STAMP, (), (signal("a", s1, 0.3),))], ())
+    engine = gateway_engine(
+        initial_capital=3_000_000,
+        multiplier=300,
+        margin_rate=0.1,
+        cost_inputs=Costs(rate=0.0001, multiplier=300),
+    )
+    result1 = engine.replay_target_day(
+        trading_date=DAY,
+        opportunities=first.opportunities,
+        settlement_price=first.settlement_price,
+        settlement_timestamp=first.settlement_timestamp,
+        margin_rates=first.margin_rates,
+    )
+    bars = r.load_bars(rows()["contract-bars-5m"])
+    r.retain_bar_window(next_day, 0, [DAY, next_day], bars)
+    for selector in (s1, s2):
+        r.prepare_snapshot(
+            next_day, DAY, next_cutoff, selector, Plugin({selector: "CFFEX.IF2503"}), {}, {}
+        )
+    signals = (
+        {"signal": "a", "selector": s1, "as_of": next_stamp, "weight": 0.3},
+        {"signal": "b", "selector": s2, "as_of": next_stamp, "weight": 0.2},
+    )
+    second = r.plan(next_day, [WeightDecision(next_stamp, (), signals)], result1.positions)
+    assert second.opportunities[0][2] == {"CFFEX.IF2502", "CFFEX.IF2503"}
+    result2 = engine.replay_target_day(
+        trading_date=next_day,
+        opportunities=second.opportunities,
+        settlement_price=second.settlement_price,
+        settlement_timestamp=second.settlement_timestamp,
+        margin_rates=second.margin_rates,
+    )
+    assert [(f.symbol, f.offset) for f in result2.fills] == [
+        ("CFFEX.IF2502", "CLOSE"),
+        ("CFFEX.IF2503", "OPEN"),
+    ]
+    assert sum(f.fee for f in (*result1.fills, *result2.fills)) == pytest.approx(330)
+    assert result2.capital == pytest.approx(3_000_000 - 330)
+
+
+def test_fixed_contract_without_catalog_authority_fails_closed():
+    r = prepared({"CFFEX.IF2502": "CFFEX.IF2502"})
+    with pytest.raises(WeightStrategyError, match="authority receipt"):
+        r.plan(DAY, [WeightDecision(STAMP, (), (signal("a", "CFFEX.IF2502", 0.3),))], ())
+    assert not r.allocation.sizings

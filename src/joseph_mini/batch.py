@@ -590,6 +590,20 @@ class _PinnedWindow:
         return self.provider, PreflightResult(tuple(revisions), [], {"revisions": rows})
 
 
+def _selector_manifest_scope(
+    capability: str, provider: str, admitted: PreflightResult, cells: Iterable[CoverageCell]
+) -> PreflightResult:
+    """Expose requested cells from an already fully verified replay manifest."""
+    requested = frozenset(cells)
+    _, scoped = _PinnedWindow(capability, requested, provider, admitted, frozenset()).scoped(
+        requested
+    )
+    manifest = dict(admitted.manifest)
+    manifest["demand"] = _scope_rows(requested)
+    manifest["revisions"] = scoped.manifest["revisions"]
+    return PreflightResult(scoped.revisions, [], manifest)
+
+
 class _WindowAdmission:
     """Verified optional coverage, selected as a whole for each actual read demand."""
 
@@ -807,14 +821,19 @@ def _prepare_window_admissions(
             if capability in _GOVERNED:
                 demands.setdefault(capability, set()).update(cells)
         if instance.uses_selector:
-            primary = strategy.primary_instrument  # type: ignore[attr-defined]
-            plugin = require_filter(dict(universe_plugins), primary)
-            name = next(key for key, value in universe_plugins.items() if value is plugin)
-            options = config.filters.filters.get(name, {}) if config.filters else {}
             previous = [history[history.index(day) - 1] for day in days if history.index(day) > 0]
             demands.setdefault("contract-catalog", set()).update(
-                plugin.expand([primary], previous, options).items
+                CoverageCell("contract-catalog", day, product)
+                for day in previous
+                for product in _fixed_catalog_products(strategy)
             )
+            for selector in filter(_is_selector, _instruments(strategy)):
+                plugin = require_filter(dict(universe_plugins), selector)
+                name = next(key for key, value in universe_plugins.items() if value is plugin)
+                options = config.filters.filters.get(name, {}) if config.filters else {}
+                demands.setdefault("contract-catalog", set()).update(
+                    plugin.expand([selector], previous, options).items
+                )
             demands.setdefault(CONTRACT_BARS, set()).update(
                 CoverageCell(CONTRACT_BARS, day, product)
                 for day in days
@@ -984,22 +1003,26 @@ def _prepare_pinned_admissions(
                 declared.setdefault(capability, set()).update(cells)
         if instance.uses_selector:
             strategy = instance.strategy
-            primary = strategy.primary_instrument  # type: ignore[attr-defined]
-            try:
-                plugin = require_filter(dict(universe_plugins), primary)
-            except ValueError:
-                # The first session still reports a selector no activated plugin owns.
-                continue
-            name = next(key for key, value in universe_plugins.items() if value is plugin)
-            options = config.filters.filters.get(name, {}) if config.filters else {}
             days = tuple(getattr(strategy, "sessions", ()))
             history = (*getattr(strategy, "warmup_dates", ()), *days)
-            # A session demands the catalog of the session before it, as in the automatic path.
             previous = [history[history.index(day) - 1] for day in days if history.index(day) > 0]
             if "contract-catalog" in config.dal.revisions:
                 sessions.setdefault("contract-catalog", set()).update(
-                    plugin.expand([primary], previous, options).items
+                    CoverageCell("contract-catalog", day, product)
+                    for day in previous
+                    for product in _fixed_catalog_products(strategy)
                 )
+            for selector in filter(_is_selector, _instruments(strategy)):
+                try:
+                    plugin = require_filter(dict(universe_plugins), selector)
+                except ValueError:
+                    continue
+                name = next(key for key, value in universe_plugins.items() if value is plugin)
+                options = config.filters.filters.get(name, {}) if config.filters else {}
+                if "contract-catalog" in config.dal.revisions:
+                    sessions.setdefault("contract-catalog", set()).update(
+                        plugin.expand([selector], previous, options).items
+                    )
             if CONTRACT_BARS in config.dal.revisions:
                 sessions.setdefault(CONTRACT_BARS, set()).update(
                     CoverageCell(CONTRACT_BARS, day, product)
@@ -1138,8 +1161,9 @@ def _execution_cost_inputs(
 
 
 def _calendar_end(config: BatchConfig, strategy: Strategy, end: date) -> date:
-    primary = getattr(strategy, "primary_instrument", None)
-    if not config.filters or not isinstance(primary, str) or not any(m in primary for m in "%@$*"):
+    if not config.filters or not getattr(strategy, "primary_instrument", None):
+        return end
+    if not any(map(_is_selector, _instruments(strategy))):
         return end
     limits = [
         options["min_sessions_before_expiry"]
@@ -1520,11 +1544,9 @@ def run_batch(
                         raise ValueError("expected dated coverage cells")
                     demands.setdefault(cell.capability_id, set()).add(cell)
                 strategy_cells = {capability: set(cells) for capability, cells in demands.items()}
-                primary = getattr(strategy, "primary_instrument", None)
-                uses_selector = (
-                    declaration is not None
-                    and isinstance(primary, str)
-                    and any(marker in primary for marker in "%@$*")
+                uses_selector = declaration is not None and (
+                    any(map(_is_selector, _instruments(strategy)))
+                    or bool(_fixed_catalog_products(strategy))
                 )
                 execution = None
                 if declaration is not None:
@@ -1935,6 +1957,50 @@ def run_batch(
     )
 
 
+def _instruments(strategy: Strategy) -> tuple[str, ...]:
+    """Return the ordered explicit instruments declared by a weight strategy."""
+    primary = getattr(strategy, "primary_instrument", None)
+    additional = getattr(strategy, "additional_instruments", ())
+    if not isinstance(primary, str) or not primary or primary.strip() != primary:
+        raise BatchError("a primary_instrument is required")
+    if not isinstance(additional, tuple) or any(
+        not isinstance(item, str) or not item or item.strip() != item for item in additional
+    ):
+        raise BatchError("additional_instruments must be a tuple of nonempty instruments")
+    values = (primary, *additional)
+    if len(set(values)) != len(values):
+        raise BatchError("instrument declarations must be unique")
+    if additional and not callable(getattr(strategy, "decide_composite", None)):
+        raise BatchError("additional instruments require a composite strategy")
+    return values
+
+
+def _fixed_catalog_products(strategy: Strategy) -> tuple[str, ...]:
+    """Use only explicitly declared catalog scopes for fixed composite legs."""
+    if not callable(getattr(strategy, "decide_composite", None)):
+        return ()
+    instruments = _instruments(strategy)
+    if all(map(_is_selector, instruments)):
+        return ()
+    scopes = getattr(strategy, "catalog_products", None)
+    if scopes is None:
+        if any(map(_is_selector, instruments)):
+            return ()  # The declared dynamic selectors supply the catalog scope.
+        scopes = getattr(strategy, "products", None)
+    if (
+        not isinstance(scopes, tuple)
+        or not scopes
+        or any(not isinstance(item, str) or not item or item.strip() != item for item in scopes)
+        or len(set(scopes)) != len(scopes)
+    ):
+        raise BatchError("catalog_products must be a unique nonempty tuple")
+    return scopes
+
+
+def _is_selector(value: str) -> bool:
+    return any(marker in value for marker in "%@$*")
+
+
 def _weight_products(strategy: Strategy, config: BatchConfig) -> tuple[str, ...]:
     """Validate a weight strategy and return its products."""
     products = getattr(strategy, "products", None)
@@ -2152,6 +2218,16 @@ def _decision_view(view: AsOfView) -> AsOfView:
     return result
 
 
+def _call_weight_decision(strategy: _WeightStrategy, stamp: datetime, view: Any) -> WeightDecision:
+    try:
+        composite = getattr(strategy, "decide_composite", None)
+        if callable(composite):
+            return WeightDecision(stamp, (), tuple(composite(stamp, view)))
+        return WeightDecision(stamp, tuple(strategy.decide(stamp, view)))
+    except Exception as exc:
+        raise BatchError("weight strategy decision failed") from exc
+
+
 def _weight_decisions(
     strategy: _WeightStrategy,
     declaration: _WeightDecisionDeclaration,
@@ -2182,15 +2258,12 @@ def _weight_decisions(
     view = _decision_view(
         cache[day].view_at(stamp, dated_capabilities={CONTRACT_DAY}, verified_clock=verified_clock)
     )
-    try:
-        weights = tuple(strategy.decide(stamp, view))
-    except Exception as exc:
-        raise BatchError("weight strategy decision failed") from exc
+    decision = _call_weight_decision(strategy, stamp, view)
     if views is not None:
         if stamp in views:
             raise BatchError(f"duplicate decision view at {stamp}")
         views[stamp] = view
-    return WeightDecision(stamp, weights)
+    return decision
 
 
 def _coalesce_scoped_revisions(
@@ -2281,15 +2354,12 @@ def _ordered_weight_days(
                 for index in range(first_index, stop):
                     stamp = history.timestamps[index]
                     view = _decision_view(history.view(clock, stamp, start, stop))
-                    try:
-                        weights = tuple(strategy.decide(stamp, view))
-                    except Exception as exc:
-                        raise BatchError("weight strategy decision failed") from exc
+                    decision = _call_weight_decision(strategy, stamp, view)
                     if keep_views:
                         if stamp in day_views:
                             raise BatchError(f"duplicate decision view at {stamp}")
                         day_views[stamp] = view
-                    day_decisions.append(WeightDecision(stamp, weights))
+                    day_decisions.append(decision)
             except BaseException:
                 day_views.clear()
                 view = None
@@ -2405,85 +2475,193 @@ def _replay_weights(
     )
     results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()
+    current_snapshots: dict[date, tuple[DailySnapshot, ...]] = {}
 
     def before_day(day: date, cutoff: datetime) -> DailySnapshot:
-        primary = getattr(strategy, "primary_instrument", None)
-        if not isinstance(primary, str) or not primary:
-            raise BatchError("a primary_instrument is required")
+        instruments = _instruments(strategy)
         index = calendar.index(day)
         if index == 0:
             raise BatchError("a weight strategy requires a previous trading session")
         previous_day = calendar[index - 1]
-        plugin = None
-        admitted_inputs: dict[str, Any] = {}
-        options: dict[str, Any] = {}
-        if uses_selector:
+
+        def fixed_catalogs() -> list[tuple[Any, Any]]:
             from joseph_dal.universe_filter import require_filter
 
-            try:
-                plugin = require_filter(universe_plugins, primary)
-            except ValueError as exc:
-                raise BatchError(
-                    f"invalid or unregistered Universe selector {primary!r} for {instance_id}"
-                ) from exc
-            try:
-                name = next(key for key, value in universe_plugins.items() if value is plugin)
+            gathered: dict[Any, Any] = {}
+            for dynamic in filter(_is_selector, instruments):
+                filter_plugin = require_filter(universe_plugins, dynamic)
+                name = next(
+                    key for key, value in universe_plugins.items() if value is filter_plugin
+                )
                 options = config.filters.filters.get(name, {}) if config.filters else {}
-                catalog_demand = plugin.expand([primary], [previous_day], options)
-                capability = "contract-catalog"
-                provider, catalog = _admit_cached(
+                demand = filter_plugin.expand([dynamic], [previous_day], options)
+                provider, admitted = _admit_cached(
                     config,
-                    capability,
-                    catalog_demand.items,
+                    "contract-catalog",
+                    demand.items,
                     providers,
                     admission_cache,
                     work_dir=work_dir / day.isoformat() / "catalog",
                     cache_dir=cache,
                     manifests=manifests,
-                    revisions=tuple(base_dir / p for p in config.dal.revisions.get(capability, ())),
+                    revisions=tuple(
+                        base_dir / p for p in config.dal.revisions.get("contract-catalog", ())
+                    ),
+                    allow_manifest_subset=True,
                 )
-                provenance.append(_read_provenance(capability, provider, catalog, admission_cache))
-                admitted_inputs["catalog"] = catalog
-                admitted_inputs["calendar"] = (
-                    _expiry_calendar(
-                        day, cutoff, options["min_sessions_before_expiry"], expiry_schedule
+                provenance.append(
+                    _read_provenance("contract-catalog", provider, admitted, admission_cache)
+                )
+                for cell in demand.items:
+                    if cell in gathered:
+                        continue
+                    gathered[cell] = (
+                        _selector_manifest_scope("contract-catalog", provider, admitted, {cell})
+                        if "contract-catalog" in manifests
+                        else admitted
                     )
-                    if "min_sessions_before_expiry" in options
-                    else calendar
+            for product in _fixed_catalog_products(strategy):
+                cell = CoverageCell("contract-catalog", previous_day, product)
+                if cell in gathered:
+                    continue
+                provider, admitted = _admit_cached(
+                    config,
+                    "contract-catalog",
+                    {cell},
+                    providers,
+                    admission_cache,
+                    work_dir=work_dir / day.isoformat() / "catalog",
+                    cache_dir=cache,
+                    manifests=manifests,
+                    revisions=tuple(
+                        base_dir / p for p in config.dal.revisions.get("contract-catalog", ())
+                    ),
+                    allow_manifest_subset=True,
                 )
-                demand = plugin.observation_demand(day, previous_day, catalog, cutoff, primary)
-                if demand.items:
-                    capability = "contract-observation"
-                    provider, observations = _admit_cached(
+                provenance.append(
+                    _read_provenance("contract-catalog", provider, admitted, admission_cache)
+                )
+                gathered[cell] = (
+                    _selector_manifest_scope("contract-catalog", provider, admitted, {cell})
+                    if "contract-catalog" in manifests
+                    else admitted
+                )
+            return list(gathered.items())
+
+        def resolve_one(selector: str) -> DailySnapshot:
+            plugin = None
+            admitted_inputs: dict[str, Any] = {}
+            options: dict[str, Any] = {}
+            if _is_selector(selector):
+                from joseph_dal.universe_filter import require_filter
+
+                try:
+                    plugin = require_filter(universe_plugins, selector)
+                except ValueError as exc:
+                    raise BatchError(
+                        f"invalid or unregistered Universe selector {selector!r} for {instance_id}"
+                    ) from exc
+                try:
+                    name = next(key for key, value in universe_plugins.items() if value is plugin)
+                    options = config.filters.filters.get(name, {}) if config.filters else {}
+                    catalog_demand = plugin.expand([selector], [previous_day], options)
+                    capability = "contract-catalog"
+                    provider, catalog = _admit_cached(
                         config,
                         capability,
-                        demand.items,
+                        catalog_demand.items,
                         providers,
                         admission_cache,
-                        work_dir=work_dir / day.isoformat() / "observations",
+                        work_dir=work_dir / day.isoformat() / "catalog",
                         cache_dir=cache,
                         manifests=manifests,
                         revisions=tuple(
                             base_dir / p for p in config.dal.revisions.get(capability, ())
                         ),
+                        allow_manifest_subset=True,
                     )
                     provenance.append(
-                        _read_provenance(capability, provider, observations, admission_cache)
+                        _read_provenance(capability, provider, catalog, admission_cache)
                     )
-                    admitted_inputs["observations"] = observations
-            except BatchError:
-                raise
-            except Exception as exc:
-                raise BatchError(
-                    f"Universe catalog or observation admission failed for "
-                    f"{instance_id} on {day} ({primary})"
-                ) from exc
+                    visible_catalog = (
+                        _selector_manifest_scope(
+                            capability, provider, catalog, catalog_demand.items
+                        )
+                        if capability in manifests
+                        else catalog
+                    )
+                    admitted_inputs["catalog"] = visible_catalog
+                    admitted_inputs["calendar"] = (
+                        _expiry_calendar(
+                            day, cutoff, options["min_sessions_before_expiry"], expiry_schedule
+                        )
+                        if "min_sessions_before_expiry" in options
+                        else calendar
+                    )
+                    demand = plugin.observation_demand(
+                        day, previous_day, visible_catalog, cutoff, selector
+                    )
+                    if demand.items:
+                        capability = "contract-observation"
+                        provider, observations = _admit_cached(
+                            config,
+                            capability,
+                            demand.items,
+                            providers,
+                            admission_cache,
+                            work_dir=work_dir / day.isoformat() / "observations",
+                            cache_dir=cache,
+                            manifests=manifests,
+                            revisions=tuple(
+                                base_dir / p for p in config.dal.revisions.get(capability, ())
+                            ),
+                            allow_manifest_subset=True,
+                        )
+                        provenance.append(
+                            _read_provenance(capability, provider, observations, admission_cache)
+                        )
+                        admitted_inputs["observations"] = (
+                            _selector_manifest_scope(
+                                capability, provider, observations, demand.items
+                            )
+                            if capability in manifests
+                            else observations
+                        )
+                except BatchError:
+                    raise
+                except Exception as exc:
+                    raise BatchError(
+                        f"Universe catalog or observation admission failed for "
+                        f"{instance_id} on {day} ({selector})"
+                    ) from exc
+            if not _is_selector(selector) and callable(getattr(strategy, "decide_composite", None)):
+                try:
+                    admitted_inputs["fixed_catalogs"] = fixed_catalogs()
+                except Exception as exc:
+                    raise BatchError("fixed composite contract-catalog admission failed") from exc
+            try:
+                return replay.prepare_snapshot(
+                    day, previous_day, cutoff, selector, plugin, admitted_inputs, options
+                )
+            except WeightStrategyError as exc:
+                raise BatchError(str(exc)) from exc
+
+        previous_snapshots = replay._daily_snapshots.copy()
+        previous_selector_snapshots = replay._selector_snapshots.copy()
+        provenance_checkpoint = len(provenance)
         try:
-            return replay.prepare_snapshot(
-                day, previous_day, cutoff, primary, plugin, admitted_inputs, options
-            )
-        except WeightStrategyError as exc:
-            raise BatchError(str(exc)) from exc
+            resolved = tuple(resolve_one(selector) for selector in instruments)
+            if len(instruments) > 1 and any(item.contract is None for item in resolved):
+                raise BatchError("missing composite instrument resolution")
+        except Exception:
+            replay._daily_snapshots.clear()
+            replay._daily_snapshots.update(previous_snapshots)
+            replay._selector_snapshots.clear()
+            replay._selector_snapshots.update(previous_selector_snapshots)
+            del provenance[provenance_checkpoint:]
+            raise
+        current_snapshots[day] = resolved
+        return resolved[0]
 
     def execution_bars(
         day: date, contracts: set[str], stamped: list[tuple[datetime, Any]], *, market_loaded: bool
@@ -2605,7 +2783,9 @@ def _replay_weights(
                     market_loaded = True
                     snapshot = before_day(day, session_cutoff)
             if uses_selector and snapshot is not None:
-                required = carried | ({snapshot.contract} if snapshot.contract else set())
+                required = carried | {
+                    item.contract for item in current_snapshots[day] if item.contract is not None
+                }
                 if required:
                     execution_bars(day, required, stamped, market_loaded=market_loaded)
                     if session_cutoff is None:
@@ -2621,7 +2801,9 @@ def _replay_weights(
                 for stamp, row in stamped
             }
             bar_rows = replay.load_bars((row for _, row in stamped), bar_arrivals)
-            eligible = snapshot is None or snapshot.contract is not None
+            eligible = snapshot is None or any(
+                item.contract is not None for item in current_snapshots[day]
+            )
             allocation = yield SessionCapital(
                 eligible, results[-1][1].capital if results else 0.0, bool(positions or unfinished)
             )
