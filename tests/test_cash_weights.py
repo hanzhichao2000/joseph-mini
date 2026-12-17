@@ -54,11 +54,16 @@ def test_single_position_is_held_and_empty_weights_exit():
     assert rows[2].holdings == {}
 
 
-def test_actual_cli_loads_external_plugin_once(tmp_path):
+@pytest.mark.parametrize("extension", ["yaml", "json"])
+def test_actual_cli_loads_external_plugin_once(tmp_path, extension):
     from pathlib import Path
 
     example = Path(__file__).resolve().parents[1] / "examples" / "cash_batch"
-    config = example / "config.yaml"
+    import yaml
+
+    raw = yaml.safe_load((example / "config.yaml").read_text())
+    config = tmp_path / f"config.{extension}"
+    config.write_text(json.dumps(raw, default=str) if extension == "json" else yaml.safe_dump(raw))
     output = tmp_path / "out"
     env = {**os.environ, "PYTHONPATH": str(example)}
     executable = os.path.join(os.path.dirname(sys.executable), "joseph")
@@ -72,9 +77,16 @@ def test_actual_cli_loads_external_plugin_once(tmp_path):
     assert proc.returncode == 0, proc.stderr
     results = json.loads((output / "cash_daily.json").read_text())
     assert results["simulation"][0]["equity"] == pytest.approx(99950.025)
-    assert json.loads((output / "cash_run.json").read_text())["accounts"]["simulation"][
-        "strategies"
-    ] == ["top assets"]
+    metadata = json.loads((output / "cash_run.json").read_text())
+    assert metadata["accounts"]["simulation"]["strategies"] == ["top assets"]
+    assert metadata["configuration"]["strategies"] == [
+        {
+            "id": "top assets",
+            "klass": raw["strategies"][0]["klass"],
+            "portfolio": "equal",
+            "accounts": ["simulation"],
+        }
+    ]
 
 
 def test_conversion_and_weight_validation():

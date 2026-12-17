@@ -205,7 +205,18 @@ class ComponentConfig(BaseModel):
 
 class StrategyConfig(ComponentConfig):
     portfolio: str = Field(min_length=1)
-    account: str | None = None
+    accounts: list[str] = Field(min_length=1)
+
+    @property
+    def account(self) -> str:
+        return self.accounts[0]
+
+    @field_validator("accounts")
+    @classmethod
+    def unique_accounts(cls, value: list[str]) -> list[str]:
+        if any(not item or item.strip() != item for item in value) or len(set(value)) != len(value):
+            raise ValueError("invalid or duplicate strategy account reference")
+        return value
 
     @field_validator("portfolio", mode="before")
     @classmethod
@@ -439,14 +450,10 @@ class BatchConfig(BaseModel):
         for strategy in self.strategies:
             if strategy.portfolio not in portfolios:
                 raise ConfigError("unknown strategy portfolio reference")
-            if (
-                strategy.account is None
-                and "account" not in strategy.model_fields_set
-                and len(accounts) == 1
-            ):
-                strategy.account = self.accounts[0].id
-            if strategy.account not in accounts:
+            if any(account not in accounts for account in strategy.accounts):
                 raise ConfigError("each strategy must reference a declared account")
+            if len(strategy.accounts) > 1:
+                raise NotImplementedError("multiple accounts per strategy are not implemented")
         for portfolio in self.portfolios:
             if any(
                 "capital" in k.lower()

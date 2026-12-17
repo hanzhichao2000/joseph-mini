@@ -21,9 +21,9 @@ def example(monkeypatch):
 def test_isolated_and_shared_accounts(monkeypatch, tmp_path):
     cfg = example(monkeypatch)
     first = cfg["strategies"][0]
-    first["account"] = "a"
+    first["accounts"] = ["a"]
     cfg["accounts"] = [{"id": "a", "initial_capital": 1000}, {"id": "b", "initial_capital": 100}]
-    cfg["strategies"] += [dict(first, id="other", account="b"), dict(first, id="shared")]
+    cfg["strategies"] += [dict(first, id="other", accounts=["b"]), dict(first, id="shared")]
     cfg["trading_gateway"]["params"]["commission_bp"] = 0
     obj = BatchConfig.model_validate(cfg)
     _, _, portfolios, _, _ = instantiate(obj)
@@ -31,6 +31,13 @@ def test_isolated_and_shared_accounts(monkeypatch, tmp_path):
     run_cash_cli(obj, tmp_path / "out")
     daily = json.loads((tmp_path / "out" / "cash_daily.json").read_text())
     assert set(daily) == {"a", "b"}
+    record = json.loads((tmp_path / "out" / "cash_run.json").read_text())
+    assert record["configuration"]["strategies"] == [
+        {"id": first["id"], "klass": first["klass"], "portfolio": "equal", "accounts": ["a"]},
+        {"id": "other", "klass": first["klass"], "portfolio": "equal", "accounts": ["b"]},
+        {"id": "shared", "klass": first["klass"], "portfolio": "equal", "accounts": ["a"]},
+    ]
+    assert record["accounts"]["a"]["strategies"] == [first["id"], "shared"]
     assert daily["a"][0]["equity"] == 1000
     assert daily["b"][0]["equity"] == 100
     assert daily["a"][1]["equity"] > 1000
@@ -65,8 +72,8 @@ def test_cash_simulators_bound_per_route_and_rechecked_before_fetch(monkeypatch,
     cfg["accounts"] = [
         {"id": key, "kind": "physical", "initial_capital": 1000} for key in ("a", "b")
     ]
-    cfg["strategies"][0]["account"] = "a"
-    cfg["strategies"].append(dict(cfg["strategies"][0], id="second", account="b"))
+    cfg["strategies"][0]["accounts"] = ["a"]
+    cfg["strategies"].append(dict(cfg["strategies"][0], id="second", accounts=["b"]))
     route_var = "JOSEPH_MINI_SIMULATED_ROUTES"
     routes = '{"a":"sim_one","b":"sim_two"}'
     monkeypatch.setenv(route_var, routes)
@@ -114,3 +121,21 @@ def test_shared_cash_rejects_different_rebalance_dates(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="share review dates"):
         run_cash_cli(BatchConfig.model_validate(cfg), tmp_path / "out")
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("binding", [None, "a", [], ["a", "a"], ["missing"]])
+def test_invalid_strategy_account_lists_are_rejected(monkeypatch, binding):
+    cfg = example(monkeypatch)
+    cfg["strategies"][0].pop("account", None)
+    cfg["strategies"][0]["accounts"] = binding
+    with pytest.raises(ValueError):
+        BatchConfig.model_validate(cfg)
+
+
+def test_multiple_valid_accounts_are_not_implemented(monkeypatch):
+    cfg = example(monkeypatch)
+    cfg["accounts"] = [{"id": key, "initial_capital": 1000} for key in ("a", "b")]
+    cfg["strategies"][0].pop("account", None)
+    cfg["strategies"][0]["accounts"] = ["a", "b"]
+    with pytest.raises(NotImplementedError):
+        BatchConfig.model_validate(cfg)

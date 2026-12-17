@@ -24,6 +24,7 @@ def _config(tmp_path):
                     {
                         "id": "strategy-1",
                         "portfolio": "equal",
+                        "accounts": ["main"],
                         "klass": "Example",
                         "params": {"quantity": 2},
                     }

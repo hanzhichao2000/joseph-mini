@@ -6,10 +6,12 @@ accounts:
 strategies:
   - id: strategy-1
     portfolio: equal
+    accounts: [main]
     klass: FixtureStrategy
     params: {quantity: 1}
   - id: strategy-2
     portfolio: equal
+    accounts: [main]
     klass: FixtureStrategy
     params: {quantity: 2}
 dal:

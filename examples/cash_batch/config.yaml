@@ -17,6 +17,7 @@ strategies:
   - id: top assets
     klass: TopK
     portfolio: equal
+    accounts: [simulation]
     params: {factor: trend, k: 2, threshold: 0, rebalance_interval: 5}
 trading_gateway:
   klass: CashBarGateway

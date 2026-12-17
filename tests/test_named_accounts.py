@@ -23,6 +23,7 @@ def data():
                 "id": "long",
                 "klass": "FixtureStrategy",
                 "portfolio": "equal",
+                "accounts": ["a"],
                 "params": {"quantity": 1},
             }
         ],
@@ -37,9 +38,7 @@ def test_defaults_and_explicit_bindings(data):
     assert parsed.gateway == "gw-bar"
     assert parsed.trading_gateway.params == {}
     data["accounts"].append({"id": "b", "initial_capital": 20})
-    with pytest.raises(ConfigError, match="account"):
-        validate_batch_config(data)
-    data["strategies"][0]["account"] = "b"
+    data["strategies"][0]["accounts"] = ["b"]
     assert validate_batch_config(data).strategies[0].account == "b"
 
 
@@ -86,8 +85,8 @@ def test_reject_obsolete_fields(data, field, value, replacement):
 def test_physical_binding_is_runtime_only(data, monkeypatch):
     data["accounts"][0]["kind"] = "physical"
     data["accounts"].append({"id": "b", "initial_capital": 200_000, "kind": "physical"})
-    data["strategies"][0]["account"] = "a"
-    data["strategies"].append(dict(data["strategies"][0], id="short", account="b"))
+    data["strategies"][0]["accounts"] = ["a"]
+    data["strategies"].append(dict(data["strategies"][0], id="short", accounts=["b"]))
     for routes in ("{}", '{"a":"same","b":"same"}', '{"a":"one","a":"two","b":"three"}'):
         monkeypatch.setenv("JOSEPH_MINI_SIMULATED_ROUTES", routes)
         with pytest.raises(ConfigError, match="simulated"):
@@ -115,8 +114,8 @@ def test_account_capital_and_strategy_ids_survive_replay(tmp_path, configured):
     data = configured
     data["accounts"].append({"id": "b", "initial_capital": 400_000})
     item = data["strategies"][0]
-    item["account"] = "a"
-    data["strategies"].extend([dict(item, id="second"), dict(item, id="third", account="b")])
+    item["accounts"] = ["a"]
+    data["strategies"].extend([dict(item, id="second"), dict(item, id="third", accounts=["b"])])
     out = tmp_path / "results"
     run_batch(validate_batch_config(data), base_dir=tmp_path, output=out)
     batch = read_results(out)
@@ -127,6 +126,11 @@ def test_account_capital_and_strategy_ids_survive_replay(tmp_path, configured):
         400_000,
     ]
     assert [s["account"] for s in batch.run["strategies"]] == ["a", "a", "b"]
+    assert [s["accounts"] for s in batch.run["configuration"]["strategies"]] == [
+        ["a"],
+        ["a"],
+        ["b"],
+    ]
     assert {r["account"] for r in batch.run["account_daily"]} == {"a", "b"}
     assert len(batch.run["account_daily"]) == 4
     assert all(x["integer_lots"] for x in batch.run["strategies"])
@@ -157,8 +161,8 @@ def test_insufficient_margin_isolated(tmp_path, configured, monkeypatch):
     data["accounts"].append({"id": "b", "initial_capital": 600_000, "kind": "physical"})
     monkeypatch.setenv("JOSEPH_MINI_SIMULATED_ROUTES", '{"a":"route_one","b":"route_two"}')
     item = data["strategies"][0]
-    item["account"] = "a"
-    data["strategies"].append(dict(item, id="second", account="b"))
+    item["accounts"] = ["a"]
+    data["strategies"].append(dict(item, id="second", accounts=["b"]))
     out = tmp_path / "out"
     run_batch(validate_batch_config(data), base_dir=tmp_path, output=out)
     batch = read_results(out)

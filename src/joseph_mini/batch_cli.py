@@ -49,6 +49,9 @@ def _run(args: argparse.Namespace) -> int:
                 print("joseph batch: execution or output publication failed", file=sys.stderr)
                 return 1
             return 0
+    except NotImplementedError as exc:
+        print(f"joseph batch: NotImplemented: {exc}", file=sys.stderr)
+        return 1
     except ConfigError as exc:
         print(f"joseph batch: {exc}", file=sys.stderr)
         return 1

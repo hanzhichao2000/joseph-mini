@@ -48,10 +48,13 @@ batch invocation and result contract in the public documentation repository at
 
 JSON and YAML use the same model. Supply inclusive dates, optional plugin import
 names, named `portfolios`, `accounts` and ordered `strategies`. A strategy
-references one portfolio ID and one account ID. Omit the account reference only
-when there is exactly one. Capital belongs to the account. Supply costs through
+references one portfolio ID and explicitly lists one account ID, for example
+`accounts: [simulation]`. Multiple account IDs per strategy are not implemented. Capital belongs to the account. Supply costs through
 `trading_gateway.params` or use the gateway defaults. Old singular portfolio
-and account commission fields are rejected.
+and account commission fields are rejected. A strategy must explicitly provide
+`accounts: [simulation]` even when only one account is declared. Replace the old
+`account: simulation` or omitted account binding with that list; both old forms
+are rejected.
 
 For futures, `EqualNotional` reserves a fixed share per instance.
 `ActiveEqualNotional` splits the budget among active instances. Use one
@@ -362,6 +365,9 @@ strategies, and portfolios keyed by ID (portfolios by strategy ID). It returns
 additional benchmark accounts. Each decision is a callable; every account starts
 with the configured capital. Strategies sharing a cash account
 must rebalance together. Mini averages their target weights before settlement.
+This existing multi-strategy behavior differs from a composite strategy that first
+combines its child signals into one target and then uses one account budget; it
+does not establish composite-strategy or futures order-netting behavior.
 Benchmark accounts require one unambiguous starting capital. This adapter
 rejects cache and replay overrides. The adapter owns data access, calendar completeness,
 provider validation and scheduling. The gateway's `quote` prices each signed
@@ -387,6 +393,9 @@ PYTHONPATH=examples/cash_batch joseph batch \
 ```
 
 `cash_run.json` records bindings, references, sources and effective gateway settings.
+Its `configuration.strategies` lists each strategy's ID, class, portfolio ID and
+account ID list. It omits strategy parameters and is not a full configuration echo.
+The existing account-to-strategy mapping remains under `accounts`.
 The output `cash_daily.json` maps account names to daily records containing
 `trading_date`, `equity`, `cash`, `receivable`, and `fees`. It contains no
 market history or individual trades. Python callers can run the identical logic

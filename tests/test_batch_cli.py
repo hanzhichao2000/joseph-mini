@@ -22,6 +22,7 @@ def config():
             {
                 "id": "strategy-1",
                 "portfolio": "equal",
+                "accounts": ["main"],
                 "klass": "Example",
                 "params": {"quantity": 2},
             }
@@ -240,3 +241,42 @@ def test_cli_names_safe_configuration_errors(tmp_path, config, capsys, mutate, m
     path.write_text(json.dumps(config))
     assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 1
     assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("extension", ["json", "yaml"])
+@pytest.mark.parametrize(
+    "case",
+    ["missing", "null", "scalar", "empty", "duplicate", "unknown", "old", "mixed", "multiple"],
+)
+def test_account_bindings_fail_before_provider_access(
+    tmp_path, monkeypatch, capsys, config, extension, case
+):
+    strategy = config["strategies"][0]
+    if case == "missing":
+        del strategy["accounts"]
+    elif case == "old":
+        del strategy["accounts"]
+        strategy["account"] = "main"
+    elif case == "mixed":
+        strategy["account"] = "main"
+    elif case == "multiple":
+        config["accounts"].append({"id": "second", "initial_capital": 100})
+        strategy["accounts"] = ["main", "second"]
+    else:
+        strategy["accounts"] = {
+            "null": None,
+            "scalar": "main",
+            "empty": [],
+            "duplicate": ["main", "main"],
+            "unknown": ["unknown"],
+        }[case]
+    monkeypatch.setattr("joseph_mini.batch_cli._load_plugins", _no_data)
+    monkeypatch.setattr("joseph_mini.batch_cli.run_batch", _no_data)
+    path = tmp_path / ("config." + extension)
+    path.write_text(json.dumps(config) if extension == "json" else yaml.safe_dump(config))
+    output = tmp_path / "out"
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(output)]) == 1
+    error = capsys.readouterr().err
+    if case == "multiple":
+        assert "NotImplemented" in error
+    assert not output.exists()

@@ -6,6 +6,7 @@ accounts:
 strategies:
   - id: strategy-1
     portfolio: equal
+    accounts: [main]
     klass: IntradayStrategy
     params: {quantity: 1}
 dal:

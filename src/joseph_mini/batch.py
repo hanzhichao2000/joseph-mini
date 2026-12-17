@@ -1297,7 +1297,7 @@ def run_batch(
         raise BatchError(str(exc)) from None
     start, end = _window(config)
     accounts = {routes[account.id]: account for account in config.accounts}
-    bindings = [routes[cast(str, entry.account)] for entry in config.strategies]
+    bindings = [routes[entry.account] for entry in config.strategies]
     counts = Counter(bindings)
     shares = [
         EqualNotionalAllocation(accounts[account].initial_capital).share(counts[account])
