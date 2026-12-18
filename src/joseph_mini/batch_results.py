@@ -762,6 +762,7 @@ def _run_document(
         and isinstance(dumped.get("dal"), dict)
         and dumped["dal"].get("expected_records") == {}
     ):
+        dumped = {**dumped, "dal": {**dumped["dal"]}}
         dumped["dal"].pop("expected_records")
     if isinstance(dumped, dict) and dumped.get("execution_params") == {}:
         dumped = {key: value for key, value in dumped.items() if key != "execution_params"}
