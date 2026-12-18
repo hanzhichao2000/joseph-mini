@@ -493,6 +493,43 @@ Both use the default whole-budget screen. A round can both select an unrelated c
 and detect the planted family. Rates include marginal Wilson 95% intervals and apply
 only to this simulation. See the function docstring for the generator and sampling rules.
 
+### Single daily ETF at the next close
+
+Use a registered daily provider with a local catalog check
+(`validate_cash_universe`), trading calendar and execution costs. Declare one
+ETF in the universe and one whole-share account. A calendar strategy with
+`clock = "daily_bars"` and `decision_timing = "next_close"` supplies one
+long-only weight in [0, 1] each session, without warmup or lookback.
+Use `EqualNotional`, the reference owner, immediate execution and
+`NaiveBarGateway` with explicit participation in (0, 1].
+
+Each daily bar and its fields must arrive by the close. Missing sessions fail validation. Each target uses marked equity
+at the decision close. The owner reserves cash including estimated fees.
+A gap that makes the outstanding purchase unaffordable cancels it before
+matching. A fresh decision uses actual holdings. Suspended sessions have no
+capacity. Fills debit or credit trade value and debit the reported fee once.
+The ledger shows cash, daily equity includes marked shares, and account
+availability excludes open buy reservations. There is no futures margin or
+daily variation payment. Remaining shares stay in the account at window end.
+This limited example rejects corporate actions and multi-instrument funding.
+
+### Fixed daily futures at the next close
+
+A weight strategy can declare `clock = "futures_bars"` and
+`decision_timing = "next_close"` for one fixed physical contract and product.
+Use whole lots, `NaiveBarGateway` and explicit participation in (0, 1].
+Require a native daily bar for that contract on each planned session.
+Dynamic selection is unsupported. No independent opening observation is needed.
+
+A decision at the end of a bar is eligible only at the next trading session's
+close. The gateway uses that close and the session volume times participation,
+rounded down to lots. A zero volume or an optional bar `extra` flag
+(`tradable: false` or `suspended: true`) gives zero capacity. Optional positive
+`extra.limit_up` and `extra.limit_down` constrain buys and sells respectively.
+Unfilled balances cancel at the attempted close. Settlement uses the admitted
+contract settlement price. At window end pending orders cancel and remaining
+positions stay in the results without a forced liquidation.
+
 ### Daily futures at the next open
 
 A weight strategy with a `futures_bars` clock and `next_open` uses native daily

@@ -266,3 +266,134 @@ def test_partially_filled_order_releases_cancelled_remainder_cost():
     )
     assert [(f.symbol, f.fill_quantity, f.fee) for f in result.fills] == [(A, 1, 2), (B, 1, 2)]
     assert result.capital == 200
+
+
+ETF = "SSE.510050"
+
+
+def funded_engine(cash, costs=None, **settings):
+    return gateway_engine(
+        initial_capital=cash,
+        multiplier=1,
+        margin_rate=0,
+        cost_inputs=costs or Costs(multiplier=1),
+        integer_lots=True,
+        gateway_inputs={"bar_class": "daily", "participation": 1, **settings},
+    )
+
+
+def funded_day(host, day, price, target, *, volume=1000, finalize=False):
+    mark = engine_bar(day, "15:00", ETF, price).model_copy(update={"volume": volume})
+    return host.replay_batch_day(
+        trading_date=mark.trading_date,
+        settlement_timestamp=mark.timestamp,
+        settlement_price={ETF: price},
+        margin_rates={ETF: 0},
+        opportunities=[(ETF, target, {ETF}, {ETF: mark})],
+        contract_bars=[{ETF: mark}],
+        next_open=False,
+        next_close=True,
+        funded=True,
+        finalize=finalize,
+    )
+
+
+def test_funded_shares_reserve_principal_and_per_order_fee_without_margin():
+    host = funded_engine(100, commission_bp=10)
+    order_day = funded_day(host, 2, 10, 10.2)
+    assert order_day.allocations[0].admitted_quantity == 9
+    assert order_day.fills == ()
+    assert order_day.account_margin == 0
+    assert host.order_owner.reserved_cash() == 90.09
+    assert order_day.available_cash == pytest.approx(9.91)
+    assert host.order_owner.snapshot().margins[0].margin_max == 0
+    fill_day = funded_day(host, 3, 10, 9)
+    assert [(f.fill_quantity, f.fee) for f in fill_day.fills] == [(9, 0.09)]
+    assert fill_day.capital == pytest.approx(99.91)
+    assert fill_day.available_cash == pytest.approx(9.91)
+    assert host.order_owner.reserved_cash() == 0
+
+
+def test_funded_gap_cancels_before_matching_and_releases_the_hold():
+    host = funded_engine(100)
+    first = funded_day(host, 2, 10, 10)
+    assert first.available_cash == 0
+    second = funded_day(host, 3, 12, 8)
+    assert second.fills == ()
+    assert [o.status for o in second.orders] == ["CANCELLED"]
+    assert second.orders[0].reason == "insufficient cash at execution"
+    assert second.actions[0].required_margin == second.actions[0].available_margin == 0
+    assert second.available_cash == 4
+    final = funded_day(host, 4, 12, 8, finalize=True)
+    assert [(f.fill_quantity, f.fill_price) for f in final.fills] == [(8, 12)]
+    assert final.available_cash == 4
+    assert final.account_margin == 0
+
+
+def test_funded_rechecks_execution_day_fees_even_when_price_is_flat():
+    class ChangingCosts(Costs):
+        def cost(self, symbol, trading_day, at):
+            assert at.date() == trading_day
+            return Costs(multiplier=1, fixed_per_lot=1 if trading_day.day == 3 else 0).cost(
+                symbol, trading_day, at
+            )
+
+    host = funded_engine(100, ChangingCosts())
+    funded_day(host, 2, 10, 10)
+    result = funded_day(host, 3, 10, 0, finalize=True)
+    assert not result.fills and not result.positions
+    assert result.orders[0].status == "CANCELLED"
+    assert result.available_cash == result.capital == 100
+
+
+def test_funded_partial_purchase_releases_residual_and_never_shorts():
+    host = funded_engine(100)
+    funded_day(host, 2, 10, 10)
+    partial = funded_day(host, 3, 10, 0, volume=4)
+    assert partial.positions[0].quantity == 4
+    assert host.order_owner.reserved_cash() == 0
+    assert partial.available_cash == 60
+    sold = funded_day(host, 4, 12, -1, finalize=True)
+    assert [(f.side, f.fill_quantity) for f in sold.fills] == [("SELL", 4)]
+    assert not sold.positions and sold.available_cash == sold.capital == 108
+    assert sold.allocations[0].admitted_quantity is None
+
+
+@pytest.mark.parametrize(
+    ("capital", "price", "quantity", "bp"), [(100.01, 100, 1, 1), (0.3, 0.1, 3, 0)]
+)
+def test_funded_exact_fee_boundary_allows_the_last_share(capital, price, quantity, bp):
+    host = funded_engine(capital, commission_bp=bp)
+    first = funded_day(host, 2, price, quantity)
+    assert first.available_cash == 0
+    last = funded_day(host, 3, price, quantity, finalize=True)
+    assert last.available_cash == 0
+    assert last.positions[0].quantity == quantity
+
+
+@pytest.mark.parametrize("commission_bp", [None, 0])
+@pytest.mark.parametrize("at_submission", [False, True])
+def test_funded_sale_checks_multiplier_before_submission_and_before_matching(
+    commission_bp, at_submission
+):
+    class NewMultiplier(Costs):
+        def cost(self, symbol, trading_day, at):
+            assert at.date() == trading_day
+            return Costs(rate=0.01, multiplier=5 if trading_day.day == 4 else 1).cost(
+                symbol, trading_day, at
+            )
+
+    host = funded_engine(100, NewMultiplier(), commission_bp=commission_bp)
+    funded_day(host, 2, 10, 5)
+    bought = funded_day(host, 3, 10, 5 if at_submission else 0)
+    assert bought.positions[0].quantity == 5
+    assert host._session_counter.calls == (1 if at_submission else 2)
+    calls, reports = host._session_counter.calls, host._session_counter.reports_seen
+    entries = host._ledger.entries()
+    with pytest.raises(
+        ValueError, match=r"multiplier conflict.*2025-01-04.*contract=1, execution-costs=5"
+    ):
+        funded_day(host, 4, 10, 0)
+    assert (host._session_counter.calls, host._session_counter.reports_seen) == (calls, reports)
+    assert host._ledger.entries() == entries
+    assert host.order_owner.held_positions()[0].quantity == 5
