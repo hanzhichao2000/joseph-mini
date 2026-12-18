@@ -302,8 +302,10 @@ class UniverseItem(BaseModel):
     @classmethod
     def validate_symbol(cls, value: str) -> str:
         exchange, suffix = validate_symbol_contract(value)
-        if exchange == Exchange.UNKNOWN or not suffix.strip() or suffix != suffix.strip():
-            raise ValueError("symbol requires a known exchange and a nonblank, unpadded suffix")
+        if exchange == Exchange.UNKNOWN or not suffix or any(ch.isspace() for ch in value):
+            raise ValueError(
+                "symbol requires a known exchange, a nonblank suffix and no whitespace"
+            )
         return value
 
 

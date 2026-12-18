@@ -27,7 +27,7 @@ def build(config, factors, strategies, portfolios):
 
 
 def validate_cash_universe(config):
-    return all(item["symbol"] in {"A", "B"} for item in config["universe"])
+    return all(item["symbol"] in {"NYSE.A", "NYSE.B"} for item in config["universe"])
 
 
 build.validate_cash_universe = validate_cash_universe
