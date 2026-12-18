@@ -533,6 +533,7 @@ class MiniReferenceOrderOwner:
         day = self._day
         landed = False
         ended: list[str] = []
+        day.partial_close_id = None
         for report in self.session.reports():
             if report.kind is ExecutionReportKind.RECEIVED:
                 continue
@@ -543,6 +544,9 @@ class MiniReferenceOrderOwner:
                 self._oms.mark_placed(report.order_id, report.venue_clock)
                 continue
             if report.kind is ExecutionReportKind.FILL:
+                if day.allocated_close_id is not None and day.allocated_close_id != report.order_id:
+                    raise ValueError("ambiguous partial close allocation")
+                day.allocated_close_id = None
                 if report.trading_day != day.trading_date:
                     raise ValueError("fill trading date differs from the replayed day")
                 assert report.price is not None and report.quantity is not None
@@ -568,7 +572,10 @@ class MiniReferenceOrderOwner:
                     self._oms.apply_fill(fill)
                     continue
                 day.positions.validate_fill_batch([fill], target_leg=order.target_leg)
-                self._oms.apply_fill(fill)
+                state = self._oms.apply_fill(fill)
+                day.partial_close_id = (
+                    fill.order_id if state.status == "PARTIAL" and fill.offset == "CLOSE" else None
+                )
                 day.accounting.apply(
                     fill,
                     multiplier=day.multipliers[fill.symbol],
@@ -585,6 +592,8 @@ class MiniReferenceOrderOwner:
             else:
                 self._oms.reject(report.order_id, report.reason or "rejected")
             if self._oms.snapshot(report.order_id).status in ("FILLED", "CANCELLED", "REJECTED"):
+                if day.partial_close_id == report.order_id:
+                    day.partial_close_id = None
                 ended.append(report.order_id)
         for order_id in dict.fromkeys(ended):
             self._held_orders.pop(order_id, None)

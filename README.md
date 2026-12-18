@@ -85,6 +85,8 @@ excess fills without applying a tolerance.
 The position manager carries addition roundoff between consecutive opening
 reports of the same order, keeping prior-day lots separate. Consecutive partial
 closes reduce the starting inventory by their cumulative quantity.
+When normalized close fees depend on consecutive reports, Mini verifies that
+they belong to the same order before posting the adjusted fill.
 
 Declare factors by ID, class and parameters. Install the matching Alpha package
 for built-in factors. A strategy referencing a factor must implement

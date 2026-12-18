@@ -2,6 +2,7 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from fractions import Fraction
 from math import ulp
 from typing import Any
 
@@ -86,6 +87,8 @@ class MiniDayContext:
     integer_lots: bool = False
     leverage_limit: float | None = None
     margin_basis: AccountMarginBasis = "cffex_index_larger_side"
+    partial_close_id: str | None = None
+    allocated_close_id: str | None = None
 
     def check_multiplier(self, symbol: str, trading_day: date, multiplier: float) -> None:
         if trading_day != self.trading_date:
@@ -116,7 +119,10 @@ class FillAllocation:
     def __init__(self, day: MiniDayContext, *, batched: bool) -> None:
         self.day = day
         self.batched = batched
-        self.pending: deque[tuple[str, str, str, float]] = deque()
+        self.pending: deque[tuple[str, str, str, float, int]] = deque()
+        self._batch_run: tuple[float, Fraction, int] | None = None
+        self._confirmed_order: str | None = None
+        self._confirmed_count = 0
         self.available: dict[tuple[str, Direction], tuple[float, float]] = {}
 
     def __call__(
@@ -136,9 +142,22 @@ class FillAllocation:
         direction: Direction = "LONG" if (side == "BUY") == opening else "SHORT"
         key = symbol, direction
         today, prior = self.available.get(key) or self.day.positions.available(*key)
+        required_count = 0
+        if self.batched:
+            if offset not in ("CLOSE", "OPEN"):
+                self._batch_run = None
+            elif self._batch_run and self.pending[-1][:3] == (symbol, side, offset):
+                start, accumulated, count = self._batch_run
+                self._batch_run = start, accumulated + Fraction(quantity), count + 1
+            else:
+                self._batch_run = today, Fraction(quantity), 1
         if opening:
             td = 0.0
-            today += quantity
+            if self._batch_run:
+                start, accumulated, _ = self._batch_run
+                today = float(Fraction(start) + accumulated)
+            else:
+                today += quantity
         else:
             td, yd = self.day.positions._close_reductions(
                 offset=offset, quantity=quantity, td_available=today, yd_available=prior
@@ -151,20 +170,49 @@ class FillAllocation:
             # and two representable steps (e.g. 0.7 - 0.6 versus 0.1).
             if td > 0 and yd <= min(1e-9, 2 * ulp(quantity)):
                 td = quantity
+            elif self._batch_run:
+                start, accumulated, count = self._batch_run
+                if count > 1 and float(accumulated) <= start:
+                    # We cannot see order IDs until the owner returns this batch.
+                    # Only use the cumulative allocation for a verified run.
+                    required_count = count
+                    td = quantity
+            elif (
+                not self.batched
+                and offset == "CLOSE"
+                and self.day.partial_close_id is not None
+                and self.day.positions.continues_today_close(
+                    symbol, direction, self.day.partial_close_id, quantity
+                )
+            ):
+                # The callback precedes the report carrying the order ID.
+                # Require the owner to confirm that ID before any posting.
+                self.day.allocated_close_id = self.day.partial_close_id
+                td = quantity
         if self.batched:
             # An external owner can return several fills together from step().
             # Only unbooked fills in this step affect subsequent allocations.
             self.available[key] = today, prior
-            self.pending.append((symbol, side, offset, quantity))
+            self.pending.append((symbol, side, offset, quantity, required_count))
         return td
 
     def confirm(self, fill: Fill) -> None:
-        if not self.pending or self.pending.popleft() != (
+        if not self.pending or self.pending[0][:4] != (
             fill.symbol,
             fill.side,
             fill.offset,
             fill.fill_quantity,
         ):
             raise ValueError("fill does not match gateway allocation")
+        required_count = self.pending.popleft()[4]
+        self._confirmed_count = (
+            self._confirmed_count + 1 if self._confirmed_order == fill.order_id else 1
+        )
+        self._confirmed_order = fill.order_id
+        if self._confirmed_count < required_count:
+            raise ValueError("ambiguous partial close allocation")
         if not self.pending:
+            self._batch_run = None
+            self._confirmed_order = None
+            self._confirmed_count = 0
             self.available.clear()

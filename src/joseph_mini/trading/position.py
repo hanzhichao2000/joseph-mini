@@ -162,6 +162,18 @@ class PositionManager:
             )
         return td_reduce, yd_reduce
 
+    def continues_today_close(
+        self, symbol: str, direction: Direction, order_id: str, quantity: float
+    ) -> bool:
+        """Preview the same cumulative close used by update, without mutation."""
+        run = self._close_runs.get((symbol, direction))
+        return bool(
+            run
+            and run.order_id == order_id
+            and run.offset == "CLOSE"
+            and float(run.quantity + Fraction(quantity)) <= run.today
+        )
+
     def available(self, symbol: str, direction: Direction) -> tuple[float, float]:
         position = self._positions.get(symbol, {}).get(direction)
         return (position.td_quantity, position.yd_quantity) if position else (0.0, 0.0)

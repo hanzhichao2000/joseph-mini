@@ -1854,3 +1854,100 @@ def test_small_real_prior_leg_is_not_charged_as_today_at_half_cent():
     )
     assert [f.fee for f in result.fills] == [0, 0]
     assert [p.quantity for p in result.positions] == [today]
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_partial_today_close_with_prior_inventory_keeps_last_half_cent(monkeypatch, batched):
+    from joseph_trading_gw_bar.fill_synthesis import FillSynthesisConfig
+    from oms_test_owner import ContractTestOwner
+
+    if batched:
+        monkeypatch.setattr(
+            day_engine,
+            "open_order_owner",
+            lambda name, **kw: ContractTestOwner(**kw, policy={"margin_per_lot": 1}),
+        )
+    engine = TradingDayEngine(
+        initial_capital=10000,
+        multiplier=10,
+        margin_rate=0.1,
+        cost_inputs=Costs(close_fixed_per_lot=0, close_today_fixed_per_lot=0.2),
+        gateway_inputs={"synthesis": FillSynthesisConfig(fills_per_bar=4)},
+    )
+    fee_day(engine, 1, [1])
+    result = engine.replay_day(
+        trading_date=DAY,
+        events=[
+            (order("open", "BUY", "OPEN").model_copy(update={"quantity": 0.1}), bar(100)),
+            (
+                order("close", "SELL", "CLOSE", 11).model_copy(update={"quantity": 0.1}),
+                bar(100, 11),
+            ),
+        ],
+        settlement_price=100,
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={SYMBOL: 0.1},
+    )
+    assert [f.fee for f in result.fills] == [0] * 4 + [0.01] * 4
+    assert [p.quantity for p in result.positions] == [1]
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_batch_today_allocation_checks_contiguous_order_identity(ambiguous):
+    from types import SimpleNamespace
+
+    from joseph_mini.trading.day_context import FillAllocation
+
+    allocation = FillAllocation(
+        SimpleNamespace(
+            check_multiplier=lambda *_: None,
+            positions=day_engine.PositionManager(),
+        ),
+        batched=True,
+    )
+    allocation.available[(SYMBOL, "LONG")] = (0.0, 1.0)
+    for _ in range(10):
+        assert (
+            allocation(
+                symbol=SYMBOL,
+                side="BUY",
+                offset="OPEN",
+                trading_day=DAY,
+                quantity=0.1,
+                multiplier=10,
+            )
+            == 0
+        )
+    assert allocation.available[(SYMBOL, "LONG")] == (1.0, 1.0)
+    for _ in range(20):
+        assert (
+            allocation(
+                symbol=SYMBOL,
+                side="SELL",
+                offset="CLOSE",
+                trading_day=DAY,
+                quantity=0.05,
+                multiplier=10,
+            )
+            == 0.05
+        )
+
+    def report(order_id):
+        return SimpleNamespace(
+            order_id=order_id, symbol=SYMBOL, side="SELL", offset="CLOSE", fill_quantity=0.05
+        )
+
+    for _ in range(10):
+        allocation.confirm(
+            SimpleNamespace(
+                order_id="open", symbol=SYMBOL, side="BUY", offset="OPEN", fill_quantity=0.1
+            )
+        )
+    for _ in range(19):
+        allocation.confirm(report("first"))
+    if ambiguous:
+        with pytest.raises(ValueError, match="ambiguous partial close"):
+            allocation.confirm(report("other"))
+    else:
+        allocation.confirm(report("first"))
+        assert not allocation.available and not allocation.pending
