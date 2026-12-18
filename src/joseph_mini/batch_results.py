@@ -702,7 +702,11 @@ def _account_results(config: Any, daily: dict[str, list[dict[str, Any]]]) -> dic
                     "trading_date": day.isoformat(),
                     "equity": equity,
                     "margin": margin,
-                    "available": equity - margin,
+                    "available": (
+                        idle + fsum(r["available_cash"] for r in entries)
+                        if all(r.get("available_cash") is not None for r in entries)
+                        else equity - margin
+                    ),
                     "fees": fsum(r["fees"] for r in entries),
                     "fill_count": sum(r["fill_count"] for r in entries),
                     "margin_basis": sorted({r["margin_basis"] for r in entries}),
@@ -874,6 +878,7 @@ def write_results(
                     funded=funded,
                     settlement_timestamp=result.settlement_timestamp,
                     margin_basis=result.margin_basis,
+                    available_cash=result.available_cash,
                 )
             )
         summary = _Summary(

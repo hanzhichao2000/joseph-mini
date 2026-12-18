@@ -1,6 +1,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime
+from decimal import Decimal
 from math import floor, fsum, isfinite, nextafter
 from typing import Any, cast
 
@@ -102,6 +103,7 @@ class MiniReferenceOrderOwner:
         self._known_orders: dict[str, Order] = {}
         self._cancel_reasons: dict[str, str] = {}
         self._reserved_margins: dict[str, OpeningMargin] = {}
+        self._cash_holds: dict[str, float] = {}
         self._day: MiniDayContext | None = None
         self._last_positions: PositionManager | None = None
         self._day_counter = 0
@@ -151,6 +153,7 @@ class MiniReferenceOrderOwner:
         for candidate, _, _ in self._held_orders.values():
             if (
                 candidate.offset == "OPEN"
+                and candidate.order_id not in self._cash_holds
                 and candidate.order_id != exclude
                 and not (pending_released and candidate.order_id in self._cancel_reasons)
             ):
@@ -296,12 +299,100 @@ class MiniReferenceOrderOwner:
             return decision.reason or "Insufficient funds for opening fee", record
         return None, record
 
+    def reserved_cash(self) -> float:
+        """Unspent purchase commitments, separate from margin and ledger debits."""
+        return fsum(self._cash_holds.values())
+
+    def _purchase_cost(
+        self, day: MiniDayContext, symbol: str, mark: float, quantity: float, at: datetime
+    ) -> float:
+        price = self.estimate_price("BUY", mark)
+        config = day.cost_inputs.cost(symbol, day.trading_date, at)
+        if config.multiplier != 1 or day.multipliers[symbol] != 1 or day.fill_rates[symbol] != 0:
+            raise ValueError("funded orders require unit multipliers and zero margin")
+        fee = self.estimate_fee(config, at, price, quantity)
+        return float(Decimal(str(price)) * Decimal(str(quantity)) + Decimal(str(fee)))
+
+    def _funded_targets(
+        self,
+        day: MiniDayContext,
+        targets: tuple[WeightTarget, ...],
+        marks: Mapping[str, float],
+        at: datetime,
+    ) -> tuple[WeightAdmission, ...]:
+        cash = day.ledger.balance() - self.reserved_cash()
+        waiting = self.open_symbols()
+        admitted = []
+        for target in targets:
+            index, symbol = target.opportunity_index, target.symbol
+            if waiting.intersection(target.managed_symbols):
+                admitted.append(WeightAdmission(index, None, "order pending"))
+                continue
+            if target.quantity < 0:
+                admitted.append(WeightAdmission(index, None, "short selling is not funded"))
+                continue
+            held = sum(p.quantity for p in self.held_positions() if p.symbol == symbol)
+            requested = floor(target.quantity)
+            low, high = 0, max(0, requested - int(held))
+            debit = 0.0
+            # Round the estimated fee for the entire purchase, never per share.
+            while low < high:
+                shares = (low + high + 1) // 2
+                cost = self._purchase_cost(day, symbol, marks[symbol], shares, at)
+                if cost <= cash:
+                    low, debit = shares, cost
+                else:
+                    high = shares - 1
+            cash -= debit
+            quantity = min(requested, held + low)
+            reason = "insufficient cash" if quantity < requested else "whole shares"
+            admitted.append(
+                WeightAdmission(
+                    index, float(quantity), None if quantity == target.quantity else reason
+                )
+            )
+        return tuple(admitted)
+
+    def _recheck_purchases(self, day: MiniDayContext) -> None:
+        # A new close can change both price and fees. Cancel before polling the
+        # gateway, while the arriving bar is visible but still unmatched.
+        cash = day.ledger.balance()
+        for order_id in self._cash_holds:
+            order, _, (decision_day, index) = self._held_orders[order_id]
+            bar = day.latest_bars.get(order.symbol)
+            if order_id in self._cancel_reasons or bar is None or bar.trading_date <= decision_day:
+                cash -= self._cash_holds[order_id]
+                continue
+            state = self._oms.snapshot(order_id)
+            remaining = state.quantity - state.filled_quantity
+            cost = self._purchase_cost(day, order.symbol, bar.close, remaining, bar.timestamp)
+            if cost > cash:
+                reason = "insufficient cash at execution"
+                self.cancel_order(order_id, reason=reason, at=bar.timestamp)
+                day.actions.append(
+                    OrderAction(
+                        decision_day,
+                        bar.timestamp,
+                        order_id,
+                        f"{decision_day.isoformat()}#{index}",
+                        "cancel",
+                        reason,
+                        0.0,
+                        0.0,
+                    )
+                )
+            else:
+                self._cash_holds[order_id] = cost
+                cash -= cost
+
     def admit_weight_targets(
         self, targets: tuple[WeightTarget, ...], *, marks: Mapping[str, float], at: datetime
     ) -> tuple[WeightAdmission, ...]:
         day = self._day
         if day is None:
             raise OrderOwnerError("no Mini day is bound")
+        if day.funded:
+            return self._funded_targets(day, targets, marks, at)
         waiting_symbols = {order.symbol for order, _, _ in self._held_orders.values()}
         held, _, _, long_margin, short_margin = self.margin_state()
         balance, headroom = self._opening_capacity(day, held, at)
@@ -481,6 +572,8 @@ class MiniReferenceOrderOwner:
         if self._day is None:
             raise OrderOwnerError("no Mini day is bound")
         day = self._day
+        if day.funded:
+            return False
         self.refresh_margins(stamp)
         cancelled = False
         marked = sorted(
@@ -531,6 +624,8 @@ class MiniReferenceOrderOwner:
         if self._day is None:
             raise OrderOwnerError("no Mini day is bound")
         day = self._day
+        if day.funded and self._cash_holds:
+            self._recheck_purchases(day)
         landed = False
         ended: list[str] = []
         for report in self.session.reports():
@@ -589,6 +684,7 @@ class MiniReferenceOrderOwner:
         for order_id in dict.fromkeys(ended):
             self._held_orders.pop(order_id, None)
             self._reserved_margins.pop(order_id, None)
+            self._cash_holds.pop(order_id, None)
             self._cancel_reasons.pop(order_id, None)
             if order_id not in day.published:
                 day.published.add(order_id)
@@ -833,8 +929,15 @@ class MiniReferenceOrderOwner:
         self._oms.submit(mini)
         reason = None
         record = None
-        if day.integer_lots and not float(quantity).is_integer():
+        purchase = None
+        if (day.integer_lots or day.funded) and not float(quantity).is_integer():
             reason = "whole lots required"
+        elif day.funded and (order.side, order.offset) not in (("BUY", "OPEN"), ("SELL", "CLOSE")):
+            reason = "funded orders must buy to open or sell to close"
+        elif day.funded and order.offset == "OPEN":
+            purchase = self._purchase_cost(day, order.symbol, mark, quantity, order.as_of)
+            if purchase > day.ledger.balance() - self.reserved_cash():
+                reason = "insufficient cash"
         elif order.offset == "OPEN":
             reason, record = self.admit_opening(mini, bar.close, bar.close)
         else:
@@ -866,6 +969,8 @@ class MiniReferenceOrderOwner:
                 decision = (day.trading_date, self._day_counter)
                 self._day_counter += 1
             self._held_orders[order.order_id] = (mini, bar, decision)
+            if purchase is not None:
+                self._cash_holds[order.order_id] = purchase
             if record is not None:
                 self._reserved_margins[order.order_id] = record
                 self.refresh_margins(order.as_of)
@@ -1285,6 +1390,7 @@ class MiniReferenceOrderOwner:
             self._known_orders.copy(),
             self._cancel_reasons.copy(),
             self._reserved_margins.copy(),
+            self._cash_holds.copy(),
             self._last_positions,
             self._day_counter,
             self._day_logical.copy(),
@@ -1304,6 +1410,7 @@ class MiniReferenceOrderOwner:
             known,
             reasons,
             margins,
+            cash_holds,
             last_positions,
             counter,
             day_logical,
@@ -1321,6 +1428,7 @@ class MiniReferenceOrderOwner:
                 dict[str, Order],
                 dict[str, str],
                 dict[str, OpeningMargin],
+                dict[str, float],
                 PositionManager | None,
                 int,
                 dict[str, LogicalOrder],
@@ -1339,6 +1447,7 @@ class MiniReferenceOrderOwner:
         self._known_orders = known.copy()
         self._cancel_reasons = reasons.copy()
         self._reserved_margins = margins.copy()
+        self._cash_holds = cash_holds.copy()
         self._last_positions = last_positions
         self._day_counter = counter
         self._day_logical = day_logical.copy()

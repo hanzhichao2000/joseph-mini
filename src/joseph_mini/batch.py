@@ -60,6 +60,7 @@ from joseph_mini.batch_results import (
     reserve_output,
     write_results,
 )
+from joseph_mini.daily_securities import DailySecurity, _run_direct_days, adapt_daily
 from joseph_mini.oms import discover_order_owners
 from joseph_mini.portfolio import EqualNotionalAllocation, SessionCapital, SessionFunding
 from joseph_mini.runtime import RuntimeContext
@@ -297,6 +298,7 @@ def _replay(
         raise BatchError("strategy must prepare replay days within the configured interval")
     multiplier: dict[str, float] = {}
     margin_rates: dict[str, float] = {}
+    funded = isinstance(strategy, DailySecurity)
     feed = GatewayFeed()
     engine = TradingDayEngine(
         initial_capital=initial_capital,
@@ -308,49 +310,17 @@ def _replay(
         integer_lots=not account.fractional_diagnostic,
         leverage_limit=account.leverage_limit,
         gateway=joseph_trading_gw.open_session(
-            config.gateway, feed=feed, cost_inputs=cost_inputs, **config.trading_gateway.params
+            config.gateway,
+            feed=feed,
+            cost_inputs=cost_inputs,
+            **config.trading_gateway.params,
+            **({"bar_class": "daily"} if funded else {}),
         ),
         feed=feed,
-        route=False,
+        route=funded,
+        execution=open_configured_execution(config) if funded else None,
     )
     return _run_direct_days(engine, strategy, days, plans, multiplier, margin_rates, settings)
-
-
-def _run_direct_days(
-    engine: Engine,
-    strategy: _DirectStrategy,
-    days: Sequence[date],
-    plans: Mapping[date, Callable[[tuple[Position, ...]], ReplayDay]],
-    multiplier: dict[str, float],
-    margin_rates: dict[str, float],
-    settings: _DecisionSettings,
-) -> tuple[tuple[date, DayResult], ...]:
-    results: list[tuple[date, DayResult]] = []
-    positions: tuple[Position, ...] = ()
-    for day in days:
-        plan = plans[day](positions)
-        multiplier.update(plan.multiplier)
-        margin_rates.update(plan.margin_rates)
-        result = engine.replay_batch_day(
-            trading_date=day,
-            opportunities=plan.opportunities,
-            contract_bars=plan.bars,
-            settlement_price=plan.settlement_price,
-            margin_rates=plan.margin_rates,
-            settlement_timestamp=plan.settlement_timestamp,
-            finalize=day == days[-1],
-            next_open=settings.timing == "next_open",
-            on_opportunity=settings.callback,
-        )
-        results.append((day, result))
-        positions = result.positions
-    if hasattr(strategy, "decisions"):
-        records = list(strategy.decisions)
-        recorded = Counter(_record_date(record["trading_date"]) for record in records)
-        for day, result in results:
-            if recorded[day] != len(result.allocations):
-                raise BatchError(f"recorded decisions do not match opportunities on {day}")
-    return tuple(results)
 
 
 def _load_plugins(names: Sequence[str]) -> tuple[list[ModuleType], dict[str, type[Any]]]:
@@ -1390,6 +1360,7 @@ def run_batch(
                 attach(strategy, entry)
             if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
                 raise TypeError("strategy must not declare capital or commission")
+            strategy = adapt_daily(strategy, config, providers)
             weights = getattr(strategy, "target_kind", None) == "weights"
             intraday = hasattr(strategy, "on_opportunity")
             callback = getattr(strategy, "on_opportunity", None)
@@ -1406,7 +1377,9 @@ def run_batch(
             allowed: tuple[str, ...] = (
                 ("same_close", "next_open") if weights or intraday else ("same_close",)
             )
-            if weights and getattr(strategy, "clock", None) == "futures_bars":
+            if isinstance(strategy, DailySecurity) or (
+                weights and getattr(strategy, "clock", None) == "futures_bars"
+            ):
                 allowed += ("next_close",)
             if (not intraday and not isinstance(strategy, Strategy)) or timing not in allowed:
                 raise TypeError("invalid precomputed target strategy")
@@ -1443,7 +1416,9 @@ def run_batch(
 
     timings = list(
         dict.fromkeys(
-            settings.timing for _, _, declaration, settings in validated if declaration is not None
+            settings.timing
+            for _, strategy, declaration, settings in validated
+            if declaration is not None or isinstance(strategy, DailySecurity)
         )
     )
     probe_execution: Any = None
