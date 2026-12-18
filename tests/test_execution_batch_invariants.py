@@ -70,7 +70,11 @@ def test_same_planned_command_for_different_gateway_fills():
     results = []
     for session in sessions:
         engine = TradingDayEngine(
-            initial_capital=1000, multiplier=1, margin_rate=1, cost_inputs=Costs(), gateway=session
+            initial_capital=1000,
+            multiplier=1,
+            margin_rate=1,
+            cost_inputs=Costs(multiplier=1),
+            gateway=session,
         )
         results.append(replay_target(engine, 2, symbol, 1, {symbol: bar}))
     assert sessions[0].commands and sessions[0].commands == sessions[1].commands

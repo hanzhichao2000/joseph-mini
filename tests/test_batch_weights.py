@@ -1210,18 +1210,23 @@ def test_weight_decide_cannot_change_host_contract_bars(tmp_path, env, monkeypat
         assert actual[table].equals(baseline[table])
 
 
-def test_run_metadata_distinguishes_weight_and_direct_inputs(tmp_path, env):
+@pytest.mark.parametrize("direct_symbol", ["CFFEX.IF2502", "CFFEX.IC2502"])
+def test_run_metadata_distinguishes_weight_and_direct_inputs(tmp_path, env, direct_symbol):
     data = rows()
     for day in ("2025-01-02", "2025-01-03"):
         data["example-bars"].append(
             {
                 "day": day,
                 "subject": "example",
-                "symbol": "CFFEX.IF2502",
+                "symbol": direct_symbol,
                 "timestamp": shanghai(day, "15:00"),
                 "close": 3000.0,
             }
         )
+        # The direct fixture uses multiplier 10. It cannot share the weight fixture's 300.
+        if direct_symbol == "CFFEX.IC2502":
+            costs = next(row for row in data["execution-costs"] if row["day"] == day)
+            data["execution-costs"].append({**costs, "symbol": direct_symbol, "multiplier": 10})
     config = env(data)
     content = yaml.safe_load(config.read_text())
     content["strategies"].append(
@@ -1234,6 +1239,11 @@ def test_run_metadata_distinguishes_weight_and_direct_inputs(tmp_path, env):
         }
     )
     config.write_text(yaml.safe_dump(content))
+    if direct_symbol == "CFFEX.IF2502":
+        with pytest.raises(BatchError) as error:
+            run(tmp_path, config)
+        assert "contract=10, execution-costs=300.0" in str(error.value.__cause__)
+        return
     result = run(tmp_path, config)
     assert [entry["input_bounds"] for entry in result.run["strategies"]] == [
         {"bounded": True, "clock": "example-bars", "lookback_sessions": 0},
@@ -1472,6 +1482,18 @@ def test_target_context_uses_only_economics_published_by_the_decision(tmp_path, 
         if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2502":
             row["multiplier"] = 600.0
             row["availability"]["multiplier"] = shanghai("2025-01-02", "15:00")
+    with pytest.raises(BatchError) as error:
+        run(tmp_path, env(late), output="mismatch")
+    assert "contract=600.0, execution-costs=300.0" in str(error.value.__cause__)
+    cost = next(
+        row
+        for row in late["execution-costs"]
+        if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2502"
+    )
+    published = shanghai("2025-01-02", "15:00")
+    late["execution-costs"].append(
+        {**cost, "multiplier": 600, "known_at": published, "timestamp": published}
+    )
     baseline = run(tmp_path, env(early), output="early")
     actual = run(tmp_path, env(late), output="late")
     assert _decision_rows(baseline, "2025-01-02#0")[1][0]["requested_quantity"] == 2.0

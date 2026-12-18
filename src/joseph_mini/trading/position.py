@@ -117,6 +117,10 @@ class PositionManager:
             )
         return td_reduce, yd_reduce
 
+    def available(self, symbol: str, direction: Direction) -> tuple[float, float]:
+        position = self._positions.get(symbol, {}).get(direction)
+        return (position.td_quantity, position.yd_quantity) if position else (0.0, 0.0)
+
     def rollover(self) -> None:
         for legs in self._positions.values():
             for position in legs.values():

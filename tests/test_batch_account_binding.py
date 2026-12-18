@@ -8,7 +8,7 @@ from test_order_owner_config import ROOT, config_path
 from joseph_mini.batch_config import load_config
 from joseph_mini.oms import BATCH_OWNER_FEATURES, BatchAccountView
 from joseph_mini.trading.batch_account import MiniBatchAccountView
-from joseph_mini.trading.economics import ProductCommissionConfig
+from joseph_mini.trading.day_context import MiniDayContext
 from joseph_mini.trading.ledger import LedgerStore
 from joseph_mini.trading.models import Position
 
@@ -42,18 +42,25 @@ def test_batch_account_view_projects_current_host_economics():
         def cost(self, contract, trading_day, stamp):
             assert trading_day == date(2025, 1, 2)
             assert stamp == at
-            return ProductCommissionConfig(
+            return SimpleNamespace(
+                symbol=contract,
+                trading_date=trading_day,
+                multiplier=300 if contract == symbol else 200,
                 rate=0.001 if contract == symbol else 0.002,
                 fixed_per_lot=3 if contract == symbol else 5,
             )
 
-    context = SimpleNamespace(
+    context = MiniDayContext(
         trading_date=date(2025, 1, 2),
         ledger=LedgerStore(250000, init_timestamp=at),
         positions=SimpleNamespace(get_all_positions=lambda: positions),
         multipliers={symbol: 300.0, other: 200.0},
         fill_rates={symbol: 0.12, other: 0.15},
         cost_inputs=Costs(),
+        accounting=None,
+        next_open=False,
+        session_admission=False,
+        has_target=True,
     )
     view = MiniBatchAccountView(context)
     assert isinstance(view, BatchAccountView)
@@ -217,7 +224,7 @@ def test_bind_failure_still_unbinds_and_runs_end_day_cleanup():
         type="MARKET",
         quantity=1,
     )
-    costs = Costs()
+    costs = Costs(multiplier=1)
     session, feed = bar_session(cost_inputs=costs)
     owner = FailingBind()
     with pytest.raises(RuntimeError, match="bind failed"):

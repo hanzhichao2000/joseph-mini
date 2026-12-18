@@ -1197,7 +1197,7 @@ def test_admission_uses_per_contract_multiplier() -> None:
         initial_capital=250,
         multiplier={SYMBOL: 10, other: 20},
         margin_rate=0.1,
-        cost_inputs=Costs(rate=0),
+        cost_inputs=Costs(rate=0, multiplier={SYMBOL: 10, other: 20}),
         settlement_price={SYMBOL: 100, other: 100},
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={SYMBOL: 0.1, other: 0.1},
@@ -1556,3 +1556,206 @@ def test_terminal_finalize_no_fill_rolls_back_day() -> None:
     result = fresh.replay_target_day(**kwargs, opportunities=opportunities)
     assert len(result.fills) == 2
     assert not result.positions
+
+
+def differential_engine(*, session_admission=False, **settings):
+    return TradingDayEngine(
+        initial_capital=10000,
+        multiplier=10,
+        margin_rate=0.1,
+        cost_inputs=Costs(fixed_per_lot=1, close_fixed_per_lot=2, close_today_fixed_per_lot=20),
+        gateway_inputs=settings,
+        session_admission=session_admission,
+    )
+
+
+def fee_day(engine, day, targets, *, finalize=False):
+    def opportunity(hour, quantity):
+        item = bar(100, hour).model_copy(
+            update={
+                "timestamp": datetime(2025, 1, day, hour),
+                "open_time": datetime(2025, 1, day, hour - 1),
+                "trading_date": date(2025, 1, day),
+            }
+        )
+        return SYMBOL, quantity, {SYMBOL}, {SYMBOL: item}
+
+    return engine.replay_target_day(
+        trading_date=date(2025, 1, day),
+        opportunities=[opportunity(hour, q) for hour, q in enumerate(targets, 10)],
+        settlement_price=100,
+        settlement_timestamp=datetime(2025, 1, day, 15),
+        margin_rates={SYMBOL: 0.1},
+        finalize=finalize,
+    )
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_close_fees_follow_inventory_and_are_booked_once(direction):
+    result = fee_day(differential_engine(), 2, [direction, 0])
+    assert [(f.offset, f.fee) for f in result.fills] == [("OPEN", 1), ("CLOSE", 20)]
+    assert result.capital == 9979
+
+    engine = differential_engine()
+    assert fee_day(engine, 2, [direction]).capital == 9999
+    result = fee_day(engine, 3, [0])
+    assert result.fills[0].fee == 2
+    assert result.capital == 9997
+
+
+def test_mixed_close_charges_only_the_actual_today_component():
+    engine = differential_engine()
+    fee_day(engine, 2, [1])
+    result = fee_day(engine, 3, [2, 0])
+    assert [f.fee for f in result.fills] == [1, 22]
+    assert result.capital == 9976
+
+
+@pytest.mark.parametrize(("bp", "total"), [(0, 0), (10, 2)])
+def test_all_in_override_replaces_both_fees(bp, total):
+    result = fee_day(differential_engine(commission_bp=bp), 2, [1, 0])
+    assert result.capital == 10000 - total
+
+
+@pytest.mark.parametrize("bp", [None, 0])
+def test_conflicting_multiplier_rejected_before_submission(bp):
+    engine = TradingDayEngine(
+        initial_capital=10000,
+        multiplier=10,
+        margin_rate=0.1,
+        cost_inputs=Costs(rate=0.001, multiplier=100),
+        gateway_inputs={"commission_bp": bp},
+    )
+    with pytest.raises(ValueError, match="multiplier conflict.*contract=10.*execution-costs=100"):
+        fee_day(engine, 2, [1])
+    assert engine._session_counter.calls == 0
+
+
+def test_reverse_and_forced_close_charge_actual_offsets():
+    result = fee_day(differential_engine(), 2, [1, -1, 0])
+    assert [(f.side, f.fee) for f in result.fills] == [
+        ("BUY", 1),
+        ("SELL", 20),
+        ("SELL", 1),
+        ("BUY", 20),
+    ]
+    assert result.capital == 9958
+
+    engine = differential_engine(session_admission=True)
+    result = engine.replay_target_day(
+        trading_date=DAY,
+        opportunities=[
+            (SYMBOL, 1, {SYMBOL}, {SYMBOL: bar(100)}),
+            (SYMBOL, 1, {SYMBOL}, {SYMBOL: bar(100, 15)}),
+        ],
+        settlement_price=100,
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={SYMBOL: 0.1},
+        finalize=True,
+    )
+    assert not result.positions
+    assert result.capital == 9979
+
+
+def test_pending_close_rebinds_to_rolled_inventory():
+    from test_margin_release_points import A, engine_bar, engine_day
+
+    engine = differential_engine()
+    first = engine_day(
+        engine,
+        2,
+        [(A, 1, {A}, {A: engine_bar(2, "09:30", A)}), (A, 0, {A}, {A: engine_bar(2, "11:00", A)})],
+        [{A: engine_bar(2, "10:00", A)}],
+    )
+    assert [f.fee for f in first.fills] == [1]
+    result = engine_day(engine, 3, [(A, 0, {A}, {A: engine_bar(3, "10:00", A)})], [])
+    assert [f.fee for f in result.fills] == [2]
+    assert result.capital == 9997
+
+
+def test_cancelled_close_remainder_does_not_consume_lots():
+    engine = differential_engine(participation=0.1)
+    result = engine.replay_day(
+        trading_date=DAY,
+        events=[
+            (order("open1", "BUY", "OPEN"), bar(100)),
+            (order("open2", "BUY", "OPEN", 11), bar(100, 11)),
+            (
+                order("partial", "SELL", "CLOSE", 12).model_copy(update={"quantity": 2}),
+                bar(100, 12),
+            ),
+            (order("remaining", "SELL", "CLOSE", 13), bar(100, 13)),
+        ],
+        settlement_price=100,
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={SYMBOL: 0.1},
+    )
+    assert [(f.fill_quantity, f.fee) for f in result.fills] == [(1, 1), (1, 1), (1, 20), (1, 20)]
+    assert result.capital == 9958
+    assert not result.positions
+    assert any(o.status == "CANCELLED" for o in result.orders)
+
+
+def test_multiplier_conflict_at_fill_aborts_before_booking():
+    host = TradingDayEngine(
+        initial_capital=10000,
+        multiplier=10,
+        margin_rate=0.1,
+        cost_inputs=Costs(multiplier=10),
+        gateway_inputs={"cost_inputs": Costs(multiplier=100), "commission_bp": 0},
+    )
+    with pytest.raises(ValueError, match="multiplier conflict.*contract=10.*execution-costs=100"):
+        fee_day(host, 2, [1])
+    assert host._ledger is None and not host._positions.get_all_positions()
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_split_close_rechecks_remaining_today_lots_for_each_fill(monkeypatch, batched):
+    from joseph_trading_gw_bar.fill_synthesis import FillSynthesisConfig
+    from oms_test_owner import ContractTestOwner
+
+    if batched:
+        monkeypatch.setattr(
+            day_engine,
+            "open_order_owner",
+            lambda name, **kw: ContractTestOwner(**kw, policy={"margin_per_lot": 1}),
+        )
+
+    engine = differential_engine(synthesis=FillSynthesisConfig(fills_per_bar=2))
+    fee_day(engine, 2, [1])
+    result = fee_day(engine, 3, [2, 0])
+    assert [(fill.fill_quantity, fill.fee) for fill in result.fills] == [
+        (0.5, 0.5),
+        (0.5, 0.5),
+        (1, 20),
+        (1, 2),
+    ]
+    assert result.capital == 9976
+
+
+def test_explicit_prior_close_leaves_today_lots_for_ordinary_close():
+    engine = differential_engine()
+    fee_day(engine, 2, [1])
+
+    def event(key, hour, side, offset):
+        stamp = datetime(2025, 1, 3, hour)
+        return (
+            order(key, side, offset, hour).model_copy(update={"timestamp": stamp}),
+            bar(100, hour).model_copy(
+                update={"timestamp": stamp, "open_time": stamp, "trading_date": stamp.date()}
+            ),
+        )
+
+    result = engine.replay_day(
+        trading_date=date(2025, 1, 3),
+        events=[
+            event("new", 10, "BUY", "OPEN"),
+            event("prior", 11, "SELL", "CLOSE_YESTERDAY"),
+            event("today", 12, "SELL", "CLOSE"),
+        ],
+        settlement_price=100,
+        settlement_timestamp=datetime(2025, 1, 3, 15),
+        margin_rates={SYMBOL: 0.1},
+    )
+    assert [f.fee for f in result.fills] == [1, 2, 20]
+    assert result.capital == 9976

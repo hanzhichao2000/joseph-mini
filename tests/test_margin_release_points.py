@@ -13,7 +13,7 @@ def make_engine(capital=100):
         initial_capital=capital,
         multiplier=1,
         margin_rate=1,
-        cost_inputs=Costs(),
+        cost_inputs=Costs(multiplier=1),
     )
 
 

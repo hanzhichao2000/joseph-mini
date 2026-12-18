@@ -73,6 +73,13 @@ cost of pending opens. Gains on other open positions cannot offset those
 losses until realized or settled. This restriction applies to admission only.
 Daily settlement books the actual gains and losses.
 
+For futures, the contract and execution-cost multipliers must agree at admission
+and again at the fill, even with an explicit commission override. The bar gateway
+charges each ordinary close against today's lots first, then prior-day lots of
+the same contract and direction. Explicit close offsets restrict that choice.
+Partial fills use the remaining lots at execution. The gateway rounds once per
+fill and the account books the reported fee once. Estimates never debit cash.
+
 Declare factors by ID, class and parameters. Install the matching Alpha package
 for built-in factors. A strategy referencing a factor must implement
 `bind_factors(registry)`. Paths for `ExternalForecast` resolve relative to

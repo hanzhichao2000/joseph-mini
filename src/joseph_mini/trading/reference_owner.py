@@ -200,7 +200,7 @@ class MiniReferenceOrderOwner:
             mark = day.latest_bars.get(order.symbol, bar).close
             price = self.estimate_price(order.side, mark)
             used += max(mark, price) * scale
-            config = day.cost_inputs.cost(order.symbol, day.trading_date, at)
+            config = day.cost(order.symbol, at)
             pending += self.estimate_fee(config, at, price, remaining) + abs(price - mark) * scale
         # Realized P&L and fill fees are already booked. Unrealized gains
         # cannot finance new positions, and pending closes release nothing.
@@ -277,7 +277,7 @@ class MiniReferenceOrderOwner:
             day.fill_rates[order.symbol],
             held,
         )
-        config = day.cost_inputs.cost(order.symbol, day.trading_date, order.timestamp)
+        config = day.cost(order.symbol, order.timestamp)
         fee = self.estimate_fee(config, order.timestamp, price, order.quantity)
         scale = order.quantity * day.multipliers[order.symbol]
         adverse_cost = fee + abs(price - mark) * scale
@@ -324,7 +324,7 @@ class MiniReferenceOrderOwner:
             unit_margin = unit_notional * day.fill_rates[symbol]
             slip = abs(price - mark) * day.multipliers[symbol]
             limit = day.leverage_limit or 0.0
-            config = day.cost_inputs.cost(symbol, day.trading_date, at)
+            config = day.cost(symbol, at)
             unit_fee = self.estimate_fee(config, at, price, 1) + slip
             if not all(
                 isfinite(value) for value in (unit_margin, unit_fee, unit_margin + unit_fee)

@@ -184,7 +184,7 @@ def margin_rejection(tmp_path, monkeypatch):
         "check_margin",
         lambda *args: MarginCheckResult(False, 1, 0, "rejected"),
     )
-    costs = Costs()
+    costs = Costs(multiplier=1)
     session, feed = bar_session(cost_inputs=costs)
     commands = []
     original = session.submit
