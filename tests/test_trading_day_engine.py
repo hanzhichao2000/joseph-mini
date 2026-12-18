@@ -1820,10 +1820,37 @@ def test_four_fractional_reports_per_leg_preserve_fees_and_flatten(via_target):
             settlement_timestamp=datetime(2025, 1, 2, 15),
             margin_rates={SYMBOL: 0.1},
         )
-    assert [f.fill_quantity for f in result.fills] == ([0.025] * 3 + [0.02500000000000001]) * 2
+    from math import fsum
+
+    for leg in (result.fills[:4], result.fills[4:]):
+        assert [f.fill_quantity for f in leg] == pytest.approx([0.025] * 4)
+        assert fsum(f.fill_quantity for f in leg) == 0.1
     assert [(s.status, s.filled_quantity) for s in result.orders] == [("FILLED", 0.1)] * 2
     # The gateway rounds 0.025 per opening report to 0.03 and charges each
     # actual same-day close at 20 per lot, with no second charge in accounting.
     assert [f.fee for f in result.fills] == [0.03] * 4 + [0.50] * 4
     assert result.capital == pytest.approx(9997.88)
     assert not result.positions
+
+
+def test_small_real_prior_leg_is_not_charged_as_today_at_half_cent():
+    engine = TradingDayEngine(
+        initial_capital=10000,
+        multiplier=10,
+        margin_rate=0.1,
+        cost_inputs=Costs(close_fixed_per_lot=0, close_today_fixed_per_lot=0.005),
+    )
+    fee_day(engine, 1, [1])
+    today = 0.9999999999995
+    result = engine.replay_day(
+        trading_date=DAY,
+        events=[
+            (order("open", "BUY", "OPEN").model_copy(update={"quantity": today}), bar(100)),
+            (order("close", "SELL", "CLOSE", 11), bar(100, 11)),
+        ],
+        settlement_price=100,
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={SYMBOL: 0.1},
+    )
+    assert [f.fee for f in result.fills] == [0, 0]
+    assert [p.quantity for p in result.positions] == [today]

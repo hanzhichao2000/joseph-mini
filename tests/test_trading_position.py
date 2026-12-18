@@ -160,3 +160,45 @@ def test_fractional_open_preserves_prior_day_and_earlier_today_lots(existing):
     assert position.yd_quantity == 1
     assert position.td_quantity == fsum([existing, *reports])
     assert position.quantity == 1 + position.td_quantity
+
+
+@pytest.mark.parametrize("offset", ["CLOSE", "CLOSE_TODAY", "CLOSE_YESTERDAY"])
+@pytest.mark.parametrize("quantity,count", [(0.1, 4), (1.0, 10), (1.0, 7)])
+def test_fractional_close_leaves_no_phantom_lots(offset, quantity, count):
+    manager = PositionManager()
+    manager.update(fill("BUY", "OPEN", 100, quantity), 10)
+    if offset == "CLOSE_YESTERDAY":
+        manager.rollover()
+    for _ in range(count):
+        manager.update(fill("SELL", offset, 100, quantity / count), 10)
+    assert manager.get_all_positions() == []
+
+
+def test_partial_close_keeps_real_small_lots_and_interleaved_open():
+    manager = PositionManager()
+    manager.update(fill("BUY", "OPEN", 100, 1), 10)
+    manager.rollover()
+    manager.update(fill("BUY", "OPEN", 100, 0.1), 10)
+    manager.update(fill("SELL", "CLOSE", 100, 0.05), 10)
+    manager.update(fill("BUY", "OPEN", 100, 1e-13), 10)
+    result = manager.update(fill("SELL", "CLOSE", 100, 0.05), 10)
+    assert result.td_quantity == (0.05 + 1e-13) - 0.05 > 0
+    assert result.yd_quantity == 1
+
+
+@pytest.mark.parametrize("full", [True, False])
+def test_mixed_close_only_consumes_both_lots_at_the_full_quantity(full):
+    from math import nextafter
+
+    manager = PositionManager()
+    manager.update(fill("BUY", "OPEN", 100, 0.5), 10)
+    manager.rollover()
+    manager.update(fill("BUY", "OPEN", 100, 0.2), 10)
+    quantity = 0.7 if full else nextafter(0.7, 0)
+    for _ in range(2):
+        result = manager.update(fill("SELL", "CLOSE", 100, quantity / 2), 10)
+    assert result.td_quantity == 0
+    if full:
+        assert result.quantity == 0 and not manager.get_all_positions()
+    else:
+        assert result.yd_quantity == 0.5 - (quantity - 0.2) > 0

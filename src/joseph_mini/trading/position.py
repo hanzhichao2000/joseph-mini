@@ -1,4 +1,6 @@
 from collections.abc import Sequence
+from dataclasses import dataclass
+from fractions import Fraction
 from math import fsum
 from typing import Literal
 
@@ -7,10 +9,20 @@ from joseph_mini.trading.models import Fill, Position, TargetLeg
 Direction = Literal["LONG", "SHORT"]
 
 
+@dataclass(frozen=True, slots=True)
+class _CloseRun:
+    order_id: str
+    offset: str
+    today: float
+    prior: float
+    quantity: Fraction
+
+
 class PositionManager:
     def __init__(self) -> None:
         self._positions: dict[str, dict[Direction, Position]] = {}
         self._open_roundoff: dict[tuple[str, Direction], tuple[str, float]] = {}
+        self._close_runs: dict[tuple[str, Direction], _CloseRun] = {}
         self.daily_realized_pnl = 0.0
         self.daily_commission = 0.0
 
@@ -53,6 +65,7 @@ class PositionManager:
                 position.quantity = position.yd_quantity + position.td_quantity
                 position.avg_price = total_cost / position.quantity
                 position.margin = position.avg_price * position.quantity * multiplier * margin_rate
+            self._close_runs.pop((fill.symbol, direction), None)
         else:
             close_direction: Direction = "SHORT" if fill.side == "BUY" else "LONG"
             legs = self._positions.get(fill.symbol, {})
@@ -61,23 +74,37 @@ class PositionManager:
                 raise ValueError(
                     f"Cannot close position on {fill.symbol}: no {close_direction} leg"
                 )
+            # Subtract the cumulative executed quantity once from the starting
+            # lots. Repeated subtraction can leave a phantom lot on a full close.
+            key = fill.symbol, close_direction
+            previous_run = self._close_runs.get(key)
+            today, prior = position.td_quantity, position.yd_quantity
+            quantity = Fraction(fill.fill_quantity)
+            if previous_run and (previous_run.order_id, previous_run.offset) == (
+                fill.order_id,
+                fill.offset,
+            ):
+                today, prior = previous_run.today, previous_run.prior
+                quantity += previous_run.quantity
             td_reduce, yd_reduce = self._close_reductions(
                 offset=fill.offset,
-                quantity=fill.fill_quantity,
-                td_available=position.td_quantity,
-                yd_available=position.yd_quantity,
+                quantity=float(quantity),
+                td_available=today,
+                yd_available=prior,
             )
+            self._close_runs[key] = _CloseRun(fill.order_id, fill.offset, today, prior, quantity)
             price_diff = fill.fill_price - position.avg_price
             if position.direction == "SHORT":
                 price_diff = -price_diff
             self.daily_realized_pnl += price_diff * multiplier * fill.fill_quantity
             if td_reduce:
                 self._open_roundoff.pop((fill.symbol, close_direction), None)
-            position.td_quantity -= td_reduce
-            position.yd_quantity -= yd_reduce
+            position.td_quantity = today - td_reduce
+            position.yd_quantity = prior - yd_reduce
             position.quantity = position.td_quantity + position.yd_quantity
             position.margin = position.avg_price * position.quantity * multiplier * margin_rate
             if position.quantity == 0.0:
+                del self._close_runs[key]
                 del legs[close_direction]
                 if not legs:
                     del self._positions[fill.symbol]
@@ -121,6 +148,10 @@ class PositionManager:
             td_reduce, yd_reduce = min(quantity, td_available), 0.0
         elif offset == "CLOSE_YESTERDAY":
             td_reduce, yd_reduce = 0.0, min(quantity, yd_available)
+        elif quantity > td_available and quantity == td_available + yd_available:
+            # A full mixed close takes both lots. Subtracting today from the
+            # rounded total can otherwise leave a fraction of yesterday's lot.
+            td_reduce, yd_reduce = td_available, yd_available
         else:
             td_reduce = min(quantity, td_available)
             yd_reduce = min(quantity - td_reduce, yd_available)
@@ -137,6 +168,7 @@ class PositionManager:
 
     def rollover(self) -> None:
         self._open_roundoff.clear()
+        self._close_runs.clear()
         for legs in self._positions.values():
             for position in legs.values():
                 position.yd_quantity += position.td_quantity

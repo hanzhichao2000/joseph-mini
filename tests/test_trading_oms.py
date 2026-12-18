@@ -131,3 +131,29 @@ def test_small_first_fill_is_neither_rounded_up_nor_allowed_to_overfill():
     first = nextafter(quantity, 0.0)
     assert manager.apply_fill(fill("first", first)).status == "PARTIAL"
     assert manager.apply_fill(fill("last", quantity - first)).status == "FILLED"
+
+
+def test_repeated_partials_distinguish_completion_from_excess_on_forks():
+    from copy import deepcopy
+
+    manager = OrderManager()
+    manager.submit(order().model_copy(update={"quantity": 1.0}))
+    manager.accept("o1")
+    for index in range(9):
+        assert manager.apply_fill(fill(str(index), 0.1)).status == "PARTIAL"
+    for branch in (manager._fork(), deepcopy(manager), manager):
+        with pytest.raises(ValueError, match="exceeds remaining"):
+            branch.apply_fill(fill("over", 0.1000000000000001))
+        assert not branch.has_fill("over")
+        complete = branch.apply_fill(fill("last", 0.1))
+        assert complete.status == "FILLED" and complete.filled_quantity == 1.0
+
+
+def test_naive_sum_can_hide_one_step_shortfall():
+    manager = OrderManager()
+    manager.submit(order().model_copy(update={"quantity": 0.1}))
+    manager.accept("o1")
+    for index in range(3):
+        manager.apply_fill(fill(str(index), 0.025))
+    partial = manager.apply_fill(fill("last", 0.024999999999999988))
+    assert partial.status == "PARTIAL" and partial.filled_quantity == 0.09999999999999999

@@ -2,6 +2,7 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from math import ulp
 from typing import Any
 
 from joseph_api.execution import ExecutionReport
@@ -147,8 +148,8 @@ class FillAllocation:
             # Keep the validated inventory reductions, but do not price a floating
             # residue (e.g. 0.3 - 0.1) as a separate prior-day leg.
             # Bound any mixed-leg adjustment by both the position tolerance
-            # and a relative tolerance so tiny genuine lots remain distinct.
-            if td > 0 and yd <= min(1e-9, quantity * 1e-12):
+            # and two representable steps (e.g. 0.7 - 0.6 versus 0.1).
+            if td > 0 and yd <= min(1e-9, 2 * ulp(quantity)):
                 td = quantity
         if self.batched:
             # An external owner can return several fills together from step().
