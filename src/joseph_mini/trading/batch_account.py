@@ -26,7 +26,7 @@ class MiniBatchAccountView:
                 opening_fee_fixed_per_lot=cost.fixed_per_lot,
             )
             for symbol, multiplier in self._context.multipliers.items()
-            for cost in (self._context.cost_inputs.cost(symbol, self._context.trading_date, at),)
+            for cost in (self._context.cost(symbol, at),)
         }
         return BatchAccountSnapshot(
             cash_balance=self._context.ledger.balance(),

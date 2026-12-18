@@ -78,7 +78,7 @@ def test_engine_order_state_boundary_and_mutations():
         for method in ("submit", "cancel", "reports"):
             assert engine_violations(source + f"\n{obj}.{method}()\n")
     engine = TradingDayEngine(
-        initial_capital=10000, multiplier=1, margin_rate=0.1, cost_inputs=Costs()
+        initial_capital=10000, multiplier=1, margin_rate=0.1, cost_inputs=Costs(multiplier=1)
     )
     assert not FORBIDDEN.intersection(vars(engine))
 
@@ -197,7 +197,7 @@ def spy_engine(route=True):
     from joseph_mini.oms import open_order_owner
     from joseph_mini.trading.day_engine import _CountingSession, _ExecutionPlanningPort
 
-    costs = Costs()
+    costs = Costs(multiplier=1)
     session, feed = bar_session(cost_inputs=costs)
     counter = _CountingSession(session)
     planner = _ExecutionPlanningPort(joseph_exec.open_execution("immediate")) if route else None
@@ -521,7 +521,7 @@ def test_mini_day_logical_status_cancel_and_step_fills():
         FuturesFillAccounting(ledger=ledger, position_manager=positions),
         {symbol: 1},
         {symbol: 0.1},
-        Costs(),
+        Costs(multiplier=1),
         True,
         False,
         True,
@@ -705,7 +705,7 @@ def test_contract_only_injected_owner_replays_target_day():
         initial_capital=100,
         multiplier=1,
         margin_rate=0.1,
-        cost_inputs=Costs(fixed_per_lot=0.1),
+        cost_inputs=Costs(multiplier=1, fixed_per_lot=0.1),
         owner=owner,
     )
     symbol = "CFFEX.IF2502"
@@ -944,7 +944,7 @@ def test_contract_owner_carries_overnight_open_and_full_close(vanish):
         initial_capital=100,
         multiplier=1,
         margin_rate=0.1,
-        cost_inputs=Costs(fixed_per_lot=0.1),
+        cost_inputs=Costs(multiplier=1, fixed_per_lot=0.1),
         owner=owner,
     )
 
@@ -1130,7 +1130,7 @@ def test_contract_owner_carries_multi_symbol_fill_batch(description):
         initial_capital=1000,
         multiplier=1,
         margin_rate=0.1,
-        cost_inputs=Costs(fixed_per_lot=0.1),
+        cost_inputs=Costs(multiplier=1, fixed_per_lot=0.1),
         owner=owner,
     )
     bars = {symbol: engine_bar(1, "10:00", symbol) for symbol in symbols}
@@ -1267,7 +1267,11 @@ def test_contract_owner_rejects_mixed_known_and_carried_fill_batch(monkeypatch):
 
     monkeypatch.setattr(FuturesFillAccounting, "apply", capture)
     engine = TradingDayEngine(
-        initial_capital=1000, multiplier=1, margin_rate=0.1, cost_inputs=Costs(), owner=owner
+        initial_capital=1000,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=Costs(multiplier=1),
+        owner=owner,
     )
     bar = engine_bar(2, "10:00", symbol)
     order = Order(
@@ -1383,7 +1387,7 @@ def test_logical_batch_preflight_refuses_all_before_gateway(case):
         FuturesFillAccounting(ledger=ledger, position_manager=positions),
         {symbol: 1},
         {symbol: 0.1},
-        Costs(),
+        Costs(multiplier=1),
         True,
         False,
         True,
@@ -1506,7 +1510,11 @@ def test_contract_owner_failure_safety(case):
     symbol = "CFFEX.IF2502"
     owner = ContractOwner()
     engine = TradingDayEngine(
-        initial_capital=1000, multiplier=1, margin_rate=0.1, cost_inputs=Costs(), owner=owner
+        initial_capital=1000,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=Costs(multiplier=1),
+        owner=owner,
     )
     bar = engine_bar(2, "15:00", symbol)
     common = {
@@ -1583,7 +1591,7 @@ def test_physical_deadline_refused_before_submission(mini_day):
                 FuturesFillAccounting(ledger=ledger, position_manager=positions),
                 {symbol: 1},
                 {symbol: 0.1},
-                Costs(),
+                Costs(multiplier=1),
                 True,
                 False,
                 True,

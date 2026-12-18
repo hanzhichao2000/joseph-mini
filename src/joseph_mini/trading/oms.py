@@ -8,6 +8,7 @@ venue reports, or recover incomplete financial applications. It is not a live ga
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
+from fractions import Fraction
 from math import isfinite
 from threading import RLock
 from typing import Literal
@@ -40,6 +41,7 @@ class OrderManager:
         self._lock = RLock()
         self._orders: dict[str, OrderSnapshot] = {}
         self._fills: dict[str, Fill] = {}
+        self._partial: dict[str, Fraction] = {}
 
     def __deepcopy__(self, memo: dict[int, object]) -> "OrderManager":
         with self._lock:
@@ -47,6 +49,7 @@ class OrderManager:
             memo[id(self)] = result
             result._orders = deepcopy(self._orders, memo)
             result._fills = deepcopy(self._fills, memo)
+            result._partial = self._partial.copy()
             return result
 
     def _fork(self) -> "OrderManager":
@@ -55,6 +58,7 @@ class OrderManager:
             result = OrderManager()
             result._orders = self._orders.copy()
             result._fills = self._fills.copy()
+            result._partial = self._partial.copy()
             return result
 
     def submit(self, order: Order) -> OrderSnapshot:
@@ -112,6 +116,7 @@ class OrderManager:
             if state.status not in allowed:
                 raise ValueError(f"invalid transition from {state.status} to {status}")
             state = replace(state, status=status, reason=reason)
+            self._partial.pop(order_id, None)
             self._orders[order_id] = state
             return state
 
@@ -131,7 +136,17 @@ class OrderManager:
                 raise ValueError("non-finite fill")
             if fill.fill_quantity <= 0 or fill.fill_price <= 0:
                 raise ValueError("invalid fill")
-            total = state.filled_quantity + fill.fill_quantity
+            # Preserve the exact binary components until the order terminates.
+            # A rounded running sum can conceal either an excess or a shortfall.
+            accumulated = self._partial.get(fill.order_id)
+            if accumulated is None:
+                total = fill.fill_quantity
+            else:
+                accumulated += Fraction(fill.fill_quantity)
+                try:
+                    total = float(accumulated)
+                except OverflowError as exc:
+                    raise ValueError("fill exceeds remaining quantity") from exc
             if total > state.quantity:
                 raise ValueError("fill exceeds remaining quantity")
             average = (
@@ -145,6 +160,10 @@ class OrderManager:
                 average_fill_price=average,
                 filled_at=fill.timestamp,
             )
+            if state.status == "PARTIAL":
+                self._partial[fill.order_id] = accumulated or Fraction(fill.fill_quantity)
+            else:
+                self._partial.pop(fill.order_id, None)
             self._orders[fill.order_id] = state
             self._fills[fill.fill_id] = fill.model_copy(deep=True)
             return state

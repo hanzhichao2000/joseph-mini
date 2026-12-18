@@ -143,3 +143,78 @@ def test_validate_fill_batch_target_and_open_rules():
         manager.validate_fill_batch(
             [fill("SELL", "OPEN", 100, 1), fill("BUY", "CLOSE", 100, 1)], target_leg=None
         )
+
+
+@pytest.mark.parametrize("existing", [0.5, 1e-13])
+def test_fractional_open_preserves_prior_day_and_earlier_today_lots(existing):
+    from math import fsum
+
+    manager = PositionManager()
+    manager.update(fill("BUY", "OPEN", 100, 1, date(2025, 1, 1)), 10)
+    manager.rollover()
+    earlier = fill("BUY", "OPEN", 100, existing).model_copy(update={"order_id": "earlier"})
+    manager.update(earlier, 10)
+    reports = [0.025, 0.025, 0.025, 0.02500000000000001]
+    for quantity in reports:
+        position = manager.update(fill("BUY", "OPEN", 100, quantity), 10)
+    assert position.yd_quantity == 1
+    assert position.td_quantity == fsum([existing, *reports])
+    assert position.quantity == 1 + position.td_quantity
+
+
+@pytest.mark.parametrize("offset", ["CLOSE", "CLOSE_TODAY", "CLOSE_YESTERDAY"])
+@pytest.mark.parametrize("quantity,count", [(0.1, 4), (1.0, 10), (1.0, 7)])
+def test_fractional_close_leaves_no_phantom_lots(offset, quantity, count):
+    manager = PositionManager()
+    manager.update(fill("BUY", "OPEN", 100, quantity), 10)
+    if offset == "CLOSE_YESTERDAY":
+        manager.rollover()
+    for _ in range(count):
+        manager.update(fill("SELL", offset, 100, quantity / count), 10)
+    assert manager.get_all_positions() == []
+
+
+def test_partial_close_keeps_real_small_lots_and_interleaved_open():
+    manager = PositionManager()
+    manager.update(fill("BUY", "OPEN", 100, 1), 10)
+    manager.rollover()
+    manager.update(fill("BUY", "OPEN", 100, 0.1), 10)
+    manager.update(fill("SELL", "CLOSE", 100, 0.05), 10)
+    manager.update(fill("BUY", "OPEN", 100, 1e-13), 10)
+    result = manager.update(fill("SELL", "CLOSE", 100, 0.05), 10)
+    # The pre-close balance is 0.050000000000100006. Subtract the decimal
+    # report quantity without dropping the small intervening open.
+    assert result.td_quantity == 1.00006e-13
+    assert result.yd_quantity == 1
+
+
+@pytest.mark.parametrize("full", [True, False])
+def test_mixed_close_only_consumes_both_lots_at_the_full_quantity(full):
+    from math import nextafter
+
+    manager = PositionManager()
+    manager.update(fill("BUY", "OPEN", 100, 0.5), 10)
+    manager.rollover()
+    manager.update(fill("BUY", "OPEN", 100, 0.2), 10)
+    quantity = 0.7 if full else nextafter(0.7, 0)
+    for _ in range(2):
+        result = manager.update(fill("SELL", "CLOSE", 100, quantity / 2), 10)
+    assert result.td_quantity == 0
+    if full:
+        assert result.quantity == 0 and not manager.get_all_positions()
+    else:
+        assert result.yd_quantity == 0.5 - (quantity - 0.2) > 0
+
+
+@pytest.mark.parametrize("opening,closing", [("BUY", "SELL"), ("SELL", "BUY")])
+@pytest.mark.parametrize("parts", [[0.9], [0.1] * 9])
+def test_mixed_close_preserves_decimal_today_quantity_at_fee_boundary(opening, closing, parts):
+    manager = PositionManager()
+    manager.update(fill(opening, "OPEN", 100, 1.05), 10)
+    manager.rollover()
+    manager.update(fill(opening, "OPEN", 100, 0.95), 10)
+    for quantity in parts:
+        position = manager.update(fill(closing, "CLOSE", 100, quantity), 10)
+    assert (position.td_quantity, position.yd_quantity) == (0.05, 1.05)
+    position = manager.update(fill(closing, "CLOSE", 100, 0.1), 10)
+    assert (position.td_quantity, position.yd_quantity) == (0, 1)

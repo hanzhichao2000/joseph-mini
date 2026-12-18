@@ -265,7 +265,7 @@ def test_overflowing_finite_allocation_fails_closed() -> None:
             initial_capital=1e300,
             multiplier=1e200,
             margin_rate=0.1,
-            cost_inputs=Costs(rate=0),
+            cost_inputs=Costs(rate=0, multiplier=1e200),
         ).replay_target_day(
             trading_date=day,
             symbol=symbol,

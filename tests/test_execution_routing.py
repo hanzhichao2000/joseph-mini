@@ -17,7 +17,11 @@ class CountingExecution:
 def test_target_order_is_routed_through_execution():
     execution = CountingExecution()
     engine = gateway_engine(
-        initial_capital=100, multiplier=1, margin_rate=1, cost_inputs=Costs(), execution=execution
+        initial_capital=100,
+        multiplier=1,
+        margin_rate=1,
+        cost_inputs=Costs(multiplier=1),
+        execution=execution,
     )
     symbol = "CFFEX.IF2502"
     bar = engine_bar(2, "10:00", symbol)
@@ -49,13 +53,13 @@ class RecordingGateway:
         return getattr(self.session, name)
 
 
-def make_recording_engine(execution):
+def make_recording_engine(execution, **settings):
     from gateway_stub import bar_session
 
     from joseph_mini.trading.day_engine import TradingDayEngine
 
-    costs = Costs()
-    session, feed = bar_session(cost_inputs=costs)
+    costs = Costs(multiplier=1)
+    session, feed = bar_session(cost_inputs=costs, **settings)
     gateway = RecordingGateway(session)
     engine = TradingDayEngine(
         initial_capital=1000,
@@ -240,7 +244,7 @@ def test_skipped_close_does_not_send_open_to_algorithm():
         initial_capital=1000,
         multiplier=1,
         margin_rate=1,
-        cost_inputs=Costs(),
+        cost_inputs=Costs(multiplier=1),
         settlement_price={old: 100, new: 100},
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={old: 1, new: 1},
@@ -293,7 +297,7 @@ def test_decision_receives_matching_private_view():
         initial_capital=1000,
         multiplier=1,
         margin_rate=1,
-        cost_inputs=Costs(),
+        cost_inputs=Costs(multiplier=1),
         settlement_price={symbol: 100},
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={symbol: 1},

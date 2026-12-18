@@ -73,6 +73,25 @@ cost of pending opens. Gains on other open positions cannot offset those
 losses until realized or settled. This restriction applies to admission only.
 Daily settlement books the actual gains and losses.
 
+For futures, the contract and execution-cost multipliers must agree at admission
+and again at the fill, even with an explicit commission override. The bar gateway
+charges each ordinary close against today's lots first, then prior-day lots of
+the same contract and direction. Explicit close offsets restrict that choice.
+Partial fills use the remaining lots at execution. The gateway rounds once per
+fill and the account books the reported fee once. Estimates never debit cash.
+The order manager sums the binary quantities of each partially filled order
+exactly and compares the rounded total with the order quantity. It rejects
+excess fills without applying a tolerance.
+The position manager carries addition roundoff between consecutive opening
+reports of the same order, keeping prior-day lots separate. Consecutive partial
+closes reduce the starting inventory by their cumulative quantity.
+Batch fee allocation applies the same calculation to both today’s and
+prior-day lots before pricing the next report. With prior-day lots present,
+ordinary closes add the decimal quantities of individual reports before
+subtracting from today’s starting lots to preserve half-cent fee boundaries.
+When normalized close fees depend on consecutive reports, Mini verifies that
+they belong to the same order before posting the adjusted fill.
+
 Declare factors by ID, class and parameters. Install the matching Alpha package
 for built-in factors. A strategy referencing a factor must implement
 `bind_factors(registry)`. Paths for `ExternalForecast` resolve relative to

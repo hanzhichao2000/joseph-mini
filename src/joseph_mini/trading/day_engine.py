@@ -32,6 +32,7 @@ from joseph_mini.trading.accounting import FuturesFillAccounting
 from joseph_mini.trading.batch_account import MiniBatchAccountView
 from joseph_mini.trading.day_context import (
     AllocationRequest,
+    FillAllocation,
     MiniDayContext,
     OrderAction,
     opening_margin,
@@ -63,6 +64,12 @@ __all__ = [
 
 
 class CostRecord(Protocol):
+    @property
+    def symbol(self) -> str: ...
+
+    @property
+    def trading_date(self) -> date: ...
+
     @property
     def rate(self) -> float: ...
 
@@ -182,6 +189,10 @@ class _CountingSession:
     def cancel(self, order_id: str) -> None:
         self.calls += 1
         self._session.cancel(order_id)
+
+    def bind_fill_economics(self, resolver: FillAllocation | None) -> bool:
+        bind = getattr(self._session, "bind_fill_economics", None)
+        return bool(bind and bind(resolver))
 
     def estimate_execution_price(self, *, side: str, price: float) -> float:
         estimator = getattr(self._session, "estimate_execution_price", None)
@@ -454,6 +465,9 @@ def replay_day(
         margin_basis=basis,
     )
     begin_day = getattr(owner, "begin_day", None)
+    allocation = FillAllocation(context, batched=begin_day is None)
+    bind_economics = getattr(_gateway, "bind_fill_economics", None)
+    bound = False
     bind_batch_account = getattr(owner, "bind_batch_account", None)
     last_pushed: datetime | None = None
     fills = context.fills
@@ -529,6 +543,8 @@ def replay_day(
         describe = getattr(owner, "describe_order", None)
         metadata_by_order = {}
         batch_new = [report for report in result.fills if report.report_id not in published_reports]
+        if allocation.pending and len(allocation.pending) != len(batch_new):
+            raise ValueError("fill count does not match gateway allocation")
         for report in batch_new:
             metadata = admitted_meta.get(report.order_id)
             if metadata is None and describe is not None:
@@ -593,6 +609,8 @@ def replay_day(
                 fee=report.fee,
                 reference_bar_open=None,
             )
+            if allocation.pending:
+                allocation.confirm(fill)
             positions.validate_fill_batch([fill], target_leg=None)
             accounting.apply(fill, multiplier=multipliers[symbol], margin_rate=fill_rates[symbol])
             fills.append(fill)
@@ -633,6 +651,8 @@ def replay_day(
                     status="FILLED" if quantity >= snapshot.quantity - 1e-9 else "PARTIAL",
                     filled_at=report.venue_clock,
                 )
+        if allocation.pending:
+            raise ValueError("missing fill for gateway allocation")
         for refusal in result.refused:
             observed_order(refusal.order_id, "REJECTED", refusal.reason)
             refusal_snapshot = external_orders.get(refusal.order_id)
@@ -876,7 +896,7 @@ def replay_day(
                     )
                     bar = opportunity[symbol]
                     unit_margin = bar.close * multipliers[symbol] * fill_rates[symbol]
-                    config = cost_inputs.cost(symbol, trading_date, bar.timestamp)
+                    config = context.cost(symbol, bar.timestamp)
                     unit_fee = bar.close * config.multiplier * config.rate + config.fixed_per_lot
                     if not isfinite(unit_margin) or not isfinite(unit_fee) or unit_fee < 0:
                         raise ValueError("allocation requires finite economics")
@@ -1059,6 +1079,8 @@ def replay_day(
                 context.finalizing = False
 
     try:
+        if bind_economics is not None:
+            bound = bool(bind_economics(allocation))
         if begin_day is not None:
             begin_day(context)
         if bind_batch_account is not None:
@@ -1079,6 +1101,7 @@ def replay_day(
                     tuple(fill.model_copy(deep=True) for fill in fills),
                 ):
                     continue
+                context.cost(order.symbol, bar.timestamp)
                 values = {
                     "order_id": order.order_id,
                     "symbol": order.symbol,
@@ -1175,8 +1198,12 @@ def replay_day(
         unbind_batch_account = getattr(owner, "unbind_batch_account", None)
         try:
             try:
-                if unbind_batch_account is not None:
-                    unbind_batch_account()
+                try:
+                    if bound and bind_economics is not None:
+                        bind_economics(None)
+                finally:
+                    if unbind_batch_account is not None:
+                        unbind_batch_account()
             finally:
                 if end_day is not None:
                     end_day()

@@ -94,3 +94,66 @@ def test_concurrent_replay_is_applied_once() -> None:
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(manager.apply_fill, [fill("f1", 1)] * 40))
     assert manager.snapshot("o1").filled_quantity == 1
+
+
+def test_accumulation_roundoff_is_distinct_from_an_actual_overfill():
+    from math import nextafter
+
+    manager = OrderManager()
+    manager.submit(order().model_copy(update={"quantity": 0.1}))
+    manager.accept("o1")
+    for index in range(3):
+        partial = manager.apply_fill(fill(str(index), 0.025))
+        assert partial.status == "PARTIAL"
+    # Both final reports would naively add up to the next float above 0.1.
+    remaining = 0.1
+    for _ in range(3):
+        remaining -= 0.025
+    too_much = nextafter(remaining, 1.0)
+    assert partial.filled_quantity + too_much == partial.filled_quantity + remaining > 0.1
+    with pytest.raises(ValueError, match="exceeds remaining"):
+        manager.apply_fill(fill("over", too_much))
+    assert manager.snapshot("o1") == partial and not manager.has_fill("over")
+    final = manager.apply_fill(fill("last", remaining))
+    assert final.status == "FILLED" and final.filled_quantity == 0.1
+    assert manager.apply_fill(fill("last", remaining)) == final
+
+
+def test_small_first_fill_is_neither_rounded_up_nor_allowed_to_overfill():
+    from math import nextafter
+
+    manager = OrderManager()
+    quantity = 1e-15
+    manager.submit(order().model_copy(update={"quantity": quantity}))
+    manager.accept("o1")
+    with pytest.raises(ValueError, match="exceeds remaining"):
+        manager.apply_fill(fill("over", nextafter(quantity, 1.0)))
+    first = nextafter(quantity, 0.0)
+    assert manager.apply_fill(fill("first", first)).status == "PARTIAL"
+    assert manager.apply_fill(fill("last", quantity - first)).status == "FILLED"
+
+
+def test_repeated_partials_distinguish_completion_from_excess_on_forks():
+    from copy import deepcopy
+
+    manager = OrderManager()
+    manager.submit(order().model_copy(update={"quantity": 1.0}))
+    manager.accept("o1")
+    for index in range(9):
+        assert manager.apply_fill(fill(str(index), 0.1)).status == "PARTIAL"
+    for branch in (manager._fork(), deepcopy(manager), manager):
+        with pytest.raises(ValueError, match="exceeds remaining"):
+            branch.apply_fill(fill("over", 0.1000000000000001))
+        assert not branch.has_fill("over")
+        complete = branch.apply_fill(fill("last", 0.1))
+        assert complete.status == "FILLED" and complete.filled_quantity == 1.0
+
+
+def test_naive_sum_can_hide_one_step_shortfall():
+    manager = OrderManager()
+    manager.submit(order().model_copy(update={"quantity": 0.1}))
+    manager.accept("o1")
+    for index in range(3):
+        manager.apply_fill(fill(str(index), 0.025))
+    partial = manager.apply_fill(fill("last", 0.024999999999999988))
+    assert partial.status == "PARTIAL" and partial.filled_quantity == 0.09999999999999999
