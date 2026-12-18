@@ -249,6 +249,8 @@ class _BarInput(NamedTuple):
     close: float
     volume: float
     point: bool
+    limit_up: float | None
+    limit_down: float | None
 
 
 @dataclass
@@ -457,6 +459,8 @@ class WeightReplay:
                     row["close"],
                     row["volume"],
                     row.get("_point_observation", False),
+                    row.get("_limit_up"),
+                    row.get("_limit_down"),
                 )
                 for key, row in session_rows
             ]
@@ -502,6 +506,8 @@ class WeightReplay:
                     low=row.low,
                     close=row.close,
                     volume=row.volume,
+                    limit_up=row.limit_up,
+                    limit_down=row.limit_down,
                 )
                 self.bars[(session, row.timestamp, row.symbol)] = bar
                 day_bars.setdefault(row.symbol, []).append(bar)

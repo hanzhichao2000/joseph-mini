@@ -118,3 +118,52 @@ def test_hedged_group_margin_and_flat_close() -> None:
     assert result.positions[0].direction == "SHORT"
     assert result.updated_position.quantity == 0
     assert result.updated_position.margin == 0
+
+
+def test_funded_trade_cash_and_fee_are_booked_once_without_variation():
+    ledger = LedgerStore(101)
+    positions = PositionManager()
+    account = FuturesFillAccounting(ledger=ledger, position_manager=positions, funded=True)
+    buy = make_fill("buy", "BUY", "OPEN", 10, 10, fee=1).model_copy(
+        update={"symbol": "NYSE_ARCA.SPY"}
+    )
+    first = account.apply(buy, multiplier=1, margin_rate=0)
+    assert first.frozen_margin == first.capital == 0
+    assert account.apply(buy, multiplier=1, margin_rate=0) is first
+    positions.rollover()
+    sell = make_fill("sell", "SELL", "CLOSE", 12, 4, fee=1).model_copy(
+        update={
+            "symbol": buy.symbol,
+            "timestamp": datetime(2025, 1, 3, 10),
+            "trading_date": date(2025, 1, 3),
+        }
+    )
+    result = account.apply(sell, multiplier=1, margin_rate=0)
+    assert result.realized_pnl == 8
+    assert result.capital == 47
+    assert result.positions[0].quantity == 6
+    assert [e.amount for e in ledger.entries()] == [101, -100, -1, 48, -1]
+
+
+@pytest.mark.parametrize("side,qty", [("SELL", 1), ("BUY", 1.5), ("BUY", 10)])
+def test_invalid_funded_fill_is_atomic(side, qty):
+    ledger = LedgerStore(100)
+    positions = PositionManager()
+    account = FuturesFillAccounting(ledger=ledger, position_manager=positions, funded=True)
+    order = make_fill("open", side, "OPEN", 10, qty, fee=1).model_copy(
+        update={"symbol": "NYSE_ARCA.SPY"}
+    )
+    with pytest.raises(ValueError):
+        account.apply(order, multiplier=1, margin_rate=0)
+    assert not positions.get_all_positions()
+    assert len(ledger.entries()) == 1
+
+
+@pytest.mark.parametrize("balance,price,qty,fee", [(100.01, 100, 1, 0.01), (0.3, 0.1, 3, 0)])
+def test_exact_cash_budget(balance, price, qty, fee):
+    ledger = LedgerStore(balance)
+    account = FuturesFillAccounting(ledger=ledger, position_manager=PositionManager(), funded=True)
+    buy = make_fill("buy", "BUY", "OPEN", price, qty, fee=fee).model_copy(
+        update={"symbol": "NYSE_ARCA.SPY"}
+    )
+    assert account.apply(buy, multiplier=1, margin_rate=0).capital == 0

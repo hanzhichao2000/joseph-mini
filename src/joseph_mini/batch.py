@@ -48,7 +48,6 @@ from joseph_mini.as_of import (
 )
 from joseph_mini.batch_authority import AUTHORITY, Authority, resolve_authority
 from joseph_mini.batch_config import (
-    DEFAULT_BAR_GATEWAY,
     AccountConfig,
     BatchConfig,
     ConfigError,
@@ -61,6 +60,7 @@ from joseph_mini.batch_results import (
     reserve_output,
     write_results,
 )
+from joseph_mini.daily_securities import DailySecurity, _run_direct_days, adapt_daily
 from joseph_mini.oms import discover_order_owners
 from joseph_mini.portfolio import EqualNotionalAllocation, SessionCapital, SessionFunding
 from joseph_mini.runtime import RuntimeContext
@@ -298,6 +298,7 @@ def _replay(
         raise BatchError("strategy must prepare replay days within the configured interval")
     multiplier: dict[str, float] = {}
     margin_rates: dict[str, float] = {}
+    funded = isinstance(strategy, DailySecurity)
     feed = GatewayFeed()
     engine = TradingDayEngine(
         initial_capital=initial_capital,
@@ -309,49 +310,17 @@ def _replay(
         integer_lots=not account.fractional_diagnostic,
         leverage_limit=account.leverage_limit,
         gateway=joseph_trading_gw.open_session(
-            config.gateway, feed=feed, cost_inputs=cost_inputs, **config.trading_gateway.params
+            config.gateway,
+            feed=feed,
+            cost_inputs=cost_inputs,
+            **config.trading_gateway.params,
+            **({"bar_class": "daily"} if funded else {}),
         ),
         feed=feed,
-        route=False,
+        route=funded,
+        execution=open_configured_execution(config) if funded else None,
     )
     return _run_direct_days(engine, strategy, days, plans, multiplier, margin_rates, settings)
-
-
-def _run_direct_days(
-    engine: Engine,
-    strategy: _DirectStrategy,
-    days: Sequence[date],
-    plans: Mapping[date, Callable[[tuple[Position, ...]], ReplayDay]],
-    multiplier: dict[str, float],
-    margin_rates: dict[str, float],
-    settings: _DecisionSettings,
-) -> tuple[tuple[date, DayResult], ...]:
-    results: list[tuple[date, DayResult]] = []
-    positions: tuple[Position, ...] = ()
-    for day in days:
-        plan = plans[day](positions)
-        multiplier.update(plan.multiplier)
-        margin_rates.update(plan.margin_rates)
-        result = engine.replay_batch_day(
-            trading_date=day,
-            opportunities=plan.opportunities,
-            contract_bars=plan.bars,
-            settlement_price=plan.settlement_price,
-            margin_rates=plan.margin_rates,
-            settlement_timestamp=plan.settlement_timestamp,
-            finalize=day == days[-1],
-            next_open=settings.timing == "next_open",
-            on_opportunity=settings.callback,
-        )
-        results.append((day, result))
-        positions = result.positions
-    if hasattr(strategy, "decisions"):
-        records = list(strategy.decisions)
-        recorded = Counter(_record_date(record["trading_date"]) for record in records)
-        for day, result in results:
-            if recorded[day] != len(result.allocations):
-                raise BatchError(f"recorded decisions do not match opportunities on {day}")
-    return tuple(results)
 
 
 def _load_plugins(names: Sequence[str]) -> tuple[list[ModuleType], dict[str, type[Any]]]:
@@ -1121,7 +1090,10 @@ class _ZonedCostInputs:
     def cost(self, symbol: str, trading_day: date, at: datetime) -> Any:
         if at.utcoffset() is None:
             at = at.replace(tzinfo=self._zone)
-        return self._inputs.cost(symbol, trading_day, at)
+        record = self._inputs.cost(symbol, trading_day, at)
+        # The gateway compares a naive venue clock in the time zone of known_at.
+        # Preserve the instant while expressing it in the strategy's market zone.
+        return replace(record, known_at=record.known_at.astimezone(self._zone))
 
 
 def _execution_cost_cells(strategy: Strategy, start: date, end: date) -> set[CoverageCell]:
@@ -1391,6 +1363,7 @@ def run_batch(
                 attach(strategy, entry)
             if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
                 raise TypeError("strategy must not declare capital or commission")
+            strategy = adapt_daily(strategy, config, providers)
             weights = getattr(strategy, "target_kind", None) == "weights"
             intraday = hasattr(strategy, "on_opportunity")
             callback = getattr(strategy, "on_opportunity", None)
@@ -1404,7 +1377,13 @@ def run_batch(
                     signature(callback).bind(object())
                 except (TypeError, ValueError) as exc:
                     raise BatchError("on_opportunity must take a decision context") from exc
-            allowed = ("same_close", "next_open") if weights or intraday else ("same_close",)
+            allowed: tuple[str, ...] = (
+                ("same_close", "next_open") if weights or intraday else ("same_close",)
+            )
+            if isinstance(strategy, DailySecurity) or (
+                weights and getattr(strategy, "clock", None) == "futures_bars"
+            ):
+                allowed += ("next_close",)
             if (not intraday and not isinstance(strategy, Strategy)) or timing not in allowed:
                 raise TypeError("invalid precomputed target strategy")
             if not isinstance(strategy.session_admission, bool) or not callable(strategy.demands):
@@ -1440,7 +1419,9 @@ def run_batch(
 
     timings = list(
         dict.fromkeys(
-            settings.timing for _, _, declaration, settings in validated if declaration is not None
+            settings.timing
+            for _, strategy, declaration, settings in validated
+            if declaration is not None or isinstance(strategy, DailySecurity)
         )
     )
     probe_execution: Any = None
@@ -1595,21 +1576,8 @@ def run_batch(
                     products = _weight_products(strategy, config)
                     sessions = tuple(getattr(strategy, "sessions", ()))
                     history = (*getattr(strategy, "warmup_dates", ()), *sessions)
-                    daily_open = (
-                        declaration.clock == "futures_bars" and settings.timing == "next_open"
-                    )
-                    if daily_open:
-                        if config.gateway != DEFAULT_BAR_GATEWAY:
-                            raise BatchError(f"daily next_open requires {DEFAULT_BAR_GATEWAY}")
-                        participation = config.trading_gateway.params.get("participation")
-                        if (
-                            isinstance(participation, bool)
-                            or not isinstance(participation, (int, float))
-                            or not 0 < participation <= 1
-                        ):
-                            raise BatchError(
-                                "daily next_open requires gateway participation in (0, 1]"
-                            )
+                    daily = declaration.clock == "futures_bars" and settings.timing != "same_close"
+                    if daily:
                         from joseph_mini.daily_futures import plan_execution_inputs
 
                         plan_execution_inputs(
@@ -1617,7 +1585,7 @@ def run_batch(
                         )
                     for product in products:
                         for cell in _framework_cells(
-                            history, () if uses_selector or daily_open else sessions, product
+                            history, () if uses_selector or daily else sessions, product
                         ):
                             demands.setdefault(cell.capability_id, set()).add(cell)
             except _WeightDeclarationError as exc:
@@ -1742,7 +1710,13 @@ def run_batch(
                     revisions=tuple(base_dir / p for p in config.dal.revisions.get(capability, ())),
                     allow_manifest_subset=instance.uses_selector and capability == CONTRACT_BARS,
                 )
-                if declaration is None:
+                if isinstance(strategy, DailySecurity) and capability == "daily_bars":
+                    source = _provenance(capability, provider, admitted)
+                    with closing(stream := _merged_events(capability, admitted)):
+                        events[capability] = [
+                            strategy.at_close(arrival, row) for arrival, row in stream
+                        ]
+                elif declaration is None:
                     decoded, source = _decode(capability, provider, admitted)
                     with closing(decoded):
                         events[capability] = list(decoded)
@@ -2423,8 +2397,9 @@ def _replay_weights(
         )
     calendar = tuple(sorted({*getattr(strategy, "warmup_dates", ()), *days}))
     daily_open = declaration.clock == "futures_bars" and decision_timing == "next_open"
-    if daily_open and account.fractional_diagnostic:
-        raise BatchError("daily next_open requires whole lots")
+    daily_close = decision_timing == "next_close"
+    if (daily_open or daily_close) and account.fractional_diagnostic:
+        raise BatchError(f"daily {decision_timing} requires whole lots")
     policy = EqualNotionalAllocation(weight_capital)
     policy.share(1)
     identity = ",".join(
@@ -2458,7 +2433,11 @@ def _replay_weights(
         integer_lots=not account.fractional_diagnostic,
         leverage_limit=account.leverage_limit,
         gateway=joseph_trading_gw.open_session(
-            config.gateway, feed=feed, cost_inputs=cost_inputs, **config.trading_gateway.params
+            config.gateway,
+            feed=feed,
+            cost_inputs=cost_inputs,
+            **config.trading_gateway.params,
+            **({"bar_class": "daily"} if daily_close else {}),
         ),
         feed=feed,
         execution=execution,
@@ -2753,13 +2732,14 @@ def _replay_weights(
                     )
                 ):
                     stamped = list(stream)
-            if daily_open and not uses_selector:
+            if (daily_open or daily_close) and not uses_selector:
                 from joseph_mini.daily_futures import fixed_execution_points
 
-                stamped = fixed_execution_points(inputs, day, _instruments(strategy)[0])
+                symbol = _instruments(strategy)[0]
+                stamped = fixed_execution_points(inputs, day, symbol, daily_close)
             unfinished = engine.unfinished_contracts
             carried = {position.symbol for position in positions} | set(unfinished)
-            if daily_open and cutoff is None:
+            if (daily_open or daily_close) and cutoff is None:
                 raise BatchError(f"missing daily decision clock on {day}")
             market_loaded = uses_selector and cutoff is None and bool(carried)
             if uses_selector and cutoff is None:
@@ -2950,8 +2930,10 @@ def _replay_weights(
                     else None
                 )
                 replay_day = engine.replay_target_day
-                if daily_open:
-                    replay_day = partial(engine.replay_batch_day, decision_bars_to_feed=False)
+                if daily_open or daily_close:
+                    replay_day = partial(
+                        engine.replay_batch_day, decision_bars_to_feed=False, next_close=daily_close
+                    )
                 result = replay_day(
                     trading_date=day,
                     opportunities=plan.opportunities,

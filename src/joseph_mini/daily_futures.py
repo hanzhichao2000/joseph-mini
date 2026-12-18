@@ -166,7 +166,9 @@ def validate_fixed_contract(symbol: str, product: str) -> None:
         raise ValueError("daily next_open requires a physical contract of the declared product")
 
 
-def fixed_execution_points(inputs: Any, day: Any, symbol: str) -> list[tuple[datetime, Any]]:
+def fixed_execution_points(
+    inputs: Any, day: Any, symbol: str, daily_close: bool = False
+) -> list[tuple[datetime, Any]]:
     """Read the preplanned physical execution observations for a fixed instrument."""
     from joseph_mini.batch import _weight_events
 
@@ -174,6 +176,32 @@ def fixed_execution_points(inputs: Any, day: Any, symbol: str) -> list[tuple[dat
         stream := _weight_events(inputs, CAPABILITY, {CoverageCell(CAPABILITY, day, symbol)})
     ):
         daily = [row for _, row in stream]
+    if daily_close:
+        if len(daily) != 1:
+            raise ValueError("expected one daily close per fixed contract")
+        row = daily[0]
+        extra = row["extra"]
+        tradable = extra.get("tradable", True)
+        suspended = extra.get("suspended", False)
+        if not isinstance(tradable, bool) or not isinstance(suspended, bool):
+            raise ValueError("invalid daily tradability")
+        if not tradable or suspended:
+            row["volume"] = 0
+        for field in ("limit_up", "limit_down"):
+            value = extra.get(field)
+            if value is not None:
+                from math import isfinite
+
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not isfinite(value)
+                    or value <= 0
+                ):
+                    raise ValueError("invalid daily price limit")
+                row["_" + field] = value
+        row["_point_observation"] = True
+        return [(datetime.fromisoformat(row["timestamp"]), row)]
     with closing(
         stream := _weight_events(
             inputs, OPEN_CAPABILITY, {CoverageCell(OPEN_CAPABILITY, day, symbol)}
@@ -229,10 +257,20 @@ def dynamic_execution_points(
 
 
 def plan_execution_inputs(
-    config: Any, strategy: Any, products: Any, sessions: Any, uses_selector: bool, demands: Any
+    config: Any,
+    strategy: Any,
+    products: Any,
+    sessions: Any,
+    uses_selector: bool,
+    demands: Any,
 ) -> None:
     """Validate the daily execution configuration before data admission."""
     from joseph_mini.batch import BatchError, _instruments
+    from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
+
+    timing = getattr(strategy, "decision_timing", "next_open")
+    if config.gateway != DEFAULT_BAR_GATEWAY:
+        raise BatchError(f"daily {timing} requires {DEFAULT_BAR_GATEWAY}")
 
     participation = config.trading_gateway.params.get("participation")
     if (
@@ -240,10 +278,18 @@ def plan_execution_inputs(
         or not isinstance(participation, (int, float))
         or not 0 < participation <= 1
     ):
-        raise BatchError("daily next_open requires gateway participation in (0, 1]")
+        raise BatchError(f"daily {timing} requires gateway participation in (0, 1]")
     instruments = _instruments(strategy)
     if len(instruments) != 1 or len(products) != 1:
-        raise BatchError("daily next_open requires one instrument and product")
+        raise BatchError(f"daily {timing} requires one instrument and product")
+    if timing == "next_close":
+        if uses_selector:
+            raise BatchError("daily next_close requires a fixed contract")
+        validate_fixed_contract(instruments[0], products[0])
+        required = {CoverageCell(CAPABILITY, day, instruments[0]) for day in sessions}
+        if not required <= demands.get(CAPABILITY, set()):
+            raise BatchError("daily next_close requires a daily bar for each session")
+        return
     if uses_selector:
         if not config.dal.sources.get(OPEN_CAPABILITY):
             raise BatchError("configure sources for futures_open")

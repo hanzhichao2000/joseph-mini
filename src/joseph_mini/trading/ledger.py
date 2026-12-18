@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import copy
 from datetime import datetime
+from decimal import Decimal
 from enum import StrEnum
 
 from pydantic import BaseModel, Field
@@ -9,6 +10,7 @@ from pydantic import BaseModel, Field
 
 class EntryType(StrEnum):
     INIT = "INIT"
+    TRADE_VALUE = "TRADE_VALUE"
     FILL_PNL = "FILL_PNL"
     COMMISSION = "COMMISSION"
     SETTLEMENT = "SETTLEMENT"
@@ -41,7 +43,7 @@ class LedgerStore:
     def append(
         self,
         entry_type: EntryType,
-        amount: float,
+        amount: float | Decimal,
         *,
         source_id: str | None = None,
         symbol: str | None = None,
@@ -85,7 +87,7 @@ class LedgerStore:
     def _append_internal(
         self,
         entry_type: EntryType,
-        amount: float,
+        amount: float | Decimal,
         source_id: str | None = None,
         symbol: str | None = None,
         strategy_id: str | None = None,
@@ -93,12 +95,15 @@ class LedgerStore:
         timestamp: datetime | None = None,
     ) -> LedgerEntry:
         self._seq += 1
-        self._balance += amount
+        if isinstance(amount, Decimal):
+            self._balance = float(Decimal(str(self._balance)) + amount)
+        else:
+            self._balance += amount
         entry = LedgerEntry(
             entry_id=f"L{self._seq:06d}",
             timestamp=timestamp or self._last_ts,
             entry_type=entry_type,
-            amount=amount,
+            amount=float(amount),
             balance_after=self._balance,
             source_id=source_id,
             symbol=symbol,

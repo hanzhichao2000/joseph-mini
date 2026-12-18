@@ -478,7 +478,15 @@ class BatchConfig(BaseModel):
                 raise ConfigError(
                     "put capital in accounts[].initial_capital and fees in trading_gateway.params"
                 )
-        if self.is_cash:
+        legacy_cash = self.is_cash
+        if legacy_cash or isinstance(self.universe, list):
+            if not legacy_cash and not all(
+                self.dal.sources.get(key)
+                for key in ("daily_bars", "execution-costs", "trading_calendar")
+            ):
+                raise ConfigError(
+                    "universe list requires a cash gateway or daily_bars, trading_calendar and execution-costs"
+                )
             if not isinstance(self.universe, list):
                 raise ConfigError("cash gateway requires a universe list")
             symbols = [item.symbol for item in self.universe]
@@ -496,9 +504,7 @@ class BatchConfig(BaseModel):
                 raise ConfigError("cash accounts do not support leverage_limit")
             if any(a.initial_capital <= 0 for a in self.accounts):
                 raise ConfigError("cash accounts require positive capital")
-        else:
-            if isinstance(self.universe, list):
-                raise ConfigError("universe list requires a cash gateway")
+        if not legacy_cash:
             for strategy in self.strategies:
                 if not valid_instance_id(strategy.id):
                     raise ConfigError("invalid strategy ID for result directory")

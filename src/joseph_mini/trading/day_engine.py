@@ -231,6 +231,7 @@ class DayResult:
     physical_logical_ids: Mapping[str, str | None] = field(default_factory=dict)
     margin_basis: AccountMarginBasis = "cffex_index_larger_side"
     settlement_timestamp: datetime | None = None
+    available_cash: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,6 +262,7 @@ class IntradayContext:
     current_long: float
     current_short: float
     fills: tuple[ObservedFill, ...]
+    available_cash: float | None = None
 
 
 TargetCallback = Callable[[IntradayContext], float]
@@ -289,6 +291,8 @@ def replay_day(
     _target: tuple[Sequence[tuple[str, float, set[str], Mapping[str, Bar]]], set[str]]
     | None = None,
     _next_open: bool = False,
+    _next_close: bool = False,
+    _funded: bool = False,
     _decision_bars_to_feed: bool = True,
     _bars: Sequence[Mapping[str, Bar]] | None = None,
     _economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
@@ -359,7 +363,18 @@ def replay_day(
         if margin_rates is None or symbol not in margin_rates:
             raise ValueError("authoritative settlement margin rate is required")
         rate = margin_rates[symbol]
-        if not isfinite(rate) or not 0 < rate <= 1:
+        if _funded:
+            if (
+                not _integer_lots
+                or not _next_close
+                or len(symbols) != 1
+                or _economic_updates
+                or rate != 0
+                or fill_rates[symbol] != 0
+                or multipliers[symbol] != 1
+            ):
+                raise ValueError("invalid funded instrument economics")
+        elif not isfinite(rate) or not 0 < rate <= 1:
             raise ValueError("invalid settlement margin rate")
     for mapping in _bars or ():
         for bar in mapping.values():
@@ -406,7 +421,7 @@ def replay_day(
     )
     positions = _positions if _positions is not None else PositionManager()
     accounting = FuturesFillAccounting(
-        ledger=ledger, position_manager=positions, margin_basis=basis
+        ledger=ledger, position_manager=positions, margin_basis=basis, funded=_funded
     )
     planner = _planner or (_ExecutionPlanningPort(_execution) if _execution is not None else None)
     if planner is not None:
@@ -433,6 +448,7 @@ def replay_day(
         _next_open,
         _session_admission,
         _target is not None,
+        funded=_funded,
         integer_lots=_integer_lots,
         leverage_limit=_leverage_limit,
         margin_basis=basis,
@@ -743,6 +759,7 @@ def replay_day(
                         held_now.current_long if held_now else 0.0,
                         held_now.current_short if held_now else 0.0,
                         observed_fills,
+                        ledger.balance() if _funded else None,
                     )
                     target = _on_opportunity(decision)
                     if (
@@ -884,9 +901,9 @@ def replay_day(
                         )
                     )
             for opportunity_index, symbol, quantity, managed, opportunity in (
-                sorted(admitted) if _next_open else admitted
+                sorted(admitted) if _next_open or _next_close else admitted
             ):
-                if _next_open:
+                if _next_open or _next_close:
                     plan = plan_target_legs(
                         symbol=symbol,
                         target_quantity=quantity,
@@ -991,7 +1008,7 @@ def replay_day(
                     if len(fills) == previous_count:
                         break
                     attempt += 1
-        if _finalize:
+        if _finalize and not _next_close:
             context.finalizing = True
             try:
                 final_timestamp = _liquidation_timestamp or settlement_timestamp
@@ -1070,7 +1087,9 @@ def replay_day(
                     "type": order.order_type,
                     "quantity": order.quantity,
                     "price": order.price,
-                    "timing": "next_open"
+                    "timing": "next_close"
+                    if _next_close
+                    else "next_open"
                     if _next_open and order.intent_source != "BACKTEST_FINALIZE"
                     else "same_close",
                     "as_of": bar.timestamp,
@@ -1171,14 +1190,26 @@ def replay_day(
                             planner.orders.pop(order_id, None)
 
     snapshots.extend(external_orders.values())
-    settlement_pnl = settle_day(
-        positions,
-        ledger,
-        prices,
-        multipliers,
-        settlement_timestamp,
-        margin_rates=margin_rates,
-    )
+    equity = available_cash = None
+    if _funded:
+        settlement_pnl = 0.0
+        positions.rollover()
+        equity = ledger.balance() + sum(
+            p.quantity * prices[p.symbol] for p in positions.get_all_positions()
+        )
+        reserve = getattr(owner, "reserved_cash", None)
+        if not callable(reserve):
+            raise ValueError("funded account requires a reservation view")
+        available_cash = ledger.balance() - reserve()
+    else:
+        settlement_pnl = settle_day(
+            positions,
+            ledger,
+            prices,
+            multipliers,
+            settlement_timestamp,
+            margin_rates=margin_rates,
+        )
     account_margin = account_collateral_margin(positions.get_all_positions(), margin_basis=basis)
     if ledger.balance() < account_margin:
         raise ValueError("settlement would create an account deficit")
@@ -1193,7 +1224,7 @@ def replay_day(
         tuple(fills),
         tuple(p.model_copy(deep=True) for p in positions.get_all_positions()),
         tuple(ledger.entries()),
-        ledger.balance(),
+        ledger.balance() if equity is None else equity,
         settlement_pnl,
         account_margin,
         tuple(allocations),
@@ -1203,6 +1234,7 @@ def replay_day(
         physical_logical_ids,
         basis,
         settlement_timestamp,
+        available_cash,
     )
 
 
@@ -1285,6 +1317,7 @@ class TradingDayEngine:
         self._cost_inputs = cost_inputs
         self._ledger: LedgerStore | None = None
         self._positions = PositionManager()
+        self._funded = False
         self._date: date | None = None
         self._settlement_timestamp: datetime | None = None
         self._order_ids: set[str] = set()
@@ -1362,6 +1395,8 @@ class TradingDayEngine:
         margin_rates: Mapping[str, float] | None = None,
         finalize: bool = False,
         next_open: bool = True,
+        next_close: bool = False,
+        funded: bool = False,
         decision_bars_to_feed: bool = True,
         contract_bars: Sequence[Mapping[str, Bar]] | None = None,
         economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
@@ -1372,8 +1407,13 @@ class TradingDayEngine:
     ) -> DayResult:
         """Replay targets, including explicitly planned days with no opportunities.
 
-        Finalization requires each open contract's bar at the liquidation timestamp.
+        Next-close finalization cancels pending orders and preserves open positions.
+        Other timings require each open contract's bar at the liquidation timestamp.
         """
+        if type(funded) is not bool or (self._date is not None and self._funded != funded):
+            raise ValueError("cannot change account funding policy during replay")
+        if next_close and next_open:
+            raise ValueError("choose a single execution timing")
         if opportunities is None:
             if symbol is None or target_quantity is None or managed_symbols is None or bars is None:
                 raise ValueError("single target and bars required")
@@ -1513,6 +1553,8 @@ class TradingDayEngine:
                 _liquidation_timestamp=self._liquidation_timestamp,
                 _target=(opportunities, used_ids),
                 _next_open=next_open,
+                _next_close=next_close,
+                _funded=funded,
                 _decision_bars_to_feed=decision_bars_to_feed,
                 _bars=contract_bars,
                 _economic_updates=economic_updates,
@@ -1539,6 +1581,7 @@ class TradingDayEngine:
                 self._planner.orders.update(planner_orders_before)
             self._failed = self._failed or reached_gateway
             raise
+        self._funded = funded
         self._symbols.update(day_symbols)
         self._ledger, self._positions = ledger, positions
         self._fill_history = fill_history
@@ -1557,6 +1600,8 @@ class TradingDayEngine:
         margin_rates: Mapping[str, float] | None = None,
         should_submit: Callable[[Order, Bar, tuple[Fill, ...]], bool] | None = None,
     ) -> DayResult:
+        if self._funded:
+            raise ValueError("cannot change account funding policy during replay")
         self._symbols.update(order.symbol for order, _ in events)
         if any(order.order_id in self._order_ids for order, _ in events):
             raise ValueError("order id already used")
