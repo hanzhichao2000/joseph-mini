@@ -103,6 +103,29 @@ def test_cli_bootstraps_plugin_declarations_once_and_passes_context(tmp_path, co
     assert received[0]["runtime"] is context
 
 
+def test_cli_ignores_required_settings_for_unselected_provider(tmp_path, config, monkeypatch):
+    from joseph_api.env import Declaration
+
+    declaration = Declaration(owner="unused", name="JOSEPH_UNUSED_ROOT", required=True)
+    module = ModuleType("example_plugin")
+    module.STRATEGIES = {"Example": type("Example", (), {})}
+    module.DAL_PROVIDERS = {
+        "example": type("Selected", (), {"provider_id": "example"}),
+        "unused": type(
+            "Unused", (), {"provider_id": "unused", "offline_declarations": (declaration,)}
+        ),
+    }
+    monkeypatch.setattr(batch, "import_module", lambda _: module)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("JOSEPH_UNUSED_ROOT", raising=False)
+    seen = []
+    monkeypatch.setattr("joseph_mini.batch_cli.run_batch", lambda config, **kw: seen.append(kw))
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 0
+    assert len(seen) == 1
+
+
 def test_run_batch_passes_frozen_values_to_provider_discovery(tmp_path, config, monkeypatch):
     module = ModuleType("example_plugin")
     module.STRATEGIES = {"Example": type("Example", (), {})}

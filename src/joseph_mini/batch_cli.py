@@ -75,8 +75,11 @@ def _run(args: argparse.Namespace) -> int:
         modules, _ = _load_plugins(config.plugins)
         declarations = []
         reservations = set()
+        selected = {provider for sources in config.dal.sources.values() for provider in sources}
         for module in modules:
-            for provider in getattr(module, "DAL_PROVIDERS", {}).values():
+            for provider_id, provider in getattr(module, "DAL_PROVIDERS", {}).items():
+                if provider_id not in selected:
+                    continue
                 for declaration in getattr(provider, "offline_declarations", ()):
                     declarations.append(declaration)
                     reservations.add((declaration.owner, f"JOSEPH_{declaration.owner.upper()}_"))

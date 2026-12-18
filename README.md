@@ -209,7 +209,9 @@ mapping gives stable IDs and their classes. A package can expose these mappings
 from `__init__.py`. Importing only declares registrations. DAL handles provider
 activation when acquisition is needed. Multiple modules may register distinct strategies
 and providers; duplicate IDs are rejected with both module names before acquisition.
-Provider selection follows the order configured in `dal.sources`. A strategy implements
+Provider selection follows the order configured in `dal.sources`. Runtime configuration checks
+provider declarations only for providers listed in `dal.sources`, not other providers exported by
+those modules. A strategy implements
 `joseph_mini.batch.Strategy`. A strategy that sizes its own targets may define
 `bind_account(share)`: the batch calls it with the strategy's capital share (the account's
 capital over the number of instances) before planning or data admission, and the strategy sizes
