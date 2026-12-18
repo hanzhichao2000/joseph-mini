@@ -1759,3 +1759,41 @@ def test_explicit_prior_close_leaves_today_lots_for_ordinary_close():
     )
     assert [f.fee for f in result.fills] == [1, 2, 20]
     assert result.capital == 9976
+
+
+@pytest.mark.parametrize("offset", ["CLOSE_TODAY", "CLOSE"])
+@pytest.mark.parametrize("prior", [False, True])
+@pytest.mark.parametrize(
+    "opened,first,last,rate,first_fee",
+    [(0.3, 0.1, 0.2, 0.025, 0), (0.7, 0.6, 0.1, 0.05, 0.03)],
+)
+def test_fractional_today_close_uses_full_fill_at_half_cent(
+    offset, prior, opened, first, last, rate, first_fee
+):
+    engine = TradingDayEngine(
+        initial_capital=10000,
+        multiplier=10,
+        margin_rate=0.1,
+        cost_inputs=Costs(close_fixed_per_lot=0, close_today_fixed_per_lot=rate),
+    )
+    if prior:
+        fee_day(engine, 1, [1])
+
+    def event(hour, side, kind, quantity):
+        trade = order(str(hour), side, kind, hour).model_copy(update={"quantity": quantity})
+        return trade, bar(100, hour)
+
+    result = engine.replay_day(
+        trading_date=DAY,
+        events=[
+            event(10, "BUY", "OPEN", opened),
+            event(11, "SELL", "CLOSE_TODAY", first),
+            event(12, "SELL", offset, last),
+        ],
+        settlement_price=100,
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={SYMBOL: 0.1},
+    )
+    assert [fill.fee for fill in result.fills] == [0, first_fee, 0.01]
+    assert result.capital == 10000 - first_fee - 0.01
+    assert [p.quantity for p in result.positions] == ([1] if prior else [])

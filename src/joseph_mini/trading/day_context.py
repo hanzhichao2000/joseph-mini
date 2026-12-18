@@ -144,6 +144,12 @@ class FillAllocation:
             )
             today -= td
             prior -= yd
+            # Keep the validated inventory reductions, but do not price a floating
+            # residue (e.g. 0.3 - 0.1) as a separate prior-day leg.
+            # Bound any mixed-leg adjustment by both the position tolerance
+            # and a relative tolerance so tiny genuine lots remain distinct.
+            if td > 0 and yd <= min(1e-9, quantity * 1e-12):
+                td = quantity
         if self.batched:
             # An external owner can return several fills together from step().
             # Only unbooked fills in this step affect subsequent allocations.
