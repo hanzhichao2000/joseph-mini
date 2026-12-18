@@ -1317,6 +1317,7 @@ class TradingDayEngine:
         self._cost_inputs = cost_inputs
         self._ledger: LedgerStore | None = None
         self._positions = PositionManager()
+        self._funded = False
         self._date: date | None = None
         self._settlement_timestamp: datetime | None = None
         self._order_ids: set[str] = set()
@@ -1409,6 +1410,8 @@ class TradingDayEngine:
         Next-close finalization cancels pending orders and preserves open positions.
         Other timings require each open contract's bar at the liquidation timestamp.
         """
+        if type(funded) is not bool or (self._date is not None and self._funded != funded):
+            raise ValueError("cannot change account funding policy during replay")
         if next_close and next_open:
             raise ValueError("choose a single execution timing")
         if opportunities is None:
@@ -1578,6 +1581,7 @@ class TradingDayEngine:
                 self._planner.orders.update(planner_orders_before)
             self._failed = self._failed or reached_gateway
             raise
+        self._funded = funded
         self._symbols.update(day_symbols)
         self._ledger, self._positions = ledger, positions
         self._fill_history = fill_history
@@ -1596,6 +1600,8 @@ class TradingDayEngine:
         margin_rates: Mapping[str, float] | None = None,
         should_submit: Callable[[Order, Bar, tuple[Fill, ...]], bool] | None = None,
     ) -> DayResult:
+        if self._funded:
+            raise ValueError("cannot change account funding policy during replay")
         self._symbols.update(order.symbol for order, _ in events)
         if any(order.order_id in self._order_ids for order, _ in events):
             raise ValueError("order id already used")

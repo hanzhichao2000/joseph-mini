@@ -369,3 +369,31 @@ def test_funded_exact_fee_boundary_allows_the_last_share(capital, price, quantit
     last = funded_day(host, 3, price, quantity, finalize=True)
     assert last.available_cash == 0
     assert last.positions[0].quantity == quantity
+
+
+@pytest.mark.parametrize("commission_bp", [None, 0])
+@pytest.mark.parametrize("at_submission", [False, True])
+def test_funded_sale_checks_multiplier_before_submission_and_before_matching(
+    commission_bp, at_submission
+):
+    class NewMultiplier(Costs):
+        def cost(self, symbol, trading_day, at):
+            assert at.date() == trading_day
+            return Costs(rate=0.01, multiplier=5 if trading_day.day == 4 else 1).cost(
+                symbol, trading_day, at
+            )
+
+    host = funded_engine(100, NewMultiplier(), commission_bp=commission_bp)
+    funded_day(host, 2, 10, 5)
+    bought = funded_day(host, 3, 10, 5 if at_submission else 0)
+    assert bought.positions[0].quantity == 5
+    assert host._session_counter.calls == (1 if at_submission else 2)
+    calls, reports = host._session_counter.calls, host._session_counter.reports_seen
+    entries = host._ledger.entries()
+    with pytest.raises(
+        ValueError, match=r"multiplier conflict.*2025-01-04.*contract=1, execution-costs=5"
+    ):
+        funded_day(host, 4, 10, 0)
+    assert (host._session_counter.calls, host._session_counter.reports_seen) == (calls, reports)
+    assert host._ledger.entries() == entries
+    assert host.order_owner.held_positions()[0].quantity == 5

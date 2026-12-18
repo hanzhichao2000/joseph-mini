@@ -1556,3 +1556,31 @@ def test_terminal_finalize_no_fill_rolls_back_day() -> None:
     result = fresh.replay_target_day(**kwargs, opportunities=opportunities)
     assert len(result.fills) == 2
     assert not result.positions
+
+
+def test_funded_account_cannot_switch_settlement_while_purchase_pending():
+    from test_gateway_pricing import ETF, engine_bar, funded_day, funded_engine
+
+    host = funded_engine(100)
+    funded_day(host, 2, 10, 10)
+    mark = engine_bar(3, "15:00", ETF, 10)
+    settings = {
+        "trading_date": mark.trading_date,
+        "settlement_timestamp": mark.timestamp,
+        "settlement_price": {ETF: 10},
+        "margin_rates": {ETF: 0.1},
+    }
+    with pytest.raises(ValueError, match="funding policy"):
+        host.replay_batch_day(
+            **settings,
+            opportunities=[],
+            contract_bars=[{ETF: mark}],
+            next_open=False,
+            next_close=True,
+        )
+    with pytest.raises(ValueError, match="funding policy"):
+        host.replay_day(**settings, events=[])
+    result = funded_day(host, 3, 10, 10, finalize=True)
+    assert result.available_cash == 0
+    assert result.capital == 100
+    assert result.positions[0].quantity == 10

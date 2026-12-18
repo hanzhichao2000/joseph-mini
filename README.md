@@ -484,7 +484,7 @@ long-only weight in [0, 1] each session, without warmup or lookback.
 Use `EqualNotional`, the reference owner, immediate execution and
 `NaiveBarGateway` with explicit participation in (0, 1].
 
-The daily bar must be known at its timestamp. Each target uses marked equity
+Each daily bar and its fields must arrive by the close. Missing sessions fail validation. Each target uses marked equity
 at the decision close. The owner reserves cash including estimated fees.
 A gap that makes the outstanding purchase unaffordable cancels it before
 matching. A fresh decision uses actual holdings. Suspended sessions have no

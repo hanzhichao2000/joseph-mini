@@ -303,13 +303,25 @@ class MiniReferenceOrderOwner:
         """Unspent purchase commitments, separate from margin and ledger debits."""
         return fsum(self._cash_holds.values())
 
+    @staticmethod
+    def _funded_cost(day: MiniDayContext, symbol: str, at: datetime) -> Any:
+        config = day.cost_inputs.cost(symbol, day.trading_date, at)
+        if config is None or config.symbol != symbol or config.trading_date != day.trading_date:
+            raise ValueError("missing or mismatched funded cost input")
+        if day.multipliers[symbol] != 1 or day.fill_rates[symbol] != 0:
+            raise ValueError("funded orders require unit multipliers and zero margin")
+        if isinstance(config.multiplier, bool) or config.multiplier != 1:
+            raise ValueError(
+                f"multiplier conflict for {symbol} on {day.trading_date}: "
+                f"contract=1, execution-costs={config.multiplier}"
+            )
+        return config
+
     def _purchase_cost(
         self, day: MiniDayContext, symbol: str, mark: float, quantity: float, at: datetime
     ) -> float:
         price = self.estimate_price("BUY", mark)
-        config = day.cost_inputs.cost(symbol, day.trading_date, at)
-        if config.multiplier != 1 or day.multipliers[symbol] != 1 or day.fill_rates[symbol] != 0:
-            raise ValueError("funded orders require unit multipliers and zero margin")
+        config = self._funded_cost(day, symbol, at)
         fee = self.estimate_fee(config, at, price, quantity)
         return float(Decimal(str(price)) * Decimal(str(quantity)) + Decimal(str(fee)))
 
@@ -353,15 +365,17 @@ class MiniReferenceOrderOwner:
             )
         return tuple(admitted)
 
-    def _recheck_purchases(self, day: MiniDayContext) -> None:
+    def _recheck_funded_orders(self, day: MiniDayContext) -> None:
         # A new close can change both price and fees. Cancel before polling the
         # gateway, while the arriving bar is visible but still unmatched.
         cash = day.ledger.balance()
-        for order_id in self._cash_holds:
-            order, _, (decision_day, index) = self._held_orders[order_id]
+        for order_id, (order, _, (decision_day, index)) in self._held_orders.items():
             bar = day.latest_bars.get(order.symbol)
             if order_id in self._cancel_reasons or bar is None or bar.trading_date <= decision_day:
-                cash -= self._cash_holds[order_id]
+                cash -= self._cash_holds.get(order_id, 0.0)
+                continue
+            if order.offset != "OPEN":
+                self._funded_cost(day, order.symbol, bar.timestamp)
                 continue
             state = self._oms.snapshot(order_id)
             remaining = state.quantity - state.filled_quantity
@@ -624,8 +638,8 @@ class MiniReferenceOrderOwner:
         if self._day is None:
             raise OrderOwnerError("no Mini day is bound")
         day = self._day
-        if day.funded and self._cash_holds:
-            self._recheck_purchases(day)
+        if day.funded and self._held_orders:
+            self._recheck_funded_orders(day)
         landed = False
         ended: list[str] = []
         for report in self.session.reports():
@@ -941,6 +955,8 @@ class MiniReferenceOrderOwner:
         elif order.offset == "OPEN":
             reason, record = self.admit_opening(mini, bar.close, bar.close)
         else:
+            if day.funded:
+                self._funded_cost(day, order.symbol, order.as_of)
             available = self.available_to_close(
                 order.symbol, order.side, order.offset, ignore_reservations=forced
             )

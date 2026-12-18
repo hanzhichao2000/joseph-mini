@@ -94,7 +94,10 @@ def batch(tmp_path, monkeypatch):
         ],
     }
 
-    def run(weight=1.0, *, symbol=SYMBOL, change=None, price=None, **overrides):
+    def run(weight=1.0, *, symbol=SYMBOL, change=None, price=None, cost_time=None, **overrides):
+        if cost_time:
+            for row in data["execution-costs"]:
+                row["timestamp"] = row["known_at"] = local(row["day"], cost_time)
         if price is not None:
             for row in data["daily_bars"]:
                 row["close"] = price
@@ -186,6 +189,8 @@ def test_invalid_daily_declarations_before_provider(batch, tmp_path, bad):
 @pytest.mark.parametrize(
     "change",
     [
+        {"split": True},
+        {"dividend": False},
         {"split": 2},
         {"dividend": 1},
         {"symbol": "NYSE_ARCA.QQQ"},
@@ -219,3 +224,42 @@ def test_decimal_price_uses_whole_share_budget(batch, tmp_path):
     tables = result.instances["strategy-1"].tables
     assert [r["target_quantity"] for r in tables["decisions"].to_pylist()] == [1, 3, 3, 3]
     assert tables["positions"].to_pylist()[-1]["quantity"] == 3
+
+
+@pytest.mark.parametrize(("cost_time", "expected"), [("21:00:00", 0), ("21:00:01", 1)])
+def test_utc_cost_at_new_york_close(batch, tmp_path, cost_time, expected):
+    # The fixture sessions close at 16:00 EST. No prior session's rate can substitute.
+    assert batch(cost_time=cost_time) == expected
+    if expected:
+        assert not (tmp_path / "out/manifest.json").exists()
+    else:
+        result = read_results(tmp_path / "out")
+        assert result.instances["strategy-1"].summary["fill_count"] == 2
+
+
+@pytest.mark.parametrize("field", ["close", "volume", "tradable", "limit_up"])
+def test_future_fields_cannot_price_or_match_orders(batch, tmp_path, field):
+    change = {"availability": {field: "2025-01-02T21:00:00+00:00"}}
+    if field == "limit_up":
+        change[field] = 11
+    assert batch(change=change) == 1
+    assert not (tmp_path / "out/manifest.json").exists()
+
+
+def test_late_delivery_cannot_match_at_an_earlier_close(batch, tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    import batch_fixture
+
+    provider = batch_fixture.FixtureProvider
+    original = provider.iter_events
+
+    def delayed(revision, capability):
+        for cell, stamp, row in original(revision, capability):
+            if capability == "daily_bars":
+                stamp += timedelta(seconds=1)
+            yield cell, stamp, row
+
+    monkeypatch.setattr(provider, "iter_events", staticmethod(delayed))
+    assert batch() == 1
+    assert not (tmp_path / "out/manifest.json").exists()

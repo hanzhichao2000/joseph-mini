@@ -1090,7 +1090,10 @@ class _ZonedCostInputs:
     def cost(self, symbol: str, trading_day: date, at: datetime) -> Any:
         if at.utcoffset() is None:
             at = at.replace(tzinfo=self._zone)
-        return self._inputs.cost(symbol, trading_day, at)
+        record = self._inputs.cost(symbol, trading_day, at)
+        # The gateway compares a naive venue clock in the time zone of known_at.
+        # Preserve the instant while expressing it in the strategy's market zone.
+        return replace(record, known_at=record.known_at.astimezone(self._zone))
 
 
 def _execution_cost_cells(strategy: Strategy, start: date, end: date) -> set[CoverageCell]:
@@ -1707,7 +1710,13 @@ def run_batch(
                     revisions=tuple(base_dir / p for p in config.dal.revisions.get(capability, ())),
                     allow_manifest_subset=instance.uses_selector and capability == CONTRACT_BARS,
                 )
-                if declaration is None:
+                if isinstance(strategy, DailySecurity) and capability == "daily_bars":
+                    source = _provenance(capability, provider, admitted)
+                    with closing(stream := _merged_events(capability, admitted)):
+                        events[capability] = [
+                            strategy.at_close(arrival, row) for arrival, row in stream
+                        ]
+                elif declaration is None:
                     decoded, source = _decode(capability, provider, admitted)
                     with closing(decoded):
                         events[capability] = list(decoded)

@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from joseph_dal import CoverageCell
 
-from joseph_mini.as_of import AsOfView
+from joseph_mini.as_of import AsOfView, _instant, _visible_row
 from joseph_mini.trading.day_engine import DayResult, IntradayContext
 from joseph_mini.trading.models import Bar, Position
 
@@ -88,6 +88,17 @@ class DailySecurity:
             raise ValueError("daily demands differ from admitted calendar and symbol")
         return required
 
+    @staticmethod
+    def at_close(arrival: datetime, row: dict[str, Any]) -> dict[str, Any]:
+        """Reject late observations before the stream timestamp is discarded."""
+        close = _instant(row["timestamp"])
+        if close is None or arrival.utcoffset() is None or arrival > close:
+            raise ValueError("daily observation unavailable at close")
+        visible = _visible_row(row, close, True)
+        if visible is None or visible.keys() != row.keys():
+            raise ValueError("daily fields unavailable at close")
+        return dict(visible)
+
     def prepare(self, start: date, end: date, events: Any) -> dict[date, Any]:
         from joseph_mini.batch import ReplayDay
 
@@ -101,6 +112,8 @@ class DailySecurity:
                 row["symbol"] != self.symbol
                 or row["subject"] != self.symbol
                 or row["asset_type"] != "ETF"
+                or type(row["dividend"]) not in (int, float)
+                or type(row["split"]) not in (int, float)
                 or row["dividend"] != 0
                 or row["split"] != 1
                 or type(row["tradable"]) is not bool
