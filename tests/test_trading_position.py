@@ -143,3 +143,20 @@ def test_validate_fill_batch_target_and_open_rules():
         manager.validate_fill_batch(
             [fill("SELL", "OPEN", 100, 1), fill("BUY", "CLOSE", 100, 1)], target_leg=None
         )
+
+
+@pytest.mark.parametrize("existing", [0.5, 1e-13])
+def test_fractional_open_preserves_prior_day_and_earlier_today_lots(existing):
+    from math import fsum
+
+    manager = PositionManager()
+    manager.update(fill("BUY", "OPEN", 100, 1, date(2025, 1, 1)), 10)
+    manager.rollover()
+    earlier = fill("BUY", "OPEN", 100, existing).model_copy(update={"order_id": "earlier"})
+    manager.update(earlier, 10)
+    reports = [0.025, 0.025, 0.025, 0.02500000000000001]
+    for quantity in reports:
+        position = manager.update(fill("BUY", "OPEN", 100, quantity), 10)
+    assert position.yd_quantity == 1
+    assert position.td_quantity == fsum([existing, *reports])
+    assert position.quantity == 1 + position.td_quantity

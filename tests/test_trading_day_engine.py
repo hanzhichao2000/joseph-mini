@@ -1797,3 +1797,33 @@ def test_fractional_today_close_uses_full_fill_at_half_cent(
     assert [fill.fee for fill in result.fills] == [0, first_fee, 0.01]
     assert result.capital == 10000 - first_fee - 0.01
     assert [p.quantity for p in result.positions] == ([1] if prior else [])
+
+
+@pytest.mark.parametrize("via_target", [False, True])
+def test_four_fractional_reports_per_leg_preserve_fees_and_flatten(via_target):
+    from joseph_trading_gw_bar.fill_synthesis import FillSynthesisConfig
+
+    engine = differential_engine(synthesis=FillSynthesisConfig(fills_per_bar=4))
+    if via_target:
+        result = fee_day(engine, 2, [0.1, 0])
+    else:
+        result = engine.replay_day(
+            trading_date=DAY,
+            events=[
+                (order("open", "BUY", "OPEN").model_copy(update={"quantity": 0.1}), bar(100)),
+                (
+                    order("close", "SELL", "CLOSE", 11).model_copy(update={"quantity": 0.1}),
+                    bar(100, 11),
+                ),
+            ],
+            settlement_price=100,
+            settlement_timestamp=datetime(2025, 1, 2, 15),
+            margin_rates={SYMBOL: 0.1},
+        )
+    assert [f.fill_quantity for f in result.fills] == ([0.025] * 3 + [0.02500000000000001]) * 2
+    assert [(s.status, s.filled_quantity) for s in result.orders] == [("FILLED", 0.1)] * 2
+    # The gateway rounds 0.025 per opening report to 0.03 and charges each
+    # actual same-day close at 20 per lot, with no second charge in accounting.
+    assert [f.fee for f in result.fills] == [0.03] * 4 + [0.50] * 4
+    assert result.capital == pytest.approx(9997.88)
+    assert not result.positions

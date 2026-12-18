@@ -79,6 +79,11 @@ charges each ordinary close against today's lots first, then prior-day lots of
 the same contract and direction. Explicit close offsets restrict that choice.
 Partial fills use the remaining lots at execution. The gateway rounds once per
 fill and the account books the reported fee once. Estimates never debit cash.
+If adding a partial fill exceeds the order by one floating-point step, the order
+manager checks the original fill quantities with accurate summation. It rejects
+any remaining excess and never rounds a smaller partial fill up to the target.
+The position manager carries addition roundoff between consecutive opening
+reports of the same order, keeping prior-day lots separate.
 
 Declare factors by ID, class and parameters. Install the matching Alpha package
 for built-in factors. A strategy referencing a factor must implement

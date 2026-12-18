@@ -8,7 +8,7 @@ venue reports, or recover incomplete financial applications. It is not a live ga
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
-from math import isfinite
+from math import fsum, isfinite, ulp
 from threading import RLock
 from typing import Literal
 
@@ -132,6 +132,16 @@ class OrderManager:
             if fill.fill_quantity <= 0 or fill.fill_price <= 0:
                 raise ValueError("invalid fill")
             total = state.filled_quantity + fill.fill_quantity
+            if state.filled_quantity and 0 < total - state.quantity <= ulp(state.quantity):
+                # A rounded partial total can put the last report one float over.
+                # Re-sum the original quantities; never grant an overfill tolerance.
+                quantities = [
+                    item.fill_quantity
+                    for item in self._fills.values()
+                    if item.order_id == fill.order_id
+                ]
+                quantities.append(fill.fill_quantity)
+                total = fsum(quantities)
             if total > state.quantity:
                 raise ValueError("fill exceeds remaining quantity")
             average = (

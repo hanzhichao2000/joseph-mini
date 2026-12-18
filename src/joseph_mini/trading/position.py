@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from math import fsum
 from typing import Literal
 
 from joseph_mini.trading.models import Fill, Position, TargetLeg
@@ -9,6 +10,7 @@ Direction = Literal["LONG", "SHORT"]
 class PositionManager:
     def __init__(self) -> None:
         self._positions: dict[str, dict[Direction, Position]] = {}
+        self._open_roundoff: dict[tuple[str, Direction], tuple[str, float]] = {}
         self.daily_realized_pnl = 0.0
         self.daily_commission = 0.0
 
@@ -37,8 +39,18 @@ class PositionManager:
                 total_cost = (
                     position.avg_price * position.quantity + fill.fill_price * fill.fill_quantity
                 )
-                position.quantity += fill.fill_quantity
-                position.td_quantity += fill.fill_quantity
+                # Carry addition roundoff only between reports of the same
+                # opening order. Never replace the whole leg with an order total.
+                key = fill.symbol, direction
+                previous, error = self._open_roundoff.get(key, ("", 0.0))
+                parts = (
+                    position.td_quantity,
+                    fill.fill_quantity,
+                    error if previous == fill.order_id else 0.0,
+                )
+                position.td_quantity = fsum(parts)
+                self._open_roundoff[key] = fill.order_id, fsum((*parts, -position.td_quantity))
+                position.quantity = position.yd_quantity + position.td_quantity
                 position.avg_price = total_cost / position.quantity
                 position.margin = position.avg_price * position.quantity * multiplier * margin_rate
         else:
@@ -59,6 +71,8 @@ class PositionManager:
             if position.direction == "SHORT":
                 price_diff = -price_diff
             self.daily_realized_pnl += price_diff * multiplier * fill.fill_quantity
+            if td_reduce:
+                self._open_roundoff.pop((fill.symbol, close_direction), None)
             position.td_quantity -= td_reduce
             position.yd_quantity -= yd_reduce
             position.quantity = position.td_quantity + position.yd_quantity
@@ -122,6 +136,7 @@ class PositionManager:
         return (position.td_quantity, position.yd_quantity) if position else (0.0, 0.0)
 
     def rollover(self) -> None:
+        self._open_roundoff.clear()
         for legs in self._positions.values():
             for position in legs.values():
                 position.yd_quantity += position.td_quantity
