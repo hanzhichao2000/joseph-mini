@@ -229,7 +229,7 @@ class _ManifestInstance(BaseModel):
     instance_id: str
     klass: str = Field(min_length=1)
     provenance: list[dict[str, Any]]
-    decision_timing: Literal["next_open", "same_close"]
+    decision_timing: Literal["next_open", "same_close", "next_close"]
     look_ahead_sensitive: bool
     files: dict[str, str]
     decisions_recorded: bool | None = None

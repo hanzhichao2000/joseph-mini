@@ -289,6 +289,7 @@ def replay_day(
     _target: tuple[Sequence[tuple[str, float, set[str], Mapping[str, Bar]]], set[str]]
     | None = None,
     _next_open: bool = False,
+    _next_close: bool = False,
     _decision_bars_to_feed: bool = True,
     _bars: Sequence[Mapping[str, Bar]] | None = None,
     _economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
@@ -884,9 +885,9 @@ def replay_day(
                         )
                     )
             for opportunity_index, symbol, quantity, managed, opportunity in (
-                sorted(admitted) if _next_open else admitted
+                sorted(admitted) if _next_open or _next_close else admitted
             ):
-                if _next_open:
+                if _next_open or _next_close:
                     plan = plan_target_legs(
                         symbol=symbol,
                         target_quantity=quantity,
@@ -991,7 +992,7 @@ def replay_day(
                     if len(fills) == previous_count:
                         break
                     attempt += 1
-        if _finalize:
+        if _finalize and not _next_close:
             context.finalizing = True
             try:
                 final_timestamp = _liquidation_timestamp or settlement_timestamp
@@ -1070,7 +1071,9 @@ def replay_day(
                     "type": order.order_type,
                     "quantity": order.quantity,
                     "price": order.price,
-                    "timing": "next_open"
+                    "timing": "next_close"
+                    if _next_close
+                    else "next_open"
                     if _next_open and order.intent_source != "BACKTEST_FINALIZE"
                     else "same_close",
                     "as_of": bar.timestamp,
@@ -1362,6 +1365,7 @@ class TradingDayEngine:
         margin_rates: Mapping[str, float] | None = None,
         finalize: bool = False,
         next_open: bool = True,
+        next_close: bool = False,
         decision_bars_to_feed: bool = True,
         contract_bars: Sequence[Mapping[str, Bar]] | None = None,
         economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
@@ -1372,8 +1376,11 @@ class TradingDayEngine:
     ) -> DayResult:
         """Replay targets, including explicitly planned days with no opportunities.
 
-        Finalization requires each open contract's bar at the liquidation timestamp.
+        Next-close finalization cancels pending orders and preserves open positions.
+        Other timings require each open contract's bar at the liquidation timestamp.
         """
+        if next_close and next_open:
+            raise ValueError("choose a single execution timing")
         if opportunities is None:
             if symbol is None or target_quantity is None or managed_symbols is None or bars is None:
                 raise ValueError("single target and bars required")
@@ -1513,6 +1520,7 @@ class TradingDayEngine:
                 _liquidation_timestamp=self._liquidation_timestamp,
                 _target=(opportunities, used_ids),
                 _next_open=next_open,
+                _next_close=next_close,
                 _decision_bars_to_feed=decision_bars_to_feed,
                 _bars=contract_bars,
                 _economic_updates=economic_updates,

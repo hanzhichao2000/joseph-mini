@@ -50,6 +50,8 @@ def run_daily_batch(
     gateway="NaiveBarGateway",
     participation=1.0,
     capacity=1,
+    timing="next_open",
+    bar_changes=None,
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     build = env_builder(tmp_path, monkeypatch)
@@ -71,6 +73,7 @@ def run_daily_batch(
                     low=2990,
                     close=row.get("close", 3000),
                     volume=row.get("volume", 100),
+                    extra=row.get("extra", {}),
                 )
             if late and capability == "futures_open":
                 stamp += timedelta(minutes=1)
@@ -94,6 +97,7 @@ def run_daily_batch(
             ),
         ),
     )
+    monkeypatch.setattr(DailyStrategy, "decision_timing", timing)
     monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", DailyStrategy)
     data = rows()
     data["futures_bars"] = [
@@ -107,6 +111,8 @@ def run_daily_batch(
     ]
     if alter:
         data["futures_bars"][1].update(high=3200, close=3100, volume=99999)
+    if bar_changes:
+        data["futures_bars"][1].update(bar_changes)
     data.pop("contract-bars-5m")
     data["futures_open"] = [
         {
@@ -157,6 +163,9 @@ def run_daily_batch(
         for cap in (*CAPABILITIES, "futures_bars", "futures_open")
         if cap != "contract-bars-5m"
     }
+    if timing == "next_close":
+        data.pop("futures_open")
+        sources.pop("futures_open")
     config = build(
         data,
         sources=sources,
@@ -441,3 +450,83 @@ def test_daily_stream_rejects_invalid_admitted_payload(monkeypatch, bad):
     monkeypatch.setattr("joseph_mini.daily_futures.open_stream", lambda *_: Stream())
     with pytest.raises(ValueError):
         list(_cell_events(SimpleNamespace(revision=None, provider=None), cell))
+
+
+def test_daily_next_close_fills_and_settles_independently(tmp_path, monkeypatch):
+    tables = run_daily_batch(tmp_path, monkeypatch, timing="next_close", alter=True)
+    assert [
+        (
+            r["submitted_at"],
+            r["timestamp"],
+            r["side"],
+            r["fill_quantity"],
+            r["fill_price"],
+            r["fee"],
+        )
+        for r in tables["fills"].to_pylist()
+    ] == [
+        ("2025-01-02T15:00:00", "2025-01-03T15:00:00", "BUY", 1, 3100, 93),
+        ("2025-01-03T15:00:00", "2025-01-06T15:00:00", "SELL", 1, 3000, 90),
+    ]
+    ledger = tables["ledger"].to_pylist()
+    assert [(r["entry_type"], r["amount"]) for r in ledger] == [
+        ("INIT", 3000000),
+        ("COMMISSION", -93),
+        ("SETTLEMENT", -30000),
+        ("COMMISSION", -90),
+    ]
+    assert ledger[-1]["balance_after"] == 2969817
+    margins = tables["daily"]["account_margin"].to_pylist()
+    assert margins[0] == margins[-1] == 0 < margins[1]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"volume": 0},
+        {"extra": {"tradable": False}},
+        {"extra": {"suspended": True}},
+        {"extra": {"limit_up": 3000}},
+    ],
+)
+def test_daily_next_close_cancels_without_carry_or_lookahead(tmp_path, monkeypatch, changes):
+    with monkeypatch.context() as control:
+        baseline = run_daily_batch(tmp_path / "base", control, timing="next_close", alter=True)
+    tables = run_daily_batch(
+        tmp_path / "case", monkeypatch, timing="next_close", bar_changes=changes
+    )
+    assert tables["fills"].num_rows == 0
+    (order,) = tables["orders"].to_pylist()
+    for key in ("order_id", "side", "offset", "quantity", "submitted_at", "symbol"):
+        assert order[key] == baseline["orders"].to_pylist()[0][key]
+    assert order["status"] == "CANCELLED"
+    assert order["trading_date"] == date(2025, 1, 3)
+
+
+def test_daily_next_close_partial_then_exit_actual_holdings(tmp_path, monkeypatch):
+    tables = run_daily_batch(
+        tmp_path,
+        monkeypatch,
+        timing="next_close",
+        weight=0.6,
+        bar_changes={"volume": 3},
+        participation=0.5,
+    )
+    entry, exit_order = tables["orders"].to_pylist()
+    assert (entry["quantity"], entry["filled_quantity"], entry["status"], entry["reason"]) == (
+        2,
+        1,
+        "CANCELLED",
+        "participation",
+    )
+    assert (exit_order["quantity"], exit_order["filled_quantity"]) == (1, 1)
+
+
+def test_daily_next_close_end_preserves_position_and_cancels_pending_exit(tmp_path, monkeypatch):
+    tables = run_daily_batch(tmp_path, monkeypatch, timing="next_close", exit=False)
+    entry, exit_order = tables["orders"].to_pylist()
+    assert entry["status"] == "FILLED"
+    assert (exit_order["kind"], exit_order["status"]) == ("decision", "CANCELLED")
+    assert tables["fills"].num_rows == 1
+    position = tables["positions"].to_pylist()[-1]
+    assert (position["trading_date"], position["quantity"]) == (date(2025, 1, 6), 1)

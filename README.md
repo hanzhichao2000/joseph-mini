@@ -474,6 +474,23 @@ Both use the default whole-budget screen. A round can both select an unrelated c
 and detect the planted family. Rates include marginal Wilson 95% intervals and apply
 only to this simulation. See the function docstring for the generator and sampling rules.
 
+### Fixed daily futures at the next close
+
+A weight strategy can declare `clock = "futures_bars"` and
+`decision_timing = "next_close"` for one fixed physical contract and product.
+Use whole lots, `NaiveBarGateway` and explicit participation in (0, 1].
+Require a native daily bar for that contract on each planned session.
+Dynamic selection is unsupported. No independent opening observation is needed.
+
+A decision at the end of a bar is eligible only at the next trading session's
+close. The gateway uses that close and the session volume times participation,
+rounded down to lots. A zero volume or an optional bar `extra` flag
+(`tradable: false` or `suspended: true`) gives zero capacity. Optional positive
+`extra.limit_up` and `extra.limit_down` constrain buys and sells respectively.
+Unfilled balances cancel at the attempted close. Settlement uses the admitted
+contract settlement price. At window end pending orders cancel and remaining
+positions stay in the results without a forced liquidation.
+
 ### Daily futures at the next open
 
 A weight strategy with a `futures_bars` clock and `next_open` uses native daily
