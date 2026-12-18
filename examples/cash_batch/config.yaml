@@ -5,8 +5,8 @@ dal:
   sources:
     daily_bars: [synthetic]
 universe:
-  - {symbol: A, name: Asset A}
-  - {symbol: B, name: Asset B}
+  - {symbol: NYSE.A, name: Asset A}
+  - {symbol: NYSE.B, name: Asset B}
 factors:
   - {id: trend, klass: Momentum, params: {lookback: 1}}
 portfolios:

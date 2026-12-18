@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from joseph_mini.batch_config import BatchConfig
+from joseph_mini.batch_config import BatchConfig, UniverseItem, load_config
 from joseph_mini.cash_cli import run_cash_cli
 from joseph_mini.cash_config import instantiate
 
@@ -16,6 +16,48 @@ EXAMPLE = Path(__file__).parents[1] / "examples" / "cash_batch"
 def example(monkeypatch):
     monkeypatch.syspath_prepend(str(EXAMPLE))
     return yaml.safe_load((EXAMPLE / "config.yaml").read_text())
+
+
+@pytest.mark.parametrize("symbol", ["SSE.510050", "NYSE_ARCA.SPY", "SHFE.rb2401"])
+def test_universe_item_preserves_valid_internal_symbol(symbol):
+    assert UniverseItem(symbol=symbol, name="display").symbol == symbol
+
+
+@pytest.mark.parametrize(
+    "symbol",
+    [
+        "510050.SH",
+        "SPY",
+        "SSE.SSE.510050",
+        "SSE.",
+        "SSE.   ",
+        " SSE.510050",
+        "SSE.510050 ",
+        "SSE.51 0050",
+        "SSE.5100\t50",
+        "NYSE_ARCA.\nSPY",
+        "UNKNOWN.x",
+        "FOO.510050",
+    ],
+)
+def test_universe_item_rejects_invalid_internal_symbol(symbol):
+    with pytest.raises(ValueError):
+        UniverseItem(symbol=symbol, name="display")
+
+
+def test_bad_universe_symbol_fails_config_load_before_construction(monkeypatch, tmp_path):
+    cfg = example(monkeypatch)
+    cfg["universe"][0]["symbol"] = "SPY"
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("provider or gateway constructed before config validation")
+
+    monkeypatch.setattr("joseph_mini.cash_config.instantiate", forbidden)
+    monkeypatch.setattr("joseph_trading_gw.open_gateway", forbidden, raising=False)
+    with pytest.raises(ValueError, match="universe"):
+        load_config(path)
 
 
 def test_isolated_and_shared_accounts(monkeypatch, tmp_path):

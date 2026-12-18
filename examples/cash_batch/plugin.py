@@ -7,11 +7,11 @@ from joseph_mini.cash_batch import CashSession
 
 def build(config, factors, strategies, portfolios):
     sessions = [
-        CashSession(date(2024, 1, 2), {"A": 10, "B": 20}, {}, {}),
-        CashSession(date(2024, 1, 3), {"A": 11, "B": 19}, {"A": 0, "B": 0}, {"A": 1, "B": 1}),
+        CashSession(date(2024, 1, 2), {"NYSE.A": 10, "NYSE.B": 20}, {}, {}),
+        CashSession(date(2024, 1, 3), {"NYSE.A": 11, "NYSE.B": 19}, {"NYSE.A": 0, "NYSE.B": 0}, {"NYSE.A": 1, "NYSE.B": 1}),
     ]
     prior = date(2023, 12, 29)
-    history = {"A": [8, 10], "B": [19, 20]}
+    history = {"NYSE.A": [8, 10], "NYSE.B": [19, 20]}
 
     def callback(name, rule):
         def decide(previous, day):
@@ -27,7 +27,7 @@ def build(config, factors, strategies, portfolios):
 
 
 def validate_cash_universe(config):
-    return all(item["symbol"] in {"A", "B"} for item in config["universe"])
+    return all(item["symbol"] in {"NYSE.A", "NYSE.B"} for item in config["universe"])
 
 
 build.validate_cash_universe = validate_cash_universe
