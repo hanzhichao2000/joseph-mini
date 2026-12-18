@@ -11,12 +11,32 @@ Direction = Literal["LONG", "SHORT"]
 
 
 @dataclass(frozen=True, slots=True)
+class FillQuantityTotal:
+    """Binary fill sum for inventory checks and report decimals for fee splits."""
+
+    binary: Fraction = Fraction(0)
+    decimal: Decimal = Decimal(0)
+
+    def add(self, quantity: float) -> "FillQuantityTotal":
+        return FillQuantityTotal(
+            self.binary + Fraction(quantity), self.decimal + Decimal(str(quantity))
+        )
+
+    def remaining_today(self, start: float, used: float, *, mixed_run: bool) -> float:
+        # Sum report decimals before subtracting. Projecting three reports
+        # of 0.1 to float first yields 0.30000000000000004 and loses a cent.
+        if mixed_run and 0 < used < start:
+            return max(float(Decimal(str(start)) - self.decimal), 0.0)
+        return start - used
+
+
+@dataclass(frozen=True, slots=True)
 class _CloseRun:
     order_id: str
     offset: str
     today: float
     prior: float
-    quantity: Fraction
+    quantity: FillQuantityTotal
 
 
 class PositionManager:
@@ -80,16 +100,17 @@ class PositionManager:
             key = fill.symbol, close_direction
             previous_run = self._close_runs.get(key)
             today, prior = position.td_quantity, position.yd_quantity
-            quantity = Fraction(fill.fill_quantity)
+            quantity = FillQuantityTotal()
             if previous_run and (previous_run.order_id, previous_run.offset) == (
                 fill.order_id,
                 fill.offset,
             ):
                 today, prior = previous_run.today, previous_run.prior
-                quantity += previous_run.quantity
+                quantity = previous_run.quantity
+            quantity = quantity.add(fill.fill_quantity)
             td_reduce, yd_reduce = self._close_reductions(
                 offset=fill.offset,
-                quantity=float(quantity),
+                quantity=float(quantity.binary),
                 td_available=today,
                 yd_available=prior,
             )
@@ -100,7 +121,7 @@ class PositionManager:
             self.daily_realized_pnl += price_diff * multiplier * fill.fill_quantity
             if td_reduce:
                 self._open_roundoff.pop((fill.symbol, close_direction), None)
-            position.td_quantity = self.remaining_today(
+            position.td_quantity = quantity.remaining_today(
                 today, td_reduce, mixed_run=prior > 0 and fill.offset == "CLOSE"
             )
             position.yd_quantity = prior - yd_reduce
@@ -165,15 +186,6 @@ class PositionManager:
             )
         return td_reduce, yd_reduce
 
-    @staticmethod
-    def remaining_today(start: float, used: float, *, mixed_run: bool) -> float:
-        # Use the gateway's decimal representation of the cumulative amount
-        # before splitting a later fill across the two fee schedules. Binary
-        # 0.95 - 0.9 would turn an exact half-cent into a sub-half-cent fee.
-        if mixed_run and 0 < used < start:
-            return float(Decimal(str(start)) - Decimal(str(used)))
-        return start - used
-
     def continues_today_close(
         self, symbol: str, direction: Direction, order_id: str, quantity: float
     ) -> bool:
@@ -183,7 +195,7 @@ class PositionManager:
             run
             and run.order_id == order_id
             and run.offset == "CLOSE"
-            and float(run.quantity + Fraction(quantity)) <= run.today
+            and float(run.quantity.binary + Fraction(quantity)) <= run.today
         )
 
     def available(self, symbol: str, direction: Direction) -> tuple[float, float]:

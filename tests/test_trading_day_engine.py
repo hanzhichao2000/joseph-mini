@@ -1980,6 +1980,65 @@ def test_batch_mixed_close_rebuilds_both_inventory_buckets(direction, side, toda
         else:
             assert portion == 0
         total = float(Fraction(0.1) * (index + 1))
-        left = max(float(Decimal(str(today)) - Decimal(str(total))), 0)
+        left = max(float(Decimal(str(today)) - Decimal(index + 1) / 10), 0)
         assert allocation.available[key] == (left, prior - max(total - today, 0))
     assert allocation.available[key] == (0, 0)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("side", ["BUY", "SELL"])
+@pytest.mark.parametrize("tenths,count", [(i, 20) for i in range(20)] + [(3, 4)])
+def test_each_mixed_half_cent_boundary(batched, side, tenths, count):
+    from types import SimpleNamespace
+
+    from joseph_mini.trading.day_context import FillAllocation
+
+    positions = day_engine.PositionManager()
+    today = (10 * tenths + 5) / 100
+    prior = (10 * (count - tenths) - 5) / 100
+    opening = "SELL" if side == "BUY" else "BUY"
+
+    def report(key, action, offset, quantity):
+        return Fill(
+            symbol=SYMBOL,
+            timestamp=datetime(2025, 1, 2, 10),
+            trading_date=DAY,
+            order_id=key,
+            fill_id=key,
+            side=action,
+            offset=offset,
+            fill_price=100,
+            fill_quantity=quantity,
+        )
+
+    positions.update(report("prior", opening, "OPEN", prior), 10)
+    positions.rollover()
+    for _ in range(4):
+        positions.update(report("today", opening, "OPEN", today / 4), 10)
+
+    day = SimpleNamespace(
+        check_multiplier=lambda *_: None, positions=positions, partial_close_id=None
+    )
+    allocation = FillAllocation(day, batched=batched)
+    portions = []
+    close = report("close", side, "CLOSE", 0.1)
+    for _ in range(count):
+        portions.append(
+            allocation(
+                symbol=SYMBOL,
+                side=side,
+                offset="CLOSE",
+                trading_day=DAY,
+                quantity=0.1,
+                multiplier=10,
+            )
+        )
+        if not batched:
+            positions.update(close, 10)
+            day.partial_close_id = close.order_id
+    if batched:
+        for _ in range(count):
+            allocation.confirm(close)
+            positions.update(close, 10)
+    assert portions == [0.1] * tenths + [0.05] + [0] * (count - tenths - 1)
+    assert not positions.get_all_positions()

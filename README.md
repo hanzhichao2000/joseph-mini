@@ -87,8 +87,8 @@ reports of the same order, keeping prior-day lots separate. Consecutive partial
 closes reduce the starting inventory by their cumulative quantity.
 Batch fee allocation applies the same calculation to both today’s and
 prior-day lots before pricing the next report. With prior-day lots present,
-ordinary closes subtract the cumulative quantity from today’s starting lots
-in decimal form to preserve half-cent fee boundaries.
+ordinary closes add the decimal quantities of individual reports before
+subtracting from today’s starting lots to preserve half-cent fee boundaries.
 When normalized close fees depend on consecutive reports, Mini verifies that
 they belong to the same order before posting the adjusted fill.
 

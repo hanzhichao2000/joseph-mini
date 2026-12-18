@@ -13,7 +13,7 @@ from joseph_mini.trading.economics import AccountMarginBasis
 from joseph_mini.trading.ledger import LedgerStore
 from joseph_mini.trading.models import Bar, Fill, Order, PhysicalAccount
 from joseph_mini.trading.oms import OrderSnapshot
-from joseph_mini.trading.position import Direction, PositionManager
+from joseph_mini.trading.position import Direction, FillQuantityTotal, PositionManager
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,7 +120,7 @@ class FillAllocation:
         self.day = day
         self.batched = batched
         self.pending: deque[tuple[str, str, str, float, int]] = deque()
-        self._batch_run: tuple[float, float, Fraction, int] | None = None
+        self._batch_run: tuple[float, float, FillQuantityTotal, int] | None = None
         self._confirmed_order: str | None = None
         self._confirmed_count = 0
         self.available: dict[tuple[str, Direction], tuple[float, float]] = {}
@@ -146,14 +146,14 @@ class FillAllocation:
         if self.batched:
             if self._batch_run and self.pending[-1][:3] == (symbol, side, offset):
                 start, carried, accumulated, count = self._batch_run
-                self._batch_run = start, carried, accumulated + Fraction(quantity), count + 1
+                self._batch_run = start, carried, accumulated.add(quantity), count + 1
             else:
-                self._batch_run = today, prior, Fraction(quantity), 1
+                self._batch_run = today, prior, FillQuantityTotal().add(quantity), 1
         if opening:
             td = 0.0
             if self._batch_run:
                 start, _, accumulated, _ = self._batch_run
-                today = float(Fraction(start) + accumulated)
+                today = float(Fraction(start) + accumulated.binary)
             else:
                 today += quantity
         else:
@@ -167,17 +167,19 @@ class FillAllocation:
                 start, carried, accumulated, count = self._batch_run
                 used_today, used_prior = self.day.positions._close_reductions(
                     offset=offset,
-                    quantity=float(accumulated),
+                    quantity=float(accumulated.binary),
                     td_available=start,
                     yd_available=carried,
                 )
                 remaining = (
-                    self.day.positions.remaining_today(
+                    accumulated.remaining_today(
                         start, used_today, mixed_run=carried > 0 and offset == "CLOSE"
                     ),
                     carried - used_prior,
                 )
-                if count > 1 and remaining != (today - td, prior - yd):
+                # A later fill can rely on an earlier corrected balance even
+                # when its own subtraction is exact. Verify the full chain.
+                if count > 1 and (self.pending[-1][4] or remaining != (today - td, prior - yd)):
                     required_count = count
                 today, prior = remaining
             # Keep the validated inventory reductions, but do not price a floating
@@ -188,7 +190,7 @@ class FillAllocation:
                 td = quantity
             elif self._batch_run and offset == "CLOSE":
                 start, _, accumulated, count = self._batch_run
-                if count > 1 and float(accumulated) <= start:
+                if count > 1 and float(accumulated.binary) <= start:
                     # We cannot see order IDs until the owner returns this batch.
                     # Only use the cumulative allocation for a verified run.
                     required_count = count
