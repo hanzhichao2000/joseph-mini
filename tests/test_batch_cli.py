@@ -103,6 +103,142 @@ def test_cli_bootstraps_plugin_declarations_once_and_passes_context(tmp_path, co
     assert received[0]["runtime"] is context
 
 
+def test_cli_ignores_required_settings_for_unselected_provider(tmp_path, config, monkeypatch):
+    from joseph_api.env import Declaration
+
+    declaration = Declaration(owner="unused", name="JOSEPH_UNUSED_ROOT", required=True)
+    module = ModuleType("example_plugin")
+    module.STRATEGIES = {"Example": type("Example", (), {})}
+    module.DAL_PROVIDERS = {
+        "example": type("Selected", (), {"provider_id": "example"}),
+        "unused": type(
+            "Unused", (), {"provider_id": "unused", "offline_declarations": (declaration,)}
+        ),
+    }
+    monkeypatch.setattr(batch, "import_module", lambda _: module)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("JOSEPH_UNUSED_ROOT", raising=False)
+    seen = []
+    monkeypatch.setattr("joseph_mini.batch_cli.run_batch", lambda config, **kw: seen.append(kw))
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 0
+    assert len(seen) == 1
+
+
+def test_run_batch_ignores_conflicting_declarations_of_unselected_provider(
+    tmp_path, config, monkeypatch, capsys
+):
+    from joseph_api.env import Declaration
+
+    selected = Declaration(owner="fixture", name="JOSEPH_FIXTURE_ROOT")
+    conflict = Declaration(owner="fixture", name="JOSEPH_FIXTURE_ROOT", required=True)
+    module = ModuleType("example_plugin")
+    module.STRATEGIES = {"Example": type("Example", (), {})}
+    module.DAL_PROVIDERS = {
+        "example": type(
+            "Selected",
+            (),
+            {
+                "provider_id": "example",
+                "offline_declarations": (selected,),
+                "capabilities": (),
+                "transports": ("file",),
+            },
+        ),
+        "unused": type(
+            "Unused",
+            (),
+            {
+                "provider_id": "unused",
+                "offline_declarations": (conflict,),
+                "capabilities": (),
+                "transports": ("file",),
+            },
+        ),
+    }
+    monkeypatch.setattr(batch, "import_module", lambda _: module)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    result = main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")])
+    assert result == 1
+    # Discovery must succeed; the intentionally invalid strategy then fails validation.
+    assert "strategy" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("settings", [object(), (object(),)])
+def test_cli_rejects_malformed_selected_declarations_without_traceback(
+    tmp_path, config, monkeypatch, capsys, settings
+):
+    module = ModuleType("example_plugin")
+    module.STRATEGIES = {"Example": type("Example", (), {})}
+    module.DAL_PROVIDERS = {
+        "example": type(
+            "Selected", (), {"provider_id": "example", "offline_declarations": settings}
+        )
+    }
+    monkeypatch.setattr(batch, "import_module", lambda _: module)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 1
+    assert "Traceback" not in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("owner", 1),
+        ("name", 1),
+        ("is_shared", 1),
+        ("sensitive", 1),
+        ("allowed_sources", {1}),
+        ("controlled_allow_environment", 1),
+        ("controlled_allow_override", 1),
+        ("required", 1),
+    ],
+)
+def test_cli_rejects_invalid_declaration_fields(
+    tmp_path, config, monkeypatch, capsys, field, value
+):
+    from joseph_api.env import Declaration
+
+    values = {"owner": "fixture", "name": "JOSEPH_FIXTURE_ROOT", field: value}
+    declaration = Declaration(**values)
+    module = ModuleType("example_plugin")
+    module.DAL_PROVIDERS = {"example": SimpleNamespace(offline_declarations=(declaration,))}
+    monkeypatch.setattr("joseph_mini.batch_cli._load_plugins", lambda _: ([module], {}))
+    monkeypatch.setattr("joseph_mini.batch_cli.run_batch", lambda *a, **kw: None)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 1
+    error = capsys.readouterr().err
+    assert "runtime configuration failed" in error
+    assert "Traceback" not in error
+
+
+@pytest.mark.parametrize("record", ["missing.json", "mismatch.json"])
+def test_cli_rejects_authority_expected_record(tmp_path, config, monkeypatch, capsys, record):
+    config["dal"] = {
+        "sources": {"contract-authority": ["example"]},
+        "revisions": {"contract-authority": ["revision"]},
+        "expected_records": {"contract-authority": record},
+    }
+    (tmp_path / "mismatch.json").write_text("{}")
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    monkeypatch.setattr(
+        "joseph_mini.batch_cli._load_plugins", lambda _: pytest.fail("loaded plugins")
+    )
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 1
+    error = capsys.readouterr().err
+    assert "contract-authority" in error and "receipt" in error
+    assert "Traceback" not in error
+
+
 def test_run_batch_passes_frozen_values_to_provider_discovery(tmp_path, config, monkeypatch):
     module = ModuleType("example_plugin")
     module.STRATEGIES = {"Example": type("Example", (), {})}
@@ -119,7 +255,12 @@ def test_run_batch_passes_frozen_values_to_provider_discovery(tmp_path, config, 
     loaded = load_config(path)
     with pytest.raises(RuntimeError, match="stop"):
         batch.run_batch(loaded, base_dir=tmp_path, output=tmp_path / "out", runtime=context)
-    assert seen == [{"offline_config": {"JOSEPH_FIXTURE_WINDOW_ROOT": "/frozen"}}]
+    assert seen == [
+        {
+            "offline_config": {"JOSEPH_FIXTURE_WINDOW_ROOT": "/frozen"},
+            "provider_ids": {"example"},
+        }
+    ]
 
 
 def _no_data(*args, **kwargs):

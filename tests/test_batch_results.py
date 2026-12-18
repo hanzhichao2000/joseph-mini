@@ -58,6 +58,20 @@ def instance():
     )
 
 
+@pytest.mark.parametrize("expected_records", [{}, {"bars": "record.json"}])
+def test_write_results_does_not_mutate_configuration(tmp_path, instance, expected_records):
+    configuration = {"dal": {"expected_records": expected_records.copy()}}
+    before = {"dal": {"expected_records": expected_records.copy()}}
+    reserve_output(tmp_path)
+    write_results(tmp_path, START, END, [instance], date_source="cli", configuration=configuration)
+    assert configuration == before
+    projected = json.loads((tmp_path / "run.json").read_text())["configuration"]["dal"]
+    if expected_records:
+        assert projected["expected_records"] == expected_records
+    else:
+        assert "expected_records" not in projected
+
+
 def test_runtime_artifacts_contain_only_the_redacted_view(tmp_path, instance):
     reserve_output(tmp_path)
     redacted = {"JOSEPH_SAMPLE_SECRET": "***"}

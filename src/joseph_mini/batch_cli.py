@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import yaml
+from joseph_api.env import Declaration
 from joseph_dal import ProviderDiscoveryError
 
 from joseph_mini.batch import BatchError, _load_plugins, run_batch
@@ -75,9 +76,32 @@ def _run(args: argparse.Namespace) -> int:
         modules, _ = _load_plugins(config.plugins)
         declarations = []
         reservations = set()
+        selected = {provider for sources in config.dal.sources.values() for provider in sources}
         for module in modules:
-            for provider in getattr(module, "DAL_PROVIDERS", {}).values():
-                for declaration in getattr(provider, "offline_declarations", ()):
+            for provider_id, provider in getattr(module, "DAL_PROVIDERS", {}).items():
+                if provider_id not in selected:
+                    continue
+                settings = getattr(provider, "offline_declarations", ())
+                if not isinstance(settings, tuple) or any(
+                    not isinstance(item, Declaration)
+                    or not isinstance(item.owner, str)
+                    or not isinstance(item.name, str)
+                    or not isinstance(item.allowed_sources, frozenset)
+                    or any(not isinstance(source, str) for source in item.allowed_sources)
+                    or any(
+                        type(value) is not bool
+                        for value in (
+                            item.is_shared,
+                            item.sensitive,
+                            item.controlled_allow_environment,
+                            item.controlled_allow_override,
+                            item.required,
+                        )
+                    )
+                    for item in settings
+                ):
+                    raise ValueError("invalid offline declarations")
+                for declaration in settings:
                     declarations.append(declaration)
                     reservations.add((declaration.owner, f"JOSEPH_{declaration.owner.upper()}_"))
         context = bootstrap_context(declarations=declarations, reservations=sorted(reservations))
