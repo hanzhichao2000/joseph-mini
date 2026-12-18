@@ -1,5 +1,6 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from fractions import Fraction
 from math import fsum
 from typing import Literal
@@ -99,7 +100,9 @@ class PositionManager:
             self.daily_realized_pnl += price_diff * multiplier * fill.fill_quantity
             if td_reduce:
                 self._open_roundoff.pop((fill.symbol, close_direction), None)
-            position.td_quantity = today - td_reduce
+            position.td_quantity = self.remaining_today(
+                today, td_reduce, mixed_run=prior > 0 and fill.offset == "CLOSE"
+            )
             position.yd_quantity = prior - yd_reduce
             position.quantity = position.td_quantity + position.yd_quantity
             position.margin = position.avg_price * position.quantity * multiplier * margin_rate
@@ -161,6 +164,15 @@ class PositionManager:
                 f"available today {td_available}, yesterday {yd_available}"
             )
         return td_reduce, yd_reduce
+
+    @staticmethod
+    def remaining_today(start: float, used: float, *, mixed_run: bool) -> float:
+        # Use the gateway's decimal representation of the cumulative amount
+        # before splitting a later fill across the two fee schedules. Binary
+        # 0.95 - 0.9 would turn an exact half-cent into a sub-half-cent fee.
+        if mixed_run and 0 < used < start:
+            return float(Decimal(str(start)) - Decimal(str(used)))
+        return start - used
 
     def continues_today_close(
         self, symbol: str, direction: Direction, order_id: str, quantity: float

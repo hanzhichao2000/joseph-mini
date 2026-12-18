@@ -182,7 +182,9 @@ def test_partial_close_keeps_real_small_lots_and_interleaved_open():
     manager.update(fill("SELL", "CLOSE", 100, 0.05), 10)
     manager.update(fill("BUY", "OPEN", 100, 1e-13), 10)
     result = manager.update(fill("SELL", "CLOSE", 100, 0.05), 10)
-    assert result.td_quantity == (0.05 + 1e-13) - 0.05 > 0
+    # The pre-close balance is 0.050000000000100006. Subtract the decimal
+    # report quantity without dropping the small intervening open.
+    assert result.td_quantity == 1.00006e-13
     assert result.yd_quantity == 1
 
 
@@ -202,3 +204,17 @@ def test_mixed_close_only_consumes_both_lots_at_the_full_quantity(full):
         assert result.quantity == 0 and not manager.get_all_positions()
     else:
         assert result.yd_quantity == 0.5 - (quantity - 0.2) > 0
+
+
+@pytest.mark.parametrize("opening,closing", [("BUY", "SELL"), ("SELL", "BUY")])
+@pytest.mark.parametrize("parts", [[0.9], [0.1] * 9])
+def test_mixed_close_preserves_decimal_today_quantity_at_fee_boundary(opening, closing, parts):
+    manager = PositionManager()
+    manager.update(fill(opening, "OPEN", 100, 1.05), 10)
+    manager.rollover()
+    manager.update(fill(opening, "OPEN", 100, 0.95), 10)
+    for quantity in parts:
+        position = manager.update(fill(closing, "CLOSE", 100, quantity), 10)
+    assert (position.td_quantity, position.yd_quantity) == (0.05, 1.05)
+    position = manager.update(fill(closing, "CLOSE", 100, 0.1), 10)
+    assert (position.td_quantity, position.yd_quantity) == (0, 1)

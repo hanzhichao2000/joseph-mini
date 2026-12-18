@@ -1956,6 +1956,7 @@ def test_batch_today_allocation_checks_contiguous_order_identity(ambiguous):
 @pytest.mark.parametrize("direction,side", [("LONG", "SELL"), ("SHORT", "BUY")])
 @pytest.mark.parametrize("today", [1.0, 0.95])
 def test_batch_mixed_close_rebuilds_both_inventory_buckets(direction, side, today):
+    from decimal import Decimal
     from fractions import Fraction
     from types import SimpleNamespace
 
@@ -1975,9 +1976,10 @@ def test_batch_mixed_close_rebuilds_both_inventory_buckets(direction, side, toda
         if index < 9 or (index == 9 and today == 1):
             assert portion == 0.1
         elif index == 9:
-            assert portion == pytest.approx(0.05)
+            assert portion == 0.05
         else:
             assert portion == 0
         total = float(Fraction(0.1) * (index + 1))
-        assert allocation.available[key] == (max(today - total, 0), prior - max(total - today, 0))
+        left = max(float(Decimal(str(today)) - Decimal(str(total))), 0)
+        assert allocation.available[key] == (left, prior - max(total - today, 0))
     assert allocation.available[key] == (0, 0)

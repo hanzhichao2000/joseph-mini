@@ -171,8 +171,13 @@ class FillAllocation:
                     td_available=start,
                     yd_available=carried,
                 )
-                remaining = start - used_today, carried - used_prior
-                if remaining != (today - td, prior - yd):
+                remaining = (
+                    self.day.positions.remaining_today(
+                        start, used_today, mixed_run=carried > 0 and offset == "CLOSE"
+                    ),
+                    carried - used_prior,
+                )
+                if count > 1 and remaining != (today - td, prior - yd):
                     required_count = count
                 today, prior = remaining
             # Keep the validated inventory reductions, but do not price a floating
