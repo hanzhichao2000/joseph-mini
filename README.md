@@ -158,7 +158,11 @@ uses `dal.cache_dir` when set, or DAL's default cache root (`$XDG_CACHE_HOME/jos
 when `XDG_CACHE_HOME` is absolute, otherwise `~/.cache/joseph-dal`). For explicit
 offline replay, omit `cache_dir` and supply `dal.revisions` (capability to list of
 revision directories) or `dal.replay_manifests` (capability to DAL manifest file)
-for each capability with one selected provider each.
+for each capability with one selected provider each. For a provider requiring a caller
+expected record, set `dal.expected_records` to a trusted JSON RevisionRecord file for
+that capability, independently of the revision receipt. The record is passed to DAL
+when admitting the corresponding `dal.revisions` entry. Do not set an expected record for
+`contract-authority`; its separate authority receipt is verified instead.
 
 With `dal.revisions`, Mini admits each capability's pinned revisions once for the
 whole run before the first session, strictly and from that one provider, and scopes every

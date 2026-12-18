@@ -352,9 +352,19 @@ class DalConfig(BaseModel):
     cache_dir: Path | None = None
     revisions: dict[Name, Annotated[list[Path], Field(min_length=1)]] = Field(default_factory=dict)
     replay_manifests: dict[Name, Path] = Field(default_factory=dict)
+    expected_records: dict[Name, Path] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def check_sources(self) -> Self:
+        if "contract-authority" in self.expected_records:
+            raise ConfigError(
+                "contract-authority uses separate receipt verification, not expected records"
+            )
+        if any(
+            capability not in self.revisions or len(self.revisions[capability]) != 1
+            for capability in self.expected_records
+        ):
+            raise ValueError("expected records require exactly one revision per capability")
         pinned = self.revisions.keys() | self.replay_manifests.keys()
         if self.revisions.keys() & self.replay_manifests.keys():
             raise ValueError("revisions and replay manifests are mutually exclusive")

@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 import joseph_exec
 import joseph_trading_gw
+from joseph_api import RevisionRecord
 from joseph_dal import (
     CoverageCell,
     discover_batch_providers,
@@ -418,6 +419,7 @@ def _admit(
     cache: Path | None,
     manifests: Mapping[str, Mapping[str, Any]],
     revisions: tuple[Path, ...] = (),
+    expected_record: RevisionRecord | None = None,
 ) -> tuple[str, PreflightResult]:
     """Select and preflight revisions once for a capability's combined demand."""
     if capability not in config.dal.sources:
@@ -431,6 +433,7 @@ def _admit(
             cache_dir=cache,
             revisions=revisions,
             manifest=manifests.get(capability),
+            expected_record=expected_record,
             persist_manifest=False,
         )
     except GapError as exc:
@@ -874,6 +877,12 @@ def _admit_pinned(
     """Admit a capability's exact pins once, for every cell the run can request of it."""
     demand = frozenset(cells)
     revisions = tuple(base_dir / path for path in config.dal.revisions[capability])
+    expected_record = None
+    if pin := config.dal.expected_records.get(capability):
+        try:
+            expected_record = RevisionRecord.model_validate_json((base_dir / pin).read_text())
+        except (OSError, ValueError) as exc:
+            raise BatchError(f"invalid expected record for {capability}") from exc
 
     def admit(requested: frozenset[CoverageCell], directory: Path) -> tuple[str, PreflightResult]:
         return _admit(
@@ -885,6 +894,7 @@ def _admit_pinned(
             cache=None,
             manifests={},
             revisions=revisions,
+            expected_record=expected_record,
         )
 
     try:
@@ -1339,7 +1349,11 @@ def run_batch(
         except Exception as exc:
             raise BatchError("cannot activate Universe plugins") from exc
     providers = cast(Any, discover_batch_providers)(
-        modules, offline_config=dict(runtime.values) if runtime is not None else None
+        modules,
+        offline_config=dict(runtime.values) if runtime is not None else None,
+        provider_ids={
+            provider for priority in config.dal.sources.values() for provider in priority
+        },
     )
     for priority in config.dal.sources.values():
         if any(provider not in providers for provider in priority):

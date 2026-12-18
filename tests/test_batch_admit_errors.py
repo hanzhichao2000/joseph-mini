@@ -48,6 +48,115 @@ def _admit(config, tmp_path):
     )
 
 
+def test_pinned_capabilities_use_independent_trusted_records_through_stream(tmp_path):
+    from datetime import UTC, datetime, time
+    from hashlib import sha256
+    from types import ModuleType
+
+    from joseph_api import RevisionFile, RevisionRecord
+    from joseph_dal import CapabilityDeclaration, discover_batch_providers
+    from joseph_dal.coverage import Coverage
+
+    day = date(2025, 1, 2)
+    capabilities = ("etf_daily_inputs", "trading_calendar")
+    module = ModuleType("pinned_fixture")
+    module.DAL_PROVIDERS = {}
+    records = {}
+    for capability in capabilities:
+        cell = CoverageCell(capability, day, None)
+
+        def make_provider(name, covered):
+            class Provider:
+                provider_id = name
+                transports = ("file",)
+                requires_expected_record = True
+                single_revision = True
+                capabilities = (
+                    CapabilityDeclaration(
+                        capability_id=name,
+                        schema_version="1",
+                        source="fixture",
+                        history_mode="by_date",
+                    ),
+                )
+
+                @staticmethod
+                def compatible(revision):
+                    return revision.record.capability_id == name
+
+                @staticmethod
+                def coverage(revision):
+                    return Coverage("fixture", "1", frozenset({covered}), True)
+
+                @staticmethod
+                def iter_events(revision, capability):
+                    with revision.open_verified("data") as data:
+                        yield covered, datetime.combine(day, time(), UTC), json.load(data)
+
+            return Provider
+
+        module.DAL_PROVIDERS[capability] = make_provider(capability, cell)
+        root = tmp_path / capability
+        root.mkdir()
+        payload = json.dumps({"capability": capability}).encode()
+        (root / "data").write_bytes(payload)
+        files = (RevisionFile(path="data", size=len(payload), digest=sha256(payload).hexdigest()),)
+        record = RevisionRecord(
+            capability_id=capability,
+            schema_version="1",
+            source="fixture",
+            revision_id=capability,
+            files=files,
+            content_digest=RevisionRecord.compute_content_digest(capability, "1", "fixture", files),
+        )
+        records[capability] = record
+        (root / "receipt.json").write_text(record.to_json())
+        (tmp_path / f"{capability}.pin.json").write_text(record.to_json())
+
+    providers = discover_batch_providers([module])
+    data = _config(tmp_path).model_dump(mode="json")
+    data["dal"] = {
+        "sources": {c: [c] for c in capabilities},
+        "revisions": {c: [c] for c in capabilities},
+        "expected_records": {c: f"{c}.pin.json" for c in capabilities},
+    }
+    config = batch.BatchConfig.model_validate(data)
+    invalid = json.loads(json.dumps(data))
+    invalid["dal"]["expected_records"]["unknown"] = "unknown.pin.json"
+    with pytest.raises(ValueError):
+        batch.BatchConfig.model_validate(invalid)
+    invalid = json.loads(json.dumps(data))
+    invalid["dal"]["revisions"]["etf_daily_inputs"].append("second")
+    with pytest.raises(ValueError):
+        batch.BatchConfig.model_validate(invalid)
+
+    def read(capability):
+        cell = CoverageCell(capability, day, None)
+        window = batch._admit_pinned(
+            config,
+            capability,
+            {cell},
+            required={cell},
+            providers=providers,
+            work_dir=tmp_path / "work",
+            base_dir=tmp_path,
+        )
+        _, result = window.scoped({cell})
+        return [event for _, event in batch._merged_events(capability, result)]
+
+    for capability in capabilities:
+        assert read(capability) == [{"capability": capability}]
+    (tmp_path / "trading_calendar.pin.json").write_text(records["etf_daily_inputs"].to_json())
+    with pytest.raises(batch.BatchError):
+        read("trading_calendar")
+    (tmp_path / "etf_daily_inputs.pin.json").unlink()
+    with pytest.raises(batch.BatchError):
+        read("etf_daily_inputs")
+    del config.dal.expected_records["etf_daily_inputs"]
+    with pytest.raises(batch.BatchError):
+        read("etf_daily_inputs")
+
+
 def test_data_access_error_names_a_designed_dal_diagnostic(tmp_path, monkeypatch):
     # A real DAL ValueError raised inside joseph_dal (builtins class, DAL frame):
     # its message is designed for the command boundary and must reach the CLI.
