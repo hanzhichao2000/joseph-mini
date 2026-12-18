@@ -120,7 +120,7 @@ class FillAllocation:
         self.day = day
         self.batched = batched
         self.pending: deque[tuple[str, str, str, float, int]] = deque()
-        self._batch_run: tuple[float, Fraction, int] | None = None
+        self._batch_run: tuple[float, float, Fraction, int] | None = None
         self._confirmed_order: str | None = None
         self._confirmed_count = 0
         self.available: dict[tuple[str, Direction], tuple[float, float]] = {}
@@ -144,17 +144,15 @@ class FillAllocation:
         today, prior = self.available.get(key) or self.day.positions.available(*key)
         required_count = 0
         if self.batched:
-            if offset not in ("CLOSE", "OPEN"):
-                self._batch_run = None
-            elif self._batch_run and self.pending[-1][:3] == (symbol, side, offset):
-                start, accumulated, count = self._batch_run
-                self._batch_run = start, accumulated + Fraction(quantity), count + 1
+            if self._batch_run and self.pending[-1][:3] == (symbol, side, offset):
+                start, carried, accumulated, count = self._batch_run
+                self._batch_run = start, carried, accumulated + Fraction(quantity), count + 1
             else:
-                self._batch_run = today, Fraction(quantity), 1
+                self._batch_run = today, prior, Fraction(quantity), 1
         if opening:
             td = 0.0
             if self._batch_run:
-                start, accumulated, _ = self._batch_run
+                start, _, accumulated, _ = self._batch_run
                 today = float(Fraction(start) + accumulated)
             else:
                 today += quantity
@@ -162,16 +160,29 @@ class FillAllocation:
             td, yd = self.day.positions._close_reductions(
                 offset=offset, quantity=quantity, td_available=today, yd_available=prior
             )
-            today -= td
-            prior -= yd
+            if self._batch_run:
+                # Rebuild both buckets from the initial inventory, as in
+                # PositionManager.update. A running subtraction can charge
+                # the first prior-day fill against a phantom same-day lot.
+                start, carried, accumulated, count = self._batch_run
+                used_today, used_prior = self.day.positions._close_reductions(
+                    offset=offset,
+                    quantity=float(accumulated),
+                    td_available=start,
+                    yd_available=carried,
+                )
+                remaining = start - used_today, carried - used_prior
+                if remaining != (today - td, prior - yd):
+                    required_count = count
+                today, prior = remaining
             # Keep the validated inventory reductions, but do not price a floating
             # residue (e.g. 0.3 - 0.1) as a separate prior-day leg.
             # Bound any mixed-leg adjustment by both the position tolerance
             # and two representable steps (e.g. 0.7 - 0.6 versus 0.1).
             if td > 0 and yd <= min(1e-9, 2 * ulp(quantity)):
                 td = quantity
-            elif self._batch_run:
-                start, accumulated, count = self._batch_run
+            elif self._batch_run and offset == "CLOSE":
+                start, _, accumulated, count = self._batch_run
                 if count > 1 and float(accumulated) <= start:
                     # We cannot see order IDs until the owner returns this batch.
                     # Only use the cumulative allocation for a verified run.

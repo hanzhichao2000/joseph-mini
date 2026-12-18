@@ -1951,3 +1951,33 @@ def test_batch_today_allocation_checks_contiguous_order_identity(ambiguous):
     else:
         allocation.confirm(report("first"))
         assert not allocation.available and not allocation.pending
+
+
+@pytest.mark.parametrize("direction,side", [("LONG", "SELL"), ("SHORT", "BUY")])
+@pytest.mark.parametrize("today", [1.0, 0.95])
+def test_batch_mixed_close_rebuilds_both_inventory_buckets(direction, side, today):
+    from fractions import Fraction
+    from types import SimpleNamespace
+
+    from joseph_mini.trading.day_context import FillAllocation
+
+    allocation = FillAllocation(
+        SimpleNamespace(check_multiplier=lambda *_: None, positions=day_engine.PositionManager()),
+        batched=True,
+    )
+    key = (SYMBOL, direction)
+    prior = 2 - today
+    allocation.available[key] = (today, prior)
+    for index in range(20):
+        portion = allocation(
+            symbol=SYMBOL, side=side, offset="CLOSE", trading_day=DAY, quantity=0.1, multiplier=10
+        )
+        if index < 9 or (index == 9 and today == 1):
+            assert portion == 0.1
+        elif index == 9:
+            assert portion == pytest.approx(0.05)
+        else:
+            assert portion == 0
+        total = float(Fraction(0.1) * (index + 1))
+        assert allocation.available[key] == (max(today - total, 0), prior - max(total - today, 0))
+    assert allocation.available[key] == (0, 0)

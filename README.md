@@ -85,6 +85,8 @@ excess fills without applying a tolerance.
 The position manager carries addition roundoff between consecutive opening
 reports of the same order, keeping prior-day lots separate. Consecutive partial
 closes reduce the starting inventory by their cumulative quantity.
+Batch fee allocation applies the same calculation to both today’s and
+prior-day lots before pricing the next report.
 When normalized close fees depend on consecutive reports, Mini verifies that
 they belong to the same order before posting the adjusted fill.
 
