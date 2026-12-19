@@ -199,6 +199,7 @@ class Bar(MarketDataEvent):
     - Night 1st:    [21:00, 21:05] includes 21:00:00 tick
     """
 
+    share_split: bool = False
     open_time: datetime = Field(..., description="Bar period start time")
     # Note: close_time is inherited as 'timestamp' from Event base class
     trading_date: date = Field(..., description="Trading date for this bar")

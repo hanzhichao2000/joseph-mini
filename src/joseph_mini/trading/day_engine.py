@@ -1,8 +1,9 @@
 import re
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
+from decimal import Decimal
 from itertools import groupby
 from math import isfinite
 from typing import Any, Protocol
@@ -45,6 +46,7 @@ from joseph_mini.trading.models import Bar, Fill, Order, Position, require_fixed
 from joseph_mini.trading.oms import OrderSnapshot, OrderStatus
 from joseph_mini.trading.position import PositionManager
 from joseph_mini.trading.settlement import settle_day
+from joseph_mini.trading.sizing import PositionSizer, SizingTarget
 from joseph_mini.trading.target_execution import plan_target_execution, plan_target_legs
 
 __all__ = [
@@ -227,6 +229,19 @@ class _Submit:
 
 
 @dataclass(frozen=True, slots=True)
+class SizingRecord:
+    """Exactly what one sizer call received and returned, for publication."""
+
+    targets: tuple[tuple[str, float, float], ...]
+    budget: float
+    prices: Mapping[str, float]
+    lot_sizes: Mapping[str, int]
+    multipliers: Mapping[str, float]
+    fees: tuple[tuple[str, float, float], ...]
+    sized: tuple[float, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class DayResult:
     orders: tuple[OrderSnapshot, ...]
     fills: tuple[Fill, ...]
@@ -243,6 +258,11 @@ class DayResult:
     margin_basis: AccountMarginBasis = "cffex_index_larger_side"
     settlement_timestamp: datetime | None = None
     available_cash: float | None = None
+    cash: float | None = None
+    market_value: float | None = None
+    receivables: float | None = None
+    sizing: tuple[SizingRecord, ...] = ()
+    corporate_actions: tuple[dict[str, Any], ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,9 +294,139 @@ class IntradayContext:
     current_short: float
     fills: tuple[ObservedFill, ...]
     available_cash: float | None = None
+    funded_equity: Decimal | None = None
 
 
 TargetCallback = Callable[[IntradayContext], float]
+
+
+def _funded_requests(
+    sizer: PositionSizer,
+    requests: Sequence[WeightTarget],
+    *,
+    marks: Mapping[str, float],
+    at: datetime,
+    ledger: LedgerStore,
+    holdings: Sequence[Any],
+    multipliers: Mapping[str, float],
+    lot_size: int,
+    owner: Any,
+    costs: Callable[[str, datetime], Any],
+    snapshot: list[dict[str, float] | None],
+    trace: list[SizingRecord] | None = None,
+) -> list[WeightTarget]:
+    """Size a funded batch once, unless a sole held member already holds its sized units.
+
+    A cash account that holds exactly the one long member of an unchanged snapshot,
+    in the quantity the owner last sized, has nothing new to size and keeps its
+    units. A holding that fell short, because admission was cash-capped or a buy was
+    cancelled, is sized again so landed proceeds can complete it at this decision,
+    never automatically when cash arrives.
+    """
+    sized = getattr(owner, "sized_targets", None)
+    if not callable(sized):
+        raise TypeError("funded sizing requires an owner that reports its sized targets")
+    held = {row.symbol: float(row.current_long) for row in holdings if row.current_long > 0}
+    weights = {request.symbol: request.quantity for request in requests if request.quantity > 0}
+    member = next(iter(weights)) if len(weights) == 1 else None
+    if (
+        snapshot[0] == weights
+        and member is not None
+        and set(held) == {member}
+        and held[member] == sized().get(member)
+    ):
+        snapshot[0] = weights
+        return [
+            replace(request, quantity=held.get(request.symbol, 0.0) if request.quantity else 0.0)
+            for request in requests
+        ]
+    sized = _sized_requests(
+        sizer,
+        requests,
+        marks=marks,
+        at=at,
+        ledger=ledger,
+        holdings=holdings,
+        multipliers=multipliers,
+        lot_size=lot_size,
+        owner=owner,
+        costs=costs,
+        trace=trace,
+    )
+    snapshot[0] = weights
+    return sized
+
+
+def _sized_requests(
+    sizer: PositionSizer,
+    requests: Sequence[WeightTarget],
+    *,
+    marks: Mapping[str, float],
+    at: datetime,
+    ledger: LedgerStore,
+    holdings: Sequence[Any],
+    multipliers: Mapping[str, float],
+    lot_size: int,
+    owner: Any,
+    costs: Callable[[str, datetime], Any],
+    trace: list[SizingRecord] | None = None,
+) -> list[WeightTarget]:
+    """Convert one batch of nominal weights once, at the visible marks, under one budget."""
+    held = {
+        row.symbol: max(0.0, float(row.current_long) - float(row.current_short)) for row in holdings
+    }
+    budget = Decimal(str(ledger.balance())) + sum(
+        (Decimal(str(quantity)) * Decimal(str(marks[symbol])) for symbol, quantity in held.items()),
+        Decimal(0),
+    )
+    estimate_fee = getattr(owner, "estimate_fee", None)
+    estimate_price = getattr(owner, "estimate_price", None)
+    fees: list[tuple[str, float, float]] = []
+
+    def fee(symbol: str, quantity: float) -> float:
+        if not quantity:
+            return 0.0
+        config = costs(symbol, at)
+        price = marks[symbol]
+        if estimate_price is not None:
+            price = float(estimate_price("BUY" if quantity > 0 else "SELL", price))
+        if estimate_fee is not None:
+            value = float(estimate_fee(config, at, price, abs(quantity)))
+        else:
+            value = float(
+                abs(quantity) * (price * config.multiplier * config.rate + config.fixed_per_lot)
+            )
+        fees.append((symbol, quantity, value))
+        return value
+
+    targets = [SizingTarget(r.symbol, r.quantity, held.get(r.symbol, 0.0)) for r in requests]
+    lot_sizes = dict.fromkeys((r.symbol for r in requests), lot_size)
+    sized = sizer.size(
+        targets,
+        budget=float(budget),
+        prices=marks,
+        lot_sizes=lot_sizes,
+        multipliers=multipliers,
+        fee=fee,
+    )
+    if len(sized) != len(requests) or any(
+        isinstance(q, bool) or not isinstance(q, (int, float)) or not isfinite(q) or q < 0
+        for q in sized
+    ):
+        raise ValueError("sizer must return one finite long quantity per target")
+    if trace is not None:
+        trace.append(
+            SizingRecord(
+                targets=tuple((t.symbol, t.weight, t.held) for t in targets),
+                budget=float(budget),
+                prices=dict(marks),
+                lot_sizes=lot_sizes,
+                multipliers={r.symbol: multipliers[r.symbol] for r in requests},
+                fees=tuple(fees),
+                sized=tuple(float(q) for q in sized),
+            )
+        )
+    return [replace(r, quantity=float(q)) for r, q in zip(requests, sized, strict=True)]
 
 
 def replay_day(
@@ -317,10 +467,21 @@ def replay_day(
     _fill_history: dict[str, OrderSnapshot] | None = None,
     _integer_lots: bool = False,
     _leverage_limit: float | None = None,
+    _sizer: PositionSizer | None = None,
+    _lot_size: int | None = None,
+    _snapshot: list[dict[str, float] | None] | None = None,
 ) -> DayResult:
     """Replay index futures with scalar or per-contract fill economics."""
     if not isfinite(initial_capital) or initial_capital < 0:
         raise ValueError("invalid economics")
+    if _sizer is not None and (_on_opportunity is not None or _resize_target is not None):
+        raise ValueError("sized targets cannot also use an intraday or resize callback")
+    if _funded and _sizer is None:
+        raise ValueError("funded targets require a position sizer")
+    if _sizer is not None and (
+        isinstance(_lot_size, bool) or type(_lot_size) is not int or _lot_size <= 0
+    ):
+        raise ValueError("sized targets require a declared positive integer trading unit")
     if (
         _target is None
         and not events
@@ -378,7 +539,6 @@ def replay_day(
             if (
                 not _integer_lots
                 or not _next_close
-                or len(symbols) != 1
                 or _economic_updates
                 or rate != 0
                 or fill_rates[symbol] != 0
@@ -463,6 +623,7 @@ def replay_day(
         integer_lots=_integer_lots,
         leverage_limit=_leverage_limit,
         margin_basis=basis,
+        lot_size=_lot_size,
     )
     begin_day = getattr(owner, "begin_day", None)
     allocation = FillAllocation(context, batched=begin_day is None)
@@ -780,6 +941,16 @@ def replay_day(
                         held_now.current_short if held_now else 0.0,
                         observed_fills,
                         ledger.balance() if _funded else None,
+                        (
+                            Decimal(str(ledger.balance()))
+                            + sum(
+                                Decimal(str(p.current_long))
+                                * Decimal(str(opportunity[p.symbol].close))
+                                for p in holdings.values()
+                            )
+                            if _funded
+                            else None
+                        ),
                     )
                     target = _on_opportunity(decision)
                     if (
@@ -791,6 +962,7 @@ def replay_day(
                     adjusted.append((index, (symbol, float(target), managed, opportunity)))
                 batch = adjusted
             admitted: list[tuple[int, str, float, set[str], Mapping[str, Bar]]] = []
+            increases: list[WeightTarget] = []
             if isinstance(owner, WeightTargetOwner):
                 stamp = batch_stamp.time()
                 if _session_admission and (
@@ -807,9 +979,7 @@ def replay_day(
                 seen: set[str] = set()
                 scopes: set[str] = set()
                 marks = {key: item.close for key, item in latest.items()}
-                for index, (symbol, quantity, managed, opportunity) in sorted(
-                    batch, key=lambda row: (row[1][0][6:-4], row[1][0])
-                ):
+                for index, (symbol, quantity, managed, opportunity) in batch:
                     if symbol in seen or managed & scopes:
                         raise ValueError("overlapping targets in allocation batch")
                     seen.add(symbol)
@@ -824,36 +994,93 @@ def replay_day(
                             index, symbol, float(quantity), tuple(sorted(managed)), trading_date
                         )
                     )
-                results = owner.admit_weight_targets(tuple(requests), marks=marks, at=batch_stamp)
-                if not isinstance(results, tuple) or len(results) != len(requests):
-                    raise ValueError("invalid weight admission count")
-                for target_request, result in zip(requests, results, strict=True):
-                    if (
-                        not isinstance(result, WeightAdmission)
-                        or result.opportunity_index != target_request.opportunity_index
-                    ):
-                        raise ValueError("invalid weight admission identity")
-                    accepted_quantity = result.admitted_quantity
-                    requested = target_request.quantity
-                    if accepted_quantity is not None and (
-                        type(accepted_quantity) not in (int, float)
-                        or not isfinite(accepted_quantity)
-                        or not min(0, requested) <= accepted_quantity <= max(0, requested)
-                    ):
-                        raise ValueError("invalid admitted weight quantity")
-                    if accepted_quantity != requested and not (
-                        isinstance(result.reason, str) and result.reason.strip()
-                    ):
-                        raise ValueError("missing weight admission reason")
-                    index = target_request.opportunity_index
-                    symbol, _, managed, opportunity = opportunities[index]
-                    allocations.append(
-                        AllocationRequest(
-                            index, symbol, requested, accepted_quantity, result.reason
+                if _sizer is not None:
+                    assert _lot_size is not None
+                    if _funded:
+                        requests = _funded_requests(
+                            _sizer,
+                            requests,
+                            marks=marks,
+                            at=batch_stamp,
+                            ledger=ledger,
+                            holdings=owner.snapshot().positions,
+                            multipliers=multipliers,
+                            lot_size=_lot_size,
+                            owner=owner,
+                            costs=context.cost,
+                            snapshot=_snapshot if _snapshot is not None else [None],
+                            trace=sizing,
                         )
+                    else:
+                        requests = _sized_requests(
+                            _sizer,
+                            requests,
+                            marks=marks,
+                            at=batch_stamp,
+                            ledger=ledger,
+                            holdings=owner.snapshot().positions,
+                            multipliers=multipliers,
+                            lot_size=_lot_size,
+                            owner=owner,
+                            costs=context.cost,
+                            trace=sizing,
+                        )
+
+                def admit(
+                    batch: list[WeightTarget],
+                    *,
+                    marks: Mapping[str, float] = marks,
+                    at: datetime = batch_stamp,
+                ) -> list[tuple[int, str, float, set[str], Mapping[str, Bar]]]:
+                    results = owner.admit_weight_targets(tuple(batch), marks=marks, at=at)
+                    if not isinstance(results, tuple) or len(results) != len(batch):
+                        raise ValueError("invalid weight admission count")
+                    accepted: list[tuple[int, str, float, set[str], Mapping[str, Bar]]] = []
+                    for target_request, result in zip(batch, results, strict=True):
+                        if (
+                            not isinstance(result, WeightAdmission)
+                            or result.opportunity_index != target_request.opportunity_index
+                        ):
+                            raise ValueError("invalid weight admission identity")
+                        accepted_quantity = result.admitted_quantity
+                        requested = target_request.quantity
+                        if accepted_quantity is not None and (
+                            type(accepted_quantity) not in (int, float)
+                            or not isfinite(accepted_quantity)
+                            or not min(0, requested) <= accepted_quantity <= max(0, requested)
+                        ):
+                            raise ValueError("invalid admitted weight quantity")
+                        if accepted_quantity != requested and not (
+                            isinstance(result.reason, str) and result.reason.strip()
+                        ):
+                            raise ValueError("missing weight admission reason")
+                        index = target_request.opportunity_index
+                        symbol, _, managed, opportunity = opportunities[index]
+                        allocations.append(
+                            AllocationRequest(
+                                index, symbol, requested, accepted_quantity, result.reason
+                            )
+                        )
+                        if accepted_quantity is not None:
+                            accepted.append(
+                                (index, symbol, accepted_quantity, managed, opportunity)
+                            )
+                    return accepted
+
+                if _funded:
+                    # One close in two phases: reductions confirm and credit cash
+                    # first, then increases are admitted against the cash on hand.
+                    held_at_close = {
+                        row.symbol: float(row.current_long) for row in owner.snapshot().positions
+                    }
+                    admitted = admit(
+                        [r for r in requests if r.quantity < held_at_close.get(r.symbol, 0.0)]
                     )
-                    if accepted_quantity is not None:
-                        admitted.append((index, symbol, accepted_quantity, managed, opportunity))
+                    increases = [
+                        r for r in requests if r.quantity >= held_at_close.get(r.symbol, 0.0)
+                    ]
+                else:
+                    admitted = admit(requests)
             else:
                 # Standalone day replays may supply an unbound order-only owner.
                 snap = owner.snapshot()
@@ -920,9 +1147,14 @@ def replay_day(
                             None if quantity == requested else "capital, fee or margin allocation",
                         )
                     )
-            for opportunity_index, symbol, quantity, managed, opportunity in (
-                sorted(admitted) if _next_open or _next_close else admitted
-            ):
+
+            def submit(
+                opportunity_index: int,
+                symbol: str,
+                quantity: float,
+                managed: set[str],
+                opportunity: Mapping[str, Bar],
+            ) -> Generator[_Submit, AdmissionResult | None, None]:
                 if _next_open or _next_close:
                     plan = plan_target_legs(
                         symbol=symbol,
@@ -990,7 +1222,7 @@ def replay_day(
                                 closing_ids.extend(item.order_id for item in admission.admitted)
                             elif not accepted and leg.offset != "OPEN":
                                 closes_placed = False
-                    continue
+                    return
                 attempt = 0
                 while True:
                     plan = plan_target_execution(
@@ -1028,6 +1260,18 @@ def replay_day(
                     if len(fills) == previous_count:
                         break
                     attempt += 1
+
+            def sequence(
+                items: list[tuple[int, str, float, set[str], Mapping[str, Bar]]],
+            ) -> Iterable[tuple[int, str, float, set[str], Mapping[str, Bar]]]:
+                return sorted(items) if _next_open or _next_close else items
+
+            for item in sequence(admitted):
+                yield from submit(*item)
+            if increases:
+                # Confirmed reductions have credited the ledger by now.
+                for item in sequence(admit(increases)):
+                    yield from submit(*item)
         if _finalize and not _next_close:
             context.finalizing = True
             try:
@@ -1087,6 +1331,7 @@ def replay_day(
             bind_batch_account(MiniBatchAccountView(context))
         event_stream = execution_events()
         admission: AdmissionResult | None = None
+        sizing: list[SizingRecord] = []
         while True:
             try:
                 event = event_stream.send(admission)
@@ -1110,7 +1355,9 @@ def replay_day(
                     "type": order.order_type,
                     "quantity": order.quantity,
                     "price": order.price,
-                    "timing": "next_close"
+                    "timing": "same_close"
+                    if _funded and _next_close
+                    else "next_close"
                     if _next_close
                     else "next_open"
                     if _next_open and order.intent_source != "BACKTEST_FINALIZE"
@@ -1218,12 +1465,18 @@ def replay_day(
 
     snapshots.extend(external_orders.values())
     equity = available_cash = None
+    cash = market_value = None
     if _funded:
         settlement_pnl = 0.0
         positions.rollover()
-        equity = ledger.balance() + sum(
-            p.quantity * prices[p.symbol] for p in positions.get_all_positions()
+        cash = float(ledger.balance())
+        market_value = float(
+            sum(
+                Decimal(str(p.quantity)) * Decimal(str(prices[p.symbol]))
+                for p in positions.get_all_positions()
+            )
         )
+        equity = cash + market_value
         reserve = getattr(owner, "reserved_cash", None)
         if not callable(reserve):
             raise ValueError("funded account requires a reservation view")
@@ -1254,7 +1507,8 @@ def replay_day(
         ledger.balance() if equity is None else equity,
         settlement_pnl,
         account_margin,
-        tuple(allocations),
+        # Reductions and increases are admitted in two phases; publish in decision order.
+        tuple(sorted(allocations, key=lambda item: item.opportunity_index)),
         tuple(actions),
         tuple(owner.logical_status(logical_id) for logical_id in logical_ids),
         tuple(remainders),
@@ -1262,6 +1516,9 @@ def replay_day(
         basis,
         settlement_timestamp,
         available_cash,
+        cash,
+        market_value,
+        sizing=tuple(sizing),
     )
 
 
@@ -1344,7 +1601,9 @@ class TradingDayEngine:
         self._cost_inputs = cost_inputs
         self._ledger: LedgerStore | None = None
         self._positions = PositionManager()
+        self._distributions: list[tuple[date, str, float]] = []
         self._funded = False
+        self._funded_snapshot: dict[str, float] | None = None
         self._date: date | None = None
         self._settlement_timestamp: datetime | None = None
         self._order_ids: set[str] = set()
@@ -1424,6 +1683,7 @@ class TradingDayEngine:
         next_open: bool = True,
         next_close: bool = False,
         funded: bool = False,
+        security_actions: Mapping[str, Mapping[str, Any]] | None = None,
         decision_bars_to_feed: bool = True,
         contract_bars: Sequence[Mapping[str, Bar]] | None = None,
         economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
@@ -1431,6 +1691,8 @@ class TradingDayEngine:
         funding_timestamp: datetime | None = None,
         on_opportunity: TargetCallback | None = None,
         resize_target: Callable[[int, str, float, bool, bool], float] | None = None,
+        sizer: PositionSizer | None = None,
+        lot_size: int | None = None,
     ) -> DayResult:
         """Replay targets, including explicitly planned days with no opportunities.
 
@@ -1538,6 +1800,65 @@ class TradingDayEngine:
                 ledger.append(
                     EntryType.PORTFOLIO_TRANSFER, portfolio_transfer, timestamp=funding_at
                 )
+        distributions = list(self._distributions)
+        actions_applied: list[dict[str, Any]] = []
+        if security_actions and not funded:
+            raise ValueError("security actions require funded holdings")
+        for code, action in (security_actions or {}).items():
+            holding = positions.get_position(code)
+            if not holding or not holding.quantity:
+                continue
+            if action["dividend"]:
+                payment = date.fromisoformat(action["payment"])
+                amount = holding.quantity * action["dividend"]
+                distributions.append((payment, code, amount))
+                actions_applied.append(
+                    {
+                        "action": "dividend_accrued",
+                        "symbol": code,
+                        "units": holding.quantity,
+                        "cash_per_unit": action["dividend"],
+                        "amount": amount,
+                        "payment_date": payment,
+                    }
+                )
+            if action["split"] != 1:
+                from decimal import ROUND_CEILING, ROUND_FLOOR
+
+                units = Decimal(str(holding.quantity)) * Decimal(str(action["split"]))
+                adjusted = float(
+                    units.to_integral_value(
+                        rounding=ROUND_CEILING if action["round_up"] else ROUND_FLOOR
+                    )
+                )
+                # The record carries the holding before the conversion, the declared
+                # ratio and the rounded quantity that replaces it.
+                before = holding.quantity
+                holding.quantity = holding.yd_quantity = adjusted
+                holding.avg_price /= action["split"]
+                actions_applied.append(
+                    {
+                        "action": "conversion",
+                        "symbol": code,
+                        "units": before,
+                        "ratio": action["split"],
+                        "new_units": adjusted,
+                    }
+                )
+        for due, code, amount in distributions:
+            if due <= trading_date:
+                ledger.append(
+                    EntryType.DIVIDEND, amount, symbol=code, timestamp=settlement_timestamp
+                )
+                actions_applied.append(
+                    {
+                        "action": "dividend_paid",
+                        "symbol": code,
+                        "amount": amount,
+                        "payment_date": due,
+                    }
+                )
+        distributions = [x for x in distributions if x[0] > trading_date]
         day_symbols = {
             key
             for _, _, managed, opportunity in opportunities
@@ -1555,6 +1876,7 @@ class TradingDayEngine:
         pushed_before = self._feed.pushed
         owner_touched = [False]
         fill_history = dict(self._fill_history)
+        snapshot: list[dict[str, float] | None] = [self._funded_snapshot]
         try:
             result = replay_day(
                 trading_date=trading_date,
@@ -1587,6 +1909,9 @@ class TradingDayEngine:
                 _economic_updates=economic_updates,
                 _on_opportunity=on_opportunity,
                 _resize_target=resize_target,
+                _sizer=sizer,
+                _lot_size=lot_size,
+                _snapshot=snapshot,
                 _execution=self._execution,
                 _planner=self._planner,
                 _decision_views=self._decision_views,
@@ -1608,7 +1933,17 @@ class TradingDayEngine:
                 self._planner.orders.update(planner_orders_before)
             self._failed = self._failed or reached_gateway
             raise
+        self._distributions = distributions
+        if funded:
+            result = replace(
+                result,
+                capital=result.capital + sum(x[2] for x in distributions),
+                receivables=float(sum(Decimal(str(x[2])) for x in distributions)),
+                corporate_actions=tuple(actions_applied),
+            )
         self._funded = funded
+        if funded and sizer is not None:
+            self._funded_snapshot = snapshot[0]
         self._symbols.update(day_symbols)
         self._ledger, self._positions = ledger, positions
         self._fill_history = fill_history

@@ -46,8 +46,18 @@ from joseph_mini.trading.models import (
     Position,
     require_fixed_quantity,
 )
-from joseph_mini.trading.oms import OrderManager
+from joseph_mini.trading.oms import OrderManager, OrderSnapshot
 from joseph_mini.trading.position import PositionManager
+
+
+class PartialTargetError(ValueError):
+    """Keep confirmed reports available after a failed day rolls back."""
+
+    def __init__(self, order: OrderSnapshot, fills: tuple[Fill, ...], reserved_cash: float) -> None:
+        super().__init__("partial target order cannot be safely replanned")
+        self.order = order
+        self.fills = fills
+        self.reserved_cash = reserved_cash
 
 
 @dataclass(frozen=True)
@@ -104,6 +114,8 @@ class MiniReferenceOrderOwner:
         self._cancel_reasons: dict[str, str] = {}
         self._reserved_margins: dict[str, OpeningMargin] = {}
         self._cash_holds: dict[str, float] = {}
+        self._sized: dict[str, float] = {}
+        self._funded_target_orders: set[str] = set()
         self._day: MiniDayContext | None = None
         self._last_positions: PositionManager | None = None
         self._day_counter = 0
@@ -334,6 +346,9 @@ class MiniReferenceOrderOwner:
     ) -> tuple[WeightAdmission, ...]:
         cash = day.ledger.balance() - self.reserved_cash()
         waiting = self.open_symbols()
+        lot = day.lot_size
+        if isinstance(lot, bool) or type(lot) is not int or lot <= 0:
+            raise ValueError("funded admission requires a declared positive integer trading unit")
         admitted = []
         for target in targets:
             index, symbol = target.opportunity_index, target.symbol
@@ -343,27 +358,32 @@ class MiniReferenceOrderOwner:
             if target.quantity < 0:
                 admitted.append(WeightAdmission(index, None, "short selling is not funded"))
                 continue
-            held = sum(p.quantity for p in self.held_positions() if p.symbol == symbol)
-            requested = floor(target.quantity)
-            low, high = 0, max(0, requested - int(held))
+            held = fsum(p.quantity for p in self.held_positions() if p.symbol == symbol)
+            requested = floor(target.quantity / lot) * lot
+            wanted = max(0, floor((requested - held) / lot))
+            units, affordable = 0, wanted
             debit = 0.0
-            # Round the estimated fee for the entire purchase, never per share.
-            while low < high:
-                shares = (low + high + 1) // 2
-                cost = self._purchase_cost(day, symbol, marks[symbol], shares, at)
+            # Reserve the estimated fee for whole units, never per share.
+            while units < affordable:
+                candidate = (units + affordable + 1) // 2
+                cost = self._purchase_cost(day, symbol, marks[symbol], candidate * lot, at)
                 if cost <= cash:
-                    low, debit = shares, cost
+                    units, debit = candidate, cost
                 else:
-                    high = shares - 1
+                    affordable = candidate - 1
             cash -= debit
-            quantity = min(requested, held + low)
-            reason = "insufficient cash" if quantity < requested else "whole shares"
-            admitted.append(
-                WeightAdmission(
-                    index, float(quantity), None if quantity == target.quantity else reason
-                )
-            )
+            quantity = min(requested, held + units * lot)
+            if quantity == target.quantity:
+                reason = None
+            else:
+                reason = "insufficient cash" if units < wanted else "whole lots"
+            self._sized[symbol] = target.quantity
+            admitted.append(WeightAdmission(index, float(quantity), reason))
         return tuple(admitted)
+
+    def sized_targets(self) -> Mapping[str, float]:
+        """The last sized request per symbol; a holding below it still needs sizing."""
+        return dict(self._sized)
 
     def _recheck_funded_orders(self, day: MiniDayContext) -> None:
         # A new close can change both price and fees. Cancel before polling the
@@ -373,6 +393,22 @@ class MiniReferenceOrderOwner:
             bar = day.latest_bars.get(order.symbol)
             if order_id in self._cancel_reasons or bar is None or bar.trading_date <= decision_day:
                 cash -= self._cash_holds.get(order_id, 0.0)
+                continue
+            if bar.share_split:
+                reason = "share split invalidated outstanding quantity"
+                self.cancel_order(order_id, reason=reason, at=bar.timestamp)
+                day.actions.append(
+                    OrderAction(
+                        decision_day,
+                        bar.timestamp,
+                        order_id,
+                        f"{decision_day.isoformat()}#{index}",
+                        "cancel",
+                        reason,
+                        0.0,
+                        0.0,
+                    )
+                )
                 continue
             if order.offset != "OPEN":
                 self._funded_cost(day, order.symbol, bar.timestamp)
@@ -641,6 +677,7 @@ class MiniReferenceOrderOwner:
         if day.funded and self._held_orders:
             self._recheck_funded_orders(day)
         landed = False
+        filled_targets: set[str] = set()
         ended: list[str] = []
         day.partial_close_id = None
         for report in self.session.reports():
@@ -693,6 +730,8 @@ class MiniReferenceOrderOwner:
                 day.fills.append(fill)
                 day.reports.append(report)
                 landed = True
+                if report.order_id in self._funded_target_orders:
+                    filled_targets.add(report.order_id)
             elif report.kind is ExecutionReportKind.CANCEL:
                 if self._oms.snapshot(report.order_id).status in ("ACCEPTED", "PARTIAL"):
                     self._oms.cancel(
@@ -712,6 +751,11 @@ class MiniReferenceOrderOwner:
             if order_id not in day.published:
                 day.published.add(order_id)
                 day.snapshots.append(self._oms.snapshot(order_id))
+        self._funded_target_orders.difference_update(ended)
+        for order_id in sorted(filled_targets):
+            state = self._oms.snapshot(order_id)
+            if 0 < state.filled_quantity < self._known_orders[order_id].quantity:
+                raise PartialTargetError(state, tuple(day.fills), self.reserved_cash())
         return landed
 
     @staticmethod
@@ -979,6 +1023,8 @@ class MiniReferenceOrderOwner:
             return AdmissionResult(refused=(PhysicalRefusal(order.order_id, reason),))
         self._oms.accept(order.order_id)
         self._known_orders[order.order_id] = mini
+        if day.funded and day.has_target:
+            self._funded_target_orders.add(order.order_id)
         self.session.submit(order.as_command())
         if self.drain() and self.recheck(order.as_of):
             self.drain()
@@ -999,7 +1045,7 @@ class MiniReferenceOrderOwner:
             if record is not None:
                 self._reserved_margins[order.order_id] = record
                 self.refresh_margins(order.as_of)
-        if day.has_target and state.status != "FILLED" and 0 < state.filled_quantity < quantity:
+        if day.has_target and 0 < state.filled_quantity < quantity and state.status != "FILLED":
             raise ValueError("partial target order cannot be safely replanned")
         return AdmissionResult(admitted=(order,))
 
@@ -1421,6 +1467,8 @@ class MiniReferenceOrderOwner:
             self._day_logical.copy(),
             {key: value.copy() for key, value in self._day_logical_physicals.items()},
             self._day_logical_refusals.copy(),
+            self._sized.copy(),
+            self._funded_target_orders.copy(),
         )
 
     def restore(self, checkpoint: object) -> None:
@@ -1441,6 +1489,8 @@ class MiniReferenceOrderOwner:
             day_logical,
             day_physicals,
             day_refusals,
+            sized,
+            funded_target_orders,
         ) = cast(
             tuple[
                 dict[str, dict[str, float]],
@@ -1459,6 +1509,8 @@ class MiniReferenceOrderOwner:
                 dict[str, LogicalOrder],
                 dict[str, list[str]],
                 dict[str, str],
+                dict[str, float],
+                set[str],
             ],
             checkpoint,
         )
@@ -1478,3 +1530,5 @@ class MiniReferenceOrderOwner:
         self._day_logical = day_logical.copy()
         self._day_logical_physicals = {key: value.copy() for key, value in day_physicals.items()}
         self._day_logical_refusals = day_refusals.copy()
+        self._sized = sized.copy()
+        self._funded_target_orders = funded_target_orders.copy()

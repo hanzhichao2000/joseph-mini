@@ -11,9 +11,6 @@ from joseph_dal import ProviderDiscoveryError
 
 from joseph_mini.batch import BatchError, _load_plugins, run_batch
 from joseph_mini.batch_config import ConfigError, read_config, validate_batch_config
-from joseph_mini.cash_cli import run_cash_cli
-from joseph_mini.cash_config import CashUniverseAdmissionError
-from joseph_mini.plugin_registration import RegistrationConflict
 from joseph_mini.runtime import bootstrap_context
 
 
@@ -45,23 +42,6 @@ def _run(args: argparse.Namespace) -> int:
     try:
         raw = read_config(args.path_config, start=args.start, end=args.end)
         config = validate_batch_config(raw)
-        if config.is_cash:
-            try:
-                run_cash_cli(config, args.dir_output, base_dir=args.path_config.absolute().parent)
-            except CashUniverseAdmissionError:
-                print(
-                    "joseph batch: daily input must provide synchronous "
-                    "validate_cash_universe(config) and return True for the configured universe",
-                    file=sys.stderr,
-                )
-                return 1
-            except RegistrationConflict:
-                print("joseph batch: conflicting plugin registrations", file=sys.stderr)
-                return 1
-            except (Exception, KeyboardInterrupt):  # noqa: BLE001
-                print("joseph batch: execution or output publication failed", file=sys.stderr)
-                return 1
-            return 0
     except NotImplementedError as exc:
         print(f"joseph batch: NotImplemented: {exc}", file=sys.stderr)
         return 1
@@ -73,7 +53,7 @@ def _run(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        modules, _ = _load_plugins(config.plugins)
+        modules, _ = _load_plugins(config.plugins, composed=config.decision_path is not None)
         declarations = []
         reservations = set()
         selected = {provider for sources in config.dal.sources.values() for provider in sources}

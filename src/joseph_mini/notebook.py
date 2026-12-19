@@ -1,0 +1,311 @@
+"""Small notebook facade over the installed Batch command and result contract."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import sysconfig
+import tempfile
+import traceback
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from joseph_mini.batch_config import read_config
+from joseph_mini.batch_results import PublishedBatch
+from joseph_mini.batch_results import read_results as _read_results
+
+_SAFE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+_PARAMS = {"lookback", "k", "threshold", "gross", "rebalance_interval", "unit"}
+
+
+class _SafeTraceback:
+    def _render_traceback_(self) -> list[str]:
+        return [str(self)]
+
+
+class NotebookConfigError(_SafeTraceback, ValueError):
+    """A configuration error safe to display in a notebook."""
+
+
+class NotebookRunError(_SafeTraceback, RuntimeError):
+    """A run or result error safe to display in a notebook."""
+
+
+@dataclass(frozen=True)
+class Config:
+    data: dict[str, Any]
+    source: Path
+
+
+@dataclass(frozen=True)
+class Run:
+    config: Config
+    output: Path
+    work: Path
+
+
+def load(path: str | Path, *, revisions_root: str | Path | None = None) -> Config:
+    try:
+        source = Path(path).resolve(strict=True)
+        data = read_config(source)
+        if not isinstance(data, dict) or not isinstance(data.get("dal"), dict):
+            raise TypeError("invalid configuration")
+        if revisions_root is not None:
+            dal = dict(data["dal"])
+            sources = dal.get("sources")
+            if not isinstance(sources, dict) or not sources:
+                raise ValueError("missing sources")
+            if any(
+                dal.get(key)
+                for key in ("revisions", "expected_records", "replay_manifests", "cache_dir")
+            ):
+                raise ValueError("input bindings already exist")
+            root = Path(revisions_root).expanduser().resolve(strict=True)
+            revisions, expected = {}, {}
+            for name in sources:
+                if not isinstance(name, str) or not _SAFE.fullmatch(name) or name in {".", ".."}:
+                    raise ValueError("invalid capability")
+                revision = (root / name).resolve(strict=True)
+                records = (root / "expected" / f"{name}.json").resolve(strict=True)
+                if not revision.is_relative_to(root) or not records.is_relative_to(root):
+                    raise ValueError("invalid revision path")
+                if not revision.is_dir() or not records.is_file():
+                    raise ValueError("missing revision data")
+                revisions[name], expected[name] = [str(revision)], str(records)
+            dal.update(revisions=revisions, expected_records=expected)
+            data = {**data, "dal": dal}
+        return Config(data, source)
+    except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError):
+        raise NotebookConfigError("Cannot load configuration or frozen inputs.") from None
+
+
+def _public_name(value: Any) -> str:
+    if not isinstance(value, str) or not _SAFE.fullmatch(value):
+        raise ValueError("Invalid configuration identity.")
+    return value
+
+
+def show_config(config: Config) -> None:
+    """Show grouped declarations without paths or unapproved parameters."""
+    from datetime import date
+    from math import isfinite
+    from textwrap import wrap
+
+    data = config.data
+    groups: dict[str, list[str]] = {}
+    try:
+        dates = [date.fromisoformat(str(data[key])).isoformat() for key in ("start", "end")]
+    except (KeyError, ValueError, TypeError):
+        raise ValueError("Configuration requires valid start and end dates.") from None
+    mode = _public_name(data.get("mode", "event"))
+    groups["Run"] = [f"{dates[0]} to {dates[1]} · {mode}"]
+    universe = data.get("universe", [])
+    if isinstance(universe, list) and universe:
+        groups["Universe"] = [", ".join(_public_name(item["symbol"]) for item in universe)]
+    dal = data.get("dal", {})
+    if isinstance(dal, dict) and isinstance(dal.get("sources"), dict):
+        groups["Data sources"] = [
+            f"{_public_name(name)}: {', '.join(_public_name(item) for item in providers)}"
+            for name, providers in dal["sources"].items()
+        ]
+    gateway = data.get("trading_gateway", {})
+    if isinstance(gateway, dict) and gateway.get("klass"):
+        line = _public_name(gateway["klass"])
+        params = gateway.get("params", {})
+        if isinstance(params, dict):
+            fee = params.get("commission_bp")
+            if isinstance(fee, (int, float)) and not isinstance(fee, bool) and isfinite(fee):
+                line += f" · commission_bp={fee}"
+        groups["Trading gateway"] = [line]
+    factor_ids = {_public_name(item["id"]) for item in data.get("factors", [])}
+    for role in ("factors", "signal_generators", "strategies", "portfolios"):
+        entries = data.get(role, [])
+        if not isinstance(entries, list) or not entries:
+            continue
+        implementations: dict[tuple[str, tuple[str, ...]], list[str]] = {}
+        clocks: dict[str, list[str]] = {}
+        mappings: list[str] = []
+        for item in entries:
+            name, klass = _public_name(item["id"]), _public_name(item["klass"])
+            params = item.get("params", {})
+            shown = []
+            if isinstance(params, dict):
+                for key in sorted(_PARAMS):
+                    value = params.get(key)
+                    if (
+                        isinstance(value, (int, float))
+                        and not isinstance(value, bool)
+                        and isfinite(value)
+                    ) or (key == "unit" and value in ("ratio", "percent")):
+                        shown.append(f"{key}={value}")
+                factor = params.get("factor")
+                if isinstance(factor, str) and factor in factor_ids:
+                    shown.append(f"factor={factor}")
+            implementations.setdefault((klass, tuple(shown)), []).append(name)
+            refs = []
+            for key in ("portfolio", "signals", "factors", "instruments"):
+                value = item.get(key)
+                if isinstance(value, str):
+                    refs.append(f"{key}={_public_name(value)}")
+                elif isinstance(value, list) and value:
+                    refs.append(f"{key}={','.join(_public_name(v) for v in value)}")
+            accounts = item.get("accounts")
+            if isinstance(accounts, list) and accounts and accounts != [name]:
+                refs.append(f"accounts={','.join(_public_name(v) for v in accounts)}")
+            if refs:
+                mappings.append(f"{name}: {'; '.join(refs)}")
+            schedule = item.get("schedule")
+            if isinstance(schedule, dict):
+                at = _public_name(schedule.get("at"))
+                every, once = (
+                    schedule.get("every_trading_days"),
+                    schedule.get("once_when_ready", False),
+                )
+                if type(every) is not int or type(once) is not bool:
+                    raise ValueError("Invalid strategy schedule.")
+                label = f"{at}, every {every} trading days"
+                if once:
+                    label += ", once when ready"
+                clocks.setdefault(label, []).append(name)
+        lines = []
+        for (klass, params), names in implementations.items():
+            label = klass + (" (" + ", ".join(params) + ")" if params else "")
+            lines.extend(
+                wrap(
+                    label + ": " + ", ".join(names),
+                    width=105,
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
+            )
+        lines.extend(mappings)
+        for clock, names in clocks.items():
+            lines.append("Clock: " + clock)
+            lines.extend(
+                wrap(", ".join(names), width=100, break_long_words=False, break_on_hyphens=False)
+            )
+        groups[role] = lines
+    try:
+        from rich.console import Console
+        from rich.tree import Tree
+    except ImportError:
+        print("Configuration")
+        for group, lines in groups.items():
+            print(group + ":")
+            for line in lines:
+                print("  " + line)
+    else:
+        tree = Tree("Configuration")
+        for group, lines in groups.items():
+            branch = tree.add(group)
+            for line in lines:
+                branch.add(line)
+        Console(width=120).print(tree, markup=False, highlight=False)
+
+
+def run(config: Config) -> Run:
+    work = Path(tempfile.mkdtemp(prefix="joseph-batch-"))
+    work.chmod(0o700)
+    try:
+        command = shutil.which("joseph")
+        expected = Path(sys.executable).with_name("joseph")
+        import joseph_mini
+
+        origin = Path(str(joseph_mini.__file__)).resolve()
+        site = Path(sysconfig.get_path("purelib")).resolve()
+        if (
+            command is None
+            or Path(command).resolve() != expected.resolve()
+            or not origin.is_relative_to(site)
+        ):
+            raise RuntimeError("installed command and kernel do not match")
+        config_path = work / "batch.yaml"
+        config_path.write_text(yaml.safe_dump(config.data, sort_keys=False), encoding="utf-8")
+        config_path.chmod(0o600)
+        env = {key: val for key, val in os.environ.items() if key != "PYTHONPATH"}
+        result = subprocess.run(
+            [
+                command,
+                "batch",
+                "--path-config",
+                str(config_path),
+                "--dir-output",
+                str(work / "output"),
+            ],
+            cwd=work,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        (work / "stdout.log").write_text(result.stdout, encoding="utf-8")
+        (work / "stderr.log").write_text(result.stderr, encoding="utf-8")
+        if result.returncode:
+            raise RuntimeError(f"batch exited with status {result.returncode}")
+        return Run(config, work / "output", work)
+    except (OSError, RuntimeError, yaml.YAMLError):
+        (work / "diagnostic.log").write_text(traceback.format_exc(), encoding="utf-8")
+        raise NotebookRunError(f"Batch failed; inspect protected run {work.name}.") from None
+
+
+def read_results(run: Run, *, calendar: str) -> PublishedBatch:
+    try:
+        import exchange_calendars as xc  # type: ignore
+
+        settings = run.config.data
+        start, end = str(settings["start"]), str(settings["end"])
+        sessions = [day.date() for day in xc.get_calendar(calendar, start=start, end=end).sessions]
+        if not sessions:
+            raise ValueError("empty calendar")
+        result = _read_results(run.output)
+        if result.manifest.get("status") != "complete" or result.run is None:
+            raise ValueError("incomplete run")
+        owners = {row["id"]: row["accounts"][0] for row in settings["strategies"]}
+        if len(owners) != len(settings["strategies"]) or len(set(owners.values())) != len(owners):
+            raise ValueError("invalid ownership")
+        records = result.run.get("strategies", [])
+        if (
+            len(records) != len(owners)
+            or {row["instance_id"]: row["account"] for row in records} != owners
+        ):
+            raise ValueError("invalid strategy ownership")
+        if set(result.instances) != set(owners):
+            raise ValueError("incomplete instances")
+        account_dates: dict[str, list[str]] = {}
+        for row in result.run.get("account_daily", []):
+            account_dates.setdefault(row["account"], []).append(row["trading_date"])
+        if set(account_dates) != set(owners.values()):
+            raise ValueError("incomplete accounts")
+        expected = [day.isoformat() for day in sessions]
+        for name, instance in result.instances.items():
+            if (
+                account_dates[owners[name]] != expected
+                or instance.tables["daily"].column("trading_date").to_pylist() != sessions
+            ):
+                raise ValueError("incomplete calendar")
+        account_word = "account" if len(owners) == 1 else "accounts"
+        print(
+            f"Results: {len(owners)} {account_word}, {len(sessions)} sessions; run {run.work.name}"
+        )
+        return result
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
+        (run.work / "diagnostic.log").write_text(traceback.format_exc(), encoding="utf-8")
+        raise NotebookRunError(
+            f"Batch results failed validation; inspect protected run {run.work.name}."
+        ) from None
+
+
+__all__ = [
+    "Config",
+    "Run",
+    "load",
+    "read_results",
+    "run",
+    "show_config",
+]

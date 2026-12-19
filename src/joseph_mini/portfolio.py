@@ -3,6 +3,8 @@
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
+from joseph_mini.trading.sizing import FractionalContracts, PositionSizer, SizingTarget
+
 
 @dataclass(frozen=True)
 class Account:
@@ -27,6 +29,17 @@ class Allocation(Protocol):
     def share(self, instance_count: int) -> float: ...
 
     def target(
+        self,
+        product: str,
+        contract: str,
+        weight: float,
+        price: float,
+        multiplier: float,
+        *,
+        instance: str | None = None,
+    ) -> float: ...
+
+    def sized(
         self,
         product: str,
         contract: str,
@@ -86,6 +99,7 @@ class SessionFunding:
 @dataclass
 class EqualNotionalAllocation:
     account_capital: float
+    sizer: PositionSizer = field(default_factory=FractionalContracts)
     _share: float | None = field(default=None, init=False)
     sizings: dict[tuple[str, str], Sizing] = field(default_factory=dict, init=False)
     _episode_shares: dict[str, float] = field(default_factory=dict, init=False)
@@ -120,9 +134,36 @@ class EqualNotionalAllocation:
         if self._share is None:
             raise ValueError("instance share must be configured before sizing")
         share = self._episode_shares.setdefault(key, self._share)
-        quantity = share * weight / (price * multiplier)
+        quantity = self.sizer.size(
+            [SizingTarget(contract, weight)],
+            budget=share,
+            prices={contract: price},
+            lot_sizes={contract: 1},
+            multipliers={contract: multiplier},
+            fee=lambda symbol, quantity: 0.0,
+        )[0]
         self.sizings[leg] = Sizing(contract, weight, quantity)
         return quantity
+
+    def sized(
+        self,
+        product: str,
+        contract: str,
+        weight: float,
+        price: float,
+        multiplier: float,
+        *,
+        instance: str | None = None,
+    ) -> float:
+        """One conversion through the same sizer, without the sticky per-leg memory."""
+        return self.sizer.size(
+            [SizingTarget(contract, weight)],
+            budget=self.episode_share(product, instance),
+            prices={contract: price},
+            lot_sizes={contract: 1},
+            multipliers={contract: multiplier},
+            fee=lambda symbol, quantity: 0.0,
+        )[0]
 
     def episode_share(self, product: str, instance: str | None = None) -> float:
         key = instance if instance is not None else product

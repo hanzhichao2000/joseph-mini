@@ -88,6 +88,7 @@ class MiniDayContext:
     integer_lots: bool = False
     leverage_limit: float | None = None
     margin_basis: AccountMarginBasis = "cffex_index_larger_side"
+    lot_size: int | None = None
     partial_close_id: str | None = None
     allocated_close_id: str | None = None
 

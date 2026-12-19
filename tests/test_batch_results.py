@@ -1,8 +1,10 @@
 import json
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from pathlib import Path
 
+import pyarrow as pa
 import pytest
 from cost_stub import Costs
 from gateway_stub import gateway_engine as TradingDayEngine
@@ -13,10 +15,17 @@ from joseph_mini.batch_results import (
     reserve_output,
     write_results,
 )
+from joseph_mini.trading.day_engine import DayResult, SizingRecord
 from joseph_mini.trading.models import Bar
 
 START, END = date(2024, 1, 3), date(2024, 1, 4)
 SYMBOL = "CFFEX.IF2401"
+OTHER = "CFFEX.IF2402"
+FUNDED_COLUMNS = ("cash", "receivable", "positions_value", "corporate_actions")
+requires_actions = pytest.mark.skipif(
+    not hasattr(DayResult, "corporate_actions"),
+    reason="the engine does not record DayResult.corporate_actions yet",
+)
 
 
 @pytest.fixture
@@ -608,3 +617,624 @@ def test_manifest_document_round_trip_with_shared_window_receipts(tmp_path, inst
     expected = (json.dumps(_manifest_document(manifest), indent=2, allow_nan=False) + "\n").encode()
     assert (tmp_path / "manifest.json").read_bytes() == expected
     assert published.manifest["instances"][0]["provenance"] == provenance
+
+
+def _published(tmp_path, instance, *, trace=True):
+    reserve_output(tmp_path)
+    write_results(tmp_path, START, END, [instance], date_source="cli" if trace else None)
+    return read_results(tmp_path).instances["strategy-1"].tables["daily"]
+
+
+@pytest.mark.parametrize("trace", [False, True])
+def test_daily_publishes_funded_facts_as_recorded_and_never_zero_fills(tmp_path, instance, trace):
+    first_day, first = instance.days[0]
+    second_day, second = instance.days[1]
+    funded = replace(first, cash=10.03, market_value=99_850.0, receivables=12.5, capital=99_872.53)
+    partial = replace(second, cash=None, market_value=99_900.0, receivables=0.0)
+    traced = _trace_instance(instance) if trace else instance
+
+    daily = _published(
+        tmp_path, replace(traced, days=((first_day, funded), (second_day, partial))), trace=trace
+    )
+
+    assert daily["trading_date"].to_pylist() == [START, END]
+    assert daily["cash"].to_pylist() == [10.03, None]
+    assert daily["receivable"].to_pylist() == [12.5, 0.0]
+    assert daily["positions_value"].to_pylist() == [99_850.0, 99_900.0]
+    assert daily["corporate_actions"].to_pylist() == [None, None]
+    assert daily["equity"].to_pylist() == [99_872.53, second.capital]
+    assert all(daily.schema.field(name).nullable for name in FUNDED_COLUMNS)
+    assert all(daily.schema.field(name).type == pa.float64() for name in FUNDED_COLUMNS[:3])
+    assert daily.schema.field("corporate_actions").type == pa.string()
+
+
+@pytest.mark.parametrize("trace", [False, True])
+def test_unfunded_days_leave_funded_facts_null(tmp_path, instance, trace):
+    daily = _published(tmp_path, _trace_instance(instance) if trace else instance, trace=trace)
+
+    for name in FUNDED_COLUMNS:
+        assert daily[name].to_pylist() == [None, None]
+    assert daily.schema.field("cash").type == pa.float64()
+
+
+def test_sizing_trace_links_targets_to_decisions_and_keeps_both_days(tmp_path, instance):
+    first_day, first = instance.days[0]
+    second_day, second = instance.days[1]
+    first_sizing = SizingRecord(
+        targets=((SYMBOL, 1.0, 0.0), (OTHER, 0.0, 100.0)),
+        budget=100_000.0,
+        prices={SYMBOL: 10.0, OTHER: 20.0},
+        lot_sizes={SYMBOL: 100, OTHER: 100},
+        multipliers={SYMBOL: 1.0, OTHER: 1.0},
+        fees=((SYMBOL, 4997.0, 2.4985), (SYMBOL, 4900.0, 2.45)),
+        sized=(4997.0, 0.0),
+    )
+    second_sizing = SizingRecord(
+        targets=((SYMBOL, 0.5, 4997.0),),
+        budget=100_010.0,
+        prices={SYMBOL: 10.0},
+        lot_sizes={SYMBOL: 100},
+        multipliers={SYMBOL: 1.0},
+        fees=(),
+        sized=(5001.0,),
+    )
+    # The decision was made at the first close; its request was sized next session
+    # without any order reaching the gateway.
+    traced = replace(
+        _trace_instance(instance),
+        days=(
+            (first_day, replace(first, sizing=(first_sizing,))),
+            (second_day, replace(second, sizing=(second_sizing,))),
+        ),
+        decisions=[
+            *[_trace_instance(instance).decisions[0]],
+            {
+                "decision_id": f"{END}#0",
+                "trading_date": START,
+                "timestamp": datetime.combine(END, time(15)),
+                "symbol": SYMBOL,
+                "weight": 0.5,
+                "inputs": {"boundary": START.isoformat()},
+            },
+        ],
+    )
+    reserve_output(tmp_path)
+    write_results(tmp_path, START, END, [traced], date_source="cli")
+    result = read_results(tmp_path)
+
+    assert result.manifest["instances"][0]["files"]["sizing"] == "strategy-1/sizing.parquet"
+    sizing = result.instances["strategy-1"].tables["sizing"]
+    assert sizing.column_names == [
+        "trading_date",
+        "decision_date",
+        "decision_id",
+        "sizing_index",
+        "target_index",
+        "symbol",
+        "weight",
+        "held_quantity",
+        "budget",
+        "price",
+        "lot_size",
+        "multiplier",
+        "sized_quantity",
+        "fee_estimates",
+    ]
+    first_row, second_row, third_row = sizing.to_pylist()
+    assert first_row == {
+        "trading_date": START,
+        "decision_date": START,
+        "decision_id": f"{START}#0",
+        "sizing_index": 0,
+        "target_index": 0,
+        "symbol": SYMBOL,
+        "weight": 1.0,
+        "held_quantity": 0.0,
+        "budget": 100_000.0,
+        "price": 10.0,
+        "lot_size": 100,
+        "multiplier": 1.0,
+        "sized_quantity": 4997.0,
+        "fee_estimates": json.dumps(
+            [
+                {"symbol": SYMBOL, "signed_quantity": 4997.0, "fee": 2.4985},
+                {"symbol": SYMBOL, "signed_quantity": 4900.0, "fee": 2.45},
+            ]
+        ),
+    }
+    assert second_row == {
+        "trading_date": START,
+        "decision_date": None,
+        "decision_id": f"{START}#1",
+        "sizing_index": 0,
+        "target_index": 1,
+        "symbol": OTHER,
+        "weight": 0.0,
+        "held_quantity": 100.0,
+        "budget": 100_000.0,
+        "price": 20.0,
+        "lot_size": 100,
+        "multiplier": 1.0,
+        "sized_quantity": 0.0,
+        "fee_estimates": first_row["fee_estimates"],
+    }
+    assert third_row == {
+        "trading_date": END,
+        "decision_date": START,
+        "decision_id": f"{END}#0",
+        "sizing_index": 0,
+        "target_index": 0,
+        "symbol": SYMBOL,
+        "weight": 0.5,
+        "held_quantity": 4997.0,
+        "budget": 100_010.0,
+        "price": 10.0,
+        "lot_size": 100,
+        "multiplier": 1.0,
+        "sized_quantity": 5001.0,
+        "fee_estimates": "[]",
+    }
+    decisions = result.instances["strategy-1"].tables["decisions"].to_pylist()
+    assert [(row["decision_id"], row["trading_date"]) for row in decisions] == [
+        (f"{START}#0", START),
+        (f"{END}#0", START),
+    ]
+    orders = result.instances["strategy-1"].tables["orders"].to_pylist()
+    assert not [row for row in orders if row["trading_date"] == END]
+    assert sizing.schema.field("decision_date").nullable
+    assert sizing.schema.field("sized_quantity").nullable
+    assert not sizing.schema.field("budget").nullable
+
+
+def test_sizing_request_that_contradicts_its_decision_record_is_rejected(tmp_path, instance):
+    first_day, first = instance.days[0]
+    sized = replace(
+        _trace_instance(instance),
+        days=(
+            (
+                first_day,
+                replace(
+                    first,
+                    sizing=(
+                        SizingRecord(
+                            targets=((SYMBOL, 1.0, 0.0), (OTHER, 0.0, 100.0)),
+                            budget=100_000.0,
+                            prices={SYMBOL: 10.0, OTHER: 20.0},
+                            lot_sizes={SYMBOL: 100, OTHER: 100},
+                            multipliers={SYMBOL: 1.0, OTHER: 1.0},
+                            fees=(),
+                            sized=(4997.0, 0.0),
+                        ),
+                    ),
+                ),
+            ),
+            *instance.days[1:],
+        ),
+        decisions=[
+            *_trace_instance(instance).decisions,
+            {
+                "decision_id": f"{START}#1",
+                "trading_date": START,
+                "timestamp": datetime.combine(START, time(15)),
+                "symbol": SYMBOL,
+                "weight": 0.0,
+                "inputs": {},
+            },
+        ],
+    )
+    reserve_output(tmp_path)
+
+    with pytest.raises(ValueError, match="sizing request 1 on 2024-01-03 is CFFEX.IF2402"):
+        write_results(tmp_path, START, END, [sized], date_source="cli")
+
+    assert not (tmp_path / "manifest.json").exists()
+
+
+def test_sizing_table_is_absent_without_sizing_records(tmp_path, instance):
+    traced = _trace_instance(instance)
+    reserve_output(tmp_path)
+    write_results(tmp_path, START, END, [traced], date_source="cli")
+    result = read_results(tmp_path)
+
+    assert "sizing" not in result.manifest["instances"][0]["files"]
+    assert "sizing" not in result.instances["strategy-1"].tables
+    assert not (tmp_path / "strategy-1" / "sizing.parquet").exists()
+
+    first_day, first = instance.days[0]
+    sized = replace(
+        instance,
+        days=(
+            (
+                first_day,
+                replace(
+                    first,
+                    sizing=(
+                        SizingRecord(
+                            targets=((SYMBOL, 1.0, 0.0),),
+                            budget=10_000.0,
+                            prices={SYMBOL: 100.0},
+                            lot_sizes={SYMBOL: 1},
+                            multipliers={SYMBOL: 10.0},
+                            fees=(),
+                            sized=(9.0,),
+                        ),
+                    ),
+                ),
+            ),
+            *instance.days[1:],
+        ),
+    )
+    reserve_output(tmp_path / "plain")
+    write_results(tmp_path / "plain", START, END, [sized])
+    plain = read_results(tmp_path / "plain")
+    assert plain.manifest["format_version"] == "v1"
+    assert "sizing" not in plain.instances["strategy-1"].tables
+
+    manifest_path = tmp_path / "plain" / "manifest.json"
+    document = json.loads(manifest_path.read_text())
+    document["instances"][0]["files"]["sizing"] = "strategy-1/sizing.parquet"
+    manifest_path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="sizing trace requires format_version v2 or v3"):
+        read_results(tmp_path / "plain")
+
+
+def test_sizing_link_reads_the_decision_day_only_from_the_record():
+    from joseph_mini.batch_results import _decision_records, _sizing_decision
+
+    assert _sizing_decision({}, START, 0, SYMBOL) == (f"{START}#0", None)
+    records = _decision_records(
+        [
+            {"decision_id": f"{START}#0", "symbol": SYMBOL, "trading_date": date(2024, 1, 2)},
+            {"decision_id": f"{START}#0", "symbol": OTHER, "trading_date": START},
+            {"decision_id": f"{START}#1", "symbol": OTHER, "trading_date": date(2024, 1, 2)},
+            {"decision_id": f"{START}#1", "symbol": OTHER, "trading_date": START},
+            {"decision_id": f"{START}#2", "symbol": SYMBOL},
+        ]
+    )
+    assert _sizing_decision(records, START, 0, SYMBOL) == (f"{START}#0", date(2024, 1, 2))
+    assert _sizing_decision(records, START, 0, OTHER) == (f"{START}#0", START)
+    assert _sizing_decision(records, START, 1, OTHER) == (f"{START}#1", None)
+    assert _sizing_decision(records, START, 2, SYMBOL) == (f"{START}#2", None)
+    with pytest.raises(ValueError, match="decision 2024-01-03#1 records"):
+        _sizing_decision(records, START, 1, SYMBOL)
+
+
+def test_decisions_payload_publishes_recorded_inputs_verbatim(tmp_path, instance):
+    traced = replace(
+        _trace_instance(instance),
+        decisions=[
+            {
+                "decision_id": f"{START}#0",
+                "trading_date": date(2024, 1, 2),
+                "timestamp": datetime(2024, 1, 2, 15),
+                "symbol": SYMBOL,
+                "target_quantity": None,
+                "weight": 0.5,
+                "inputs": {
+                    "boundary": date(2024, 1, 2),
+                    "as_of": datetime(2024, 1, 2, 15),
+                    "gross": Decimal("1.0"),
+                    "signal": {"source": "trend", "unit": "ratio", "values": {SYMBOL: 0.02}},
+                    "snapshots": {"s": [(SYMBOL, 1, 1, Decimal("0.02"))]},
+                    "portfolio": {"targets": [(1, SYMBOL, Decimal("0.5"))]},
+                },
+            },
+            {
+                "decision_id": f"{START}#1",
+                "trading_date": date(2024, 1, 2),
+                "timestamp": datetime(2024, 1, 2, 15),
+                "symbol": OTHER,
+                "weight": None,
+                "inputs": {},
+            },
+            {
+                "decision_id": f"{START}#2",
+                "trading_date": date(2024, 1, 2),
+                "timestamp": datetime(2024, 1, 2, 15),
+                "symbol": OTHER,
+            },
+        ],
+    )
+    reserve_output(tmp_path)
+    write_results(tmp_path, START, END, [traced], date_source="cli")
+    decisions = read_results(tmp_path).instances["strategy-1"].tables["decisions"].to_pylist()
+
+    assert [row["trading_date"] for row in decisions] == [date(2024, 1, 2)] * 3
+    assert json.loads(decisions[0]["payload"]) == {
+        "as_of": "2024-01-02T15:00:00",
+        "boundary": "2024-01-02",
+        "gross": 1.0,
+        "portfolio": {"targets": [[1, SYMBOL, 0.5]]},
+        "signal": {"source": "trend", "unit": "ratio", "values": {SYMBOL: 0.02}},
+        "snapshots": {"s": [[SYMBOL, 1, 1, 0.02]]},
+    }
+    assert decisions[0]["weight"] == 0.5
+    assert decisions[1]["payload"] == "{}" and decisions[1]["weight"] is None
+    assert decisions[2]["payload"] == "null" and decisions[2]["weight"] is None
+
+
+@requires_actions
+def test_corporate_actions_publish_one_json_array_per_session(tmp_path, instance):
+    first_day, first = instance.days[0]
+    second_day, second = instance.days[1]
+    actions = (
+        {
+            "action": "dividend_accrued",
+            "symbol": SYMBOL,
+            "units": 4997,
+            "cash_per_unit": Decimal("0.05"),
+            "amount": Decimal("249.85"),
+            "payment_date": date(2024, 1, 5),
+        },
+        {
+            "action": "conversion",
+            "symbol": OTHER,
+            "units": 1000.0,
+            "ratio": Decimal("1.2"),
+            "new_units": 1200,
+        },
+        {
+            "action": "dividend_paid",
+            "symbol": SYMBOL,
+            "amount": 249.85,
+            "payment_date": "2024-01-05",
+            "entry_id": "ledger-7",
+        },
+    )
+    days = (
+        (first_day, replace(first, corporate_actions=actions)),
+        (second_day, replace(second, corporate_actions=())),
+    )
+
+    daily = _published(tmp_path, replace(instance, days=days), trace=False)
+    recorded = daily["corporate_actions"].to_pylist()
+    assert recorded[1] == "[]"
+    assert json.loads(recorded[0]) == [
+        {
+            "action": "dividend_accrued",
+            "symbol": SYMBOL,
+            "units": 4997.0,
+            "cash_per_unit": 0.05,
+            "amount": 249.85,
+            "payment_date": "2024-01-05",
+        },
+        {
+            "action": "conversion",
+            "symbol": OTHER,
+            "units": 1000.0,
+            "ratio": 1.2,
+            "new_units": 1200.0,
+        },
+        {
+            "action": "dividend_paid",
+            "symbol": SYMBOL,
+            "amount": 249.85,
+            "payment_date": "2024-01-05",
+            "entry_id": "ledger-7",
+        },
+    ]
+    assert daily["trading_date"].to_pylist() == [first_day, second_day]
+
+    none_day = ((first_day, replace(first, corporate_actions=None)), *days[1:])
+    daily = _published(tmp_path / "none", replace(instance, days=none_day), trace=False)
+    assert daily["corporate_actions"].to_pylist() == [None, "[]"]
+
+
+@requires_actions
+@pytest.mark.parametrize(
+    "action, error, message",
+    [
+        (
+            {"action": "dividend_paid", "amount": 1.0, "payment_date": "2024-01-05"},
+            ValueError,
+            "has no symbol",
+        ),
+        (
+            {"action": "dividend_paid", "symbol": "", "amount": 1.0, "payment_date": "2024-01-05"},
+            ValueError,
+            "has no symbol",
+        ),
+        (
+            {"action": "dividend_paid", "symbol": SYMBOL, "amount": 1.0},
+            ValueError,
+            "lacks payment_date",
+        ),
+        (
+            {
+                "action": "dividend_accrued",
+                "symbol": SYMBOL,
+                "units": 1,
+                "cash_per_unit": 0.1,
+                "payment_date": "2024-01-05",
+            },
+            ValueError,
+            "lacks amount",
+        ),
+        (
+            {"action": "conversion", "symbol": SYMBOL, "units": 1, "ratio": 1.0},
+            ValueError,
+            "lacks new_units",
+        ),
+        ({"action": "merger", "symbol": SYMBOL}, ValueError, "unknown action"),
+        ({"symbol": SYMBOL, "amount": 1.0}, ValueError, "unknown action"),
+        ("dividend_paid", TypeError, "must be a mapping"),
+        (
+            {
+                "action": "dividend_paid",
+                "symbol": SYMBOL,
+                "amount": True,
+                "payment_date": "2024-01-05",
+            },
+            TypeError,
+            "must be a number",
+        ),
+        (
+            {
+                "action": "dividend_paid",
+                "symbol": SYMBOL,
+                "amount": "1.0",
+                "payment_date": "2024-01-05",
+            },
+            TypeError,
+            "must be a number",
+        ),
+        (
+            {
+                "action": "conversion",
+                "symbol": SYMBOL,
+                "units": 1,
+                "ratio": float("nan"),
+                "new_units": 1,
+            },
+            ValueError,
+            "must be finite",
+        ),
+        (
+            {
+                "action": "dividend_paid",
+                "symbol": SYMBOL,
+                "amount": 1.0,
+                "payment_date": "05/01/2024",
+            },
+            ValueError,
+            "ISO date",
+        ),
+        (
+            {
+                "action": "dividend_paid",
+                "symbol": SYMBOL,
+                "amount": 1.0,
+                "payment_date": None,
+            },
+            TypeError,
+            "ISO date",
+        ),
+    ],
+)
+def test_corporate_actions_with_missing_or_invalid_fields_are_rejected(
+    tmp_path, instance, action, error, message
+):
+    first_day, first = instance.days[0]
+    bad = replace(
+        instance,
+        days=((first_day, replace(first, corporate_actions=(action,))), *instance.days[1:]),
+    )
+    reserve_output(tmp_path)
+
+    with pytest.raises(error, match=message):
+        write_results(tmp_path, START, END, [bad], date_source="cli")
+
+    assert not (tmp_path / "manifest.json").exists()
+    assert (tmp_path / ".batch-incomplete").exists()
+
+
+@requires_actions
+def test_corporate_actions_must_be_a_sequence_of_records(tmp_path, instance):
+    first_day, first = instance.days[0]
+    for index, actions in enumerate(({"action": "dividend_paid"}, "dividend_paid", 7)):
+        bad = replace(
+            instance,
+            days=((first_day, replace(first, corporate_actions=actions)), *instance.days[1:]),
+        )
+        with pytest.raises(TypeError, match="must be a sequence of records"):
+            _published(tmp_path / f"case-{index}", bad, trace=False)
+
+
+def _account_result_config():
+    from test_composed_decision import document
+
+    from joseph_mini.batch_config import validate_batch_config
+
+    return validate_batch_config(document())
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    ["missing", "duplicate", "wrong_date", "unknown_account", "wrong_owner", "unlinked"],
+)
+def test_account_details_reject_corrupt_complete_results(tmp_path, instance, corruption):
+    output = tmp_path / "out"
+    reserve_output(output)
+    config = _account_result_config()
+    owned = replace(instance, instance_id="decision")
+    write_results(output, START, END, [owned], date_source="cli", configuration=config)
+    original = read_results(output)
+    assert {row["account"] for row in original.run["account_daily"]} == {"main"}
+    assert len(original.run["account_daily"]) == 2
+    path = output / "run.json"
+    run = json.loads(path.read_text())
+    rows = run["account_daily"]
+    if corruption == "missing":
+        run["account_daily"] = []
+    elif corruption == "duplicate":
+        rows.append(dict(rows[0]))
+    elif corruption == "wrong_date":
+        rows[0]["trading_date"] = "2023-12-31"
+    elif corruption == "unknown_account":
+        rows[0]["account"] = "other"
+    elif corruption == "wrong_owner":
+        run["strategies"][0]["account"] = "other"
+    else:
+        run["configuration"]["strategies"][0]["id"] = "unrelated"
+    path.write_text(json.dumps(run))
+    with pytest.raises(ValueError, match="account|ownership"):
+        read_results(output)
+
+
+def test_writer_refuses_missing_account_details_before_publication(tmp_path, instance, monkeypatch):
+    from joseph_mini import batch_results
+
+    output = tmp_path / "out"
+    reserve_output(output)
+    monkeypatch.setattr(batch_results, "_account_results", lambda *_: {"account_daily": []})
+    with pytest.raises(ValueError, match="account_daily"):
+        write_results(
+            output,
+            START,
+            END,
+            [replace(instance, instance_id="decision")],
+            date_source="cli",
+            configuration=_account_result_config(),
+        )
+    assert not (output / "manifest.json").exists()
+
+
+def test_account_details_allow_two_instances_with_same_account(tmp_path, instance):
+    config = _account_result_config()
+    config.strategies.append(config.strategies[0].model_copy(update={"id": "second"}))
+    output = tmp_path / "out"
+    reserve_output(output)
+    instances = [replace(instance, instance_id="decision"), replace(instance, instance_id="second")]
+    write_results(output, START, END, instances, date_source="cli", configuration=config)
+    run = read_results(output).run
+    assert len(run["account_daily"]) == 2
+    assert {item["account"] for item in run["strategies"]} == {"main"}
+
+
+def test_shared_account_asynchronous_marks_remain_readable(tmp_path, instance):
+    config = _account_result_config()
+    config.strategies.append(config.strategies[0].model_copy(update={"id": "second"}))
+    first = replace(instance, instance_id="decision")
+    second = replace(
+        instance,
+        instance_id="second",
+        days=tuple(
+            (
+                day,
+                replace(
+                    result, settlement_timestamp=result.settlement_timestamp + timedelta(hours=1)
+                ),
+            )
+            for day, result in instance.days
+        ),
+    )
+    output = tmp_path / "out"
+    reserve_output(output)
+    write_results(output, START, END, [first, second], date_source="cli", configuration=config)
+    run = read_results(output).run
+    assert run["account_daily"] == [] and run["total_daily"] == []
+    path = output / "run.json"
+    run["total_daily"] = [{"trading_date": START.isoformat(), "equity": 1000.0}]
+    path.write_text(json.dumps(run))
+    with pytest.raises(ValueError, match="account_daily"):
+        read_results(output)

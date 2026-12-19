@@ -65,8 +65,7 @@ Each instance has a separate execution ledger, without order netting.
 A physical account here is a local simulation. Map each logical ID to a distinct
 simulation route via the JSON object `JOSEPH_MINI_SIMULATED_ROUTES`. Overlapping
 or unverified futures products on a shared physical route are rejected.
-The route identifies a local funding pool. Cash simulations also instantiate
-a separate quote gateway per route. Route names stay out of the result files.
+The route identifies a local funding pool. Route names stay out of the result files.
 
 Opening checks deduct marked losses per position and reserve the remaining
 cost of pending opens. Gains on other open positions cannot offset those
@@ -315,44 +314,7 @@ Preparation reads cached observations by default. With a trusted source, explici
 standard deviation (ddof 1) of daily simple returns on a daily-rebalanced equal-weight portfolio.
 This diagnostic leaves capital allocation, live risk limits and order routing unchanged.
 
-## Offline cash settlement
-
-For a single long position, call `joseph_mini.cash.settle` once per session
-with a target selected before that close. Pass the returned `cash`, `symbol`
-and `shares` into the next call. An empty symbol means cash.
-
-```python
-from joseph_mini.cash import settle
-
-day = settle(100, "", 0, "A", {"A": 10}, {}, {}, fee_bp=5)
-held = settle(day.cash, day.symbol, day.shares, "A", {"A": 5}, {"A": 0}, {"A": 2}, 5)
-```
-
-Provide unadjusted closing prices, dividends per prior share and by default positive integer
-split multipliers (use 0 and 1 for a held asset without actions). Distributions
-credit before the split. A switch sells all shares and buys whole shares with
-available cash. Unaffordable purchases leave cash. Fees and optional slippage
-are additive basis points on raw traded value per side. NAV includes residual
-cash. This helper assumes immediate settlement and never routes orders.
-
-### Offline cash strategies
-
-Use `joseph_mini.cash_batch.run_cash_batch` for a single holding at a time.
-Supply ordered CashSession rows with raw closes, per-opening-share dividends
-and split multipliers. The strategy receives the prior close date and next
-session date. Restrict its inputs to the prior close. Return a symbol to rotate,
-an empty string for cash or None to skip review. A missed purchase needs a new
-decision. For deferred distributions supply pay_dates on the ex-date and
-include payment sessions. Add CashDay.receivable to settlement.nav for equity.
-For a fractional conversion, set the symbol's ratio in `splits` and its
-`split_rounding` entry to `"up"` or `"down"`. Rounding applies to the total
-opening units after multiplication. No cash compensation is modeled.
-List halted symbols in `suspended` and provide a valuation mark for held
-units. A halt on either side skips the entire switch. The requested target
-stays in the log and the next review must issue a fresh decision.
-This in-memory path leaves the configured futures batch and order routing unchanged.
-
-### Experimental research analytics
+## Experimental research analytics
 
 Use `joseph_mini.experimental.analytics` with aligned arrays. Each row is a
 review or trading session and columns follow the same asset order.
@@ -370,11 +332,6 @@ review or trading session and columns follow the same asset order.
 
 Use `experimental.analytics.evaluate_equal_weight` on total-return levels
 for the frictionless benchmark. Set membership on execution rows only.
-For funded comparisons, `joseph_mini.cash_benchmark.run_equal_weight` takes
-the same cash sessions and an execution-date to eligible-symbols mapping.
-Both let weights drift between reviews. The funded benchmark sizes whole
-units against a common budget after reserving fees on net trades. It honors
-cash payment dates, conversions and suspensions.
 
 ### Composite weight decisions
 
@@ -398,80 +355,6 @@ when those IDs already match the catalog. Catalog scopes select data only;
 they do not assert product identity. The run records the catalog receipt.
 Missing, expired, conflicting or late evidence fails without inferring product
 identity from a contract name.
-
-The synthetic cash example declares its two symbols to be assets when calling
-Alpha's selector. It requires an Alpha version with the `granularity` argument;
-update and lock the compatible dependency before using that example.
-
-### Cash accounts with external strategy plans
-
-The batch command accepts the composable cash configuration shown in
-`examples/cash_batch/config.yaml`. It declares dates, explicit plugin modules,
-DAL capability provider lists, a named universe, factors, strategies and their
-portfolios, initial capital, and a cash trading gateway with execution costs.
-IDs may contain spaces. Strategy and portfolio `params.factor` values reference
-factor IDs. Put `commission_bp`, `slippage_bp` and `fill_timing` under
-`trading_gateway.params`. The gateway validates costs. Plugins extend the
-`FACTORS`, `STRATEGIES`, `PORTFOLIOS` and `DAILY_INPUTS` registries. A module may
-also declare `DAL_PROVIDERS`, but those providers do not become cash daily adapters.
-Cash gateways are discovered by the gateway host. The selected gateway registration
-determines the supported execution path; a universe list alone does not select cash
-execution. The existing cash gateway requires a universe list and a cash-compatible
-account. Duplicate registrations and unknown classes or references fail validation.
-
-A single `dal.sources.daily_bars` provider selects a `DAILY_INPUTS` builder.
-Attach a synchronous `validate_cash_universe(config)` to that callable; it receives a
-separate normalized configuration and must use its authoritative offline catalog to
-confirm every instrument and dataset restriction without data requests or credentials.
-Only the literal `True` admits the configuration, before gateway construction or the
-builder call. Missing hooks, errors and other results fail closed. Plain functions can
-assign `build.validate_cash_universe = validate_cash_universe`; callable objects can
-expose a method. Wrappers must check the dataset they actually build. Legacy builders
-must migrate, and a DAL provider alone does not satisfy this contract. Catalog accuracy
-belongs to the adapter. Every strategy and benchmark weight key, including zero weights,
-must be in the configured universe.
-It receives the normalized configuration dictionary and instantiated factors,
-strategies, and portfolios keyed by ID (portfolios by strategy ID). It returns
-`(sessions, previous_day, decisions)`, including every strategy ID and any
-additional benchmark accounts. Each decision is a callable; every account starts
-with the configured capital. Strategies sharing a cash account
-must rebalance together. Mini averages their target weights before settlement.
-This existing multi-strategy behavior differs from a composite strategy that first
-combines its child signals into one target and then uses one account budget; it
-does not establish composite-strategy or futures order-netting behavior.
-Benchmark accounts require one unambiguous starting capital. This adapter
-rejects cache and replay overrides. The adapter owns data access, calendar completeness,
-provider validation and scheduling. The gateway's `quote` prices each signed
-quantity and returns signed notional and commission; sizing and settlement use
-those same quotes. The included plugin is synthetic and needs no external data.
-
-For each session, `decide(previous_day, execution_day)` returns weights by symbol,
-`{}` to move to cash, or `None` to hold until a review. Weights are nonnegative
-and sum to at most one; machine-precision excess is normalized to one. The adapter
-must use only information available by the
-previous close; Mini cannot inspect or enforce its data access. Decisions execute
-at the next supplied close. Whole units, turnover fees, dividend receivables,
-conversions and suspensions affect account NAV. A suspension of any held or
-targeted instrument skips that day's rebalance; a repeated single-asset 100%
-target holds its units. Pay-date sessions must be included in the calendar.
-The existing single-position and futures interfaces remain available.
-
-Run the included synthetic plugin with:
-
-```sh
-PYTHONPATH=examples/cash_batch joseph batch \
-  --path-config examples/cash_batch/config.yaml --dir-output /tmp/cash-example
-```
-
-`cash_run.json` records bindings, references, sources and effective gateway settings.
-Its `configuration.strategies` lists each strategy's ID, class, portfolio ID and
-account ID list. It omits strategy parameters and is not a full configuration echo.
-The existing account-to-strategy mapping remains under `accounts`.
-The output `cash_daily.json` maps account names to daily records containing
-`trading_date`, `equity`, `cash`, `receivable`, and `fees`. It contains no
-market history or individual trades. Python callers can run the identical logic
-with `joseph_mini.cash_cli.run_cash_plans` and use the returned daily records
-for P&L analysis. The output directory must be new or empty.
 
 ## Experimental research statistics
 
@@ -499,13 +382,19 @@ Both use the default whole-budget screen. A round can both select an unrelated c
 and detect the planted family. Rates include marginal Wilson 95% intervals and apply
 only to this simulation. See the function docstring for the generator and sampling rules.
 
-### Single daily ETF at the next close
+### Daily ETFs at the next close
 
 Use a registered daily provider with a local catalog check
-(`validate_cash_universe`), trading calendar and execution costs. Declare one
-ETF in the universe and one whole-share account. A calendar strategy with
-`clock = "daily_bars"` and `decision_timing = "next_close"` supplies one
-long-only weight in [0, 1] each session, without warmup or lookback.
+(`validate_daily_universe`) and a trading calendar. For daily ETFs, set
+`trading_gateway.params.commission_bp` on `NaiveBarGateway` for a fixed
+per-side rate. Use 0 for zero commission. Without a fixed rate, declare a
+DAL execution-costs source. Futures still require their contract terms.
+Declare the ETFs
+in the universe and a separate whole-share account per daily strategy. A calendar strategy with
+`clock = "daily_bars"` and `decision_timing = "next_close"` supplies
+long-only weights totaling at most one each session. It may declare warmup sessions
+and a lookback window; its daily bar demands must cover every admitted symbol for
+each warmup and replay session. All symbols must have the same daily close time.
 Use `EqualNotional`, the reference owner, immediate execution and
 `NaiveBarGateway` with explicit participation in (0, 1].
 
@@ -517,7 +406,120 @@ capacity. Fills debit or credit trade value and debit the reported fee once.
 The ledger shows cash, daily equity includes marked shares, and account
 availability excludes open buy reservations. There is no futures margin or
 daily variation payment. Remaining shares stay in the account at window end.
-This limited example rejects corporate actions and multi-instrument funding.
+For raw bars a strategy can declare dated `security_events` keyed by (date, symbol).
+An explicit suspension carries the prior mark with zero execution volume.
+Distributions enter equity on the ex-date and become spendable on payment.
+Conversions adjust shares before trading and invalidate pending order quantities.
+The ranking series uses the close times the split ratio divided by the prior
+close less any distribution as its daily growth factor. A switch uses only cash already received when orders
+are admitted: proceeds from a sale can fund a purchase only after a later decision.
+Unsold shares remain in the account and cannot fund purchases.
+For strategies with `hold_between_reviews`, a small purchase on the day
+another holding sells can leave the switch incomplete. At the next decision
+the strategy can use the proceeds to buy more. A cancelled purchase leaves
+that opportunity open. A subsequent buy fill restores the usual holding
+rule, as does reaching the target. A zero weight still requests an exit.
+
+### Composed daily decisions
+
+Set `decision_path: composed` with `mode: event`, a `timezone` and the explicit
+universe list; `hybrid` is not implemented yet. The same configuration model and
+loader apply, and every composed field is rejected on the ordinary path. One
+account with a positive integer `lot_size` and one portfolio serve one strategy;
+several strategies on one portfolio or account are not implemented. Each role
+names its class from the installed Alpha registries and passes `params` to its
+constructor. A fully qualified class path must match the registered factory's
+module and name, for example `joseph_alpha.components.Momentum` or
+`joseph_alpha.signals.ReturnScore`; it never imports an arbitrary configured path.
+Existing short registry names remain supported for compatibility; prefer full
+paths for new configurations as short names are phased out. The gateway path
+`joseph_trading_gw_bar.BarGateway` binds to the existing `NaiveBarGateway`
+registration while the declared path is preserved in configuration. The host adds
+the strategy's source and clock bindings described below. The installed Alpha must provide the composed roles,
+otherwise the run names the missing class before any data loads.
+
+- `factors`: optionally narrow `instruments` and, when the constructor accepts it, a
+`lookback`. Optional `subscriptions` are `{event: bar, instruments, interval: 1d}`
+inside those instruments.
+- `signal_generators`: pass exactly one declared factor through to `factors`.
+Factor and signal subscriptions may be omitted when their daily input is implied.
+- `strategies`: consume one signal inside their `instruments`, or no signal only when
+the registered strategy declares `accepts_no_signal = True`, and declare
+`schedule: {at: trading_day_close, every_trading_days: N}` with optional
+`once_when_ready: true` inside `schedule`. The existing clock subscription
+`{event: clock, schedule: session_close, every_sessions: N}` remains supported;
+declaring both forms is an error. A constructor parameter `factor` or
+`rebalance_interval` receives the signal's factor (or `None`) and the clock interval; an
+explicit value must agree.
+- `portfolios`: `params` reach the constructor unchanged, so gross exposure stays
+with the portfolio. A portfolio that names a risk factor must reference a declared
+factor; its only subscription is `{event: snapshot}`.
+
+Omitted component `instruments` inherit the ordered declared universe; an explicit
+empty list is invalid and an explicit subset narrows the scope. Signal-free roles
+receive the review timestamp and the ordered eligible members without synthesizing
+a score. Independent portfolio risk factors are still evaluated.
+
+The clock starts at the last warm-up session: the host asks for one more warm-up
+session than the largest factor `lookback`, and that close plus the `lookback`
+before it form the first review. Further reviews fall every `N` sessions on the
+calendar. The final session has no next execution boundary and never reviews. After
+planning, `review_days` lists the review closes and `needs_review` answers from it;
+the daily executor runs `decide` at such a close and trades the result at the next
+session.
+
+The decisions table records the review close in `trading_date` and the planned
+execution session in `execution_date`. A suspended basket retains its decision
+and lists the affected instruments in the payload under `skipped_suspended`.
+No orders or sizing requests are generated for that basket. The sizing table
+links actual requests to each decision by ID and records both dates. The daily
+table includes cash, receivables, position value and corporate actions when
+available. Regenerate older outputs before reading them with this schema. When a completed result
+declares account ownership, account-day keys must be unique and agree with
+recorded ownership and instance dates. Total-account days require every account
+detail; a static daily-security account with one strategy requires every instance
+day. Shared accounts with asynchronous settlement may omit days that cannot be
+aggregated, and the reader cannot prove their completeness from these files alone.
+Older results without an account-detail contract remain readable.
+
+Each review close that runs the roles does so once, except the closes a
+`once_when_ready` clock skips after it has fired (see below): every factor column
+is computed over the last
+`lookback + 1` visible adjusted closes (`adj_close`, produced by the daily
+executor) of its instruments. A row without a usable required adjusted close
+prevents publication and records the reason in `missing_reviews`; the previous
+snapshot and one-time trigger remain intact. A column with an insufficient
+visible window may wait while other ready columns proceed; the raw close is for
+execution only and is never a fallback. The generator receives the values with the
+factor ID as source, the strategy publishes one snapshot for its declared
+instruments (ties break by that order) and the portfolio composes every retained
+snapshot with the risk values. Weights are the portfolio's signed weights,
+unchanged. The host hands the daily executor retired holdings first at zero and
+then the ranked targets, or `None` when there is no plan: `None` keeps the previous
+plan, while an empty list is an explicit selection that retires every holding. The
+executor sizes the batch and exits every holding outside it. Every review that
+runs the roles appends one `trace` entry with the boundary, as-of time, factor
+values and missing reasons, signal, snapshots, portfolio targets and the returned
+targets (or `None`).
+
+A clock with `once_when_ready: true` publishes at most one plan. Each review runs
+the role chain; an empty strategy snapshot publishes no plan and keeps the trigger,
+and the first snapshot that selects anything fires. Later review closes run no
+role, publish nothing and append no trace while holdings, corporate actions and
+valuation continue; the executor reads the trace only for a review that appended
+one and checks its boundary.
+
+The daily bar demands cover the whole configured pool, single-instrument
+strategies included, for every warm-up and replay session. Before planning, the
+executor binds the provider's listing dates and suspended cells through
+`bind_daily_eligibility`; they only remove cells from that raw grid, stay with the
+executor in full; listing dates also restrict the ordered members passed to the
+strategy. This route accepts a static declared universe only. Dynamic membership
+exit is not implemented: it requires authoritative, time-effective membership
+evidence and independent reconciliation of existing positions; a halt or missing
+quote does not establish an exit. Plugin modules exporting `SIGNAL_GENERATORS` or
+`PORTFOLIOS` load only on the composed path; an ordinary plugin that also exports
+them still loads by its ordinary roles.
 
 ### Fixed daily futures at the next close
 
@@ -612,3 +614,28 @@ for row in history:
 Use the planned trading sessions for `sessions`; the trend calculation should
 return an inactive weight if any segment is absent. This interface supplies
 engineering observations, not a continuous price or a market-data completeness claim.
+
+### Notebook batch results
+
+For a notebook kernel with the optional Rich, pandas, matplotlib and exchange-calendars packages,
+use the installed Batch command and validate its results before plotting:
+
+```python
+from joseph_mini import notebook as batch
+from joseph_mini.experimental.performance import performance
+
+config = batch.load("batch.yaml", revisions_root="path-to-frozen-inputs")
+batch.show_config(config)
+run = batch.run(config)
+results = batch.read_results(run, calendar="XSHG")
+report = performance(results)
+display(report.net, report.summary, report.annual_returns)
+report.plot(strategies=["strategy"])
+```
+
+When supplied, the frozen input root contains a directory for each configured data capability and
+an independent `expected/<capability>.json` file, outside the revision and not an alias of its
+receipt. Without it, the existing configuration is used.
+Batch output and diagnostic logs remain in a private local directory; `run.output` identifies the
+published results for independent checks. The command must be installed in the notebook kernel's
+Python environment.
