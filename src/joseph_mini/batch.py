@@ -55,6 +55,7 @@ from joseph_mini.batch_config import (
     open_configured_execution,
     validate_execution_config,
 )
+from joseph_mini.batch_pin import read_expected_record
 from joseph_mini.batch_results import (
     BatchInstanceResult,
     _WindowReceipt,
@@ -852,8 +853,10 @@ def _admit_pinned(
     expected_record = None
     if pin := config.dal.expected_records.get(capability):
         try:
-            expected_record = RevisionRecord.model_validate_json((base_dir / pin).read_text())
-        except (OSError, ValueError) as exc:
+            expected_record = read_expected_record(
+                base_dir / pin, revisions, config.dal.sources[capability], providers
+            )
+        except (OSError, ValueError, KeyError) as exc:
             raise BatchError(f"invalid expected record for {capability}") from exc
 
     def admit(requested: frozenset[CoverageCell], directory: Path) -> tuple[str, PreflightResult]:

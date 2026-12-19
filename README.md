@@ -614,3 +614,28 @@ for row in history:
 Use the planned trading sessions for `sessions`; the trend calculation should
 return an inactive weight if any segment is absent. This interface supplies
 engineering observations, not a continuous price or a market-data completeness claim.
+
+### Notebook batch results
+
+For a notebook kernel with the optional Rich, pandas, matplotlib and exchange-calendars packages,
+use the installed Batch command and validate its results before plotting:
+
+```python
+from joseph_mini import notebook as batch
+from joseph_mini.experimental.performance import performance
+
+config = batch.load("batch.yaml", revisions_root="path-to-frozen-inputs")
+batch.show_config(config)
+run = batch.run(config)
+results = batch.read_results(run, calendar="XSHG")
+report = performance(results)
+display(report.net, report.summary, report.annual_returns)
+report.plot(strategies=["strategy"])
+```
+
+When supplied, the frozen input root contains a directory for each configured data capability and
+an independent `expected/<capability>.json` file, outside the revision and not an alias of its
+receipt. Without it, the existing configuration is used.
+Batch output and diagnostic logs remain in a private local directory; `run.output` identifies the
+published results for independent checks. The command must be installed in the notebook kernel's
+Python environment.
