@@ -411,10 +411,6 @@ class BatchConfig(BaseModel):
     session_close: dict[date, datetime] | None = None
 
     @property
-    def is_cash(self) -> bool:
-        return self.gateway in joseph_trading_gw.discover_cash_gateways()
-
-    @property
     def gateway(self) -> str:
         return self.trading_gateway.klass
 
@@ -488,17 +484,19 @@ class BatchConfig(BaseModel):
                 raise ConfigError(
                     "put capital in accounts[].initial_capital and fees in trading_gateway.params"
                 )
-        legacy_cash = self.is_cash
-        if legacy_cash or isinstance(self.universe, list):
-            if not legacy_cash and not all(
-                self.dal.sources.get(key)
-                for key in ("daily_bars", "execution-costs", "trading_calendar")
+        if isinstance(self.universe, list):
+            if not all(
+                self.dal.sources.get(key) for key in ("daily_bars", "trading_calendar")
+            ) or not (
+                self.dal.sources.get("execution-costs")
+                or (
+                    self.trading_gateway.klass == "NaiveBarGateway"
+                    and "commission_bp" in self.trading_gateway.params
+                )
             ):
                 raise ConfigError(
-                    "universe list requires a cash gateway or daily_bars, trading_calendar and execution-costs"
+                    "universe list requires daily_bars, trading_calendar and execution-costs or an explicit commission_bp"
                 )
-            if not isinstance(self.universe, list):
-                raise ConfigError("cash gateway requires a universe list")
             symbols = [item.symbol for item in self.universe]
             if (
                 not symbols
@@ -506,36 +504,30 @@ class BatchConfig(BaseModel):
                 or any(not s.strip() for s in symbols)
             ):
                 raise ConfigError("empty or duplicate universe symbol")
-            if not self.dal.sources.get("daily_bars"):
-                raise ConfigError("cash instruments require dal.sources.daily_bars")
             if any(a.fractional_diagnostic for a in self.accounts):
-                raise ConfigError("cash accounts do not support fractional_diagnostic")
+                raise ConfigError("daily securities accounts do not support fractional_diagnostic")
             if any(a.leverage_limit is not None for a in self.accounts):
-                raise ConfigError("cash accounts do not support leverage_limit")
+                raise ConfigError("daily securities accounts do not support leverage_limit")
             if any(a.initial_capital <= 0 for a in self.accounts):
-                raise ConfigError("cash accounts require positive capital")
-        if not legacy_cash:
-            for strategy in self.strategies:
-                if not valid_instance_id(strategy.id):
-                    raise ConfigError("invalid strategy ID for result directory")
-            policies = {p.id: p.klass for p in self.portfolios}
-            if any(
-                p.klass not in ("EqualNotional", "ActiveEqualNotional") or p.params
-                for p in self.portfolios
-            ):
-                raise ConfigError("unknown futures allocation or unexpected portfolio parameters")
-            for account in accounts:
-                if (
-                    len({policies[s.portfolio] for s in self.strategies if s.account == account})
-                    > 1
-                ):
-                    raise ConfigError("an account must use a single allocation policy")
-            validate_execution_config(self)
-            if self.order_owner != "mini-reference" and any(
-                not a.fractional_diagnostic or a.leverage_limit is not None for a in self.accounts
-            ):
-                raise ConfigError("whole-lot sizing and leverage require the reference owner")
-            self.trading_gateway.validate_pricing()
+                raise ConfigError("daily securities accounts require positive capital")
+        for strategy in self.strategies:
+            if not valid_instance_id(strategy.id):
+                raise ConfigError("invalid strategy ID for result directory")
+        policies = {p.id: p.klass for p in self.portfolios}
+        if any(
+            p.klass not in ("EqualNotional", "ActiveEqualNotional") or p.params
+            for p in self.portfolios
+        ):
+            raise ConfigError("unknown futures allocation or unexpected portfolio parameters")
+        for account in accounts:
+            if len({policies[s.portfolio] for s in self.strategies if s.account == account}) > 1:
+                raise ConfigError("an account must use a single allocation policy")
+        validate_execution_config(self)
+        if self.order_owner != "mini-reference" and any(
+            not a.fractional_diagnostic or a.leverage_limit is not None for a in self.accounts
+        ):
+            raise ConfigError("whole-lot sizing and leverage require the reference owner")
+        self.trading_gateway.validate_pricing()
         self.validate_routes()
         if len(self.plugins) != len(set(self.plugins)):
             raise ValueError("plugins contains a duplicate module name")

@@ -374,6 +374,22 @@ class MiniReferenceOrderOwner:
             if order_id in self._cancel_reasons or bar is None or bar.trading_date <= decision_day:
                 cash -= self._cash_holds.get(order_id, 0.0)
                 continue
+            if bar.share_split:
+                reason = "share split invalidated outstanding quantity"
+                self.cancel_order(order_id, reason=reason, at=bar.timestamp)
+                day.actions.append(
+                    OrderAction(
+                        decision_day,
+                        bar.timestamp,
+                        order_id,
+                        f"{decision_day.isoformat()}#{index}",
+                        "cancel",
+                        reason,
+                        0.0,
+                        0.0,
+                    )
+                )
+                continue
             if order.offset != "OPEN":
                 self._funded_cost(day, order.symbol, bar.timestamp)
                 continue

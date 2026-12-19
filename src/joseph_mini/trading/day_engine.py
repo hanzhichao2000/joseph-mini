@@ -3,6 +3,7 @@ from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
+from decimal import Decimal
 from itertools import groupby
 from math import isfinite
 from typing import Any, Protocol
@@ -274,6 +275,7 @@ class IntradayContext:
     current_short: float
     fills: tuple[ObservedFill, ...]
     available_cash: float | None = None
+    funded_equity: Decimal | None = None
 
 
 TargetCallback = Callable[[IntradayContext], float]
@@ -378,7 +380,6 @@ def replay_day(
             if (
                 not _integer_lots
                 or not _next_close
-                or len(symbols) != 1
                 or _economic_updates
                 or rate != 0
                 or fill_rates[symbol] != 0
@@ -780,6 +781,16 @@ def replay_day(
                         held_now.current_short if held_now else 0.0,
                         observed_fills,
                         ledger.balance() if _funded else None,
+                        (
+                            Decimal(str(ledger.balance()))
+                            + sum(
+                                Decimal(str(p.current_long))
+                                * Decimal(str(opportunity[p.symbol].close))
+                                for p in holdings.values()
+                            )
+                            if _funded
+                            else None
+                        ),
                     )
                     target = _on_opportunity(decision)
                     if (
@@ -1344,6 +1355,7 @@ class TradingDayEngine:
         self._cost_inputs = cost_inputs
         self._ledger: LedgerStore | None = None
         self._positions = PositionManager()
+        self._distributions: list[tuple[date, str, float]] = []
         self._funded = False
         self._date: date | None = None
         self._settlement_timestamp: datetime | None = None
@@ -1424,6 +1436,7 @@ class TradingDayEngine:
         next_open: bool = True,
         next_close: bool = False,
         funded: bool = False,
+        security_actions: Mapping[str, Mapping[str, Any]] | None = None,
         decision_bars_to_feed: bool = True,
         contract_bars: Sequence[Mapping[str, Bar]] | None = None,
         economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
@@ -1538,6 +1551,38 @@ class TradingDayEngine:
                 ledger.append(
                     EntryType.PORTFOLIO_TRANSFER, portfolio_transfer, timestamp=funding_at
                 )
+        distributions = list(self._distributions)
+        if security_actions and not funded:
+            raise ValueError("security actions require funded holdings")
+        for code, action in (security_actions or {}).items():
+            holding = positions.get_position(code)
+            if not holding or not holding.quantity:
+                continue
+            if action["dividend"]:
+                distributions.append(
+                    (
+                        date.fromisoformat(action["payment"]),
+                        code,
+                        holding.quantity * action["dividend"],
+                    )
+                )
+            if action["split"] != 1:
+                from decimal import ROUND_CEILING, ROUND_FLOOR
+
+                units = Decimal(str(holding.quantity)) * Decimal(str(action["split"]))
+                adjusted = float(
+                    units.to_integral_value(
+                        rounding=ROUND_CEILING if action["round_up"] else ROUND_FLOOR
+                    )
+                )
+                holding.quantity = holding.yd_quantity = adjusted
+                holding.avg_price /= action["split"]
+        for due, code, amount in distributions:
+            if due <= trading_date:
+                ledger.append(
+                    EntryType.DIVIDEND, amount, symbol=code, timestamp=settlement_timestamp
+                )
+        distributions = [x for x in distributions if x[0] > trading_date]
         day_symbols = {
             key
             for _, _, managed, opportunity in opportunities
@@ -1608,6 +1653,11 @@ class TradingDayEngine:
                 self._planner.orders.update(planner_orders_before)
             self._failed = self._failed or reached_gateway
             raise
+        self._distributions = distributions
+        if distributions:
+            from dataclasses import replace
+
+            result = replace(result, capital=result.capital + sum(x[2] for x in distributions))
         self._funded = funded
         self._symbols.update(day_symbols)
         self._ledger, self._positions = ledger, positions

@@ -1130,6 +1130,10 @@ def _execution_cost_inputs(
 ) -> CostInputs:
     from joseph_dal.execution_costs import ExecutionCostInputs
 
+    if isinstance(strategy, DailySecurity) and not config.dal.sources.get("execution-costs"):
+        from joseph_mini.daily_securities import DailyCommission
+
+        return DailyCommission(float(config.trading_gateway.params["commission_bp"]))
     provider, admitted = _admit_cached(
         config,
         "execution-costs",
