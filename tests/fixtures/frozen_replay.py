@@ -150,7 +150,9 @@ def replay_capture_days(
                 math.isfinite(float(weight)) and abs(float(weight)) <= 1 for weight in weights
             ):
                 raise ValueError("decision weights must be finite and within signal bounds")
-            for product, symbol in mapping.items():
+            # The futures producer lists a slice in product order; the engine
+            # keeps the order it is given.
+            for product, symbol in sorted(mapping.items()):
                 try:
                     target = projected_targets[(timestamp, product)]
                 except KeyError as exc:

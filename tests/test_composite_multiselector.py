@@ -292,7 +292,7 @@ def test_fixed_contract_without_catalog_authority_fails_closed():
     assert not r.allocation.sizings
 
 
-def replay_two_stamps(order="ab", *, cross_product=False, close_second=False):
+def replay_two_stamps(order="ab", *, cross_product=False, close_second=False, listed=False):
     events = rows()
     later = STAMP.replace(hour=7, minute=0)
     for row in events["contract-bars-5m"]:
@@ -337,10 +337,21 @@ def replay_two_stamps(order="ab", *, cross_product=False, close_second=False):
 
     plan = replay.plan(DAY, [decide(STAMP, "ab"), decide(later, order)], ())
     assert len(plan.opportunities) == 4
-    return [
+    symbols = [[symbol for symbol, *_ in plan.opportunities[start : start + 2]] for start in (0, 2)]
+    quantities = tuple(
         {symbol: quantity for symbol, quantity, *_ in plan.opportunities[start : start + 2]}
         for start in (0, 2)
-    ]
+    )
+    return (*quantities, symbols) if listed else quantities
+
+
+@pytest.mark.parametrize("order", ["ab", "ba"])
+def test_futures_slice_is_listed_in_product_order_whatever_the_strategy_order(order):
+    # The engine admits in the order it is given, so the futures producer, not
+    # the engine, fixes the stable product priority of one slice.
+    _, _, listed = replay_two_stamps(order, cross_product=True, listed=True)
+    assert listed == [["CFFEX.IF2502", "CFFEX.IH2503"]] * 2
+    assert replay_two_stamps("ba", listed=True)[2] == [["CFFEX.IF2502", "CFFEX.IF2503"]] * 2
 
 
 @pytest.mark.parametrize("order", ["ab", "ba"])

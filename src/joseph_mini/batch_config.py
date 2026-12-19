@@ -8,6 +8,7 @@ from math import isfinite
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal, Self, cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import joseph_exec
 import joseph_trading_gw
@@ -36,6 +37,11 @@ from joseph_mini.oms import (
 DEFAULT_BAR_GATEWAY = "NaiveBarGateway"
 
 Name = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", strict=True)]
+
+
+def _unset(value: Any) -> bool:
+    """Leave composed-only fields out of recorded configurations that never used them."""
+    return value is None or value == []
 
 
 ModuleName = Annotated[
@@ -207,9 +213,83 @@ class ComponentConfig(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
+class SubscriptionConfig(BaseModel):
+    """One declared input of a composed role: daily bars, the session clock or snapshots."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    event: Literal["bar", "clock", "snapshot"]
+    instruments: list[str] | None = None
+    interval: str | None = None
+    schedule: str | None = None
+    every_sessions: int | None = None
+    once_when_ready: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def check_shape(self) -> Self:
+        if self.event != "clock" and self.once_when_ready:
+            raise ConfigError("once_when_ready belongs to a clock subscription")
+        if self.event == "bar":
+            if (
+                self.instruments is None
+                or self.interval != "1d"
+                or self.schedule is not None
+                or self.every_sessions is not None
+            ):
+                raise ConfigError("a bar subscription declares 1d bars for explicit instruments")
+            _check_instruments(self.instruments, None, "bar subscription")
+        elif self.event == "clock":
+            if (
+                self.instruments is not None
+                or self.interval is not None
+                or self.schedule != "session_close"
+                or type(self.every_sessions) is not int
+                or self.every_sessions < 1
+            ):
+                raise ConfigError("a clock subscription declares session_close and every_sessions")
+        elif (
+            any(
+                value is not None
+                for value in (self.instruments, self.interval, self.every_sessions)
+            )
+            or self.schedule is not None
+        ):
+            raise ConfigError("a snapshot subscription declares no further fields")
+        return self
+
+
+def _check_instruments(values: list[str], universe: list[str] | None, label: str) -> None:
+    if (
+        not values
+        or any(not v or v.strip() != v for v in values)
+        or len(set(values)) != len(values)
+    ):
+        raise ConfigError(f"{label} requires unique nonempty instruments")
+    if universe is not None and not set(values) <= set(universe):
+        raise ConfigError(f"{label} names an instrument outside the universe")
+
+
+class FactorConfig(ComponentConfig):
+    instruments: list[str] = Field(default_factory=list, exclude_if=_unset)
+    subscriptions: list[SubscriptionConfig] = Field(default_factory=list, exclude_if=_unset)
+
+
+class SignalGeneratorConfig(ComponentConfig):
+    instruments: list[str] = Field(default_factory=list, exclude_if=_unset)
+    factors: list[str] = Field(min_length=1, max_length=1)
+    subscriptions: list[SubscriptionConfig] = Field(default_factory=list)
+
+
+class PortfolioConfig(ComponentConfig):
+    subscriptions: list[SubscriptionConfig] = Field(default_factory=list, exclude_if=_unset)
+
+
 class StrategyConfig(ComponentConfig):
     portfolio: str = Field(min_length=1)
     accounts: list[str] = Field(min_length=1)
+    signals: list[str] = Field(default_factory=list, exclude_if=_unset)
+    instruments: list[str] = Field(default_factory=list, exclude_if=_unset)
+    subscriptions: list[SubscriptionConfig] = Field(default_factory=list, exclude_if=_unset)
 
     @property
     def account(self) -> str:
@@ -253,6 +333,7 @@ class AccountConfig(BaseModel):
     initial_capital: float = Field(ge=0, strict=True)
     fractional_diagnostic: bool = Field(default=False, strict=True)
     leverage_limit: float | None = Field(default=None, gt=0, strict=True)
+    lot_size: int | None = Field(default=None, gt=0, strict=True, exclude_if=_unset)
     kind: Literal["virtual", "physical"] = "virtual"
 
     @model_validator(mode="before")
@@ -396,8 +477,12 @@ class BatchConfig(BaseModel):
     plugins: list[ModuleName] = Field(default_factory=list)
     start: date | None = None
     end: date | None = None
-    portfolios: list[ComponentConfig] = Field(min_length=1)
-    factors: list[ComponentConfig] = Field(default_factory=list)
+    decision_path: Literal["composed"] | None = Field(default=None, exclude_if=_unset)
+    mode: Literal["event", "hybrid"] | None = Field(default=None, exclude_if=_unset)
+    timezone: str | None = Field(default=None, exclude_if=_unset)
+    portfolios: list[PortfolioConfig] = Field(min_length=1)
+    factors: list[FactorConfig] = Field(default_factory=list)
+    signal_generators: list[SignalGeneratorConfig] = Field(default_factory=list, exclude_if=_unset)
     accounts: list[AccountConfig] = Field(min_length=1)
     strategies: list[StrategyConfig] = Field(min_length=1)
     dal: DalConfig
@@ -461,10 +546,15 @@ class BatchConfig(BaseModel):
             ("account", self.accounts),
             ("portfolio", self.portfolios),
             ("factor", self.factors),
+            ("signal generator", self.signal_generators),
         ):
             ids = [item.id for item in items]
             if len(set(ids)) != len(ids) or any(not item or item.strip() != item for item in ids):
                 raise ConfigError(f"duplicate or invalid {name} ID")
+        if self.decision_path is None:
+            self.check_legacy_extension()
+        else:
+            self.check_composed()
         accounts = {a.id for a in self.accounts}
         portfolios = {p.id for p in self.portfolios}
         for strategy in self.strategies:
@@ -514,7 +604,7 @@ class BatchConfig(BaseModel):
             if not valid_instance_id(strategy.id):
                 raise ConfigError("invalid strategy ID for result directory")
         policies = {p.id: p.klass for p in self.portfolios}
-        if any(
+        if self.decision_path is None and any(
             p.klass not in ("EqualNotional", "ActiveEqualNotional") or p.params
             for p in self.portfolios
         ):
@@ -550,6 +640,99 @@ class BatchConfig(BaseModel):
         if self.start > self.end:
             raise ValueError("start must be on or before end")
         return self
+
+    def check_legacy_extension(self) -> None:
+        """Keep composed roles out of the ordinary path instead of accepting and ignoring them."""
+        if self.model_fields_set & {"decision_path", "mode", "timezone", "signal_generators"}:
+            raise ConfigError("signal generators, mode and timezone require decision_path")
+        if any("lot_size" in account.model_fields_set for account in self.accounts):
+            raise ConfigError("account lot_size requires decision_path")
+        for strategy in self.strategies:
+            if strategy.model_fields_set & {"signals", "instruments", "subscriptions"}:
+                raise ConfigError(
+                    "strategy signals, instruments and subscriptions need decision_path"
+                )
+        for factor in self.factors:
+            if factor.model_fields_set & {"instruments", "subscriptions"}:
+                raise ConfigError("factor instruments and subscriptions require decision_path")
+        if any("subscriptions" in portfolio.model_fields_set for portfolio in self.portfolios):
+            raise ConfigError("portfolio subscriptions require decision_path")
+
+    def check_composed(self) -> None:
+        """Bind each composed role to declared references before any plugin or data loads."""
+        if self.mode != "event":
+            raise NotImplementedError("only the Event composed mode is implemented")
+        if not isinstance(self.universe, list):
+            raise ConfigError("composed decisions require an explicit daily universe")
+        if self.timezone is None:
+            raise ConfigError("composed decisions require a timezone")
+        try:
+            ZoneInfo(self.timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ConfigError("composed timezone is unknown") from None
+        universe = [item.symbol for item in self.universe]
+        factors = {factor.id: factor for factor in self.factors}
+        signals = {signal.id: signal for signal in self.signal_generators}
+        for components in (self.factors, self.signal_generators, self.strategies):
+            for component in components:
+                if "instruments" not in component.model_fields_set:
+                    component.instruments = list(universe)
+        for factor in self.factors:
+            _check_instruments(factor.instruments, universe, f"factor {factor.id}")
+            if any(
+                sub.event != "bar" or not set(sub.instruments or ()) <= set(factor.instruments)
+                for sub in factor.subscriptions
+            ):
+                raise ConfigError(f"factor {factor.id} subscribes outside its instruments")
+        for signal in self.signal_generators:
+            _check_instruments(signal.instruments, universe, f"signal generator {signal.id}")
+            if signal.factors[0] not in factors:
+                raise ConfigError("unknown signal generator factor reference")
+            if not set(signal.instruments) <= set(factors[signal.factors[0]].instruments):
+                raise ConfigError("signal generator instruments exceed their factor")
+            if any(
+                sub.event != "bar" or not set(sub.instruments or ()) <= set(signal.instruments)
+                for sub in signal.subscriptions
+            ):
+                raise ConfigError(
+                    f"signal generator {signal.id} subscribes outside its instruments"
+                )
+        portfolios: dict[str, str] = {}
+        owners: dict[str, str] = {}
+        accounts = {account.id: account for account in self.accounts}
+        for strategy in self.strategies:
+            if len(strategy.signals) > 1:
+                raise ConfigError("a composed strategy consumes at most one signal")
+            if strategy.signals and strategy.signals[0] not in signals:
+                raise ConfigError("unknown strategy signal reference")
+            if len(strategy.accounts) != 1:
+                raise ConfigError("a composed strategy binds exactly one account")
+            if strategy.accounts[0] not in accounts:
+                raise ConfigError("each strategy must reference a declared account")
+            if accounts[strategy.accounts[0]].lot_size is None:
+                raise ConfigError("a composed strategy requires an account lot_size")
+            _check_instruments(strategy.instruments, universe, f"strategy {strategy.id}")
+            if strategy.signals and not set(strategy.instruments) <= set(
+                signals[strategy.signals[0]].instruments
+            ):
+                raise ConfigError("the signal does not cover the strategy instruments")
+            clocks = [sub for sub in strategy.subscriptions if sub.event == "clock"]
+            if len(strategy.subscriptions) != 1 or len(clocks) != 1:
+                raise ConfigError("a composed strategy declares exactly one clock")
+            if portfolios.setdefault(strategy.portfolio, strategy.id) != strategy.id:
+                raise NotImplementedError(
+                    "several strategies on one composed portfolio are not implemented"
+                )
+            if owners.setdefault(strategy.accounts[0], strategy.id) != strategy.id:
+                raise NotImplementedError(
+                    "several composed strategies on one account are not implemented"
+                )
+        if any(
+            len(portfolio.subscriptions) > 1
+            or any(sub.event != "snapshot" for sub in portfolio.subscriptions)
+            for portfolio in self.portfolios
+        ):
+            raise ConfigError("a portfolio subscribes only to snapshots")
 
     def validate_routes(self) -> dict[str, str]:
         """Bind each physical account to its own local simulator, never a broker."""

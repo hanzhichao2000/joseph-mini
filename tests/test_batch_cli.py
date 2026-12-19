@@ -40,7 +40,7 @@ def test_json_and_yaml_share_configuration(tmp_path, config):
 
 
 def test_cli_dates_override_invalid_configured_window(tmp_path, config, monkeypatch):
-    monkeypatch.setattr("joseph_mini.batch_cli._load_plugins", lambda _: ([], {}))
+    monkeypatch.setattr("joseph_mini.batch_cli._load_plugins", lambda *_, **__: ([], {}))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     config["start"] = "invalid"
     config.pop("end")
@@ -209,7 +209,7 @@ def test_cli_rejects_invalid_declaration_fields(
     declaration = Declaration(**values)
     module = ModuleType("example_plugin")
     module.DAL_PROVIDERS = {"example": SimpleNamespace(offline_declarations=(declaration,))}
-    monkeypatch.setattr("joseph_mini.batch_cli._load_plugins", lambda _: ([module], {}))
+    monkeypatch.setattr("joseph_mini.batch_cli._load_plugins", lambda *_, **__: ([module], {}))
     monkeypatch.setattr("joseph_mini.batch_cli.run_batch", lambda *a, **kw: None)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     path = tmp_path / "config.json"
@@ -231,7 +231,7 @@ def test_cli_rejects_authority_expected_record(tmp_path, config, monkeypatch, ca
     path = tmp_path / "config.json"
     path.write_text(json.dumps(config))
     monkeypatch.setattr(
-        "joseph_mini.batch_cli._load_plugins", lambda _: pytest.fail("loaded plugins")
+        "joseph_mini.batch_cli._load_plugins", lambda *_, **__: pytest.fail("loaded plugins")
     )
     assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 1
     error = capsys.readouterr().err
@@ -242,7 +242,7 @@ def test_cli_rejects_authority_expected_record(tmp_path, config, monkeypatch, ca
 def test_run_batch_passes_frozen_values_to_provider_discovery(tmp_path, config, monkeypatch):
     module = ModuleType("example_plugin")
     module.STRATEGIES = {"Example": type("Example", (), {})}
-    monkeypatch.setattr(batch, "_load_plugins", lambda _: ([module], module.STRATEGIES))
+    monkeypatch.setattr(batch, "_load_plugins", lambda *_, **__: ([module], module.STRATEGIES))
     seen = []
     monkeypatch.setattr(
         batch,
@@ -270,7 +270,7 @@ def _no_data(*args, **kwargs):
 @pytest.mark.parametrize("override", [None, "custom-cache"])
 def test_cache_root_must_be_disjoint_from_output(tmp_path, config, monkeypatch, override):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
-    monkeypatch.setattr(batch, "_load_plugins", lambda _: ([], {}))
+    monkeypatch.setattr(batch, "_load_plugins", lambda *_, **__: ([], {}))
     monkeypatch.setattr(
         batch, "discover_batch_providers", lambda *args, **kw: {"example": object()}
     )

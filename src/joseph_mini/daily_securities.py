@@ -1,11 +1,10 @@
-"""Translate admitted daily ETF weights to whole-share targets for the order owner."""
+"""Admit daily ETF weights to the funded Batch route; the engine owns their sizing."""
 
 from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime
-from decimal import Decimal
 from math import isfinite
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
@@ -13,8 +12,9 @@ from zoneinfo import ZoneInfo
 from joseph_dal import CoverageCell
 
 from joseph_mini.as_of import AsOfView, _instant, _visible_row
-from joseph_mini.trading.day_engine import DayResult, IntradayContext
+from joseph_mini.trading.day_engine import DayResult
 from joseph_mini.trading.models import Bar, Position
+from joseph_mini.trading.sizing import WholeLots
 
 if TYPE_CHECKING:
     from joseph_mini.batch import Engine, ReplayDay, _DecisionSettings, _DirectStrategy
@@ -32,12 +32,92 @@ class DailyCommission:
         return CostRecord(symbol, trading_day, at, self.rate, 0.0, 1.0)
 
 
+def _declared_unit(strategy: Any) -> int:
+    """The experiment's declared trading unit; no exchange default is assumed."""
+    lot_size = getattr(strategy, "lot_size", None)
+    if isinstance(lot_size, bool) or type(lot_size) is not int or lot_size <= 0:
+        raise ValueError("daily strategy must declare a positive integer lot_size measurement unit")
+    return lot_size
+
+
+def _daily_terms(
+    provider: Any, config: Any
+) -> tuple[dict[str, date], dict[tuple[date, str], dict[str, Any]]] | None:
+    """Validate the provider's dated listings and security events before any data loads."""
+
+    daily_terms = getattr(provider, "daily_terms", None)
+    if not callable(daily_terms):
+        return None
+    listings, events = daily_terms(config.model_dump())
+    if not isinstance(listings, Mapping) or not isinstance(events, Mapping):
+        raise TypeError("daily terms must be listings and security event mappings")
+    for symbol, listed in listings.items():
+        if not isinstance(symbol, str) or type(listed) is not date:
+            raise ValueError("daily listings require symbol keys and date values")
+    for key, action in events.items():
+        if (
+            not isinstance(key, tuple)
+            or len(key) != 2
+            or type(key[0]) is not date
+            or not isinstance(key[1], str)
+            or not isinstance(action, Mapping)
+            or set(action) - {"tradable", "split", "dividend", "round_up", "payment"}
+        ):
+            raise ValueError("invalid security event")
+        day = key[0]
+        if "tradable" in action and type(action["tradable"]) is not bool:
+            raise ValueError("invalid security event")
+        for name in ("split", "dividend"):
+            if name in action and (
+                isinstance(action[name], bool)
+                or not isinstance(action[name], (int, float))
+                or not isfinite(action[name])
+                or action[name] < 0
+            ):
+                raise ValueError("invalid security event")
+        if "split" in action and action["split"] <= 0:
+            raise ValueError("invalid security event")
+        if "round_up" in action and type(action["round_up"]) is not bool:
+            raise ValueError("invalid security event")
+        if "payment" in action and (
+            not isinstance(action["payment"], str) or date.fromisoformat(action["payment"]) < day
+        ):
+            raise ValueError("invalid security event")
+        if action.get("dividend") and "payment" not in action:
+            raise ValueError("invalid security event")
+    return dict(listings), dict(events)
+
+
+def _admitted_portfolios(config: Any, strategy: Any) -> bool:
+    """One legacy EqualNotional policy, or a composed instance bound to a declared portfolio.
+
+    Each strategy of either route owns one account and no account is shared, so
+    independent accounts may each bind a different composed portfolio.
+    """
+    if getattr(config, "decision_path", None) is None:
+        return len(config.portfolios) == 1 and config.portfolios[0].klass == "EqualNotional"
+    from joseph_mini.decision_host import ComposedDecision
+
+    if not isinstance(strategy, ComposedDecision):
+        return False
+    declared = {portfolio.id for portfolio in config.portfolios}
+    entry = next((item for item in config.strategies if item.id == strategy.strategy_id), None)
+    accounts = {account.id: account for account in config.accounts}
+    return (
+        entry is not None
+        and entry.portfolio in declared
+        and len(entry.accounts) == 1
+        and accounts[entry.accounts[0]].lot_size == strategy.lot_size > 0
+    )
+
+
 def adapt_daily(strategy: Any, config: Any, providers: Any) -> Any:
     """Check the offline instrument declaration before calendar or market access."""
     if getattr(strategy, "clock", None) != "daily_bars":
         if isinstance(config.universe, list):
             raise ValueError("explicit daily universe requires a daily security strategy")
         return strategy
+    _declared_unit(strategy)
     sources = config.dal.sources.get("daily_bars", ())
     if len(sources) != 1:
         raise ValueError("one registered daily security provider required")
@@ -69,14 +149,14 @@ def adapt_daily(strategy: Any, config: Any, providers: Any) -> Any:
                 or len({e.accounts[0] for e in config.strategies}) != len(config.strategies)
             )
         )
-        or len(config.portfolios) != 1
-        or config.portfolios[0].klass != "EqualNotional"
+        or not _admitted_portfolios(config, strategy)
         or config.session_close
         or config.settlement_cutoffs
         or not 0 < config.trading_gateway.params.get("participation", 0) <= 1
     ):
         raise ValueError("unsupported daily security execution settings")
-    return DailySecurity(strategy, tuple(item.symbol for item in config.universe))
+    terms = _daily_terms(provider, config)
+    return DailySecurity(strategy, tuple(item.symbol for item in config.universe), terms)
 
 
 class DailySecurity:
@@ -86,18 +166,38 @@ class DailySecurity:
     decision_timing = "next_close"
     session_admission = False
 
-    def __init__(self, strategy: Any, symbols: tuple[str, ...]):
+    def __init__(
+        self,
+        strategy: Any,
+        symbols: tuple[str, ...],
+        terms: tuple[dict[str, date], dict[tuple[date, str], dict[str, Any]]] | None = None,
+    ):
         self.source = strategy
         self.symbol = strategy.primary_instrument
         self.symbols = symbols
         self.warmup_sessions = strategy.warmup_sessions
         self.lookback_sessions = strategy.lookback_sessions
-        self.pending_switch: set[str] = set()
+        self.lot_size = _declared_unit(strategy)
         self.weights: dict[str, float] = {}
+        # Dated terms are consumed here per day; the decision only sees as-of rows.
+        listings, events = (
+            terms
+            if terms is not None
+            else (
+                dict(getattr(strategy, "listings", {}) or {}),
+                dict(getattr(strategy, "security_events", {}) or {}),
+            )
+        )
+        self.listings: dict[str, date] = dict(listings)
+        self.security_events: dict[tuple[date, str], dict[str, Any]] = dict(events)
+        self.snapshots: dict[date, dict[str, float] | None] = {}
+        self.traces: dict[date, dict[str, Any]] = {}
+        self.skipped: list[tuple[date, date, tuple[str, ...]]] = []
         self.timezone = strategy.timezone
         self.zone = ZoneInfo(self.timezone)
         self.decisions: list[dict[str, Any]] = []
         self.rows: dict[date, dict[str, dict[str, Any]]] = {}
+        self._day_bars: dict[date, tuple[dict[str, Bar], datetime]] = {}
 
     def describe(self) -> dict[str, str]:
         return {"clock": "daily_bars", "primary_instrument": self.symbol, "timezone": self.timezone}
@@ -106,19 +206,33 @@ class DailySecurity:
         self.sessions = tuple(sessions)
         self.warmup_dates = tuple(warmup)
         self.calendar = (*self.warmup_dates, *self.sessions)
+        bind = getattr(self.source, "bind_daily_eligibility", None)
+        if callable(bind):
+            # The host demands the same grid: listing dates and suspended cells
+            # only, never the dated events themselves.
+            bind(
+                self.listings,
+                frozenset(
+                    (day, symbol)
+                    for (day, symbol), terms in self.security_events.items()
+                    if not terms.get("tradable", True)
+                ),
+            )
         self.source.plan(list(sessions), list(warmup))
 
     def demands(self, start: date, end: date) -> set[CoverageCell]:
-        required = {
-            CoverageCell("daily_bars", day, symbol)
-            for day in self.calendar
-            for symbol in self.symbols
-            if day >= getattr(self.source, "listings", {}).get(symbol, date.min)
-            and getattr(self.source, "security_events", {})
-            .get((day, symbol), {})
-            .get("tradable", True)
+        grid = {(day, symbol) for day in self.calendar for symbol in self.symbols}
+        excluded = {
+            cell
+            for cell in grid
+            if cell[0] < self.listings.get(cell[1], date.min)
+            or not self.security_events.get(cell, {}).get("tradable", True)
         }
-        if set(self.source.demands(start, end)) != required:
+        required = {CoverageCell("daily_bars", day, symbol) for day, symbol in grid - excluded}
+        # Dated terms may come from the provider; the source may demand the whole
+        # calendar or only the cells it knows are tradable.
+        declared = {(cell.day, cell.symbol) for cell in self.source.demands(start, end)}
+        if not declared <= grid or (declared & (grid - excluded)) != grid - excluded:
             raise ValueError("daily demands differ from admitted calendar and symbol")
         return required
 
@@ -135,10 +249,7 @@ class DailySecurity:
 
     def _security_rows(self, rows: Any) -> Any:
         """Attach dated terms to raw bars. Only explicit suspensions may use a prior mark."""
-        terms = getattr(self.source, "security_events", None)
-        if terms is None:
-            yield from rows
-            return
+        terms = self.security_events
         raw = {}
         for row in rows:
             key = (date.fromisoformat(row["day"]), row["symbol"])
@@ -148,7 +259,7 @@ class DailySecurity:
         prior: dict[str, dict[str, Any]] = {}
         for day in self.calendar:
             for symbol in self.symbols:
-                if day < getattr(self.source, "listings", {}).get(symbol, date.min):
+                if day < self.listings.get(symbol, date.min):
                     continue
                 action = terms.get((day, symbol), {})
                 if set(action) - {"tradable", "split", "dividend", "round_up", "payment"}:
@@ -163,6 +274,8 @@ class DailySecurity:
                         .replace(year=day.year, month=day.month, day=day.day)
                         .isoformat()
                     )
+                    # A prior mark carries no event of its own; only this day's
+                    # declared terms may act on it.
                     row = dict(
                         last,
                         day=day.isoformat(),
@@ -170,19 +283,27 @@ class DailySecurity:
                         volume=0,
                         timestamp=stamp,
                         known_at=stamp,
+                        dividend=0.0,
+                        split=1.0,
+                        payment=None,
                     )
+                    row.pop("round_up", None)
                 if row is None:
                     raise ValueError("missing raw daily observation")
-                bar = dict(
-                    row,
-                    asset_type="ETF",
-                    tradable=True,
-                    dividend=0.0,
-                    split=1.0,
-                    round_up=False,
-                    payment=None,
-                )
+                # Dated terms override the raw flags; absent both keep the raw evidence.
+                bar = dict(row, asset_type="ETF")
+                for name, default in (
+                    ("tradable", True),
+                    ("dividend", 0.0),
+                    ("split", 1.0),
+                    ("payment", None),
+                ):
+                    bar.setdefault(name, default)
                 bar.update(action)
+                # A conversion needs an explicit rounding policy; prepare rejects
+                # a split without one.
+                if bar["split"] == 1:
+                    bar.setdefault("round_up", False)
                 growth = (
                     bar["close"] * bar["split"] / (last["close"] - bar["dividend"]) if last else 1.0
                 )
@@ -193,9 +314,7 @@ class DailySecurity:
             raise ValueError("unexpected daily observation")
 
     def prepare(self, start: date, end: date, events: Any) -> dict[date, Any]:
-        from joseph_mini.batch import ReplayDay
-
-        plans = {}
+        plans: dict[date, Any] = {}
         for row in self._security_rows(events["daily_bars"]):
             day = date.fromisoformat(row["day"])
             symbol = row["symbol"]
@@ -230,123 +349,191 @@ class DailySecurity:
                 raise ValueError("invalid or unsupported daily security observation")
             self.rows.setdefault(day, {})[symbol] = row
         if set(self.rows) != set(self.calendar) or any(
-            set(rows)
-            != {
-                s
-                for s in self.symbols
-                if d >= getattr(self.source, "listings", {}).get(s, date.min)
-            }
+            set(rows) != {s for s in self.symbols if d >= self.listings.get(s, date.min)}
             for d, rows in self.rows.items()
         ):
             raise ValueError("missing daily session or instrument")
         for day in self.sessions:
-            rows = self.rows[day]
-            stamps = {datetime.fromisoformat(row["timestamp"]) for row in rows.values()}
-            if len(stamps) != 1:
-                raise ValueError("daily instrument closes must align")
-            local = next(iter(stamps)).astimezone(self.zone).replace(tzinfo=None)
-            bars = {
-                symbol: Bar(
-                    symbol=symbol,
-                    trading_date=day,
-                    share_split=row["split"] != 1,
-                    timestamp=local,
-                    open_time=local,
-                    open=row["close"],
-                    high=row["close"],
-                    low=row["close"],
-                    close=row["close"],
-                    volume=row["volume"] if row["tradable"] else 0,
-                    limit_up=row.get("limit_up"),
-                    limit_down=row.get("limit_down"),
+            self._day_bars[day] = self._session_bars(day)[:2]
+        reviews = self._review_days()
+        for review in reviews:
+            self._publish(review)
+        for review in reviews:
+            following = next((day for day in self.sessions if day > review), None)
+            if following is not None:
+                # A review only sets weights at its close; the next session sizes
+                # and trades them. A later review of the same next session wins.
+                plans[following] = lambda positions, day=following, review=review: (
+                    self._plan_day(day, review, positions)
+                    if self.snapshots[review] is not None
+                    else self._idle_day(day)
                 )
-                for symbol, row in rows.items()
-            }
-            plan = ReplayDay(
-                [(symbol, 0.0, {symbol}, bars) for symbol in bars],
-                {symbol: bar.close for symbol, bar in bars.items()},
-                dict.fromkeys(bars, 0.0),
-                dict.fromkeys(bars, 1.0),
-                local,
-                [bars],
-            )
-            plans[day] = lambda positions, plan=plan: plan
+        for day in self.sessions:
+            plans.setdefault(day, lambda positions, day=day: self._idle_day(day))
         return plans
 
-    def on_opportunity(self, context: IntradayContext) -> float:
-        day = context.trading_date
-        row = self.rows[day][context.symbol]
-        stamp = datetime.fromisoformat(row["timestamp"])
-        if context.opportunity_index == 0:
-            self.previous_weights = self.weights
-            self.rebalance = getattr(self.source, "needs_review", lambda d: True)(day)
-            if self.rebalance:
-                idx = self.calendar.index(day)
-                view = AsOfView(
-                    {
-                        "daily_bars": [
-                            row
-                            for d in self.calendar[max(0, idx - self.lookback_sessions) : idx + 1]
-                            for row in self.rows[d].values()
-                        ]
-                    },
-                    capabilities={"daily_bars"},
-                    dated_capabilities={"daily_bars"},
-                    as_of=stamp,
-                    day=day,
-                    calendar=self.calendar,
-                    lookback_sessions=self.lookback_sessions,
-                )
-                pairs = list(self.source.decide(stamp, view))
-            else:
-                pairs = list(self.weights.items())
-            self.weights = dict(pairs)
-            if (
-                len(self.weights) != len(pairs)
-                or not set(self.weights) <= set(self.rows[day])
-                or any(
-                    type(w) not in (int, float) or not isfinite(w) or w < 0
-                    for w in self.weights.values()
-                )
-                or sum(self.weights.values()) > 1
-            ):
-                raise ValueError("invalid funded target")
-        symbol = context.symbol
-        weight = self.weights.get(symbol, 0.0)
-        assert context.funded_equity is not None
-        price = Decimal(str(context.close))
-        target = int(context.funded_equity * Decimal(str(weight)) // price)
-        # A partial position bought before the sale cannot use its proceeds.
-        # Reconsider it after the sale, including after a cancelled purchase.
-        if target <= context.current_long:
-            self.pending_switch.discard(symbol)
-        elif any(f.side == "SELL" and f.symbol != symbol for f in context.fills):
-            self.pending_switch.add(symbol)
-        elif any(f.side == "BUY" and f.symbol == symbol for f in context.fills):
-            self.pending_switch.discard(symbol)
-        if (
-            getattr(self.source, "hold_between_reviews", False)
-            and symbol not in self.pending_switch
-            and weight
-            and context.current_long
-            and (
-                not self.rebalance
-                or (len(self.weights) == 1 and self.weights == self.previous_weights)
+    def _session_bars(self, day: date) -> tuple[dict[str, Bar], datetime, datetime]:
+        rows = self.rows[day]
+        stamps = {datetime.fromisoformat(row["timestamp"]) for row in rows.values()}
+        if len(stamps) != 1:
+            raise ValueError("daily instrument closes must align")
+        stamp = next(iter(stamps))
+        local = stamp.astimezone(self.zone).replace(tzinfo=None)
+        bars = {
+            symbol: Bar(
+                symbol=symbol,
+                trading_date=day,
+                share_split=row["split"] != 1,
+                timestamp=local,
+                open_time=local,
+                open=row["close"],
+                high=row["close"],
+                low=row["close"],
+                close=row["close"],
+                volume=row["volume"] if row["tradable"] else 0,
+                limit_up=row.get("limit_up"),
+                limit_down=row.get("limit_down"),
             )
+            for symbol, row in rows.items()
+        }
+        return bars, local, stamp
+
+    def _review_days(self) -> tuple[date, ...]:
+        """The declared review closes, or every session the source asks to review."""
+        declared = getattr(self.source, "review_days", None)
+        if declared is None:
+            review = getattr(self.source, "needs_review", lambda d: True)
+            return tuple(day for day in self.sessions if review(day))
+        if (
+            not isinstance(declared, tuple)
+            or not declared
+            or any(type(day) is not date for day in declared)
+            or list(declared) != sorted(set(declared))
+            or any(day not in self.calendar for day in declared)
+            or (self.warmup_dates and declared[0] < self.warmup_dates[-1])
         ):
-            target = int(context.current_long)
-        self.decisions.append(
+            raise ValueError("review days must be an increasing tuple of calendar dates")
+        return declared
+
+    def _publish(self, day: date) -> None:
+        """Run one review from the rows visible at that close.
+
+        The strategy returns ranked weights, an empty selection that liquidates,
+        or None, which publishes no plan: nothing is traded at the next session.
+        """
+        _, _, stamp = self._session_bars(day)
+        idx = self.calendar.index(day)
+        view = AsOfView(
             {
-                "decision_id": f"{day}#{context.opportunity_index}",
-                "trading_date": day,
-                "timestamp": context.as_of,
-                "symbol": symbol,
-                "weight": weight,
-                "target_quantity": target,
-                "inputs": {},
-            }
+                "daily_bars": [
+                    row
+                    for d in self.calendar[max(0, idx - self.lookback_sessions) : idx + 1]
+                    for row in self.rows[d].values()
+                ]
+            },
+            capabilities={"daily_bars"},
+            dated_capabilities={"daily_bars"},
+            as_of=stamp,
+            day=day,
+            calendar=self.calendar,
+            lookback_sessions=self.lookback_sessions,
         )
-        return float(target)
+        trace = getattr(self.source, "trace", None)
+        before = len(trace) if isinstance(trace, list) else 0
+        pairs = self.source.decide(stamp, view)
+        # Only a record this review actually appended is its trace.
+        appended = trace if isinstance(trace, list) and len(trace) > before else None
+        self.traces[day] = dict(appended[-1]) if appended else {}
+        if pairs is None:
+            self.snapshots[day] = None
+            return
+        pairs = list(pairs)
+        weights = dict(pairs)
+        if (
+            len(weights) != len(pairs)
+            or not {symbol for symbol, w in weights.items() if w > 0} <= set(self.rows[day])
+            or any(
+                type(w) not in (int, float) or not isfinite(w) or w < 0 for w in weights.values()
+            )
+            or sum(weights.values()) > 1
+        ):
+            raise ValueError("invalid funded target")
+        self.weights = weights
+        self.snapshots[day] = weights
+
+    def _idle_day(self, day: date) -> ReplayDay:
+        """A session without a plan: value, corporate actions and due payments only."""
+        from joseph_mini.batch import ReplayDay
+
+        bars, local = self._day_bars[day]
+        return ReplayDay(
+            (),
+            {symbol: bar.close for symbol, bar in bars.items()},
+            dict.fromkeys(bars, 0.0),
+            dict.fromkeys(bars, 1.0),
+            local,
+            [bars],
+        )
+
+    def _plan_day(self, day: date, review: date, positions: Sequence[Position]) -> ReplayDay:
+        """The published snapshot in rank order, then every other symbol at zero.
+
+        The engine sizes the batch at this close against the positions it holds,
+        so an exit is planned from what is actually held and confirmed sales fund
+        purchases at the same boundary.
+        """
+        from joseph_mini.batch import ReplayDay
+
+        bars, local = self._day_bars[day]
+        decided_at = self._session_bars(review)[1]
+        weights = self.snapshots[review]
+        assert weights is not None
+        members = [(symbol, weight) for symbol, weight in weights.items() if weight > 0]
+        named = {symbol for symbol, _ in members}
+        # A positive target or a real holding needs its bar; only listed symbols
+        # with a bar may be padded with an exit at zero.
+        if any(symbol not in bars for symbol in named) or any(
+            p.symbol in self.symbols and p.quantity and p.symbol not in bars for p in positions
+        ):
+            raise ValueError("missing bar for a target or holding")
+        involved = named | {
+            p.symbol for p in positions if p.symbol in self.symbols and p.symbol not in named
+        }
+        # A suspension anywhere in the basket skips the whole rebalance at this
+        # close; the next review trades again from what is actually held.
+        suspended = tuple(s for s in sorted(involved) if not self.rows[day][s]["tradable"])
+        opportunities = [(symbol, weight, {symbol}, bars) for symbol, weight in members] + [
+            (symbol, 0.0, {symbol}, bars)
+            for symbol in self.symbols
+            if symbol not in named and symbol in bars
+        ]
+        inputs = dict(self.traces.get(review, {}))
+        if suspended:
+            inputs["skipped_suspended"] = list(suspended)
+        for index, (symbol, weight, _, _) in enumerate(opportunities):
+            self.decisions.append(
+                {
+                    "decision_id": f"{day.isoformat()}#{index}",
+                    "trading_date": review,
+                    "timestamp": decided_at,
+                    "execution_date": day,
+                    "symbol": symbol,
+                    "weight": weight,
+                    "target_quantity": None,
+                    "inputs": dict(inputs),
+                }
+            )
+        if suspended:
+            self.skipped.append((day, review, suspended))
+            return self._idle_day(day)
+        return ReplayDay(
+            opportunities,
+            {symbol: bar.close for symbol, bar in bars.items()},
+            dict.fromkeys(bars, 0.0),
+            dict.fromkeys(bars, 1.0),
+            local,
+            [bars],
+        )
 
 
 def _run_direct_days(
@@ -362,7 +549,13 @@ def _run_direct_days(
 
     options: dict[str, Any] = {}
     if isinstance(strategy, DailySecurity):
-        options.update(funded=True, next_close=True, decision_bars_to_feed=False)
+        options.update(
+            funded=True,
+            next_close=True,
+            decision_bars_to_feed=False,
+            sizer=WholeLots(),
+            lot_size=strategy.lot_size,
+        )
     results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()
     for day in days:
@@ -393,8 +586,18 @@ def _run_direct_days(
         positions = result.positions
     if hasattr(strategy, "decisions"):
         records = list(strategy.decisions)
-        recorded = Counter(_record_date(record["trading_date"]) for record in records)
+        # A record names its execution session; an older record falls back to its date.
+        recorded = Counter(
+            _record_date(record.get("execution_date", record["trading_date"])) for record in records
+        )
+        skipped = (
+            {d for d, _, _ in strategy.skipped} if isinstance(strategy, DailySecurity) else set()
+        )
         for day, result in results:
+            if day in skipped:
+                if result.allocations or result.fills or not recorded[day]:
+                    raise BatchError(f"invalid suspended basket on {day}")
+                continue
             if recorded[day] != len(result.allocations):
                 raise BatchError(f"recorded decisions do not match opportunities on {day}")
     return tuple(results)

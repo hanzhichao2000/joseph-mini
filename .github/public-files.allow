@@ -26,6 +26,7 @@ src/joseph_mini/batch_results.py
 src/joseph_mini/batch_signals.py
 src/joseph_mini/cli.py
 src/joseph_mini/comparison.py
+src/joseph_mini/decision_host.py
 src/joseph_mini/daily_futures.py
 src/joseph_mini/daily_securities.py
 src/joseph_mini/experimental/__init__.py
@@ -66,6 +67,7 @@ src/joseph_mini/trading/oms.py
 src/joseph_mini/trading/position.py
 src/joseph_mini/trading/reference_owner.py
 src/joseph_mini/trading/settlement.py
+src/joseph_mini/trading/sizing.py
 src/joseph_mini/trading/simulator.py
 src/joseph_mini/trading/target_execution.py
 src/joseph_mini/weights.py
@@ -107,6 +109,7 @@ tests/test_batch_streaming.py
 tests/test_batch_universe_wiring.py
 tests/test_batch_weights.py
 tests/test_clock_admission.py
+tests/test_composed_decision.py
 tests/test_composite_candidate.py
 tests/test_composite_multiselector.py
 tests/test_cross_day_external_fills.py
@@ -175,6 +178,7 @@ tests/test_runtime_guard.py
 tests/test_selector_manifest_scope.py
 tests/test_trading_accounting.py
 tests/test_trading_batch_allocation.py
+tests/test_trading_sizing.py
 tests/test_trading_day_engine.py
 tests/test_trading_economics.py
 tests/test_trading_hard_risk.py

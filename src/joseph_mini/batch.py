@@ -62,12 +62,14 @@ from joseph_mini.batch_results import (
     write_results,
 )
 from joseph_mini.daily_securities import DailySecurity, _run_direct_days, adapt_daily
+from joseph_mini.decision_host import build_decision_hosts, decision_registries
 from joseph_mini.oms import discover_order_owners
 from joseph_mini.portfolio import EqualNotionalAllocation, SessionCapital, SessionFunding
 from joseph_mini.runtime import RuntimeContext
 from joseph_mini.trading.day_engine import CostInputs, DayResult, TargetCallback, TradingDayEngine
 from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.models import Bar, Position
+from joseph_mini.trading.sizing import PositionSizer
 from joseph_mini.weights import (
     CONTRACT_BARS,
     CONTRACT_DAY,
@@ -151,6 +153,8 @@ class Engine(Protocol):
         finalize: bool,
         next_open: bool,
         on_opportunity: TargetCallback | None,
+        sizer: PositionSizer | None = None,
+        lot_size: int | None = None,
     ) -> DayResult: ...
 
 
@@ -324,44 +328,12 @@ def _replay(
     return _run_direct_days(engine, strategy, days, plans, multiplier, margin_rates, settings)
 
 
-def _load_plugins(names: Sequence[str]) -> tuple[list[ModuleType], dict[str, type[Any]]]:
-    modules: list[ModuleType] = []
-    strategies: dict[str, type[Any]] = {}
-    factors: dict[str, Any] = {}
-    for name in names:
-        try:
-            module = import_module(name)
-        except Exception as exc:
-            raise BatchError(f"cannot import plugin {name}") from exc
-        from joseph_mini.plugin_registration import registration_conflict
+def _load_plugins(
+    names: Sequence[str], *, composed: bool = False
+) -> tuple[list[ModuleType], dict[str, type[Any]]]:
+    from joseph_mini.plugin_registration import load_plugins
 
-        if conflict := registration_conflict(modules, module):
-            raise BatchError(conflict)
-        exports = vars(module)
-        if not {"STRATEGIES", "DAL_PROVIDERS", "FACTORS"}.intersection(exports):
-            raise BatchError(f"plugin {name} declares neither strategies nor providers")
-        if "FACTORS" in exports:
-            from joseph_mini.batch_signals import register
-
-            try:
-                found = register({"FACTORS": factors}, name, module)
-            except ConfigError as exc:
-                raise BatchError(str(exc)) from None
-            if not found and not (exports.get("STRATEGIES") or exports.get("DAL_PROVIDERS")):
-                raise BatchError("empty FACTORS registry")
-        registrations = exports.get("STRATEGIES", {})
-        if not isinstance(registrations, Mapping):
-            raise BatchError(f"invalid strategy registrations in plugin {name}")
-        for key, strategy in registrations.items():
-            if not isinstance(key, str) or not key or not isinstance(strategy, type):
-                raise BatchError(f"invalid strategy registration in plugin {name}")
-            if key in strategies:
-                raise BatchError(f"duplicate strategy registration in plugin {name}")
-            strategies[key] = strategy
-            logging.getLogger(__name__).info("Registered strategy from %s", name)
-        logging.getLogger(__name__).info("Loaded batch plugin %s", name)
-        modules.append(module)
-    return modules, strategies
+    return load_plugins(names, composed=composed, importer=import_module, error_type=BatchError)
 
 
 def _record_date(value: Any) -> date:
@@ -1311,7 +1283,18 @@ def run_batch(
     runtime: RuntimeContext | None = None,
 ) -> None:
     """Validate registrations, plan sessions, resolve demands, then replay and publish a batch."""
-    modules, registrations = _load_plugins(config.plugins)
+    modules, registrations = _load_plugins(
+        config.plugins, composed=config.decision_path is not None
+    )
+    composed = decision_registries(modules) if config.decision_path else None
+    hosts: dict[str, Any] = {}
+    if composed is not None:
+        try:
+            hosts = build_decision_hosts(config, composed)
+        except ConfigError as exc:
+            raise BatchError(str(exc)) from None
+        except Exception as exc:
+            raise BatchError("invalid composed decision roles") from exc
     owners = discover_order_owners()
     try:
         routes = config.validate_routes()
@@ -1340,7 +1323,9 @@ def run_batch(
             entry.account,
         )
     attach = None
-    if config.factors or any("factor" in entry.params for entry in config.strategies):
+    if composed is None and (
+        config.factors or any("factor" in entry.params for entry in config.strategies)
+    ):
         from joseph_mini.batch_signals import prepare_signals
 
         attach = prepare_signals(config, base_dir)
@@ -1373,10 +1358,12 @@ def run_batch(
 
     validated: list[tuple[str, Strategy, _WeightDecisionDeclaration | None, _DecisionSettings]] = []
     for entry in config.strategies:
-        if entry.klass not in registrations:
+        if composed is None and entry.klass not in registrations:
             raise BatchError("unregistered strategy class")
         try:
-            strategy = registrations[entry.klass](**entry.params)
+            strategy = (
+                registrations[entry.klass](**entry.params) if composed is None else hosts[entry.id]
+            )
             if attach is not None:
                 attach(strategy, entry)
             if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):

@@ -1,10 +1,15 @@
 """Exercise an admitted daily ETF through the installed command's ordinary Batch entry."""
 
+import json
+from datetime import date
+from typing import ClassVar
+
 import pytest
 import yaml
 from joseph_dal import CapabilityDeclaration, CoverageCell
 from test_batch_weights import env_builder, local, rows
 
+from joseph_mini import batch as joseph_batch
 from joseph_mini.batch_cli import main
 from joseph_mini.batch_results import read_results
 
@@ -19,6 +24,7 @@ class DailyETF:
     planning = "calendar"
     session_admission = False
     warmup_sessions = lookback_sessions = 0
+    lot_size = 1
     timezone = "America/New_York"
     primary_instrument = SYMBOL
 
@@ -130,12 +136,8 @@ def test_daily_funded_targets(batch, tmp_path, weight, target):
     tables = result.instances["strategy-1"].tables
     assert result.manifest["instances"][0]["decision_timing"] == "next_close"
     assert result.run["strategies"][0]["identity"]["primary_instrument"] == SYMBOL
-    assert [r["weight"] for r in tables["decisions"].to_pylist()] == [
-        0.5,
-        weight,
-        weight,
-        weight,
-    ]
+    # The review on the last session has no next session to execute in.
+    assert [r["weight"] for r in tables["decisions"].to_pylist()] == [0.5, weight, weight]
     fills = tables["fills"].to_pylist()
     assert [(r["symbol"], r["fill_quantity"], r["timestamp"]) for r in fills] == [
         (SYMBOL, 50, DAYS[1] + "T16:00:00"),
@@ -154,18 +156,21 @@ def test_daily_funded_targets(batch, tmp_path, weight, target):
     ]
     cash = 1000 - 10 * target
     assert [r["available"] for r in result.run["account_daily"]] == [
+        1000,
         500,
         cash,
         cash,
-        cash,
     ]
-    if target == 99:
-        final = tables["orders"].to_pylist()[-1]
-        assert (final["status"], final["reason"], final["filled_quantity"]) == (
-            "CANCELLED",
-            "window end",
-            0,
-        )
+    # The sized request is the engine's allocation record; the decision only
+    # carries the published weight. A held single member keeps its units at the
+    # last close even though the price doubled, so no window-end order exists.
+    assert [r["requested_quantity"] for r in tables["allocations"].to_pylist()] == [
+        50,
+        target,
+        target,
+    ]
+    assert all(r["target_quantity"] is None for r in tables["decisions"].to_pylist())
+    assert [o["status"] for o in tables["orders"].to_pylist()] == ["FILLED", "FILLED"]
 
 
 @pytest.mark.parametrize(
@@ -201,27 +206,26 @@ def test_reject_unsupported_daily_inputs(batch, tmp_path, change):
     assert not (tmp_path / "out/manifest.json").exists()
 
 
-@pytest.mark.parametrize(("change", "filled"), [({"tradable": False}, 0), ({"volume": 20}, 20)])
-def test_unfilled_balance_is_replaced_from_actual_holdings(batch, tmp_path, change, filled):
-    assert batch(change=change) == 0
-    result = read_results(tmp_path / "out")
-    tables = result.instances["strategy-1"].tables
-    first, second = tables["orders"].to_pylist()
-    assert (first["quantity"], first["filled_quantity"], first["status"]) == (
-        50,
-        filled,
-        "CANCELLED",
-    )
-    assert second["quantity"] == second["filled_quantity"] == 100 - filled
+def test_suspended_balance_is_replaced_from_actual_holdings(batch, tmp_path):
+    assert batch(change={"tradable": False}) == 0
+    tables = read_results(tmp_path / "out").instances["strategy-1"].tables
+    orders = tables["orders"].to_pylist()
+    assert [(o["quantity"], o["filled_quantity"], o["status"]) for o in orders] == [
+        (100, 100, "FILLED")
+    ]
     assert tables["positions"].to_pylist()[-1]["quantity"] == 100
-    assert result.run["account_daily"][-1]["available"] == 0
+
+
+def test_partial_buy_stops_without_publishing(batch, tmp_path):
+    assert batch(change={"volume": 20}) == 1
+    assert not (tmp_path / "out/manifest.json").exists()
 
 
 def test_decimal_price_uses_whole_share_budget(batch, tmp_path):
     assert batch(price=0.1, accounts=[{"id": "main", "initial_capital": 0.3}]) == 0
     result = read_results(tmp_path / "out")
     tables = result.instances["strategy-1"].tables
-    assert [r["target_quantity"] for r in tables["decisions"].to_pylist()] == [1, 3, 3, 3]
+    assert [r["requested_quantity"] for r in tables["allocations"].to_pylist()] == [1, 3, 3]
     assert tables["positions"].to_pylist()[-1]["quantity"] == 3
 
 
@@ -327,7 +331,6 @@ def test_multi_daily_funded_rotation(tmp_path, monkeypatch, hold):
     class Rotation(DailyETF):
         primary_instrument = symbols[0]
         warmup_sessions = lookback_sessions = 2
-        hold_between_reviews = hold is not None
 
         def needs_review(self, day):
             return hold != "sparse" or day.isoformat() in reviews
@@ -396,86 +399,20 @@ def test_multi_daily_funded_rotation(tmp_path, monkeypatch, hold):
     config["strategies"][0].update(klass="Rotation", params={"weight": 1})
     config["portfolios"][0]["klass"] = "EqualNotional"
     path.write_text(yaml.safe_dump(config))
-    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 0
-    result = read_results(tmp_path / "out")
-    tables = result.instances["strategy-1"].tables
-    orders = tables["orders"].to_pylist()
-    if gap:
-        # The first top-up is cancelled at the higher close. The next one
-        # fills, then shares drift until the explicit exit.
-        assert orders[4]["reason"] == "insufficient cash at execution"
-        assert [(o["side"], o["filled_quantity"]) for o in orders[3:]] == [
-            ("BUY", 39),
-            ("BUY", 0),
-            ("BUY", 56),
-            ("SELL", 95),
-        ]
-        return
-    assert [
-        (str(r["trading_date"]), r["symbol"], r["side"], r["quantity"], r["filled_quantity"])
-        for r in orders
-    ] == [
-        (replay[1], symbols[0], "BUY", 99, 99),
-        (replay[2], symbols[0], "SELL", 99, 40),
-        (replay[3], symbols[0], "SELL", 59, 59),
-        (replay[3], symbols[1], "BUY", 39, 39),
-        (replay[4], symbols[1], "BUY", 58, 58),
-        (replay[6], symbols[1], "SELL", 97, 97),
-    ]
-    assert [
-        (r["fill_quantity"], r["fill_price"], r["fee"]) for r in tables["fills"].to_pylist()
-    ] == [
-        (99, 10, 9.9),
-        (40, 10, 4),
-        (59, 10, 5.9),
-        (39, 10, 3.9),
-        (58, 10, 5.8),
-        (97, 10, 9.7),
-    ]
-    assert orders[1]["reason"] == "participation"
-    assert orders[3]["submitted_at"].startswith(replay[2])
-    # The 39-share buy reserves 393.90 from the actual 396.10 cash, not the
-    # proceeds of the remaining 59 shares that have yet to sell.
-    assert 39 * 10 * 1.01 <= 0.1 + 40 * 10 * 0.99
-    # A held switch that cash capped is completed at the next decision once the
-    # sale proceeds arrive, then stays at the full position until the next review.
-    decisions = tables["decisions"].to_pylist()
-    targets = [(str(r["trading_date"]), r["symbol"], r["target_quantity"]) for r in decisions]
-    assert [row for row in targets if row[1] == symbols[1] and row[0] >= replay[3]] == [
-        (replay[3], symbols[1], 97),
-        (replay[4], symbols[1], 97),
-        (replay[5], symbols[1], 0),
-        *((day, symbols[1], 0) for day in replay[6:]),
-    ]
-    daily = tables["daily"].to_pylist()
-    assert [r["fees"] for r in daily] == pytest.approx([0, 9.9, 4, 9.8, 5.8, 0, 9.7, 0, 0, 0])
-    assert [r["equity"] for r in daily] == pytest.approx(
-        [1000, 990.1, 986.1, 976.3, 970.5, 970.5, 960.8, 960.8, 960.8, 960.8]
-    )
-    assert [r["available"] for r in result.run["account_daily"]] == pytest.approx(
-        [0.1, 0.1, 2.2, 0.5, 0.5, 0.5, 960.8, 960.8, 960.8, 960.8]
-    )
-    assert [
-        (str(r["trading_date"]), r["symbol"], r["quantity"])
-        for r in tables["positions"].to_pylist()
-    ] == [
-        (replay[1], symbols[0], 99),
-        (replay[2], symbols[0], 59),
-        (replay[3], symbols[1], 39),
-        (replay[4], symbols[1], 97),
-        (replay[5], symbols[1], 97),
-    ]
-    assert [
-        (r["weight"], decisions[i + 1]["weight"]) for i, r in enumerate(decisions) if i % 2 == 0
-    ] == [(1, 0), (0, 1), (0, 1), (0, 1), (0, 1), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)]
+    # A partial sale must stop before the replacement buy is submitted.
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 1
+    assert not (tmp_path / "out/manifest.json").exists()
 
 
 def test_funded_equity_decimal_preserves_full_position(batch, tmp_path):
     assert batch(price=1.13, accounts=[{"id": "main", "initial_capital": 113}]) == 0
     result = read_results(tmp_path / "out")
     tables = result.instances["strategy-1"].tables
-    decisions = tables["decisions"].to_pylist()
-    assert [row["target_quantity"] for row in decisions] == [50, 100, 100, 100]
+    assert [row["requested_quantity"] for row in tables["allocations"].to_pylist()] == [
+        50,
+        100,
+        100,
+    ]
     assert [row["quantity"] for row in tables["positions"].to_pylist()] == [50, 100, 100]
     assert result.run["account_daily"][2]["available"] == 0
     assert all(row["side"] == "BUY" for row in tables["orders"].to_pylist())
@@ -495,3 +432,482 @@ def test_daily_commission_without_cost_source(batch, tmp_path, bp):
 
 def test_daily_requires_explicit_rate_or_source(batch):
     assert batch(without_cost_source=True) == 1
+
+
+BASKET = ("NYSE_ARCA.A", "NYSE_ARCA.B")
+WARM = ("2024-12-26", "2024-12-27")
+
+
+class Scripted(DailyETF):
+    """Publish scripted weights at each review close, or None for no plan."""
+
+    primary_instrument = BASKET[0]
+    security_events: ClassVar[dict] = {}
+
+    def __init__(self, weight, symbols, warmup=0, review_days=None):
+        self.weight = weight
+        self.symbols = tuple(symbols)
+        self.warmup_sessions = self.lookback_sessions = warmup
+        self.review_days = (
+            tuple(date.fromisoformat(day) for day in review_days) if review_days else None
+        )
+        self.trace = []
+
+    def plan(self, sessions, warmup_sessions):
+        self.sessions = sessions
+        self.warmup = warmup_sessions
+
+    def demands(self, start, end):
+        return [
+            CoverageCell(self.clock, day, symbol)
+            for day in (*self.warmup, *self.sessions)
+            for symbol in self.symbols
+            if self.security_events.get((day, symbol), {}).get("tradable", True)
+        ]
+
+    def decide(self, as_of, view):
+        self.trace.append({"as_of": as_of, "rows": len(list(view.rows(self.clock)))})
+        return self.weight[as_of.date().isoformat()]
+
+
+@pytest.fixture
+def basket(tmp_path, monkeypatch):
+    build = env_builder(tmp_path, monkeypatch)
+    import batch_fixture
+
+    provider = batch_fixture.FixtureProvider
+    monkeypatch.setattr(
+        provider,
+        "capabilities",
+        (
+            *provider.capabilities,
+            CapabilityDeclaration(
+                capability_id="daily_bars",
+                schema_version="1",
+                source="fixture",
+                history_mode="by_date",
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        provider,
+        "validate_daily_universe",
+        staticmethod(lambda config: [i["symbol"] for i in config["universe"]] == list(BASKET)),
+        raising=False,
+    )
+    monkeypatch.setitem(batch_fixture.STRATEGIES, "Scripted", Scripted)
+    sample = rows()
+    captured: list = []
+    counter = iter(range(100))
+    original = joseph_batch._run_direct_days
+
+    def capture(*args, **kwargs):
+        captured.extend(original(*args, **kwargs))
+        return captured
+
+    monkeypatch.setattr(joseph_batch, "_run_direct_days", capture)
+
+    def run(
+        decisions,
+        prices,
+        *,
+        capital=100_000,
+        bp=5,
+        events=None,
+        terms=None,
+        warmup=0,
+        review_days=None,
+        days=DAYS,
+    ):
+        Scripted.security_events = {
+            (date.fromisoformat(k), s): action for (k, s), action in (events or {}).items()
+        }
+        if terms is not None:
+            monkeypatch.setattr(
+                provider, "daily_terms", staticmethod(lambda config: terms), raising=False
+            )
+        else:
+            monkeypatch.delattr(provider, "daily_terms", raising=False)
+        data = {
+            "trading_calendar": sample["trading_calendar"],
+            "daily_bars": [
+                {
+                    "day": day,
+                    "subject": symbol,
+                    "symbol": symbol,
+                    "asset_type": "ETF",
+                    "timestamp": local(day, "21:00"),
+                    "known_at": local(day, "21:00"),
+                    "close": prices.get((day, symbol), 10),
+                    "volume": 1_000_000,
+                    "tradable": True,
+                    "split": 1,
+                    "dividend": 0,
+                }
+                for day in (*WARM[:warmup], *days)
+                for symbol in BASKET
+                if (date.fromisoformat(day), symbol) not in Scripted.security_events
+                or Scripted.security_events[(date.fromisoformat(day), symbol)].get("tradable", True)
+            ],
+        }
+        path = build(data, sources={key: ["fixture"] for key in data})
+        config = yaml.safe_load(path.read_text())
+        config.update(
+            start=days[0],
+            end=days[-1],
+            plugins=["batch_fixture"],
+            universe=[{"symbol": s, "name": s} for s in BASKET],
+            accounts=[{"id": "main", "initial_capital": capital}],
+            trading_gateway={
+                "klass": "NaiveBarGateway",
+                "params": {"participation": 1.0, "commission_bp": bp},
+            },
+        )
+        config["strategies"][0].update(
+            klass="Scripted",
+            params={
+                "weight": decisions,
+                "symbols": list(BASKET),
+                "warmup": warmup,
+                "review_days": list(review_days or ()),
+            },
+        )
+        config["portfolios"][0]["klass"] = "EqualNotional"
+        path.write_text(yaml.safe_dump(config))
+        captured.clear()
+        output = tmp_path / f"out-{next(counter)}"
+        rc = main(["batch", "--path-config", str(path), "--dir-output", str(output)])
+        return rc, (read_results(output) if rc == 0 else None), captured
+
+    return run
+
+
+EQUAL = {day: [[BASKET[0], 0.5], [BASKET[1], 0.5]] for day in DAYS}
+
+
+@pytest.mark.parametrize(
+    ("second", "shares", "cash"),
+    [(10, 4997, 10.02), (20, 2498, 30.04)],
+)
+def test_common_budget_sizes_at_the_next_visible_close(basket, second, shares, cash):
+    # T only sets equal weights. T+1's own close sizes the basket: 4997 shares
+    # each at 10, or 2498 each when the next close is 20, whatever the rank.
+    prices = {(day, symbol): 10 if day == DAYS[0] else second for day in DAYS for symbol in BASKET}
+    rc, result, captured = basket(EQUAL, prices)
+    assert rc == 0
+    tables = result.instances["strategy-1"].tables
+    assert [
+        (r["symbol"], r["fill_quantity"], r["fill_price"]) for r in tables["fills"].to_pylist()
+    ] == [
+        (BASKET[0], float(shares), float(second)),
+        (BASKET[1], float(shares), float(second)),
+    ]
+    assert [(str(r["trading_date"]), r["fill_quantity"]) for r in tables["fills"].to_pylist()] == [
+        (DAYS[1], float(shares)),
+        (DAYS[1], float(shares)),
+    ]
+    assert all(r["target_quantity"] is None for r in tables["decisions"].to_pylist())
+    day, sized = captured[1]
+    assert day == date.fromisoformat(DAYS[1])
+    assert sized.sizing[0].sized == (float(shares), float(shares))
+    assert sized.sizing[0].budget == 100_000
+    assert sized.sizing[0].prices == {BASKET[0]: float(second), BASKET[1]: float(second)}
+    assert sized.sizing[0].lot_sizes == dict.fromkeys(BASKET, 1)
+    assert sized.cash == pytest.approx(cash, abs=1e-9)
+    assert sized.market_value == pytest.approx(2 * shares * second)
+    assert sized.receivables == 0
+    assert result.run["account_daily"][1]["available"] == pytest.approx(cash, abs=1e-9)
+    assert [d for d, _ in captured] == [date.fromisoformat(d) for d in DAYS]
+
+
+def test_confirmed_sale_funds_the_purchase_at_the_same_close(basket):
+    # Hold A after the first review, then switch to B. T+1 sells A, and only the
+    # confirmed proceeds size and fund the B purchase at that same close.
+    decisions = dict(EQUAL)
+    decisions[DAYS[0]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
+    decisions[DAYS[1]] = [[BASKET[1], 1.0], [BASKET[0], 0.0]]
+    decisions[DAYS[2]] = [[BASKET[1], 1.0], [BASKET[0], 0.0]]
+    rc, result, captured = basket(decisions, {})
+    assert rc == 0
+    orders = result.instances["strategy-1"].tables["orders"].to_pylist()
+    assert [
+        (str(o["trading_date"]), o["symbol"], o["side"], o["quantity"], o["filled_quantity"])
+        for o in orders
+    ] == [
+        (DAYS[1], BASKET[0], "BUY", 9995, 9995),
+        (DAYS[2], BASKET[0], "SELL", 9995, 9995),
+        (DAYS[2], BASKET[1], "BUY", 9985, 9985),
+    ]
+    _, sized = captured[2]
+    # The sale is sized as part of the common budget; the purchase is admitted
+    # against the 99900.04 cash the sale actually credited.
+    assert sized.sizing[0].sized == (9985, 0)
+    assert [(r.admitted_quantity, r.reason) for r in sized.allocations] == [
+        (9985, None),
+        (0, None),
+    ]
+    assert sized.cash == pytest.approx(0.02 + 99_950 - 49.98 - 99_850 - 49.93)
+    assert sized.market_value == pytest.approx(99_850)
+
+
+def test_suspended_member_skips_the_whole_basket(basket):
+    prices = {(day, symbol): 10 for day in DAYS for symbol in BASKET}
+    suspended = {(DAYS[1], BASKET[1]): {"tradable": False}}
+    rc, result, captured = basket(EQUAL, prices, events=suspended)
+    assert rc == 0
+    tables = result.instances["strategy-1"].tables
+    orders = tables["orders"].to_pylist()
+    # Nothing trades on the suspended close; the next review trades both legs.
+    assert [(str(o["trading_date"]), o["symbol"], o["filled_quantity"]) for o in orders] == [
+        (DAYS[2], BASKET[0], 4997),
+        (DAYS[2], BASKET[1], 4997),
+    ]
+    assert captured[1][1].sizing == ()
+    skipped = [
+        row for row in tables["decisions"].to_pylist() if str(row["execution_date"]) == DAYS[1]
+    ]
+    assert skipped
+    assert all(str(row["trading_date"]) == DAYS[0] for row in skipped)
+    assert all(json.loads(row["payload"])["skipped_suspended"] == [BASKET[1]] for row in skipped)
+    assert not any(str(row["trading_date"]) == DAYS[1] for row in tables["fills"].to_pylist())
+    assert [len(r.sizing) for _, r in captured] == [0, 0, 1, 1]
+
+
+def test_unpaid_dividend_stays_out_of_the_sizing_budget(basket):
+    decisions = dict(EQUAL)
+    decisions[DAYS[0]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
+    decisions[DAYS[1]] = [[BASKET[1], 1.0], [BASKET[0], 0.0]]
+    decisions[DAYS[2]] = [[BASKET[1], 1.0], [BASKET[0], 0.0]]
+    events = {(DAYS[2], BASKET[0]): {"dividend": 0.5, "payment": DAYS[3]}}
+    rc, result, captured = basket(decisions, {}, events=events)
+    assert rc == 0
+    tables = result.instances["strategy-1"].tables
+    # Ex-date holdings earn the receivable; it is paid only on the payment date.
+    ledger = tables["ledger"].to_pylist()
+    assert [
+        (str(r["trading_date"]), r["entry_type"], r["amount"])
+        for r in ledger
+        if r["entry_type"] == "DIVIDEND"
+    ] == [(DAYS[3], "DIVIDEND", 9995 * 0.5)]
+    assert captured[1][1].receivables == 0
+    assert captured[2][1].receivables == pytest.approx(9995 * 0.5)
+    assert captured[3][1].receivables == 0
+    # The switch on the ex-date sizes B from cash plus A at its mark: the
+    # receivable is not spendable before it is paid.
+    _, sized = captured[2]
+    assert sized.sizing[0].budget == pytest.approx(0.02 + 99_950)
+    assert sized.sizing[0].sized == (9985, 0)
+    assert captured[3][1].cash == pytest.approx(0.11 + 9995 * 0.5)
+
+
+def test_review_days_publish_at_the_last_warmup_close_and_none_plans_nothing(basket):
+    reviews = (WARM[1], DAYS[1], DAYS[2])
+    decisions = {WARM[1]: [[BASKET[0], 1.0], [BASKET[1], 0.0]], DAYS[1]: None, DAYS[2]: []}
+    rc, result, captured = basket(decisions, {}, warmup=2, review_days=reviews)
+    assert rc == 0
+    tables = result.instances["strategy-1"].tables
+    # The first review publishes at the last warmup close and trades at the
+    # first session; None publishes no plan; an empty selection liquidates.
+    rows = tables["decisions"].to_pylist()
+    # The decision is dated by its review close; the id names the execution session.
+    assert [
+        (str(r["trading_date"]), r["decision_id"].split("#")[0], r["weight"]) for r in rows
+    ] == [
+        (WARM[1], DAYS[0], 1.0),
+        (WARM[1], DAYS[0], 0.0),
+        (DAYS[2], DAYS[3], 0.0),
+        (DAYS[2], DAYS[3], 0.0),
+    ]
+    assert [
+        (str(r["trading_date"]), r["side"], r["fill_quantity"]) for r in tables["fills"].to_pylist()
+    ] == [
+        (DAYS[0], "BUY", 9995),
+        (DAYS[3], "SELL", 9995),
+    ]
+    assert [len(r.sizing) for _, r in captured] == [1, 0, 0, 1]
+    # Two warm-up closes are visible at the first review; three closes afterwards.
+    assert [json.loads(r["payload"])["rows"] for r in tables["decisions"].to_pylist()] == [
+        4,
+        4,
+        6,
+        6,
+    ]
+
+
+def test_decisions_carry_the_real_review_trace(basket):
+    rc, result, _ = basket(EQUAL, {})
+    assert rc == 0
+    rows = result.instances["strategy-1"].tables["decisions"].to_pylist()
+    inputs = [json.loads(r["payload"]) for r in rows]
+    assert inputs[0]["rows"] == 2
+    assert inputs[0]["as_of"].startswith(DAYS[0])
+    assert inputs[2]["as_of"].startswith(DAYS[1])
+
+
+def test_provider_daily_terms_are_consumed_before_data(basket):
+    listings = {BASKET[0]: date.fromisoformat(WARM[0]), BASKET[1]: date.fromisoformat(WARM[0])}
+    events = {(date.fromisoformat(DAYS[1]), BASKET[1]): {"tradable": False}}
+    rc, result, _ = basket(EQUAL, {}, terms=(listings, events))
+    assert rc == 0
+    orders = result.instances["strategy-1"].tables["orders"].to_pylist()
+    assert [str(o["trading_date"]) for o in orders] == [DAYS[2], DAYS[2]]
+    for bad in (
+        ({BASKET[0]: "2024-12-26"}, {}),
+        (listings, {(date.fromisoformat(DAYS[1]), BASKET[1]): {"split": 0}}),
+        (listings, {(date.fromisoformat(DAYS[1]), BASKET[1]): {"dividend": 1}}),
+        (listings, {(DAYS[1], BASKET[1]): {"tradable": False}}),
+    ):
+        rc, _, _ = basket(EQUAL, {}, terms=bad)
+        assert rc == 1
+    # A provider without the method leaves the strategy's own tables alone.
+    rc, result, _ = basket(EQUAL, {})
+    assert rc == 0 and [
+        str(o["trading_date"]) for o in result.instances["strategy-1"].tables["orders"].to_pylist()
+    ] == [DAYS[1], DAYS[1]]
+
+
+def test_suspension_after_a_corporate_action_does_not_repeat_it(basket):
+    decisions = dict(EQUAL)
+    decisions[DAYS[0]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
+    decisions[DAYS[1]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
+    events = {
+        (DAYS[2], BASKET[0]): {"dividend": 0.5, "payment": DAYS[3]},
+        (DAYS[3], BASKET[0]): {"tradable": False},
+    }
+    rc, result, captured = basket(decisions, {}, events=events)
+    assert rc == 0
+    ledger = result.instances["strategy-1"].tables["ledger"].to_pylist()
+    accrued = [r for r in ledger if r["entry_type"] == "DIVIDEND"]
+    # The prior mark is reused while suspended without carrying its own event.
+    assert [(str(r["trading_date"]), r["amount"]) for r in accrued] == [(DAYS[3], 9995 * 0.5)]
+    assert [a["action"] for a in captured[2][1].corporate_actions] == ["dividend_accrued"]
+    assert captured[3][1].corporate_actions == (
+        {
+            "action": "dividend_paid",
+            "symbol": BASKET[0],
+            "amount": 9995 * 0.5,
+            "payment_date": date.fromisoformat(DAYS[3]),
+        },
+    )
+
+
+def test_unlisted_members_are_padded_only_once_they_have_a_bar(basket):
+    listings = {BASKET[0]: date.fromisoformat(WARM[0]), BASKET[1]: date.fromisoformat(DAYS[2])}
+    decisions = dict(EQUAL)
+    decisions[DAYS[0]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
+    decisions[DAYS[1]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
+    rc, result, captured = basket(decisions, {}, terms=(listings, events_suspended_none()))
+    assert rc == 0
+    rows = result.instances["strategy-1"].tables["decisions"].to_pylist()
+    # B has no bar before its listing: the plan never pads it, and its first
+    # decision row is the session it can trade.
+    assert [r["decision_id"].split("#")[0] for r in rows if r["symbol"] == BASKET[1]] == [
+        DAYS[2],
+        DAYS[3],
+    ]
+    orders = result.instances["strategy-1"].tables["orders"].to_pylist()
+    # The switch executes on the first session where B has a bar.
+    assert [(str(o["trading_date"]), o["symbol"], o["side"]) for o in orders] == [
+        (DAYS[1], BASKET[0], "BUY"),
+        (DAYS[3], BASKET[0], "SELL"),
+        (DAYS[3], BASKET[1], "BUY"),
+    ]
+    assert [len(r.sizing) for _, r in captured] == [0, 1, 0, 1]
+
+
+def events_suspended_none():
+    return {}
+
+
+@pytest.mark.parametrize(
+    ("split", "round_up", "new_units"), [(1.5, False, 14992), (1.5, True, 14993)]
+)
+def test_conversion_records_the_holding_before_the_split(basket, split, round_up, new_units):
+    decisions = dict(EQUAL)
+    decisions[DAYS[0]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
+    decisions[DAYS[1]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
+    events = {(DAYS[2], BASKET[0]): {"split": split, "round_up": round_up}}
+    rc, _, captured = basket(decisions, {}, events=events)
+    assert rc == 0
+    assert captured[2][1].corporate_actions == (
+        {
+            "action": "conversion",
+            "symbol": BASKET[0],
+            "units": 9995,
+            "ratio": split,
+            "new_units": float(new_units),
+        },
+    )
+    assert captured[2][1].positions[0].quantity == float(new_units)
+    # A day without a plan keeps the converted holding.
+    assert [o.status for o in captured[2][1].orders] == []
+
+
+@pytest.mark.parametrize("side,offset", [("BUY", "OPEN"), ("SELL", "CLOSE")])
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_delayed_partial_target_books_once_then_stops(side, offset, cancelled):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from joseph_api.execution import ExecutionReportKind
+
+    from joseph_mini.trading.models import Order
+    from joseph_mini.trading.reference_owner import MiniReferenceOrderOwner
+
+    stamp = datetime(2025, 1, 2, 16)
+    day = stamp.date()
+    order = Order(
+        order_id="delayed",
+        timestamp=stamp,
+        symbol=SYMBOL,
+        side=side,
+        offset=offset,
+        order_type="MARKET",
+        quantity=10,
+    )
+    fill = SimpleNamespace(
+        kind=ExecutionReportKind.FILL,
+        order_id=order.order_id,
+        report_id="fill-1",
+        venue_clock=stamp,
+        trading_day=day,
+        price=10.0,
+        quantity=4.0,
+        fee=0.0,
+    )
+    cancel = SimpleNamespace(
+        kind=ExecutionReportKind.CANCEL,
+        order_id=order.order_id,
+        venue_clock=stamp,
+        reason="participation",
+    )
+    session = SimpleNamespace(reports=lambda: [fill, fill, *([cancel] if cancelled else [])])
+    owner = MiniReferenceOrderOwner(session=session)
+    owner._oms.submit(order)
+    owner._oms.accept(order.order_id)
+    owner._known_orders[order.order_id] = order
+    owner._funded_target_orders.add(order.order_id)
+    accounting = Mock()
+    positions = Mock()
+    owner._day = SimpleNamespace(
+        funded=True,
+        has_target=False,
+        trading_date=day,
+        integer_lots=True,
+        allocated_close_id=None,
+        partial_close_id=None,
+        positions=positions,
+        accounting=accounting,
+        multipliers={SYMBOL: 1.0},
+        fill_rates={SYMBOL: 0.0},
+        fills=[],
+        reports=[],
+        published=set(),
+        snapshots=[],
+    )
+    with pytest.raises(ValueError, match="partial target order"):
+        owner.drain()
+    assert owner._oms.snapshot(order.order_id).filled_quantity == 4
+    assert len(owner._day.fills) == 1
+    accounting.apply.assert_called_once()

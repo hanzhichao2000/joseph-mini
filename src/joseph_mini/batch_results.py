@@ -9,7 +9,8 @@ import platform
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import date
+from datetime import date, datetime
+from decimal import Decimal
 from importlib.metadata import PackageNotFoundError, version
 from math import fsum, isfinite, sqrt
 from pathlib import Path
@@ -54,6 +55,10 @@ _SCHEMAS = {
             pa.field("account_margin", pa.float64(), nullable=False),
             pa.field("fees", pa.float64(), nullable=False),
             pa.field("fill_count", pa.int64(), nullable=False),
+            pa.field("cash", pa.float64()),
+            pa.field("receivable", pa.float64()),
+            pa.field("positions_value", pa.float64()),
+            pa.field("corporate_actions", pa.string()),
         ]
     ),
     "fills": pa.schema(
@@ -127,6 +132,7 @@ _SCHEMAS = {
     ),
     "decisions": pa.schema(
         [
+            pa.field("execution_date", pa.date32()),
             pa.field("trading_date", pa.date32(), nullable=False),
             pa.field("decision_id", pa.string(), nullable=False),
             pa.field("timestamp", pa.string(), nullable=False),
@@ -145,6 +151,24 @@ _SCHEMAS = {
             pa.field("share", pa.float64()),
             pa.field("notional", pa.float64()),
             pa.field("reason", pa.string()),
+        ]
+    ),
+    "sizing": pa.schema(
+        [
+            pa.field("trading_date", pa.date32(), nullable=False),
+            pa.field("decision_date", pa.date32()),
+            pa.field("decision_id", pa.string()),
+            pa.field("sizing_index", pa.int64(), nullable=False),
+            pa.field("target_index", pa.int64(), nullable=False),
+            pa.field("symbol", pa.string(), nullable=False),
+            pa.field("weight", pa.float64(), nullable=False),
+            pa.field("held_quantity", pa.float64(), nullable=False),
+            pa.field("budget", pa.float64(), nullable=False),
+            pa.field("price", pa.float64()),
+            pa.field("lot_size", pa.int64()),
+            pa.field("multiplier", pa.float64()),
+            pa.field("sized_quantity", pa.float64()),
+            pa.field("fee_estimates", pa.string(), nullable=False),
         ]
     ),
 }
@@ -340,7 +364,124 @@ def _submission(order_id: str) -> tuple[date, int] | None:
     return (date.fromisoformat(match[1]), int(match[2])) if match else None
 
 
-def _files(instance_id: str, trace: bool, split_trace: bool = False) -> dict[str, str]:
+def _order_decision_id(
+    order_id: str, instance: BatchInstanceResult, logical_decisions: Mapping[str, str]
+) -> str | None:
+    """The decision an order belongs to: its logical order, its linked context or its ID."""
+    logical_id = instance.physical_logical_ids.get(order_id) if instance.split_trace else None
+    if logical_id is not None:
+        return logical_decisions.get(logical_id)
+    submission = _submission(order_id)
+    linked = instance.allocation_context.get(submission, {}) if submission is not None else {}
+    return linked.get("decision_id") or _decision_id(order_id)
+
+
+def _decision_records(
+    decisions: Sequence[Mapping[str, Any]],
+) -> dict[str, list[tuple[Any, Any]]]:
+    """The (symbol, decision day) a recorded decision carries, by decision ID."""
+    index: dict[str, list[tuple[Any, Any]]] = {}
+    for record in decisions:
+        decision_id = record.get("decision_id")
+        if decision_id is not None:
+            index.setdefault(decision_id, []).append(
+                (record.get("symbol"), record.get("trading_date"))
+            )
+    return index
+
+
+def _sizing_decision(
+    index: Mapping[str, Sequence[tuple[Any, Any]]], day: date, target: int, symbol: str
+) -> tuple[str, date | None]:
+    """Link one sized request to its record by execution day, request index and symbol.
+
+    The ID keeps the execution day and the request index. The decision day itself
+    is read from the record and never inferred from that ID.
+    """
+    decision_id = f"{day.isoformat()}#{target}"
+    records = index.get(decision_id, ())
+    days = {recorded_day for recorded_symbol, recorded_day in records if recorded_symbol == symbol}
+    if records and not days:
+        raise ValueError(
+            f"sizing request {target} on {day} is {symbol}, but decision {decision_id} "
+            f"records {sorted(str(recorded) for recorded, _ in records)}"
+        )
+    return decision_id, days.pop() if len(days) == 1 else None
+
+
+def _json_default(value: Any) -> Any:
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return float(value)
+    return str(value)
+
+
+_CORPORATE_ACTION_FIELDS = {
+    "dividend_accrued": ("units", "cash_per_unit", "amount", "payment_date"),
+    "dividend_paid": ("amount", "payment_date"),
+    "conversion": ("units", "ratio", "new_units"),
+}
+_ACTION_AMOUNTS = frozenset({"units", "cash_per_unit", "amount", "ratio", "new_units"})
+
+
+def _action_amount(value: Any, where: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        raise TypeError(f"{where} must be a number, not {type(value).__name__}")
+    if not isfinite(float(value)):
+        raise ValueError(f"{where} must be finite, not {value!r}")
+    return float(value)
+
+
+def _action_date(value: Any, where: str) -> str:
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, str):
+        try:
+            date.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError(f"{where} must be an ISO date, not {value!r}") from exc
+        return value
+    raise TypeError(f"{where} must be an ISO date, not {type(value).__name__}")
+
+
+def _corporate_actions_json(day: date, actions: Any) -> str | None:
+    """One JSON array per session; None means the account recorded no corporate actions."""
+    if actions is None:
+        return None
+    if isinstance(actions, (str, bytes, Mapping)) or not isinstance(actions, Sequence):
+        raise TypeError(f"corporate actions on {day} must be a sequence of records")
+    records = []
+    for index, action in enumerate(actions):
+        where = f"corporate action {index} on {day}"
+        if not isinstance(action, Mapping):
+            raise TypeError(f"{where} must be a mapping, not {type(action).__name__}")
+        kind = action.get("action")
+        if kind not in _CORPORATE_ACTION_FIELDS:
+            raise ValueError(f"{where} has unknown action {kind!r}")
+        if not isinstance(action.get("symbol"), str) or not action["symbol"]:
+            raise ValueError(f"{where} has no symbol")
+        missing = [name for name in _CORPORATE_ACTION_FIELDS[kind] if name not in action]
+        if missing:
+            raise ValueError(f"{where} lacks {', '.join(missing)}")
+        records.append(
+            {
+                name: (
+                    _action_date(value, f"{where} {name}")
+                    if name == "payment_date"
+                    else _action_amount(value, f"{where} {name}")
+                    if name in _ACTION_AMOUNTS
+                    else _json_default(value)
+                )
+                for name, value in action.items()
+            }
+        )
+    return json.dumps(records, sort_keys=True, allow_nan=False)
+
+
+def _files(
+    instance_id: str, trace: bool, split_trace: bool = False, sizing: bool = False
+) -> dict[str, str]:
     return {
         "summary": f"{instance_id}/summary.json",
         **{
@@ -348,8 +489,13 @@ def _files(instance_id: str, trace: bool, split_trace: bool = False) -> dict[str
             for name in _TABLES
             + (_TRACE_TABLES if trace else ())
             + (tuple(_SPLIT_SCHEMAS) if split_trace else ())
+            + (("sizing",) if sizing else ())
         },
     }
+
+
+def _has_sizing(instance: BatchInstanceResult) -> bool:
+    return any(result.sizing for _, result in instance.days)
 
 
 def _project(value: Any, base_dir: Path | None) -> Any:
@@ -464,12 +610,15 @@ def _write_json(path: Path, data: dict[str, Any]) -> None:
 def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list[dict[str, Any]]]:
     names = _TABLES + (_TRACE_TABLES if trace else ())
     rows: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
+    if trace:
+        rows["sizing"] = []
     if instance.split_trace:
         rows["logical_orders"] = [asdict(item) for item in instance.logical_orders]
         rows["remainders"] = [asdict(item) for item in instance.remainders]
     logical_decisions = {
         item.logical_order_id: item.decision_id for item in instance.logical_orders
     }
+    decision_records = _decision_records(instance.decisions) if trace else {}
     seen_entries: set[str] = set()
     for day, result in instance.days:
         fees: dict[str, float] = {}
@@ -499,6 +648,12 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
                 "account_margin": result.account_margin,
                 "fees": fsum(fees.values()),
                 "fill_count": len(result.fills),
+                "cash": result.cash,
+                "receivable": result.receivables,
+                "positions_value": result.market_value,
+                "corporate_actions": _corporate_actions_json(
+                    day, getattr(result, "corporate_actions", None)
+                ),
             }
         )
         submitted = {snapshot.order_id: snapshot.submitted_at for snapshot in result.orders}
@@ -532,22 +687,46 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
                 }
             )
         if trace:
+            for sizing_index, sizing in enumerate(result.sizing):
+                for target_index, (symbol, weight, held) in enumerate(sizing.targets):
+                    sized_decision, decision_date = _sizing_decision(
+                        decision_records, day, target_index, symbol
+                    )
+                    rows["sizing"].append(
+                        {
+                            "trading_date": day,
+                            "decision_date": decision_date,
+                            "decision_id": sized_decision,
+                            "sizing_index": sizing_index,
+                            "target_index": target_index,
+                            "symbol": symbol,
+                            "weight": weight,
+                            "held_quantity": held,
+                            "budget": sizing.budget,
+                            "price": sizing.prices.get(symbol),
+                            "lot_size": sizing.lot_sizes.get(symbol),
+                            "multiplier": sizing.multipliers.get(symbol),
+                            "sized_quantity": (
+                                sizing.sized[target_index]
+                                if target_index < len(sizing.sized)
+                                else None
+                            ),
+                            "fee_estimates": json.dumps(
+                                [
+                                    {"symbol": name, "signed_quantity": quantity, "fee": fee}
+                                    for name, quantity, fee in sizing.fees
+                                ],
+                                allow_nan=False,
+                            ),
+                        }
+                    )
             for snapshot in result.orders:
                 logical_id = (
                     instance.physical_logical_ids.get(snapshot.order_id)
                     if instance.split_trace
                     else None
                 )
-                if logical_id is not None:
-                    decision_id = logical_decisions.get(logical_id)
-                else:
-                    submission = _submission(snapshot.order_id)
-                    linked = (
-                        instance.allocation_context.get(submission, {})
-                        if submission is not None
-                        else {}
-                    )
-                    decision_id = linked.get("decision_id") or _decision_id(snapshot.order_id)
+                decision_id = _order_decision_id(snapshot.order_id, instance, logical_decisions)
                 kind = (
                     "finalization"
                     if snapshot.order_id.startswith("backtest-finalize-")
@@ -635,12 +814,15 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
             rows["decisions"].append(
                 {
                     "trading_date": record["trading_date"],
+                    "execution_date": record.get("execution_date"),
                     "decision_id": record["decision_id"],
                     "timestamp": stamp.isoformat() if hasattr(stamp, "isoformat") else str(stamp),
                     "symbol": record["symbol"],
                     "target_quantity": record.get("target_quantity"),
                     "weight": record.get("weight"),
-                    "payload": json.dumps(record.get("inputs"), sort_keys=True, default=str),
+                    "payload": json.dumps(
+                        record.get("inputs"), sort_keys=True, default=_json_default
+                    ),
                 }
             )
     return rows
@@ -816,6 +998,102 @@ def _run_document(
     }
 
 
+def _validate_account_details(run: Any, daily: Mapping[str, Sequence[str]]) -> None:
+    """Check complete account rows only where the result declares account ownership."""
+    if not isinstance(run, dict):
+        return
+    config = run.get("configuration")
+    strategies = run.get("strategies")
+    if not isinstance(config, dict) or not isinstance(strategies, list):
+        return
+    declared = config.get("accounts")
+    has_owners = any(isinstance(item, dict) and "account" in item for item in strategies)
+    if not has_owners and "account_daily" not in run:
+        return  # Older or unconfigured results do not declare an account-detail contract.
+    if not isinstance(declared, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]
+        for item in declared
+    ):
+        raise ValueError("account detail requires declared accounts")
+    accounts = [item["id"] for item in declared]
+    if not accounts or len(accounts) != len(set(accounts)):
+        raise ValueError("account detail requires unique declared accounts")
+    config_strategies = config.get("strategies")
+    if not isinstance(config_strategies, list):
+        raise ValueError("account detail requires strategy ownership")  # noqa: TRY004
+    owners: dict[str, str] = {}
+    for entry in config_strategies:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+            raise ValueError("account detail requires strategy ownership")  # noqa: TRY004
+        refs = entry.get("accounts")
+        if not isinstance(refs, list) or len(refs) != 1 or refs[0] not in accounts:
+            raise ValueError("account detail requires a declared strategy account")
+        if entry["id"] in owners:
+            raise ValueError("duplicate strategy ownership")
+        owners[entry["id"]] = refs[0]
+    if set(owners) != set(daily):
+        raise ValueError("account detail cannot associate declared strategies with instances")
+    if any(not days or len(days) != len(set(days)) for days in daily.values()):
+        raise ValueError("account detail requires unique nonempty instance dates")
+    identities = [
+        item.get("instance_id") if isinstance(item, dict) else None for item in strategies
+    ]
+    if len(identities) != len(set(identities)) or set(identities) != set(owners):
+        raise ValueError("account detail cannot associate strategy ownership")
+    for item in strategies:
+        if not isinstance(item, dict) or item.get("instance_id") not in owners:
+            raise ValueError("account detail cannot associate strategy ownership")
+        if "account" in item and item["account"] != owners[item["instance_id"]]:
+            raise ValueError("account detail owner conflicts with configuration")
+    rows = run.get("account_daily")
+    if not isinstance(rows, list):
+        raise ValueError("account_daily must contain the declared account days")  # noqa: TRY004
+    seen: set[tuple[str, str]] = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("account") not in accounts:
+            raise ValueError("account_daily has an undeclared account")
+        day = row.get("trading_date")
+        if not isinstance(day, str):
+            raise ValueError("account_daily has an invalid trading date")  # noqa: TRY004
+        try:
+            if date.fromisoformat(day).isoformat() != day:
+                raise ValueError
+        except ValueError:
+            raise ValueError("account_daily has an invalid trading date") from None
+        key = (row["account"], day)
+        if key in seen:
+            raise ValueError("account_daily has duplicate account dates")
+        seen.add(key)
+    all_days = {day for days in daily.values() for day in days}
+    allowed: set[tuple[str, str]] = set()
+    required: set[tuple[str, str]] = set()
+    for account in accounts:
+        members = [instance for instance, owner in owners.items() if owner == account]
+        # The writer can aggregate only when every subledger has that date.
+        days = (
+            set.intersection(*(set(daily[instance]) for instance in members))
+            if members
+            else all_days
+        )
+        allowed.update((account, day) for day in days)
+        # Static daily-security execution guarantees a settlement mark for one owner.
+        if isinstance(config.get("universe"), list) and len(members) == 1:
+            required.update((account, day) for day in days)
+    totals = run.get("total_daily", [])
+    if not isinstance(totals, list):
+        raise ValueError("total_daily must be a list")  # noqa: TRY004
+    total_days = []
+    for row in totals:
+        if not isinstance(row, dict) or row.get("trading_date") not in all_days:
+            raise ValueError("total_daily has an invalid trading date")
+        total_days.append(row["trading_date"])
+    if len(total_days) != len(set(total_days)):
+        raise ValueError("total_daily has duplicate dates")
+    required.update((account, day) for day in total_days for account in accounts)
+    if not seen <= allowed or not required <= seen:
+        raise ValueError("account_daily does not match declared account dates")
+
+
 def write_results(
     path: Path,
     start: date,
@@ -852,7 +1130,12 @@ def write_results(
                     "provenance": instance.provenance,
                     "decision_timing": instance.decision_timing,
                     "look_ahead_sensitive": instance.decision_timing == "same_close",
-                    "files": _files(instance.instance_id, trace, instance.split_trace),
+                    "files": _files(
+                        instance.instance_id,
+                        trace,
+                        instance.split_trace,
+                        trace and _has_sizing(instance),
+                    ),
                     "decisions_recorded": instance.decisions_recorded if trace else None,
                 }
             )
@@ -904,26 +1187,29 @@ def write_results(
             with (path / registration.files[name]).open("xb") as file:
                 pq.write_table(table, file)
     if date_source is not None:
-        _write_json(
-            path / _RUN,
+        run_document = {
+            **_run_document(
+                start,
+                end,
+                date_source,
+                configuration,
+                instances,
+                base_dir,
+                runtime_config,
+                contract_authority,
+            ),
+            **(
+                _account_results(configuration, daily) if hasattr(configuration, "accounts") else {}
+            ),
+        }
+        _validate_account_details(
+            run_document,
             {
-                **_run_document(
-                    start,
-                    end,
-                    date_source,
-                    configuration,
-                    instances,
-                    base_dir,
-                    runtime_config,
-                    contract_authority,
-                ),
-                **(
-                    _account_results(configuration, daily)
-                    if hasattr(configuration, "accounts")
-                    else {}
-                ),
+                instance: [row["trading_date"].isoformat() for row in rows]
+                for instance, rows in daily.items()
             },
         )
+        _write_json(path / _RUN, run_document)
     temporary_manifest = path / ".manifest.json.tmp"
     _write_json(temporary_manifest, _manifest_document(manifest))
     (path / _MANIFEST).hardlink_to(temporary_manifest)
@@ -1008,7 +1294,10 @@ def read_results(path: Path) -> PublishedBatch:
         if manifest.format_version != "v3" and instance_id != f"strategy-{index}":
             raise ValueError("invalid legacy batch instance ID")
         split_trace = "logical_orders" in instance.files or "remainders" in instance.files
-        if instance.files != _files(instance_id, trace, split_trace):
+        sizing = "sizing" in instance.files
+        if sizing and not trace:
+            raise ValueError("sizing trace requires format_version v2 or v3")
+        if instance.files != _files(instance_id, trace, split_trace, sizing):
             raise ValueError("invalid batch instance ID or result paths")
         if (path / instance_id).is_symlink():
             raise ValueError(f"invalid batch instance directory: {instance_id}")
@@ -1031,4 +1320,11 @@ def read_results(path: Path) -> PublishedBatch:
                 raise ValueError(f"incompatible schema for {instance_id}/{name}.parquet")
             tables[name] = table
         instances[instance_id] = PublishedInstance(summary.model_dump(), tables)
+    _validate_account_details(
+        run,
+        {
+            instance: [day.isoformat() for day in data.tables["daily"]["trading_date"].to_pylist()]
+            for instance, data in instances.items()
+        },
+    )
     return PublishedBatch(document, instances, run)

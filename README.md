@@ -420,6 +420,98 @@ the strategy can use the proceeds to buy more. A cancelled purchase leaves
 that opportunity open. A subsequent buy fill restores the usual holding
 rule, as does reaching the target. A zero weight still requests an exit.
 
+### Composed daily decisions
+
+Set `decision_path: composed` with `mode: event`, a `timezone` and the explicit
+universe list; `hybrid` is not implemented yet. The same configuration model and
+loader apply, and every composed field is rejected on the ordinary path. One
+account with a positive integer `lot_size` and one portfolio serve one strategy;
+several strategies on one portfolio or account are not implemented. Each role
+names its class from the installed Alpha registries and passes `params` to its
+constructor, adding only the strategy's source and clock bindings described
+below. The installed Alpha must provide the composed roles,
+otherwise the run names the missing class before any data loads.
+
+- `factors`: optionally narrow `instruments` and, when the constructor accepts it, a
+`lookback`. Optional `subscriptions` are `{event: bar, instruments, interval: 1d}`
+inside those instruments.
+- `signal_generators`: pass exactly one declared factor through to `factors`.
+- `strategies`: consume one signal inside their `instruments`, or no signal only when
+the registered strategy declares `accepts_no_signal = True`, and declare
+one clock `{event: clock, schedule: session_close, every_sessions: N}` with an
+optional `once_when_ready: true`. A constructor parameter `factor` or
+`rebalance_interval` receives the signal's factor (or `None`) and the clock interval; an
+explicit value must agree.
+- `portfolios`: `params` reach the constructor unchanged, so gross exposure stays
+with the portfolio. A portfolio that names a risk factor must reference a declared
+factor; its only subscription is `{event: snapshot}`.
+
+Omitted component `instruments` inherit the ordered declared universe; an explicit
+empty list is invalid and an explicit subset narrows the scope. Signal-free roles
+receive the review timestamp and the ordered eligible members without synthesizing
+a score. Independent portfolio risk factors are still evaluated.
+
+The clock starts at the last warm-up session: the host asks for one more warm-up
+session than the largest factor `lookback`, and that close plus the `lookback`
+before it form the first review. Further reviews fall every `N` sessions on the
+calendar. The final session has no next execution boundary and never reviews. After
+planning, `review_days` lists the review closes and `needs_review` answers from it;
+the daily executor runs `decide` at such a close and trades the result at the next
+session.
+
+The decisions table records the review close in `trading_date` and the planned
+execution session in `execution_date`. A suspended basket retains its decision
+and lists the affected instruments in the payload under `skipped_suspended`.
+No orders or sizing requests are generated for that basket. The sizing table
+links actual requests to each decision by ID and records both dates. The daily
+table includes cash, receivables, position value and corporate actions when
+available. Regenerate older outputs before reading them with this schema. When a completed result
+declares account ownership, account-day keys must be unique and agree with
+recorded ownership and instance dates. Total-account days require every account
+detail; a static daily-security account with one strategy requires every instance
+day. Shared accounts with asynchronous settlement may omit days that cannot be
+aggregated, and the reader cannot prove their completeness from these files alone.
+Older results without an account-detail contract remain readable.
+
+Each review close that runs the roles does so once, except the closes a
+`once_when_ready` clock skips after it has fired (see below): every factor column
+is computed over the last
+`lookback + 1` visible adjusted closes (`adj_close`, produced by the daily
+executor) of its instruments. A row without a usable required adjusted close
+prevents publication and records the reason in `missing_reviews`; the previous
+snapshot and one-time trigger remain intact. A column with an insufficient
+visible window may wait while other ready columns proceed; the raw close is for
+execution only and is never a fallback. The generator receives the values with the
+factor ID as source, the strategy publishes one snapshot for its declared
+instruments (ties break by that order) and the portfolio composes every retained
+snapshot with the risk values. Weights are the portfolio's signed weights,
+unchanged. The host hands the daily executor retired holdings first at zero and
+then the ranked targets, or `None` when there is no plan: `None` keeps the previous
+plan, while an empty list is an explicit selection that retires every holding. The
+executor sizes the batch and exits every holding outside it. Every review that
+runs the roles appends one `trace` entry with the boundary, as-of time, factor
+values and missing reasons, signal, snapshots, portfolio targets and the returned
+targets (or `None`).
+
+A clock with `once_when_ready: true` publishes at most one plan. Each review runs
+the role chain; an empty strategy snapshot publishes no plan and keeps the trigger,
+and the first snapshot that selects anything fires. Later review closes run no
+role, publish nothing and append no trace while holdings, corporate actions and
+valuation continue; the executor reads the trace only for a review that appended
+one and checks its boundary.
+
+The daily bar demands cover the whole configured pool, single-instrument
+strategies included, for every warm-up and replay session. Before planning, the
+executor binds the provider's listing dates and suspended cells through
+`bind_daily_eligibility`; they only remove cells from that raw grid, stay with the
+executor in full; listing dates also restrict the ordered members passed to the
+strategy. This route accepts a static declared universe only. Dynamic membership
+exit is not implemented: it requires authoritative, time-effective membership
+evidence and independent reconciliation of existing positions; a halt or missing
+quote does not establish an exit. Plugin modules exporting `SIGNAL_GENERATORS` or
+`PORTFOLIOS` load only on the composed path; an ordinary plugin that also exports
+them still loads by its ordinary roles.
+
 ### Fixed daily futures at the next close
 
 A weight strategy can declare `clock = "futures_bars"` and

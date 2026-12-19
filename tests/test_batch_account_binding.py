@@ -309,7 +309,7 @@ def test_invalid_weight_admission_never_reaches_gateway(index, quantity, reason)
     assert not gateway.commands
 
 
-def test_ordered_weight_decisions_keep_signed_trace_and_refusal():
+def test_weight_decisions_keep_upstream_order_signed_trace_and_refusal():
     from test_execution_routing import CountingExecution, engine_bar, make_recording_engine
 
     from joseph_mini.oms import WeightAdmission, WeightTarget
@@ -318,13 +318,14 @@ def test_ordered_weight_decisions_keep_signed_trace_and_refusal():
     a, b = "CFFEX.IF2502", "CFFEX.IH2502"
     at = datetime(2025, 1, 2, 10)
 
+    # The owner sees the batch in the order it was given, whatever the codes.
     def admit(targets, *, marks, at):
         assert targets == (
-            WeightTarget(1, a, -2, (a,), at.date()),
             WeightTarget(0, b, 3, (b,), at.date()),
+            WeightTarget(1, a, -2, (a,), at.date()),
         )
         assert set(marks) == {a, b}
-        return WeightAdmission(1, -1, "margin"), WeightAdmission(0, None, "order pending")
+        return WeightAdmission(0, None, "order pending"), WeightAdmission(1, -1, "margin")
 
     engine._owner.admit_weight_targets = admit
     result = engine.replay_target_day(
@@ -339,7 +340,7 @@ def test_ordered_weight_decisions_keep_signed_trace_and_refusal():
     )
     assert [
         (r.symbol, r.requested_quantity, r.admitted_quantity, r.reason) for r in result.allocations
-    ] == [(a, -2, -1, "margin"), (b, 3, None, "order pending")]
+    ] == [(b, 3, None, "order pending"), (a, -2, -1, "margin")]
     assert len(gateway.commands) == 1
 
 

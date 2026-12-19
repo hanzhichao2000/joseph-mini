@@ -53,7 +53,7 @@ def _run(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        modules, _ = _load_plugins(config.plugins)
+        modules, _ = _load_plugins(config.plugins, composed=config.decision_path is not None)
         declarations = []
         reservations = set()
         selected = {provider for sources in config.dal.sources.values() for provider in sources}
