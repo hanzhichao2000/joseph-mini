@@ -265,11 +265,17 @@ def test_notebook_errors_hide_traceback_and_leave_unexpected_errors_visible(tmp_
 def test_display_declared_inputs_and_price_policy(capsys, tmp_path):
     data = settings()
     data["decision_path"] = "composed"
+    data["dal"]["corporate_actions"] = {"source": "daily_bars"}
+    data["strategies"][0]["schedule"] = {"at": "trading_day_close", "every_trading_days": 5}
     data["factors"] = [{"id": "f", "klass": "Momentum", "inputs": ["adj_close"]}]
     batch.show_config(batch.Config(data, tmp_path / "config.yaml"))
     out = capsys.readouterr().out
     assert "inputs=adj_close" in out
     assert "Execution and valuation: raw close" in out
+    data["dal"] = {"sources": {"futures_bars": ["provider"]}}
+    data["execution"] = "next_open"
+    batch.show_config(batch.Config(data, tmp_path / "config.yaml"))
+    assert "raw close" not in capsys.readouterr().out
 
 
 def test_account_action_examples_after_result_validation(tmp_path, monkeypatch, capsys):

@@ -1613,6 +1613,7 @@ def run_batch(
                         "weight strategies sharing an account require the same trading sessions"
                     )
 
+        report(progress, "admission", 0, len(instances))
         if authority is not None:
             authority_days = {
                 day
@@ -1679,7 +1680,6 @@ def run_batch(
         pending_weights: list[tuple[int, Any, Any]] = []
         # Each instance is budgeted within its own account.
         prepared = []
-        report(progress, "admission", 0, len(instances))
         for index, instance in enumerate(instances, start=1):
             strategy = instance.strategy
             declaration = instance.declaration

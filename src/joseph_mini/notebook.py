@@ -121,9 +121,19 @@ def show_config(config: Config) -> None:
         ]
         if dal.get("corporate_actions") == {"source": "daily_bars"}:
             groups["Data sources"].append("Corporate actions: daily_bars (same revision)")
-    if data.get("decision_path") == "composed" and isinstance(universe, list):
+    if (
+        data.get("decision_path") == "composed"
+        and isinstance(universe, list)
+        and isinstance(dal, dict)
+        and dal.get("corporate_actions") == {"source": "daily_bars"}
+        and data.get("execution", "immediate") == "immediate"
+        and all(
+            item.get("schedule", {}).get("at") == "trading_day_close"
+            for item in data.get("strategies", [])
+        )
+    ):
         groups["Prices"] = ["Execution and valuation: raw close"]
-        if data.get("factors"):
+        if data.get("factors") and all(f.get("inputs") == ["adj_close"] for f in data["factors"]):
             groups["Prices"].insert(
                 0, "adj_close: raw close adjusted for distributions and share conversions"
             )
