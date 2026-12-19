@@ -197,6 +197,11 @@ def _bind(
         columns={
             key: tuple(factor_specs[key].instruments) for key in (source, risk) if key is not None
         },
+        inputs={
+            key: (factor_specs[key].inputs or ["adj_close"])[0]
+            for key in (source, risk)
+            if key is not None
+        },
         signal_source=source,
         risk=risk,
         instruments=tuple(entry.instruments),
@@ -227,6 +232,7 @@ class ComposedDecision:
         portfolio: Any,
         factors: dict[str, tuple[Any, int]],
         columns: dict[str, tuple[str, ...]],
+        inputs: dict[str, str],
         signal_source: str | None,
         risk: str | None,
         instruments: tuple[str, ...],
@@ -255,6 +261,10 @@ class ComposedDecision:
         self._portfolio = portfolio
         self._factors = factors
         self._columns = columns
+        fields = set(inputs.values())
+        if len(fields) > 1:
+            raise ValueError("mixed factor input fields are unsupported")
+        self._price_field = next(iter(fields), "adj_close")
         self._signal_source = signal_source
         self._risk = risk
         self._instruments = instruments
@@ -393,7 +403,7 @@ class ComposedDecision:
             if day > boundary:
                 continue
             symbol = str(row["symbol"])
-            adjusted = row.get("adj_close")
+            adjusted = row.get(self._price_field)
             if (
                 isinstance(adjusted, bool)
                 or not isinstance(adjusted, (int, float))

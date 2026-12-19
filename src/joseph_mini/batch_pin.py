@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from joseph_api import RevisionRecord
+from joseph_dal.preflight import PreflightResult
 
 
 def read_expected_record(
@@ -25,3 +26,25 @@ def read_expected_record(
             if expected.samefile(root / receipt_name):
                 raise ValueError("expected record must be independent of the receipt")
     return RevisionRecord.model_validate_json(expected.read_text())
+
+
+def _provenance(capability: str, provider: str, result: PreflightResult) -> dict[str, Any]:
+    revisions: list[dict[str, Any]] = []
+    for row in sorted(
+        result.manifest["revisions"],
+        key=lambda row: (row["record"]["revision_id"], repr(row["scope"])),
+    ):
+        record = row["record"]
+        revisions.append(
+            {
+                "source": record["source"],
+                "revision_id": record["revision_id"],
+                "content_digest": record["content_digest"],
+                "scope": row["scope"],
+            }
+        )
+    return {
+        "capability": capability,
+        "provider": provider,
+        "revisions": revisions,
+    }

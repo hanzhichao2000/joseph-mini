@@ -23,6 +23,7 @@ src/joseph_mini/batch_authority.py
 src/joseph_mini/batch_cli.py
 src/joseph_mini/batch_config.py
 src/joseph_mini/batch_pin.py
+src/joseph_mini/batch_progress.py
 src/joseph_mini/batch_results.py
 src/joseph_mini/batch_signals.py
 src/joseph_mini/cli.py

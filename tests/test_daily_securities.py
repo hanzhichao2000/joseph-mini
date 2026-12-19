@@ -911,3 +911,50 @@ def test_delayed_partial_target_books_once_then_stops(side, offset, cancelled):
     assert owner._oms.snapshot(order.order_id).filled_quantity == 4
     assert len(owner._day.fills) == 1
     accounting.apply.assert_called_once()
+
+
+def test_explicit_daily_terms_binding_requires_pinned_evidence():
+    from pydantic import ValidationError
+
+    from joseph_mini.batch_config import DalConfig
+
+    base = {
+        "sources": {"daily_bars": ["fixture"]},
+        "corporate_actions": {"source": "daily_bars"},
+    }
+    with pytest.raises(ValidationError):
+        DalConfig.model_validate(base)
+    configured = DalConfig.model_validate(
+        {
+            **base,
+            "revisions": {"daily_bars": ["/revision"]},
+            "expected_records": {"daily_bars": "/independent-record.json"},
+        }
+    )
+    assert configured.corporate_actions.source == "daily_bars"
+    with pytest.raises(ValidationError):
+        DalConfig.model_validate({**base, "corporate_actions": {"source": "other"}})
+
+
+def test_verified_daily_terms_reject_missing_scope_and_wrong_revision():
+    from types import SimpleNamespace
+
+    from joseph_mini.daily_securities import _daily_terms
+
+    day = date(2025, 1, 2)
+    pin = SimpleNamespace(capability_id="daily_bars", window=SimpleNamespace(start=day, end=day))
+    config = SimpleNamespace(universe=[SimpleNamespace(symbol=SYMBOL)], model_dump=dict)
+    provider = SimpleNamespace(daily_terms=lambda _: ({SYMBOL: day}, {}))
+    with pytest.raises(ValueError, match="cannot verify"):
+        _daily_terms(provider, config, pin)
+    provider.verified_daily_terms = lambda _: ({SYMBOL: day}, {}, pin)
+    assert _daily_terms(provider, config, pin) == ({SYMBOL: day}, {})
+    provider.verified_daily_terms = lambda _: ({SYMBOL: day}, {}, None)
+    with pytest.raises(ValueError, match="revision mismatch"):
+        _daily_terms(provider, config, pin)
+    provider.verified_daily_terms = lambda _: ({}, {}, pin)
+    with pytest.raises(ValueError, match="incomplete action scope"):
+        _daily_terms(provider, config, pin)
+    provider.verified_daily_terms = lambda _: ({SYMBOL: day}, {(date(2025, 1, 3), SYMBOL): {}}, pin)
+    with pytest.raises(ValueError, match="outside action coverage"):
+        _daily_terms(provider, config, pin)

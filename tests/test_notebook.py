@@ -1,3 +1,4 @@
+import os
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -126,9 +127,11 @@ def test_failed_cli_logs_are_private_and_error_redacted(tmp_path, monkeypatch):
     def failed(*args, **kwargs):
         assert "PYTHONPATH" not in kwargs["env"]
         assert kwargs["cwd"] == tmp_path
-        return SimpleNamespace(returncode=3, stdout="private", stderr="secret value")
+        kwargs["stdout"].write("private")
+        kwargs["stderr"].write("secret value")
+        return SimpleNamespace(wait=lambda: 3)
 
-    monkeypatch.setattr(batch.subprocess, "run", failed)
+    monkeypatch.setattr(batch.subprocess, "Popen", failed)
     config = batch.Config(settings(), tmp_path / "batch.yaml")
     with pytest.raises(RuntimeError) as caught:
         batch.run(config)
@@ -257,3 +260,88 @@ def test_notebook_errors_hide_traceback_and_leave_unexpected_errors_visible(tmp_
     source.write_text("dal: {}")
     with pytest.raises(ZeroDivisionError, match="unexpected bug"):
         batch.load(source)
+
+
+def test_display_declared_inputs_and_price_policy(capsys, tmp_path):
+    data = settings()
+    data["decision_path"] = "composed"
+    data["factors"] = [{"id": "f", "klass": "Momentum", "inputs": ["adj_close"]}]
+    batch.show_config(batch.Config(data, tmp_path / "config.yaml"))
+    out = capsys.readouterr().out
+    assert "inputs=adj_close" in out
+    assert "Execution and valuation: raw close" in out
+
+
+def test_account_action_examples_after_result_validation(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("exchange_calendars")
+    data = settings()
+    data["dal"]["corporate_actions"] = {"source": "daily_bars"}
+    run = batch.Run(batch.Config(data, tmp_path / "batch.yaml"), tmp_path / "out", tmp_path)
+    result = published()
+    result.run["strategies"][0]["identity"] = {
+        "source_actions": {"distributions": 2, "conversions": 0, "halts": 0}
+    }
+    result.instances["one"].tables["daily"] = (
+        result.instances["one"]
+        .tables["daily"]
+        .append_column(
+            "corporate_actions",
+            pa.array(['[{"action":"dividend_accrued","symbol":"S","amount":2}]', "[]"]),
+        )
+    )
+    monkeypatch.setattr(batch, "_read_results", lambda _: result)
+    batch.read_results(run, calendar="XSHG")
+    out = capsys.readouterr().out
+    assert "2 distributions" in out and "1 accruals" in out
+    del result.run["strategies"][0]["identity"]
+    with pytest.raises(batch.NotebookRunError):
+        batch.read_results(run, calendar="XSHG")
+
+
+def test_progress_uses_dedicated_safe_events(tmp_path, monkeypatch):
+    ipy_display = pytest.importorskip("IPython.display")
+
+    import joseph_mini
+
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr(batch.tempfile, "mkdtemp", lambda **_: str(tmp_path))
+    monkeypatch.setattr(
+        batch.shutil, "which", lambda _: str(Path(batch.sys.executable).with_name("joseph"))
+    )
+    monkeypatch.setattr(
+        batch.sysconfig,
+        "get_path",
+        lambda _: str(Path(joseph_mini.__file__).resolve().parent.parent),
+    )
+    shown = []
+
+    class Handle:
+        def update(self, value):
+            shown.append(value)
+
+    monkeypatch.setattr(
+        ipy_display, "display", lambda value, **_: (shown.append(value), Handle())[1]
+    )
+
+    def start(args, **kwargs):
+        assert "secret" not in str(args)
+        kwargs["stderr"].write("secret diagnostic")
+        os.write(kwargs["pass_fds"][0], b"replay 1 2\nsecret diagnostic\n")
+        return SimpleNamespace(wait=lambda: 1)
+
+    monkeypatch.setattr(batch.subprocess, "Popen", start)
+    with pytest.raises(batch.NotebookRunError):
+        batch.run(batch.Config(settings(), tmp_path / "batch.yaml"), progress=True)
+    assert shown == ["Batch: starting", batch.progress_text("replay", 1, 2), "Batch failed"]
+    assert "50%" in shown[1]
+    assert (tmp_path / "stderr.log").read_text() == "secret diagnostic"
+
+
+def test_progress_counts_sessions_across_accounts():
+    from joseph_mini.batch_progress import ReplayProgress
+
+    seen = []
+    replay = ReplayProgress(lambda *event: seen.append(event), [2, 3])
+    for _ in range(5):
+        replay.advance()
+    assert seen == [("replay", i, 5) for i in range(6)]

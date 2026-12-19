@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from joseph_dal import CoverageCell
 
 from joseph_mini.as_of import AsOfView, _instant, _visible_row
+from joseph_mini.batch_progress import ReplayProgress
 from joseph_mini.trading.day_engine import DayResult
 from joseph_mini.trading.models import Bar, Position
 from joseph_mini.trading.sizing import WholeLots
@@ -41,14 +42,27 @@ def _declared_unit(strategy: Any) -> int:
 
 
 def _daily_terms(
-    provider: Any, config: Any
+    provider: Any, config: Any, expected: Any = None
 ) -> tuple[dict[str, date], dict[tuple[date, str], dict[str, Any]]] | None:
     """Validate the provider's dated listings and security events before any data loads."""
 
-    daily_terms = getattr(provider, "daily_terms", None)
-    if not callable(daily_terms):
-        return None
-    listings, events = daily_terms(config.model_dump())
+    if expected is not None:
+        verified = getattr(provider, "verified_daily_terms", None)
+        if not callable(verified):
+            raise ValueError("provider cannot verify daily action coverage")
+        listings, events, record = verified(config.model_dump())
+        if record != expected or expected.capability_id != "daily_bars" or expected.window is None:
+            raise ValueError("daily action revision mismatch")
+        if set(listings) != {item.symbol for item in config.universe}:
+            raise ValueError("incomplete action scope")
+        for day, symbol in events:
+            if symbol not in listings or not expected.window.start <= day <= expected.window.end:
+                raise ValueError("event outside action coverage")
+    else:
+        daily_terms = getattr(provider, "daily_terms", None)
+        if not callable(daily_terms):
+            return None
+        listings, events = daily_terms(config.model_dump())
     if not isinstance(listings, Mapping) or not isinstance(events, Mapping):
         raise TypeError("daily terms must be listings and security event mappings")
     for symbol, listed in listings.items():
@@ -155,8 +169,21 @@ def adapt_daily(strategy: Any, config: Any, providers: Any) -> Any:
         or not 0 < config.trading_gateway.params.get("participation", 0) <= 1
     ):
         raise ValueError("unsupported daily security execution settings")
-    terms = _daily_terms(provider, config)
-    return DailySecurity(strategy, tuple(item.symbol for item in config.universe), terms)
+    expected = None
+    if getattr(config.dal, "corporate_actions", None) is not None:
+        from joseph_mini.batch_pin import read_expected_record
+
+        expected = read_expected_record(
+            config.dal.expected_records["daily_bars"],
+            config.dal.revisions["daily_bars"],
+            sources,
+            providers,
+        )
+    terms = _daily_terms(provider, config, expected)
+    security = DailySecurity(strategy, tuple(item.symbol for item in config.universe), terms)
+    if expected is not None and expected.window is not None:
+        security.action_window = (expected.window.start, expected.window.end)
+    return security
 
 
 class DailySecurity:
@@ -189,6 +216,7 @@ class DailySecurity:
             )
         )
         self.listings: dict[str, date] = dict(listings)
+        self.action_window: tuple[date, date] | None = None
         self.security_events: dict[tuple[date, str], dict[str, Any]] = dict(events)
         self.snapshots: dict[date, dict[str, float] | None] = {}
         self.traces: dict[date, dict[str, Any]] = {}
@@ -199,13 +227,29 @@ class DailySecurity:
         self.rows: dict[date, dict[str, dict[str, Any]]] = {}
         self._day_bars: dict[date, tuple[dict[str, Bar], datetime]] = {}
 
-    def describe(self) -> dict[str, str]:
-        return {"clock": "daily_bars", "primary_instrument": self.symbol, "timezone": self.timezone}
+    def describe(self) -> dict[str, Any]:
+        identity: dict[str, Any] = {
+            "clock": "daily_bars",
+            "primary_instrument": self.symbol,
+            "timezone": self.timezone,
+        }
+        if self.action_window:
+            actions = self.security_events.values()
+            identity["source_actions"] = {
+                "distributions": sum(bool(a.get("dividend")) for a in actions),
+                "conversions": sum(a.get("split", 1) != 1 for a in actions),
+                "halts": sum(a.get("tradable") is False for a in actions),
+            }
+        return identity
 
     def plan(self, sessions: list[date], warmup: list[date]) -> None:
         self.sessions = tuple(sessions)
         self.warmup_dates = tuple(warmup)
         self.calendar = (*self.warmup_dates, *self.sessions)
+        if self.action_window and self.calendar:
+            start, end = self.action_window
+            if self.calendar[0] < start or self.calendar[-1] > end:
+                raise ValueError("daily actions must cover warm-up and replay")
         bind = getattr(self.source, "bind_daily_eligibility", None)
         if callable(bind):
             # The host demands the same grid: listing dates and suspended cells
@@ -544,6 +588,7 @@ def _run_direct_days(
     multiplier: dict[str, float],
     margin_rates: dict[str, float],
     settings: _DecisionSettings,
+    progress: ReplayProgress | None = None,
 ) -> tuple[tuple[date, DayResult], ...]:
     from joseph_mini.batch import BatchError, _record_date
 
@@ -583,6 +628,8 @@ def _run_direct_days(
             **options,
         )
         results.append((day, result))
+        if progress is not None:
+            progress.advance()
         positions = result.positions
     if hasattr(strategy, "decisions"):
         records = list(strategy.decisions)

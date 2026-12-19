@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -10,13 +11,17 @@ import sys
 import sysconfig
 import tempfile
 import traceback
+from collections import Counter
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 import yaml
 
 from joseph_mini.batch_config import read_config
+from joseph_mini.batch_progress import progress_text
 from joseph_mini.batch_results import PublishedBatch
 from joseph_mini.batch_results import read_results as _read_results
 
@@ -114,6 +119,14 @@ def show_config(config: Config) -> None:
             f"{_public_name(name)}: {', '.join(_public_name(item) for item in providers)}"
             for name, providers in dal["sources"].items()
         ]
+        if dal.get("corporate_actions") == {"source": "daily_bars"}:
+            groups["Data sources"].append("Corporate actions: daily_bars (same revision)")
+    if data.get("decision_path") == "composed" and isinstance(universe, list):
+        groups["Prices"] = ["Execution and valuation: raw close"]
+        if data.get("factors"):
+            groups["Prices"].insert(
+                0, "adj_close: raw close adjusted for distributions and share conversions"
+            )
     gateway = data.get("trading_gateway", {})
     if isinstance(gateway, dict) and gateway.get("klass"):
         line = _public_name(gateway["klass"])
@@ -149,7 +162,7 @@ def show_config(config: Config) -> None:
                     shown.append(f"factor={factor}")
             implementations.setdefault((klass, tuple(shown)), []).append(name)
             refs = []
-            for key in ("portfolio", "signals", "factors", "instruments"):
+            for key in ("portfolio", "signals", "factors", "instruments", "inputs"):
                 value = item.get(key)
                 if isinstance(value, str):
                     refs.append(f"{key}={_public_name(value)}")
@@ -209,7 +222,7 @@ def show_config(config: Config) -> None:
         Console(width=120).print(tree, markup=False, highlight=False)
 
 
-def run(config: Config) -> Run:
+def run(config: Config, *, progress: bool | None = None) -> Run:
     work = Path(tempfile.mkdtemp(prefix="joseph-batch-"))
     work.chmod(0o700)
     try:
@@ -229,29 +242,98 @@ def run(config: Config) -> Run:
         config_path.write_text(yaml.safe_dump(config.data, sort_keys=False), encoding="utf-8")
         config_path.chmod(0o600)
         env = {key: val for key, val in os.environ.items() if key != "PYTHONPATH"}
-        result = subprocess.run(
-            [
-                command,
-                "batch",
-                "--path-config",
-                str(config_path),
-                "--dir-output",
-                str(work / "output"),
-            ],
-            cwd=work,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        (work / "stdout.log").write_text(result.stdout, encoding="utf-8")
-        (work / "stderr.log").write_text(result.stderr, encoding="utf-8")
-        if result.returncode:
-            raise RuntimeError(f"batch exited with status {result.returncode}")
+        started = monotonic()
+        display_handle = None
+        if progress is not False and os.name == "posix" and not os.environ.get("CI"):
+            try:
+                shell = import_module("IPython").get_ipython()
+                if progress or getattr(shell, "kernel", None) is not None:
+                    display_handle = import_module("IPython.display").display(
+                        "Batch: starting", display_id=True
+                    )
+            except ImportError:
+                pass
+        progress = display_handle is not None
+        read_fd, write_fd = os.pipe() if progress else (-1, -1)
+        command_args = [
+            command,
+            "batch",
+            "--path-config",
+            str(config_path),
+            "--dir-output",
+            str(work / "output"),
+        ]
+        if progress:
+            command_args.extend(["--progress-fd", str(write_fd)])
+        else:
+            command_args.append("--no-progress")
+        try:
+            with (
+                (work / "stdout.log").open("w", encoding="utf-8") as stdout,
+                (work / "stderr.log").open("w", encoding="utf-8") as stderr,
+            ):
+                process = subprocess.Popen(
+                    command_args,
+                    cwd=work,
+                    env=env,
+                    stdout=stdout,
+                    stderr=stderr,
+                    pass_fds=(write_fd,) if progress else (),
+                )
+                if progress:
+                    os.close(write_fd)
+                    write_fd = -1
+                    with os.fdopen(read_fd, encoding="utf-8") as events:
+                        read_fd = -1
+                        for line in events:
+                            match = re.fullmatch(
+                                r"(validation|planning|admission|replay|publication) (\d+) (\d+)\n",
+                                line,
+                            )
+                            if match and display_handle is not None:
+                                phase, done, total = match.groups()
+                                display_handle.update(progress_text(phase, int(done), int(total)))
+                status = process.wait()
+        finally:
+            if read_fd >= 0:
+                os.close(read_fd)
+            if write_fd >= 0:
+                os.close(write_fd)
+        if status:
+            if display_handle is not None:
+                display_handle.update("Batch failed")
+            raise RuntimeError(f"batch exited with status {status}")
+        if display_handle is not None:
+            display_handle.update(f"Batch complete · {monotonic() - started:.1f} s")
         return Run(config, work / "output", work)
     except (OSError, RuntimeError, yaml.YAMLError):
         (work / "diagnostic.log").write_text(traceback.format_exc(), encoding="utf-8")
         raise NotebookRunError(f"Batch failed; inspect protected run {work.name}.") from None
+
+
+def _action_summary(records: list[dict[str, Any]], result: PublishedBatch) -> list[str]:
+    # One shared input revision, but an event can affect several funded accounts.
+    sources = [item["identity"]["source_actions"] for item in records]
+    counts = sources[0]
+    keys = ("distributions", "conversions", "halts")
+    if any(source != counts for source in sources) or any(
+        type(counts[k]) is not int or counts[k] < 0 for k in keys
+    ):
+        raise ValueError("inconsistent daily action coverage")
+    effects: Counter[str] = Counter()
+    for instance in result.instances.values():
+        for raw in instance.tables["daily"]["corporate_actions"].to_pylist():
+            actions = json.loads(raw)
+            if not isinstance(actions, list):
+                raise TypeError("invalid corporate actions")
+            effects.update(a["action"] for a in actions)
+    return [
+        "Source revision: " + ", ".join(f"{counts[k]} {k}" for k in keys),
+        (
+            f"Across accounts: {effects['dividend_accrued']} accruals, "
+            f"{effects['dividend_paid']} payments, {effects['conversion']} conversions"
+        ),
+    ]
 
 
 def read_results(run: Run, *, calendar: str) -> PublishedBatch:
@@ -289,10 +371,17 @@ def read_results(run: Run, *, calendar: str) -> PublishedBatch:
                 or instance.tables["daily"].column("trading_date").to_pylist() != sessions
             ):
                 raise ValueError("incomplete calendar")
+        summary = (
+            _action_summary(records, result)
+            if settings.get("dal", {}).get("corporate_actions")
+            else []
+        )
         account_word = "account" if len(owners) == 1 else "accounts"
         print(
             f"Results: {len(owners)} {account_word}, {len(sessions)} sessions; run {run.work.name}"
         )
+        for line in summary:
+            print(line)
         return result
     except (OSError, ValueError, TypeError, KeyError, IndexError):
         (run.work / "diagnostic.log").write_text(traceback.format_exc(), encoding="utf-8")

@@ -420,6 +420,15 @@ the strategy can use the proceeds to buy more. A cancelled purchase leaves
 that opportunity open. A subsequent buy fill restores the usual holding
 rule, as does reaching the target. A zero weight still requests an exit.
 
+An optional `dal.corporate_actions: {source: daily_bars}` selects terms from
+the same pinned daily revision and requires an independent expected record and
+a provider implementing `verified_daily_terms(config)`. The returned listings
+must cover the universe, events must be in scope and the admitted record must
+match the external pin and cover both warm-up and replay. The notebook reports
+counts across the selected source revision separately from effects on accounts.
+The provider must validate its
+revision and event coverage; missing evidence must not be represented as zero events.
+
 ### Composed daily decisions
 
 Set `decision_path: composed` with `mode: event`, a `timezone` and the explicit
@@ -438,7 +447,10 @@ registration while the declared path is preserved in configuration. The host add
 the strategy's source and clock bindings described below. The installed Alpha must provide the composed roles,
 otherwise the run names the missing class before any data loads.
 
-- `factors`: optionally narrow `instruments` and, when the constructor accepts it, a
+- `factors`: declare `inputs: [adj_close]` for the adjusted close used by the
+  factor. Omitting `inputs` preserves the legacy adjusted-close binding; empty or
+  unsupported inputs are rejected before data access. Execution and valuation use
+  raw `close`. Optionally narrow `instruments` and, when the constructor accepts it, a
 `lookback`. Optional `subscriptions` are `{event: bar, instruments, interval: 1d}`
 inside those instruments.
 - `signal_generators`: pass exactly one declared factor through to `factors`.
@@ -626,7 +638,7 @@ from joseph_mini.experimental.performance import performance
 
 config = batch.load("batch.yaml", revisions_root="path-to-frozen-inputs")
 batch.show_config(config)
-run = batch.run(config)
+run = batch.run(config)  # use progress=False to hide progress
 results = batch.read_results(run, calendar="XSHG")
 report = performance(results)
 display(report.net, report.summary, report.annual_returns)
@@ -636,6 +648,9 @@ report.plot(strategies=["strategy"])
 When supplied, the frozen input root contains a directory for each configured data capability and
 an independent `expected/<capability>.json` file, outside the revision and not an alias of its
 receipt. Without it, the existing configuration is used.
+During a notebook run, progress shows the current stage and completed sessions when known.
+Set `progress=False` to disable it; CI runs stay quiet. The CLI shows progress on interactive
+terminals and accepts `--no-progress` to turn it off. Only a successful run shows completion.
 Batch output and diagnostic logs remain in a private local directory; `run.output` identifies the
 published results for independent checks. The command must be installed in the notebook kernel's
 Python environment.

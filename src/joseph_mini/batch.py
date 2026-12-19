@@ -55,7 +55,8 @@ from joseph_mini.batch_config import (
     open_configured_execution,
     validate_execution_config,
 )
-from joseph_mini.batch_pin import read_expected_record
+from joseph_mini.batch_pin import _provenance, read_expected_record
+from joseph_mini.batch_progress import Progress, ReplayProgress, report
 from joseph_mini.batch_results import (
     BatchInstanceResult,
     _WindowReceipt,
@@ -266,28 +267,6 @@ def _decode(
     return _payloads(_merged_events(capability, result)), _provenance(capability, provider, result)
 
 
-def _provenance(capability: str, provider: str, result: PreflightResult) -> dict[str, Any]:
-    revisions: list[dict[str, Any]] = []
-    for row in sorted(
-        result.manifest["revisions"],
-        key=lambda row: (row["record"]["revision_id"], repr(row["scope"])),
-    ):
-        record = row["record"]
-        revisions.append(
-            {
-                "source": record["source"],
-                "revision_id": record["revision_id"],
-                "content_digest": record["content_digest"],
-                "scope": row["scope"],
-            }
-        )
-    return {
-        "capability": capability,
-        "provider": provider,
-        "revisions": revisions,
-    }
-
-
 def _replay(
     config: BatchConfig,
     strategy: _DirectStrategy,
@@ -296,6 +275,7 @@ def _replay(
     cost_inputs: CostInputs,
     settings: _DecisionSettings,
     account: AccountConfig,
+    progress: ReplayProgress | None = None,
 ) -> tuple[tuple[date, DayResult], ...]:
     start, end = _window(config)
     plans = strategy.prepare(start, end, events)
@@ -326,7 +306,9 @@ def _replay(
         route=funded,
         execution=open_configured_execution(config) if funded else None,
     )
-    return _run_direct_days(engine, strategy, days, plans, multiplier, margin_rates, settings)
+    return _run_direct_days(
+        engine, strategy, days, plans, multiplier, margin_rates, settings, progress
+    )
 
 
 def _load_plugins(
@@ -1284,8 +1266,10 @@ def run_batch(
     output: Path,
     date_source: str = "config",
     runtime: RuntimeContext | None = None,
+    progress: Progress | None = None,
 ) -> None:
     """Validate registrations, plan sessions, resolve demands, then replay and publish a batch."""
+    report(progress, "validation")
     modules, registrations = _load_plugins(
         config.plugins, composed=config.decision_path is not None
     )
@@ -1506,6 +1490,7 @@ def run_batch(
         detail = str(exc) if type(exc) is ValueError else _admission_error_message(exc)
         raise BatchError(f"invalid contract authority: {detail}") from exc
     admission_cache.authority = authority
+    report(progress, "planning")
     with TemporaryDirectory(prefix="joseph-batch-") as temp, ExitStack() as replay_scope:
         pinned_work = Path(temp) / "pinned"
         if config.dal.revisions.get(CALENDAR):
@@ -1694,6 +1679,7 @@ def run_batch(
         pending_weights: list[tuple[int, Any, Any]] = []
         # Each instance is budgeted within its own account.
         prepared = []
+        report(progress, "admission", 0, len(instances))
         for index, instance in enumerate(instances, start=1):
             strategy = instance.strategy
             declaration = instance.declaration
@@ -1748,6 +1734,7 @@ def run_batch(
                 base_dir=base_dir,
                 provenance=provenance,
             )
+            report(progress, "admission", index, len(instances))
             prepared.append(
                 (instance_id, instance, events, admitted_inputs, provenance, cost_inputs)
             )
@@ -1779,6 +1766,9 @@ def run_batch(
         }
         pool_sizes = Counter(pools.values())
         funding = {key: SessionFunding(shares[i] * pool_sizes[key]) for i, key in pools.items()}
+        replay = ReplayProgress(
+            progress, (len(getattr(i.strategy, "sessions", ())) for i in instances)
+        )
         for instance_id, instance, events, admitted_inputs, provenance, cost_inputs in prepared:
             index = len(published)
             share = shares[index]
@@ -1842,6 +1832,7 @@ def run_batch(
                         cost_inputs,
                         instance.settings,
                         account,
+                        replay,
                     )
             except BatchError:
                 raise
@@ -1956,9 +1947,11 @@ def run_batch(
                     for index in pool:
                         worker, strategy = workers[index]
                         advance(index, worker, strategy, (count, changes.get(index, 0.0)))
+                        replay.advance()
         finally:
             for worker, _ in workers.values():
                 worker.close()
+    report(progress, "publication")
     write_results(
         output,
         start,

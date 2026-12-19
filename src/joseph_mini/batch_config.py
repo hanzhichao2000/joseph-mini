@@ -284,6 +284,15 @@ def _check_instruments(values: list[str], universe: list[str] | None, label: str
 
 
 class FactorConfig(ComponentConfig):
+    inputs: list[Literal["adj_close"]] | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @field_validator("inputs", mode="before")
+    @classmethod
+    def check_inputs(cls, value: Any) -> Any:
+        if value != ["adj_close"]:
+            raise ValueError("factor inputs must be [adj_close]")
+        return value
+
     instruments: list[str] = Field(default_factory=list, exclude_if=_unset)
     subscriptions: list[SubscriptionConfig] = Field(default_factory=list, exclude_if=_unset)
 
@@ -463,11 +472,20 @@ class UniverseConfig(BaseModel):
         return self
 
 
+class CorporateActionsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: Literal["daily_bars"]
+
+
 class DalConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     sources: dict[Name, Annotated[list[Name], Field(min_length=1)]] = Field(min_length=1)
     cache_dir: Path | None = None
+    corporate_actions: CorporateActionsConfig | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     revisions: dict[Name, Annotated[list[Path], Field(min_length=1)]] = Field(default_factory=dict)
     replay_manifests: dict[Name, Path] = Field(default_factory=dict)
     expected_records: dict[Name, Path] = Field(default_factory=dict)
@@ -483,6 +501,15 @@ class DalConfig(BaseModel):
             for capability in self.expected_records
         ):
             raise ValueError("expected records require exactly one revision per capability")
+        if self.corporate_actions is not None and (
+            "daily_bars" not in self.sources
+            or len(self.sources["daily_bars"]) != 1
+            or len(self.revisions.get("daily_bars", [])) != 1
+            or "daily_bars" not in self.expected_records
+        ):
+            raise ValueError(
+                "corporate actions require one pinned daily_bars revision and expected record"
+            )
         pinned = self.revisions.keys() | self.replay_manifests.keys()
         if self.revisions.keys() & self.replay_manifests.keys():
             raise ValueError("revisions and replay manifests are mutually exclusive")
@@ -692,7 +719,7 @@ class BatchConfig(BaseModel):
                     "strategy signals, instruments and subscriptions need decision_path"
                 )
         for factor in self.factors:
-            if factor.model_fields_set & {"instruments", "subscriptions"}:
+            if factor.model_fields_set & {"instruments", "subscriptions", "inputs"}:
                 raise ConfigError("factor instruments and subscriptions require decision_path")
         if any("subscriptions" in portfolio.model_fields_set for portfolio in self.portfolios):
             raise ConfigError("portfolio subscriptions require decision_path")

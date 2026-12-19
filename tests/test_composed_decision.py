@@ -1949,3 +1949,37 @@ def test_five_session_schedule_keeps_review_anchor(roles):
     assert [old.decide(stamp(i), view(i)) for i in (2, 7)] == [
         new.decide(stamp(i), view(i)) for i in (2, 7)
     ]
+
+
+@pytest.mark.parametrize(
+    "inputs", [[], None, ["close"], ["adj_close", "close"], ["adj_close", "adj_close"], "adj_close"]
+)
+def test_factor_rejects_invalid_explicit_inputs(inputs):
+    from pydantic import ValidationError
+
+    from joseph_mini.batch_config import FactorConfig
+
+    with pytest.raises(ValidationError):
+        FactorConfig.model_validate({"id": "f", "klass": "Momentum", "inputs": inputs})
+
+
+def test_factor_input_binding_and_legacy_default():
+    from joseph_mini.batch_config import FactorConfig
+
+    explicit = FactorConfig.model_validate(
+        {"id": "f", "klass": "Momentum", "inputs": ["adj_close"]}
+    )
+    legacy = FactorConfig.model_validate({"id": "f", "klass": "Momentum"})
+    assert explicit.inputs == ["adj_close"]
+    assert legacy.inputs is None
+    assert "inputs" not in legacy.model_dump()
+
+
+def test_explicit_adjusted_inputs_drive_the_same_factor_values(roles):
+    doc = document()
+    for factor in doc["factors"]:
+        factor["inputs"] = ["adj_close"]
+    built = host(roles, doc)
+    rows = [{**bar(i, symbol), "close": 9999.0} for i in range(1, 4) for symbol in SYMBOLS]
+    built.decide(stamp(3), window_view(rows, 3))
+    assert built.trace[-1]["factors"]["trend"]["values"][SYMBOLS[1]] == pytest.approx(0.2)
