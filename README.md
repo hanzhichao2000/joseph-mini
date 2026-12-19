@@ -428,18 +428,27 @@ loader apply, and every composed field is rejected on the ordinary path. One
 account with a positive integer `lot_size` and one portfolio serve one strategy;
 several strategies on one portfolio or account are not implemented. Each role
 names its class from the installed Alpha registries and passes `params` to its
-constructor, adding only the strategy's source and clock bindings described
-below. The installed Alpha must provide the composed roles,
+constructor. A fully qualified class path must match the registered factory's
+module and name, for example `joseph_alpha.components.Momentum` or
+`joseph_alpha.signals.ReturnScore`; it never imports an arbitrary configured path.
+Existing short registry names remain supported for compatibility; prefer full
+paths for new configurations as short names are phased out. The gateway path
+`joseph_trading_gw_bar.BarGateway` binds to the existing `NaiveBarGateway`
+registration while the declared path is preserved in configuration. The host adds
+the strategy's source and clock bindings described below. The installed Alpha must provide the composed roles,
 otherwise the run names the missing class before any data loads.
 
 - `factors`: optionally narrow `instruments` and, when the constructor accepts it, a
 `lookback`. Optional `subscriptions` are `{event: bar, instruments, interval: 1d}`
 inside those instruments.
 - `signal_generators`: pass exactly one declared factor through to `factors`.
+Factor and signal subscriptions may be omitted when their daily input is implied.
 - `strategies`: consume one signal inside their `instruments`, or no signal only when
 the registered strategy declares `accepts_no_signal = True`, and declare
-one clock `{event: clock, schedule: session_close, every_sessions: N}` with an
-optional `once_when_ready: true`. A constructor parameter `factor` or
+`schedule: {at: trading_day_close, every_trading_days: N}` with optional
+`once_when_ready: true` inside `schedule`. The existing clock subscription
+`{event: clock, schedule: session_close, every_sessions: N}` remains supported;
+declaring both forms is an error. A constructor parameter `factor` or
 `rebalance_interval` receives the signal's factor (or `None`) and the clock interval; an
 explicit value must agree.
 - `portfolios`: `params` reach the constructor unchanged, so gross exposure stays

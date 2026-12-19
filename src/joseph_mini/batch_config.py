@@ -35,6 +35,20 @@ from joseph_mini.oms import (
 )
 
 DEFAULT_BAR_GATEWAY = "NaiveBarGateway"
+PUBLIC_BAR_GATEWAY = "joseph_trading_gw_bar.BarGateway"
+
+
+def _gateway_registration(name: str) -> str:
+    if name != PUBLIC_BAR_GATEWAY:
+        return name
+    factory = joseph_trading_gw.discover_gateways().get(DEFAULT_BAR_GATEWAY)
+    if (getattr(factory, "__module__", None), getattr(factory, "__name__", None)) != (
+        "joseph_trading_gw_bar",
+        "BarGateway",
+    ):
+        raise ConfigError("registered bar gateway does not match its public path")
+    return DEFAULT_BAR_GATEWAY
+
 
 Name = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", strict=True)]
 
@@ -284,12 +298,33 @@ class PortfolioConfig(ComponentConfig):
     subscriptions: list[SubscriptionConfig] = Field(default_factory=list, exclude_if=_unset)
 
 
+class StrategySchedule(BaseModel):
+    """Session-close review cadence, expressed without transport subscriptions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    at: Literal["trading_day_close"]
+    every_trading_days: int = Field(gt=0, strict=True)
+    once_when_ready: bool = Field(default=False, strict=True)
+
+
 class StrategyConfig(ComponentConfig):
     portfolio: str = Field(min_length=1)
     accounts: list[str] = Field(min_length=1)
     signals: list[str] = Field(default_factory=list, exclude_if=_unset)
+    schedule: StrategySchedule | None = Field(default=None, exclude_if=_unset)
     instruments: list[str] = Field(default_factory=list, exclude_if=_unset)
     subscriptions: list[SubscriptionConfig] = Field(default_factory=list, exclude_if=_unset)
+
+    def clock_subscription(self) -> SubscriptionConfig:
+        if self.schedule is not None:
+            return SubscriptionConfig(
+                event="clock",
+                schedule="session_close",
+                every_sessions=self.schedule.every_trading_days,
+                once_when_ready=self.schedule.once_when_ready,
+            )
+        return next(sub for sub in self.subscriptions if sub.event == "clock")
 
     @property
     def account(self) -> str:
@@ -359,7 +394,9 @@ class GatewayConfig(BaseModel):
 
     def validate_pricing(self) -> None:
         try:
-            self._effective = joseph_trading_gw.validate_gateway_params(self.klass, self.params)
+            self._effective = joseph_trading_gw.validate_gateway_params(
+                _gateway_registration(self.klass), self.params
+            )
         except (joseph_trading_gw.GatewayError, ValueError, TypeError):
             raise ConfigError("invalid trading_gateway.params") from None
 
@@ -497,7 +534,7 @@ class BatchConfig(BaseModel):
 
     @property
     def gateway(self) -> str:
-        return self.trading_gateway.klass
+        return _gateway_registration(self.trading_gateway.klass)
 
     @property
     def filters(self) -> UniverseConfig | None:
@@ -574,13 +611,15 @@ class BatchConfig(BaseModel):
                 raise ConfigError(
                     "put capital in accounts[].initial_capital and fees in trading_gateway.params"
                 )
+        if self.gateway not in joseph_trading_gw.discover_gateways():
+            raise ConfigError("unknown gateway")
         if isinstance(self.universe, list):
             if not all(
                 self.dal.sources.get(key) for key in ("daily_bars", "trading_calendar")
             ) or not (
                 self.dal.sources.get("execution-costs")
                 or (
-                    self.trading_gateway.klass == "NaiveBarGateway"
+                    self.gateway == DEFAULT_BAR_GATEWAY
                     and "commission_bp" in self.trading_gateway.params
                 )
             ):
@@ -648,7 +687,7 @@ class BatchConfig(BaseModel):
         if any("lot_size" in account.model_fields_set for account in self.accounts):
             raise ConfigError("account lot_size requires decision_path")
         for strategy in self.strategies:
-            if strategy.model_fields_set & {"signals", "instruments", "subscriptions"}:
+            if strategy.model_fields_set & {"signals", "instruments", "subscriptions", "schedule"}:
                 raise ConfigError(
                     "strategy signals, instruments and subscriptions need decision_path"
                 )
@@ -717,7 +756,10 @@ class BatchConfig(BaseModel):
             ):
                 raise ConfigError("the signal does not cover the strategy instruments")
             clocks = [sub for sub in strategy.subscriptions if sub.event == "clock"]
-            if len(strategy.subscriptions) != 1 or len(clocks) != 1:
+            if strategy.schedule is not None:
+                if "subscriptions" in strategy.model_fields_set:
+                    raise ConfigError("strategy schedule conflicts with subscriptions")
+            elif len(strategy.subscriptions) != 1 or len(clocks) != 1:
                 raise ConfigError("a composed strategy declares exactly one clock")
             if portfolios.setdefault(strategy.portfolio, strategy.id) != strategy.id:
                 raise NotImplementedError(

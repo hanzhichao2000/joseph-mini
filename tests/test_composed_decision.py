@@ -1378,6 +1378,20 @@ def _cli_round_trip(tmp_path, monkeypatch, doc):
         staticmethod(lambda config: [i["symbol"] for i in config["universe"]] == list(SYMBOLS)),
         raising=False,
     )
+    if "joseph_dal_cnequity" in doc["plugins"]:
+
+        class DailyFixture(provider):
+            provider_id = "cnequity_daily"
+
+        class CalendarFixture(provider):
+            provider_id = "cnequity_calendar"
+
+        module = ModuleType("joseph_dal_cnequity")
+        module.DAL_PROVIDERS = {
+            "cnequity_daily": DailyFixture,
+            "cnequity_calendar": CalendarFixture,
+        }
+        monkeypatch.setitem(sys.modules, module.__name__, module)
     days = set(trading_days(first="2024-11-04", last="2024-12-05"))
     calendar = [
         {
@@ -1684,3 +1698,254 @@ def test_complete_empty_selection_retires_prior_contribution(roles):
     built._strategy.threshold = 100.0
     assert built.decide(stamp(4), view(4)) == [(asset, 0.0) for asset, _ in first]
     assert not built._snapshots["decision"].intents
+
+
+def test_public_paths_and_schedule_match_legacy_review(roles):
+    legacy_doc = document(portfolios=[{"id": "p", "klass": "Equal"}])
+    explicit = document(
+        factors=[
+            {**factor, "klass": f"joseph_alpha.components.{factor['klass']}"}
+            for factor in legacy_doc["factors"]
+        ],
+        signal_generators=[
+            {**legacy_doc["signal_generators"][0], "klass": "composed_roles.Passthrough"}
+        ],
+        portfolios=[{"id": "p", "klass": "composed_roles.Equal"}],
+        strategies=[
+            {key: value for key, value in strategy().items() if key != "subscriptions"}
+            | {
+                "klass": "composed_roles.TopPositive",
+                "schedule": {"at": "trading_day_close", "every_trading_days": 1},
+            }
+        ],
+        trading_gateway={
+            "klass": "joseph_trading_gw_bar.BarGateway",
+            "params": {"participation": 1.0, "commission_bp": 0},
+        },
+    )
+    old, new = host(roles, legacy_doc), host(roles, explicit)
+    assert old.review_days == new.review_days
+    assert [old.decide(stamp(i), view(i)) for i in REVIEWS] == [
+        new.decide(stamp(i), view(i)) for i in REVIEWS
+    ]
+    resolved = validate_batch_config(explicit)
+    assert resolved.trading_gateway.klass == "joseph_trading_gw_bar.BarGateway"
+    assert resolved.gateway == "NaiveBarGateway"
+    assert resolved.strategies[0].klass == "composed_roles.TopPositive"
+
+
+def test_schedule_once_and_conflicting_declarations(roles):
+    entry = {key: value for key, value in strategy().items() if key != "subscriptions"}
+    entry.update(
+        instruments=[SYMBOLS[2]],
+        schedule={"at": "trading_day_close", "every_trading_days": 1, "once_when_ready": True},
+    )
+    built = host(roles, document(strategies=[entry], portfolios=[{"id": "p", "klass": "Equal"}]))
+    built.bind_daily_eligibility({symbol: SESSIONS[3] for symbol in SYMBOLS}, frozenset())
+    for i in (2, 3, 4):
+        assert built.decide(stamp(i), view(i, first=3)) is None
+    assert built.decide(stamp(5), view(5, first=3)) == [(SYMBOLS[2], 1.0)]
+    assert built.decide(stamp(6), view(6, first=3)) is None
+    with pytest.raises(ConfigError, match="conflicts"):
+        validate_batch_config(document(strategies=[entry | {"subscriptions": []}]))
+    for schedule in (
+        {"at": "trading_day_close", "every_trading_days": 0},
+        {"at": "open", "every_trading_days": 5},
+        {"at": "trading_day_close", "every_trading_days": True},
+    ):
+        with pytest.raises(ValueError):
+            validate_batch_config(document(strategies=[entry | {"schedule": schedule}]))
+
+
+@pytest.mark.parametrize(
+    "role,name",
+    [
+        ("strategy", "other.TopPositive"),
+        ("strategy", "composed_roles.Equal"),
+        ("factor", "other.Momentum"),
+        ("factor", "joseph_alpha.components.TopK"),
+    ],
+)
+def test_public_class_requires_exact_registered_role_and_module(roles, role, name):
+    doc = document()
+    if role == "strategy":
+        doc["strategies"][0]["klass"] = name
+    else:
+        doc["factors"][0]["klass"] = name
+    with pytest.raises(ConfigError, match="registered"):
+        host(roles, doc)
+
+
+def test_separate_daily_and_calendar_provider_names_are_not_rewritten():
+    doc = document(
+        plugins=["joseph_dal_cnequity"],
+        dal={
+            "sources": {"daily_bars": ["cnequity_daily"], "trading_calendar": ["cnequity_calendar"]}
+        },
+    )
+    parsed = validate_batch_config(doc)
+    assert parsed.plugins == ["joseph_dal_cnequity"]
+    assert parsed.dal.sources == {
+        "daily_bars": ["cnequity_daily"],
+        "trading_calendar": ["cnequity_calendar"],
+    }
+
+
+def test_candidate_public_role_paths_match_registered_short_names(candidate):
+    old_doc = real_alpha()
+    new_doc = document(
+        factors=[
+            {**factor, "klass": f"joseph_alpha.components.{factor['klass']}"}
+            for factor in old_doc["factors"]
+        ],
+        signal_generators=[
+            {**old_doc["signal_generators"][0], "klass": "joseph_alpha.signals.ReturnScore"}
+        ],
+        portfolios=[
+            {"id": "p", "klass": "joseph_alpha.components.EqualWeight", "params": {"gross": 1.0}}
+        ],
+        strategies=[
+            {
+                key: value
+                for key, value in old_doc["strategies"][0].items()
+                if key != "subscriptions"
+            }
+            | {
+                "klass": "joseph_alpha.components.TopK",
+                "schedule": {"at": "trading_day_close", "every_trading_days": 1},
+            }
+        ],
+    )
+    previous, current = host([], old_doc), host([], new_doc)
+    assert previous.review_days == current.review_days
+    assert [previous.decide(stamp(i), view(i)) for i in REVIEWS] == [
+        current.decide(stamp(i), view(i)) for i in REVIEWS
+    ]
+    new_doc["strategies"][0].update(klass="joseph_alpha.components.SelectAll", params={})
+    new_doc["portfolios"][0].update(
+        klass="joseph_alpha.components.InverseVolatility", params={"factor": "risk"}
+    )
+    inverse = host([], new_doc)
+    assert inverse.decide(stamp(4), view(4))
+
+
+def test_public_role_path_is_not_tied_to_specific_funds(roles):
+    symbols = ("NYSE.ABC", "NYSE.DEF")
+    doc = document(
+        universe=[{"symbol": symbol, "name": symbol} for symbol in symbols],
+        strategies=[strategy(klass="composed_roles.TopPositive", instruments=list(symbols))],
+        factors=[
+            {
+                "id": "trend",
+                "klass": "joseph_alpha.components.Momentum",
+                "params": {"lookback": 2},
+                "instruments": list(symbols),
+            }
+        ],
+        signal_generators=[
+            {
+                "id": "score",
+                "klass": "composed_roles.Passthrough",
+                "factors": ["trend"],
+                "instruments": list(symbols),
+            }
+        ],
+        portfolios=[{"id": "p", "klass": "composed_roles.Equal"}],
+    )
+    built = host(roles, doc)
+    closes = {symbols[0]: [100, 100, 100, 110, 120, 120, 120, 120, 120], symbols[1]: [100] * 9}
+    rows = [
+        {
+            **bar(i, SYMBOLS[0]),
+            "symbol": symbol,
+            "subject": symbol,
+            "close": closes[symbol][i],
+            "adj_close": closes[symbol][i] / 100,
+        }
+        for i in (2, 3, 4)
+        for symbol in symbols
+    ]
+    assert built.decide(stamp(4), window_view(rows, 4)) == [(symbols[0], 1.0)]
+
+
+def test_gateway_rejects_same_class_name_from_unregistered_module():
+    with pytest.raises(ConfigError, match="gateway"):
+        validate_batch_config(
+            document(
+                trading_gateway={
+                    "klass": "other.BarGateway",
+                    "params": {"participation": 1.0, "commission_bp": 0},
+                }
+            )
+        )
+
+
+def test_public_gateway_path_must_match_registered_factory(monkeypatch):
+    monkeypatch.setattr(
+        "joseph_mini.batch_config.joseph_trading_gw.discover_gateways",
+        lambda: {"NaiveBarGateway": object},
+    )
+    with pytest.raises(ConfigError, match="does not match"):
+        validate_batch_config(
+            document(
+                trading_gateway={
+                    "klass": "joseph_trading_gw_bar.BarGateway",
+                    "params": {"participation": 1.0, "commission_bp": 0},
+                }
+            )
+        )
+
+
+def test_cli_full_paths_and_schedule_use_registered_candidate(candidate, tmp_path, monkeypatch):
+    replay = [day.isoformat() for day in SESSIONS[FIRST_REPLAY:]]
+    base = real_alpha()
+    configured = document(
+        start=replay[0],
+        end=replay[-1],
+        plugins=["joseph_dal_cnequity"],
+        universe=[{"symbol": symbol, "name": symbol} for symbol in SYMBOLS],
+        dal={
+            "sources": {"daily_bars": ["cnequity_daily"], "trading_calendar": ["cnequity_calendar"]}
+        },
+        factors=[
+            {key: value for key, value in factor.items() if key != "subscriptions"}
+            | {"klass": f"joseph_alpha.components.{factor['klass']}"}
+            for factor in base["factors"]
+        ],
+        signal_generators=[
+            {**base["signal_generators"][0], "klass": "joseph_alpha.signals.ReturnScore"}
+        ],
+        portfolios=[
+            {
+                "id": "p",
+                "klass": "joseph_alpha.components.InverseVolatility",
+                "params": {"gross": 1.0, "factor": "risk"},
+            }
+        ],
+        strategies=[
+            {key: value for key, value in base["strategies"][0].items() if key != "subscriptions"}
+            | {
+                "klass": "joseph_alpha.components.TopK",
+                "schedule": {"at": "trading_day_close", "every_trading_days": 1},
+            }
+        ],
+        trading_gateway={
+            "klass": "joseph_trading_gw_bar.BarGateway",
+            "params": {"participation": 1.0, "commission_bp": 0},
+        },
+    )
+    _cli_round_trip(tmp_path, monkeypatch, configured)
+
+
+def test_five_session_schedule_keeps_review_anchor(roles):
+    original = strategy(
+        subscriptions=[{"event": "clock", "schedule": "session_close", "every_sessions": 5}]
+    )
+    revised = {key: value for key, value in original.items() if key != "subscriptions"}
+    revised["schedule"] = {"at": "trading_day_close", "every_trading_days": 5}
+    old = host(roles, document(strategies=[original], portfolios=[{"id": "p", "klass": "Equal"}]))
+    new = host(roles, document(strategies=[revised], portfolios=[{"id": "p", "klass": "Equal"}]))
+    assert old.review_days == new.review_days == (SESSIONS[2], SESSIONS[7])
+    assert [old.decide(stamp(i), view(i)) for i in (2, 7)] == [
+        new.decide(stamp(i), view(i)) for i in (2, 7)
+    ]

@@ -45,10 +45,23 @@ def decision_registries(modules: Sequence[ModuleType]) -> dict[str, dict[str, An
     return registries
 
 
+def _factory(registries: Mapping[str, Mapping[str, Any]], kind: str, name: str) -> Any:
+    """Resolve a registry name or the registered factory's actual public module path."""
+    if "." not in name:
+        return registries[kind].get(name)
+    module, _, member = name.rpartition(".")
+    factory = registries[kind].get(member)
+    if factory is None or getattr(factory, "__module__", None) != module:
+        return None
+    if getattr(factory, "__name__", None) != member:
+        return None
+    return factory
+
+
 def _create(
     registries: Mapping[str, Mapping[str, Any]], kind: str, spec: Any, params: dict[str, Any]
 ) -> Any:
-    factory = registries[kind].get(spec.klass)
+    factory = _factory(registries, kind, spec.klass)
     if not callable(factory):
         raise ConfigError(f"no registered {kind} class {spec.klass!r} for {spec.id!r}")
     try:
@@ -142,7 +155,7 @@ def _bind(
     source = signal_spec.factors[0] if signal_spec is not None else None
     portfolio = portfolios[entry.portfolio]
     risk = getattr(portfolio, "factor", None)
-    clock = next(sub for sub in entry.subscriptions if sub.event == "clock")
+    clock = entry.clock_subscription()
     interval = clock.every_sessions
     assert interval is not None
     once = clock.once_when_ready
@@ -152,7 +165,7 @@ def _bind(
         "STRATEGIES",
         entry,
         _bound_params(
-            registries["STRATEGIES"].get(entry.klass),
+            _factory(registries, "STRATEGIES", entry.klass),
             dict(entry.params),
             factor=source,
             rebalance_interval=interval,

@@ -18,6 +18,8 @@ def test_no_gateway_plugin_imports():
             elif isinstance(node, ast.ImportFrom):
                 names = [node.module or ""]
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if node.value in {"joseph_trading_gw_bar", "joseph_trading_gw_bar.BarGateway"}:
+                    continue  # Verified registry identities, never import instructions.
                 names = [node.value]
             else:
                 continue
