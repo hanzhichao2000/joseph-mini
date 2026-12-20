@@ -1348,6 +1348,10 @@ def run_batch(
             if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
                 raise TypeError("strategy must not declare capital or commission")
             strategy = adapt_daily(strategy, config, providers)
+            if getattr(strategy, "clock", None) == "research-decision-clock":
+                from joseph_mini.daily_futures import bind_research_inputs
+
+                bind_research_inputs(config, strategy, providers, modules, base_dir)
             weights = getattr(strategy, "target_kind", None) == "weights"
             intraday = hasattr(strategy, "on_opportunity")
             callback = getattr(strategy, "on_opportunity", None)

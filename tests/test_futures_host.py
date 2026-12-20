@@ -15,6 +15,61 @@ from joseph_mini.portfolio import EpisodeSizing
 from joseph_mini.weights import WeightDecision, WeightReplay
 
 
+def test_research_host_composes_one_cross_product_snapshot():
+    from joseph_alpha.components import EqualWeight
+    from joseph_alpha.signals import StrategyIntent, StrategySnapshot
+
+    class Research(WeightStrategy):
+        products = ("SHFE.ag", "SHFE.au")
+        primary_instrument = "SHFE.ag%1"
+        additional_instruments = ("SHFE.au%1",)
+        timezone = "Asia/Shanghai"
+        clock = "research-decision-clock"
+        planning = "calendar"
+        decision_timing = "next_close"
+
+        def decide(self, as_of, view):
+            raise AssertionError("must consume published snapshots")
+
+        def publish(self, as_of, view, *, strategy_id):
+            assert {r["subject"] for r in view.rows("research-futures-day")} == set(self.products)
+            assert view.rows(self.clock)[0]["subject"] is None
+            if getattr(self, "mode", "positions") == "no_update":
+                return None
+            if getattr(self, "mode", "positions") == "exit":
+                return StrategySnapshot(strategy_id, as_of, ())
+            return StrategySnapshot(
+                strategy_id,
+                as_of,
+                (
+                    StrategyIntent(strategy_id, self.primary_instrument, 1, 1, 1, as_of),
+                    StrategyIntent(strategy_id, self.additional_instruments[0], 2, -1, 1, as_of),
+                ),
+            )
+
+    strategy = Research()
+    host = FuturesHost({"research": strategy}, EqualWeight(gross=1))
+    host.plan([DAY], [])
+    view = SimpleNamespace(
+        verified_clock=host.clock,
+        rows=lambda clock: (
+            [{"subject": None}]
+            if clock == host.clock
+            else [{"subject": "SHFE.ag"}, {"subject": "SHFE.au"}, {"subject": "DCE.i"}]
+        ),
+    )
+    result = host.decide_composite(STAMP, view)
+    assert [(item["selector"], item["weight"]) for item in result] == [
+        ("SHFE.ag%1", 0.5),
+        ("SHFE.au%1", -0.5),
+    ]
+    strategy.mode = "no_update"
+    assert host.decide_composite(STAMP, view) == []
+    strategy.mode = "exit"
+    assert [item["weight"] for item in host.decide_composite(STAMP, view)] == [0, 0]
+    assert host.incremental_clock_request() is None
+
+
 @pytest.mark.skipif(find_spec("joseph_alpha.exposure") is None, reason="requires Alpha portfolios")
 @pytest.mark.parametrize(
     "policy, weights",

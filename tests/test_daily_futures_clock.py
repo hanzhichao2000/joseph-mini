@@ -581,3 +581,191 @@ def test_close_observation_rejects_missing_or_wrong_contract():
         close_execution_point([], "SHFE.ag2502")
     with pytest.raises(ValueError, match="one daily close"):
         close_execution_point([{"symbol": "SHFE.ag2503"}], "SHFE.ag2502")
+
+
+def test_research_window_recomputes_visible_physical_selection():
+    from copy import deepcopy
+    from datetime import UTC
+
+    from joseph_mini.daily_futures import research_window, verify_research_evidence
+
+    day = date(2025, 1, 6)
+    stamp = "2025-01-06T09:00:00+00:00"
+    bars = [
+        {
+            "symbol": symbol,
+            "day": day.isoformat(),
+            "open": 100,
+            "high": 101,
+            "low": 99,
+            "close": 100,
+            "volume": 10,
+            "amount": 100,
+            "open_interest": interest,
+            "known_at": stamp,
+            "source_digest": "b" * 64,
+        }
+        for symbol, interest in (("SHFE.ag2502", 10), ("SHFE.ag2503", 20))
+    ]
+    raw = {
+        "product": "SHFE.ag",
+        "day": day.isoformat(),
+        "cutoff": stamp,
+        "roster": [
+            {"symbol": item["symbol"], "listed": "2024-01-01", "expiry": "2025-03-31"}
+            for item in bars
+        ],
+        "roster_known_at": stamp,
+        "roster_digest": "a" * 64,
+        "bars": bars,
+        "mapping": {
+            "products": {item["symbol"]: "SHFE.ag" for item in bars},
+            "known_at": stamp,
+            "source_digest": "c" * 64,
+        },
+    }
+    row = {
+        "day": day.isoformat(),
+        "subject": "SHFE.ag",
+        "timestamp": stamp,
+        "known_at": stamp,
+        "market_day": raw,
+    }
+    args = {
+        "product": "SHFE.ag",
+        "sessions": (day,),
+        "as_of": datetime(2025, 1, 6, 10, tzinfo=UTC),
+        "rows": [row],
+        "rank": 1,
+        "rule": "ratio",
+        "open_interest_min_days": 15,
+    }
+    assert research_window(**args).physical_bar.symbol == "SHFE.ag2503"
+    with pytest.raises(ValueError, match="duplicate"):
+        research_window(**{**args, "rows": [row, row]})
+    late = deepcopy(row)
+    late["market_day"]["bars"][1]["known_at"] = "2025-01-06T11:00:00+00:00"
+    with pytest.raises(ValueError, match="late"):
+        research_window(**{**args, "rows": [late]})
+    with pytest.raises(ValueError, match="missing_session"):
+        research_window(**{**args, "rows": []})
+    evidence = {
+        "selector": "SHFE.ag%1",
+        "product": "SHFE.ag",
+        "rank": 1,
+        "rule": "ratio",
+        "open_interest_min_days": 15,
+        "sessions": [day.isoformat()],
+        "raw_symbol": "SHFE.ag2503",
+        "physical_symbol": "SHFE.ag2503",
+        "available_after": stamp,
+        "listing_source_sha256": "d" * 64,
+        "sources": {
+            day.isoformat(): {
+                "roster": "a" * 64,
+                "mapping": "c" * 64,
+                "bars": {item["symbol"]: "b" * 64 for item in bars},
+            }
+        },
+    }
+    maps = {
+        "raw_to_canonical": {"SHFE.ag2503": "SHFE.ag2503"},
+        "canonical_to_raw": {"SHFE.ag2503": "SHFE.ag2503"},
+        "evidence": {"SHFE.ag2503": {"listing_source_sha256": "d" * 64}},
+    }
+    kwargs = {
+        "evidence": evidence,
+        "calendar": (day,),
+        "as_of": args["as_of"],
+        "rows": [row],
+        "symbol_maps": maps,
+    }
+    assert verify_research_evidence(**kwargs) == "SHFE.ag2503"
+    wrong = deepcopy(evidence)
+    wrong["physical_symbol"] = "SHFE.ag2502"
+    with pytest.raises(ValueError, match="does not match"):
+        verify_research_evidence(**{**kwargs, "evidence": wrong})
+    wrong = deepcopy(evidence)
+    wrong["sources"][day.isoformat()]["bars"]["SHFE.ag2503"] = "e" * 64
+    with pytest.raises(ValueError, match="does not match"):
+        verify_research_evidence(**{**kwargs, "evidence": wrong})
+
+
+def test_research_binding_uses_registered_provider_and_pinned_receipts(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from joseph_dal import verify
+
+    from joseph_mini.daily_futures import bind_research_inputs
+
+    day = date(2025, 1, 6)
+    cell = CoverageCell("research-futures-day", day, "SHFE.ag")
+    other = CoverageCell("research-futures-day", day, "SHFE.au")
+
+    class Provider:
+        @staticmethod
+        def compatible(revision):
+            return revision is not None
+
+        @staticmethod
+        def coverage(revision):
+            return SimpleNamespace(cells={cell, other})
+
+    class Strategy:
+        products = ("SHFE.ag",)
+        bound = None
+
+        def bind_research_inputs(self, **kwargs):
+            self.bound = kwargs
+
+    decoder = lambda raw: raw
+    maps = {"raw_to_canonical": {}}
+    module = SimpleNamespace(
+        DAL_PROVIDERS={"day": Provider, "contract": Provider},
+        decode_market_day=decoder,
+        read_symbol_maps=lambda revision: maps,
+    )
+    config = SimpleNamespace(
+        dal=SimpleNamespace(
+            sources={"research-futures-day": ["day"], "contract-day": ["contract"]},
+            revisions={"research-futures-day": ["day"], "contract-day": ["contract"]},
+        )
+    )
+    monkeypatch.setattr(verify, "admit_receipt_file", lambda path, name: object())
+    providers = {name: SimpleNamespace(provider=Provider) for name in ("day", "contract")}
+    strategy = Strategy()
+    bind_research_inputs(config, strategy, providers, [module], tmp_path)
+    assert strategy.bound == {
+        "coverage": frozenset({(day, "SHFE.ag")}),
+        "decoder": decoder,
+        "symbol_maps": maps,
+    }
+    config.dal.revisions["research-futures-day"] = []
+    from joseph_mini.batch_providers import BatchError
+
+    with pytest.raises(BatchError, match="one pinned"):
+        bind_research_inputs(config, strategy, providers, [module], tmp_path)
+
+
+def test_research_clock_checks_observation_and_next_session():
+    from datetime import UTC
+
+    from joseph_mini.daily_futures import validate_research_clock
+
+    friday, monday = date(2022, 3, 4), date(2022, 3, 7)
+    stamp = datetime(2022, 3, 4, 10, tzinfo=UTC)
+    row = {
+        "day": friday.isoformat(),
+        "subject": None,
+        "timestamp": stamp.isoformat(),
+        "known_at": stamp.isoformat(),
+        "next_trading_day": monday.isoformat(),
+        "is_decision_day": True,
+    }
+    assert validate_research_clock(friday, (friday, monday), stamp, row) is True
+    with pytest.raises(ValueError, match="session calendar"):
+        validate_research_clock(friday, (friday, date(2022, 3, 8)), stamp, row)
+    unknown = {**row, "next_trading_day": None, "is_decision_day": None}
+    assert validate_research_clock(friday, (friday,), stamp, unknown) is None
+    with pytest.raises(ValueError, match="no next session"):
+        validate_research_clock(friday, (friday,), stamp, {**unknown, "is_decision_day": True})

@@ -1,8 +1,8 @@
 """Decode admitted native futures daily bars for the Batch decision clock."""
 
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import ExitStack, closing
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from heapq import merge
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -264,6 +264,268 @@ def dynamic_execution_points(
             points = execution_points(day, symbol, daily, rows[OPEN_CAPABILITY])
             stamped.extend((datetime.fromisoformat(row["timestamp"]), row) for row in points)
     return stamped
+
+
+def research_window(
+    *,
+    product: str,
+    sessions: Any,
+    as_of: datetime,
+    rows: Any,
+    rank: int,
+    rule: Any,
+    open_interest_min_days: int | None = None,
+) -> Any:
+    """Recompute a ranked window from visible research rows, not a strategy's claim.
+
+    The caller must supply the admitted rows and a complete calendar window.
+    """
+    from joseph_dal.ranked_futures import (
+        Contract,
+        ContractBar,
+        ContractMapping,
+        MarketDay,
+        point_in_time_window,
+    )
+
+    if not sessions or as_of.utcoffset() is None or sessions[-1] != as_of.date():
+        raise ValueError("invalid research window or decision time")
+    markets = {}
+    mappings = {}
+    for row in rows:
+        if row.get("subject") != product:
+            continue
+        day = date.fromisoformat(row["day"])
+        if day not in sessions or day in markets:
+            raise ValueError("duplicate or unexpected research day")
+        raw = row["market_day"]
+        cutoff = datetime.fromisoformat(raw["cutoff"])
+        observed = datetime.fromisoformat(row["timestamp"])
+        known = datetime.fromisoformat(row["known_at"])
+        if (
+            raw["product"] != product
+            or date.fromisoformat(raw["day"]) != day
+            or cutoff.utcoffset() is None
+            or observed.utcoffset() is None
+            or known.utcoffset() is None
+            or cutoff != observed
+            or known < observed
+            or known > as_of
+            or cutoff > as_of
+        ):
+            raise ValueError("invalid or unavailable research observation")
+        roster = tuple(
+            Contract(
+                item["symbol"],
+                date.fromisoformat(item["listed"]),
+                date.fromisoformat(item["expiry"]),
+            )
+            for item in raw["roster"]
+        )
+        bars = []
+        for item in raw["bars"]:
+            data = dict(item)
+            data["day"] = date.fromisoformat(data["day"])
+            data["known_at"] = (
+                datetime.fromisoformat(data["known_at"]) if data["known_at"] else None
+            )
+            bars.append(ContractBar(**data))
+        mapping = raw["mapping"]
+        markets[day] = MarketDay(
+            product,
+            day,
+            cutoff,
+            roster,
+            datetime.fromisoformat(raw["roster_known_at"]),
+            raw["roster_digest"],
+            tuple(bars),
+        )
+        mappings[day] = ContractMapping(
+            dict(mapping["products"]),
+            datetime.fromisoformat(mapping["known_at"]) if mapping["known_at"] else None,
+            mapping["source_digest"],
+        )
+    return point_in_time_window(
+        sessions,
+        markets,
+        rank,
+        rule=rule,
+        contract_products=mappings,
+        open_interest_min_days=open_interest_min_days,
+    )
+
+
+def verify_research_evidence(
+    *,
+    evidence: Any,
+    calendar: Any,
+    as_of: datetime,
+    rows: Any,
+    symbol_maps: Any,
+) -> str:
+    """Bind a claimed research selector to a canonical contract using admitted inputs.
+
+    Rows, calendar and symbol maps must already have passed their source admission.
+    """
+    fields = {
+        "selector",
+        "product",
+        "rank",
+        "rule",
+        "open_interest_min_days",
+        "sessions",
+        "raw_symbol",
+        "physical_symbol",
+        "available_after",
+        "listing_source_sha256",
+        "sources",
+    }
+    if not isinstance(evidence, Mapping) or set(evidence) != fields:
+        raise ValueError("invalid research selection evidence fields")
+    product, rank = evidence["product"], evidence["rank"]
+    if (
+        not isinstance(product, str)
+        or type(rank) is not int
+        or evidence["selector"] != f"{product}%{rank}"
+        or not isinstance(evidence["sessions"], (tuple, list))
+    ):
+        raise ValueError("invalid research selector")
+    sessions = tuple(date.fromisoformat(day) for day in evidence["sessions"])
+    if (
+        not sessions
+        or sessions[0] not in calendar
+        or sessions[-1] not in calendar
+        or tuple(calendar[calendar.index(sessions[0]) : calendar.index(sessions[-1]) + 1])
+        != sessions
+    ):
+        raise ValueError("research sessions do not match admitted calendar")
+    rows = tuple(rows)
+    result = research_window(
+        product=product,
+        sessions=sessions,
+        as_of=as_of,
+        rows=rows,
+        rank=rank,
+        rule=evidence["rule"],
+        open_interest_min_days=evidence["open_interest_min_days"],
+    )
+    sources = {
+        day.isoformat(): {
+            "roster": row["market_day"]["roster_digest"],
+            "mapping": row["market_day"]["mapping"]["source_digest"],
+            "bars": {bar["symbol"]: bar["source_digest"] for bar in row["market_day"]["bars"]},
+        }
+        for day in sessions
+        for row in rows
+        if row.get("subject") == product and row.get("day") == day.isoformat()
+    }
+    raw = result.physical_bar.symbol
+    canonical = symbol_maps["raw_to_canonical"].get(raw)
+    if not isinstance(canonical, str):
+        raise ValueError("research contract has no canonical mapping")  # noqa: TRY004
+    available = datetime.fromisoformat(evidence["available_after"])
+    if (
+        evidence["sources"] != sources
+        or evidence["raw_symbol"] != raw
+        or evidence["physical_symbol"] != canonical
+        or symbol_maps["canonical_to_raw"].get(canonical) != raw
+        or symbol_maps["evidence"][raw]["listing_source_sha256"]
+        != evidence["listing_source_sha256"]
+        or available.utcoffset() is None
+        or available != result.available_after
+        or available > as_of
+    ):
+        raise ValueError("research selection evidence does not match admitted inputs")
+    validate_fixed_contract(canonical, product)
+    return canonical
+
+
+def bind_research_inputs(
+    config: Any, strategy: Any, providers: Any, modules: Any, base_dir: Any
+) -> None:
+    """Inject only registered decoders and receipt-verified, pinned research inputs."""
+    from joseph_dal.verify import admit_receipt_file
+
+    from joseph_mini.batch_providers import BatchError
+
+    def pinned(capability: str) -> tuple[Any, Any, Any]:
+        sources = config.dal.sources.get(capability, ())
+        revisions = config.dal.revisions.get(capability, ())
+        if len(sources) != 1 or len(revisions) != 1:
+            raise BatchError(f"research inputs require one pinned {capability} provider")
+        name = sources[0]
+        registration = providers[name]
+        provider = registration.provider
+        matching = [
+            module
+            for module in modules
+            if getattr(module, "DAL_PROVIDERS", {}).get(name) is provider
+        ]
+        if len(matching) != 1:
+            raise BatchError(f"research inputs require a registered {capability} provider")
+        revision = admit_receipt_file(
+            base_dir / revisions[0], getattr(provider, "receipt_name", "receipt.json")
+        )
+        if not provider.compatible(revision):
+            raise BatchError(f"incompatible pinned {capability} revision")
+        return matching[0], provider, revision
+
+    day_module, day_provider, day_revision = pinned("research-futures-day")
+    map_module, _, map_revision = pinned("contract-day")
+    decoder = getattr(day_module, "decode_market_day", None)
+    read_maps = getattr(map_module, "read_symbol_maps", None)
+    if not callable(decoder) or not callable(read_maps):
+        raise BatchError("research provider lacks its registered decoder or symbol mapping")
+    coverage = frozenset(
+        (cell.day, cell.symbol) for cell in day_provider.coverage(day_revision).cells
+    )
+    maps = read_maps(map_revision)
+    children = getattr(strategy, "children", {"strategy": strategy})
+    for child in children.values():
+        bind = getattr(child, "bind_research_inputs", None)
+        if not callable(bind):
+            raise BatchError("research strategy lacks its input binding method")
+        bind(
+            coverage=frozenset(
+                (day, product) for day, product in coverage if product in child.products
+            ),
+            decoder=decoder,
+            symbol_maps=maps,
+        )
+
+
+def validate_research_clock(day: date, calendar: Any, stamp: datetime, row: Any) -> bool | None:
+    """Check a research clock event against its dated, admitted session calendar."""
+    if not isinstance(row, Mapping):
+        raise TypeError("invalid research clock row")
+    observed = datetime.fromisoformat(row["timestamp"])
+    known = datetime.fromisoformat(row["known_at"])
+    if (
+        stamp.utcoffset() is None
+        or observed.utcoffset() is None
+        or known.utcoffset() is None
+        or stamp != observed
+        or known > stamp
+        or observed.astimezone(_MARKET_ZONE).date() != day
+        or row.get("day") != day.isoformat()
+        or row.get("subject") is not None
+        or day not in calendar
+    ):
+        raise ValueError("invalid research clock identity or time")
+    flag, following = row.get("is_decision_day"), row.get("next_trading_day")
+    if following is None:
+        if flag is not None:
+            raise ValueError("research decision day has no next session")
+        return None
+    next_day = date.fromisoformat(following)
+    index = calendar.index(day)
+    if (
+        type(flag) is not bool
+        or next_day <= day
+        or (index + 1 < len(calendar) and calendar[index + 1] != next_day)
+    ):
+        raise ValueError("research clock conflicts with the session calendar")
+    return flag
 
 
 def plan_execution_inputs(

@@ -13,16 +13,26 @@ from joseph_mini.decision_host import decision_registries, registered_factory
 
 
 class _Subject:
-    def __init__(self, view: Any, product: str):
+    def __init__(self, view: Any, products: tuple[str, ...]):
         self.view = view
-        self.product = product
+        self.products = frozenset(products)
         self.verified_clock = view.verified_clock
 
     def rows(self, clock: str) -> tuple[Any, ...]:
-        return tuple(r for r in self.view.rows(clock) if r["subject"] == self.product)
+        return tuple(
+            r
+            for r in self.view.rows(clock)
+            if r["subject"] in self.products
+            or (clock == "research-decision-clock" and r["subject"] is None)
+        )
 
     def rows_after(self, clock: str, after: datetime) -> tuple[Any, ...]:
-        return tuple(r for r in self.view.rows_after(clock, after) if r["subject"] == self.product)
+        return tuple(
+            r
+            for r in self.view.rows_after(clock, after)
+            if r["subject"] in self.products
+            or (clock == "research-decision-clock" and r["subject"] is None)
+        )
 
 
 class FuturesHost:
@@ -41,10 +51,13 @@ class FuturesHost:
         self.warmup_sessions = first.warmup_sessions
         self.build_targets = first.build_targets
         self.build_composite_targets = first.build_composite_targets
+        pairs: dict[str, str] = {}
         for child in children.values():
+            instruments = (child.primary_instrument, *getattr(child, "additional_instruments", ()))
             if (
-                len(child.products) != 1
-                or bool(getattr(child, "additional_instruments", ()))
+                not child.products
+                or len(child.products) != len(instruments)
+                or (len(child.products) != 1 and child.clock != "research-decision-clock")
                 or hasattr(child, "initial_capital")
                 or hasattr(child, "commission_config")
                 or not callable(getattr(child, "publish", None))
@@ -65,11 +78,13 @@ class FuturesHost:
                 raise ConfigError(
                     "shared futures strategies require one synchronous clock and one product each"
                 )
-        self.products = tuple(dict.fromkeys(c.products[0] for c in children.values()))
-        self.universe = tuple(dict.fromkeys(c.primary_instrument for c in children.values()))
-        if len(self.products) != len(self.universe) or len(
-            {(c.primary_instrument, c.products[0]) for c in children.values()}
-        ) != len(self.products):
+            for product, instrument in zip(child.products, instruments, strict=True):
+                if product in pairs and pairs[product] != instrument:
+                    raise ConfigError("ambiguous futures product mapping")
+                pairs[product] = instrument
+        self.products = tuple(pairs)
+        self.universe = tuple(pairs.values())
+        if len(set(self.universe)) != len(self.universe):
             raise ConfigError("ambiguous futures product mapping")
         self.primary_instrument = self.universe[0]
         self.additional_instruments = self.universe[1:]
@@ -190,7 +205,9 @@ class FuturesHost:
             dict.fromkeys(cell for c in self.children.values() for cell in c.demands(start, end))
         )
 
-    def incremental_clock_request(self) -> tuple[dict[Any, Any], set[str]]:
+    def incremental_clock_request(self) -> tuple[dict[Any, Any], set[str]] | None:
+        if self.clock == "research-decision-clock":
+            return None
         grid: dict[Any, Any] = {}
         fields: set[str] = set()
         dates: dict[date, Any] = {}
@@ -222,13 +239,16 @@ class FuturesHost:
             raise ValueError("missing current listing evidence")
         updates = {}
         for key, c in self.children.items():
-            snap = c.publish(as_of, _Subject(view, c.products[0]), strategy_id=key)
+            snap = c.publish(as_of, _Subject(view, c.products), strategy_id=key)
             if snap is None:
                 continue
             if (
                 snap.source != key
                 or snap.as_of != as_of
-                or any(i.asset != c.primary_instrument for i in snap.intents)
+                or any(
+                    i.asset not in (c.primary_instrument, *getattr(c, "additional_instruments", ()))
+                    for i in snap.intents
+                )
             ):
                 raise ValueError("invalid strategy snapshot")
             # Keep each index stream warm before its first executable contract.
@@ -268,7 +288,11 @@ class FuturesHost:
             if selector not in self._tradable:
                 continue
             target = targets.get(selector)
-            sources = [k for k, c in self.children.items() if c.primary_instrument == selector]
+            sources = [
+                k
+                for k, c in self.children.items()
+                if selector in (c.primary_instrument, *getattr(c, "additional_instruments", ()))
+            ]
             weight = target.weight if target else 0.0
             self.decisions.append(
                 {

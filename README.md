@@ -599,6 +599,10 @@ Use whole lots, `NaiveBarGateway` and explicit participation in (0, 1].
 Require a native daily bar for that contract on each planned session.
 Dynamic selection is unsupported. No independent opening observation is needed.
 
+The shared futures portfolio host can compose a multi-product strategy using a
+`research-decision-clock`. This is a composition interface only: it does not yet
+admit research contract selection or enable dynamic next-close execution.
+
 A decision at the end of a bar is eligible only at the next trading session's
 close. The gateway uses that close and the session volume times participation,
 rounded down to lots. A zero volume or an optional bar `extra` flag
