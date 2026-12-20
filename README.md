@@ -63,10 +63,12 @@ leave their slice in cash. Use `joseph_alpha.components.EqualWeight` to divide
 gross across active instruments. Both require an Alpha build registering the
 selected class and a strategy publishing snapshots on a verified common grid.
 Strategies may expose a `budget_from` date for a later-listed selector. Its slice
-starts on that date, including when the first contract has no previous-day rank;
-the futures catalog must supply matching listing evidence. Before that date the
-selector is excluded from the budget, while its signal stream remains warm.
-This date controls budget membership, not strategy signals or ordinary exits.
+starts on that configured date, including when the first contract has no
+previous-day rank. A complete, visible previous-day catalog is required; an
+empty catalog does not prove that the product is listed. The slice stays in cash
+until a contract is independently resolved. Before the date the selector is
+excluded from the budget, while the signal stream remains warm.
+This date controls budget membership, not trade eligibility or ordinary exits.
 Each boundary produces one portfolio decision. The portfolio ID identifies
 one execution ledger. Its decisions retain strategy IDs, contributions and
 the final signed weights. Mini resolves contracts and sizes physical legs.

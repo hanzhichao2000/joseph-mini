@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime
 from types import ModuleType
 from typing import Any
@@ -142,8 +143,39 @@ class FuturesHost:
                 rows, identities = admitted_catalog(catalog, cell, snap.cutoff)
                 if not identities or not set(identities) <= set(snap.receipt.input_identities):
                     raise ValueError
-                if any(row["listing_date"] < start for row in rows):
+                product = cell.symbol
+                if (
+                    cell.capability_id != "contract-catalog"
+                    or cell.day != snap.previous_day
+                    or not isinstance(product, str)
+                    or re.fullmatch(re.escape(product) + r"[%@$*][1-9][0-9]*", snap.selector)
+                    is None
+                ):
                     raise ValueError
+                for row in rows:
+                    listing, maturity = row["listing_date"], row["maturity_date"]
+                    clocks = row["field_known_at"]
+                    known = row["known_at"]
+                    if (
+                        row["product"] != product
+                        or not isinstance(row["symbol"], str)
+                        or not row["symbol"]
+                        or type(listing) is not date
+                        or type(maturity) is not date
+                        or listing < start
+                        or maturity < listing
+                        or not isinstance(known, datetime)
+                        or known.utcoffset() is None
+                        or known > snap.cutoff
+                        or not isinstance(clocks, dict)
+                        or any(
+                            not isinstance(clocks.get(field), datetime)
+                            or clocks[field].utcoffset() is None
+                            or clocks[field] > snap.cutoff
+                            for field in ("symbol", "product", "listing_date", "maturity_date")
+                        )
+                    ):
+                        raise ValueError
                 if snap.day == start:
                     budget.append(snap.selector)
             except (KeyError, TypeError, ValueError) as exc:
