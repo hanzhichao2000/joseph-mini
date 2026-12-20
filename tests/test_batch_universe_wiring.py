@@ -1,5 +1,6 @@
 import json
 from datetime import date, datetime
+from importlib.metadata import version
 
 import pytest
 import yaml
@@ -142,7 +143,9 @@ def test_selector_primary_runs_with_universe_plugin(tmp_path, monkeypatch):
     result = run(tmp_path, config_path)
     assert result.instances["strategy-1"].tables["fills"].num_rows > 0
     entries = result.run["strategies"][0]["universe"]
-    assert all(entry["rule"] == {"name": "%1", "version": "0.1.0"} for entry in entries)
+    assert all(
+        entry["rule"] == {"name": "%1", "version": version("joseph-dal")} for entry in entries
+    )
     receipt = entries[0]["receipt"]
     assert receipt["plugin"] == "futures"
     assert receipt["selector"] == "CFFEX.IF%1"
@@ -207,7 +210,7 @@ def test_all_selectors_reach_batch_replay(tmp_path, monkeypatch, selector, winne
 @pytest.mark.parametrize("kind", ["catalog_missing", "catalog_late", "observation_late"])
 def test_futures_selector_rejects_invalid_field_clocks(tmp_path, monkeypatch, kind):
     import joseph_dal.universe as legacy
-    from joseph_dal_universe_futures import FuturesUniverseFilter
+    from joseph_dal.futures_universe import FuturesUniverseFilter
 
     build = env_builder(tmp_path, monkeypatch)
     _activate_selector_fixture(monkeypatch)

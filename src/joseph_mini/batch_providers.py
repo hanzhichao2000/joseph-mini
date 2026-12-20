@@ -19,7 +19,6 @@ _DAL_LAYER_ROOTS = frozenset(
         "joseph_dal",
         "joseph_dal_tsl",
         "joseph_dal_tiingo",
-        "joseph_dal_universe_futures",
         "joseph_api",
     }
 )

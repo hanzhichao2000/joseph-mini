@@ -1,7 +1,7 @@
 from datetime import date
 
+from joseph_dal.futures_universe import FuturesUniverseFilter
 from joseph_dal.streaming import open_stream
-from joseph_dal_universe_futures import FuturesUniverseFilter
 from test_batch_weights import run
 from test_replay_manifest_multiselector import manifest_case
 

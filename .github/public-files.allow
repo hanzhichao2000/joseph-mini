@@ -116,6 +116,7 @@ tests/test_batch_results.py
 tests/test_batch_streaming.py
 tests/test_batch_universe_wiring.py
 tests/test_batch_weights.py
+tests/test_builtin_futures_installation.py
 tests/test_clock_admission.py
 tests/test_composed_decision.py
 tests/test_composite_candidate.py

@@ -39,17 +39,26 @@ python3 -m venv "$wheel_dir/venv"
 
 ## Dependencies and releases
 
-Joseph dependencies are pinned to a full commit SHA, never to a branch or a version range: of a
-released upstream tag, or, until the owner confirms the formal review (the dev phase), of a commit
-on the upstream's `main` whose `main` CI is green. `pyproject.toml` pins both `joseph-api` and
-`joseph-dal`; read the current values there, keep this repository's `joseph-api` pin identical to
-the one declared by the selected `joseph-dal` revision, and move the pins in a release pull
-request after the upstream tags exist or, in the dev phase, in an ordinary pull request that
-records the SHA and the upstream pull request. In the dev phase no version bump, tag or Release
-is produced. The dependency policy is the `jeco-dependency-versioning` skill in `joseph-dev`.
+During development, Joseph dependencies may reference upstream `main`; explicitly select newer
+DAL code with `uv lock --refresh --upgrade-package joseph-dal`, rather than editing a SHA. Check
+that the locked commit matches the intended upstream `main` before `uv sync --locked`. Refresh
+packages from the same upstream together and confirm their locked commits match. A locked install
+uses the recorded commits and does not automatically follow new upstream commits. A wheel
+built from `main` carries that moving reference; pip does not read `uv.lock`. Reproducible
+replay needs the verified matching lock and a lock-aware installer, or a separately frozen
+and verified complete dependency combination for the chosen installer. The resolved
+commit must have green upstream main CI; record its full SHA and originating upstream PR in the
+downstream PR. Keep Mini's `joseph-api` source identical to that declared by its selected DAL
+revision, and verify the resulting combination. No version bump, tag or Release is produced in the
+dev phase. Outside development, pin Joseph dependencies to a released tag's full commit SHA,
+except the policy's confirmed no-tags fallback. The dependency policy is the
+`jeco-dependency-versioning` skill in `joseph-dev`.
 Declare third-party dependencies with `>=` lower bounds; exact versions live in `uv.lock`.
-Regenerate the lock in the same change as a dependency edit (`uv lock`; `uv lock --upgrade`
-moves versions); CI fails when the lock is stale.
+Regenerate the lock in the same change as a dependency edit; CI fails when the lock is stale.
+
+The futures universe filter is built into DAL; do not install the retired standalone futures
+distribution. New filter receipts identify the DAL distribution version. Existing receipts may
+contain the earlier provider version and must not be silently rewritten during migration.
 
 A release is one `release/vX.Y.Z` pull request from `main` that carries the version bump and
 any re-pin. After it merges and the `main` CI is green on the merge commit, place the annotated
@@ -62,12 +71,9 @@ breaking change or a large rewrite. Never push a version bump to `main` directly
 
 - Use `codex/<topic>-<issue number>` for work branches.
 - Start bot replies to GitHub pull request review comments with `[Bot]`.
-- Keep planning issues in the internal tracker. Public PRs require approval from the private
-  project lead.
+- Keep contributions focused on the public project and its documented contracts.
 - In the public documentation repository only, add new public-layer Markdown files to `public-layer.allow`
   in the same PR and keep each file at or below 200 lines.
 - Check all public changes for vendor names, private paths and URLs, credentials, and
   proprietary strategy identifiers.
-- Attach the tested commit SHA and CI run to the governing internal GitHub issue. Follow
-  the public documentation repository's `contracts/evidence-and-claims.md`.
-  Keep raw logs and evidence bundles out of this repository.
+- Record the tested commit SHA and relevant CI results when describing a change.
