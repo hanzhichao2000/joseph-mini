@@ -612,8 +612,8 @@ declared Asia/Shanghai clock and requires explicit gateway participation and
 The day engine's optional `post_settlement_decision_times` settles before these
 decisions while retaining the original observation timestamps. Orders may fill
 only on the next session's actual close and volume. The gateway must explicitly
-support post-close orders; the currently locked gateway does not, so using this
-research path requires a separately verified compatible gateway installation.
+support post-close orders; the locked gateway provides this capability through
+its explicit `post_close_time` setting.
 The path rejects missing prices, mappings, costs and known margin inputs. Its
 data and any assumed availability times remain research inputs, not evidence
 of historical order execution.

@@ -15,18 +15,8 @@ END = datetime(2025, 1, 2, 15)
 SYMBOL = "CFFEX.IF2503"
 
 
-@pytest.fixture
-def post_close_gateway():
-    from inspect import signature
-
-    from joseph_trading_gw_bar import BarGateway
-
-    if "post_close_time" not in signature(BarGateway).parameters:
-        pytest.xfail("locked bar gateway does not yet support post-close decisions")
-
-
 @pytest.mark.parametrize("second_volume", [0, 100])
-def test_post_settlement_decision_uses_only_next_close(second_volume, post_close_gateway):
+def test_post_settlement_decision_uses_only_next_close(second_volume):
     host = gateway_engine(
         initial_capital=1000,
         multiplier=1,
@@ -73,7 +63,7 @@ def test_post_settlement_decision_uses_only_next_close(second_volume, post_close
         assert result.positions == ()
 
 
-def test_post_settlement_decision_sizes_from_settled_equity(post_close_gateway):
+def test_post_settlement_decision_sizes_from_settled_equity():
     host = gateway_engine(
         initial_capital=1000,
         multiplier=1,
@@ -115,7 +105,7 @@ def test_post_settlement_decision_sizes_from_settled_equity(post_close_gateway):
     assert host.unfinished_contracts == {SYMBOL}
 
 
-def test_post_settlement_roll_waits_for_old_contract_exit(post_close_gateway):
+def test_post_settlement_roll_waits_for_old_contract_exit():
     host = gateway_engine(
         initial_capital=1000,
         multiplier=1,
@@ -151,7 +141,7 @@ def test_post_settlement_roll_waits_for_old_contract_exit(post_close_gateway):
     assert [(position.symbol, position.quantity) for position in result.positions] == [(SYMBOL, 1)]
 
 
-def test_post_settlement_batch_uses_one_equity_snapshot(post_close_gateway):
+def test_post_settlement_batch_uses_one_equity_snapshot():
     host = gateway_engine(
         initial_capital=1000,
         multiplier=1,
@@ -193,7 +183,7 @@ def test_post_settlement_batch_uses_one_equity_snapshot(post_close_gateway):
     assert seen == [(SYMBOL, 1020), (second, 1020)]
 
 
-def test_post_settlement_margin_change_does_not_precede_settlement(post_close_gateway):
+def test_post_settlement_margin_change_does_not_precede_settlement():
     host = gateway_engine(
         initial_capital=25,
         multiplier=1,

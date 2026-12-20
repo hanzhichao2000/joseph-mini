@@ -11,6 +11,8 @@ from math import isclose, isfinite
 from typing import TYPE_CHECKING, Any, NamedTuple
 from zoneinfo import ZoneInfo
 
+from joseph_dal import CoverageCell
+
 from joseph_mini.as_of import _visible_row
 from joseph_mini.portfolio import Allocation
 
@@ -20,6 +22,15 @@ from joseph_mini.trading.models import Bar, Position
 
 CONTRACT_BARS = "contract-bars-5m"
 CONTRACT_DAY = "contract-day"
+
+
+def framework_cells(
+    history: Sequence[date], sessions: Sequence[date], product: str
+) -> list[CoverageCell]:
+    """Contract-day history and replay-session bars for a product."""
+    cells = [CoverageCell(CONTRACT_DAY, day, product) for day in history]
+    cells.extend(CoverageCell(CONTRACT_BARS, day, product) for day in sessions)
+    return cells
 
 
 _SNAPSHOT_SCALARS = (type(None), bool, int, float, str, bytes, date, datetime, Decimal)

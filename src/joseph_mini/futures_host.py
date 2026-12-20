@@ -93,8 +93,12 @@ class FuturesHost:
             start = getattr(child, "budget_from", None)
             if start is not None and type(start) is not date:
                 raise ConfigError("budget_from requires a date")
-            if self._budget_from.setdefault(child.primary_instrument, start) != start:
-                raise ConfigError("conflicting budget_from dates")
+            for instrument in (
+                child.primary_instrument,
+                *getattr(child, "additional_instruments", ()),
+            ):
+                if self._budget_from.setdefault(instrument, start) != start:
+                    raise ConfigError("conflicting budget_from dates")
         self._tradable = self._budget = self.universe
         self._bound_day: date | None = None
         self.decisions: list[dict[str, Any]] = []

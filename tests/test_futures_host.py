@@ -17,6 +17,7 @@ from joseph_mini.weights import WeightDecision, WeightReplay
 
 def test_research_host_composes_one_cross_product_snapshot():
     from joseph_alpha.components import EqualWeight
+    from joseph_alpha.composition import Contribution, LogicalTarget, PortfolioDecision
     from joseph_alpha.signals import StrategyIntent, StrategySnapshot
 
     class Research(WeightStrategy):
@@ -81,12 +82,36 @@ def test_research_host_composes_one_cross_product_snapshot():
         "2025-01-03",
         "2025-01-03",
     ]
+    valid_portfolio = host.portfolio
+    latest, decisions = host.latest.copy(), host.decisions.copy()
+
+    class ForgedPortfolio:
+        def compose(self, snapshots, *, as_of, universe):
+            return PortfolioDecision(
+                as_of,
+                0.5,
+                (LogicalTarget(1, "SHFE.ag%1", 0.5, (Contribution("other", 1, 1, 1),)),),
+            )
+
+    host.portfolio = ForgedPortfolio()
+    with pytest.raises(ValueError, match="invalid portfolio output"):
+        host.decide_composite(STAMP, view)
+    assert host.latest == latest and host.decisions == decisions
+    host.portfolio = valid_portfolio
     strategy.mode = "no_update"
     assert host.decide_composite(STAMP, view) == []
     strategy.mode = "exit"
     host.research_held_selectors = set(host.universe)
     assert [item["weight"] for item in host.decide_composite(STAMP, view)] == [0, 0]
     assert host.incremental_clock_request() is None
+    dated = Research()
+    dated.budget_from = DAY
+    listed = FuturesHost({"research": dated}, EqualWeight(gross=1))
+    listed.plan([DAY], [])
+    assert listed.has_listing_budget
+    assert listed._budget_from == {selector: DAY for selector in listed.universe}
+    with pytest.raises(ValueError, match="missing current listing evidence"):
+        listed.decide_composite(STAMP, view)
 
 
 @pytest.mark.skipif(find_spec("joseph_alpha.exposure") is None, reason="requires Alpha portfolios")

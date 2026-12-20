@@ -98,6 +98,9 @@ from joseph_mini.weights import (
     WeightReplay,
     WeightStrategyError,
 )
+from joseph_mini.weights import (
+    framework_cells as _framework_cells,
+)
 
 CALENDAR = "trading_calendar"
 
@@ -2058,15 +2061,6 @@ def _weight_products(strategy: Strategy, config: BatchConfig) -> tuple[str, ...]
     if not isinstance(strategy, TargetBuilder) or not callable(strategy.build_targets):
         raise BatchError("a weight strategy builds its targets through build_targets")
     return products
-
-
-def _framework_cells(
-    history: Sequence[date], sessions: Sequence[date], product: str
-) -> list[CoverageCell]:
-    """Contract-day rows for every planned trading day and bars for the replay sessions."""
-    cells = [CoverageCell(CONTRACT_DAY, day, product) for day in history]
-    cells.extend(CoverageCell(CONTRACT_BARS, day, product) for day in sessions)
-    return cells
 
 
 def _window_days(day: date, calendar: tuple[date, ...], lookback: int) -> tuple[date, ...]:
