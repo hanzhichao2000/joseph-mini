@@ -177,31 +177,7 @@ def fixed_execution_points(
     ):
         daily = [row for _, row in stream]
     if daily_close:
-        if len(daily) != 1:
-            raise ValueError("expected one daily close per fixed contract")
-        row = daily[0]
-        extra = row["extra"]
-        tradable = extra.get("tradable", True)
-        suspended = extra.get("suspended", False)
-        if not isinstance(tradable, bool) or not isinstance(suspended, bool):
-            raise ValueError("invalid daily tradability")
-        if not tradable or suspended:
-            row["volume"] = 0
-        for field in ("limit_up", "limit_down"):
-            value = extra.get(field)
-            if value is not None:
-                from math import isfinite
-
-                if (
-                    isinstance(value, bool)
-                    or not isinstance(value, (int, float))
-                    or not isfinite(value)
-                    or value <= 0
-                ):
-                    raise ValueError("invalid daily price limit")
-                row["_" + field] = value
-        row["_point_observation"] = True
-        return [(datetime.fromisoformat(row["timestamp"]), row)]
+        return [close_execution_point(daily, symbol)]
     with closing(
         stream := _weight_events(
             inputs, OPEN_CAPABILITY, {CoverageCell(OPEN_CAPABILITY, day, symbol)}
@@ -212,6 +188,35 @@ def fixed_execution_points(
         (datetime.fromisoformat(row["timestamp"]), row)
         for row in execution_points(day, symbol, daily, opens)
     ]
+
+
+def close_execution_point(daily: list[Any], symbol: str) -> tuple[datetime, Any]:
+    """Turn exactly one admitted physical daily bar into a close observation."""
+    from math import isfinite
+
+    if len(daily) != 1 or daily[0].get("symbol") != symbol:
+        raise ValueError("expected one daily close per physical contract")
+    row = dict(daily[0])
+    extra = row["extra"]
+    tradable = extra.get("tradable", True)
+    suspended = extra.get("suspended", False)
+    if not isinstance(tradable, bool) or not isinstance(suspended, bool):
+        raise ValueError("invalid daily tradability")  # noqa: TRY004 - preserve validation contract
+    if not tradable or suspended:
+        row["volume"] = 0
+    for field in ("limit_up", "limit_down"):
+        value = extra.get(field)
+        if value is not None:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError("invalid daily price limit")
+            row["_" + field] = value
+    row["_point_observation"] = True
+    return datetime.fromisoformat(row["timestamp"]), row
 
 
 def dynamic_execution_points(
@@ -225,6 +230,8 @@ def dynamic_execution_points(
     manifests: Any,
     base_dir: Any,
     provenance: Any,
+    *,
+    daily_close: bool = False,
 ) -> list[tuple[datetime, Any]]:
     """Admit each selected, held or pending physical contract independently."""
     from joseph_mini.batch import _admit_cached, _merged_events, _read_provenance
@@ -232,7 +239,8 @@ def dynamic_execution_points(
     stamped: list[tuple[datetime, Any]] = []
     for symbol in sorted(contracts):
         rows: dict[str, list[Any]] = {}
-        for capability in (CAPABILITY, OPEN_CAPABILITY):
+        capabilities = (CAPABILITY,) if daily_close else (CAPABILITY, OPEN_CAPABILITY)
+        for capability in capabilities:
             cells = {CoverageCell(capability, day, symbol)}
             provider, admitted = _admit_cached(
                 config,
@@ -249,10 +257,12 @@ def dynamic_execution_points(
             provenance.append(_read_provenance(capability, provider, admitted, admission_cache))
             with closing(stream := _merged_events(capability, admitted, cells)):
                 rows[capability] = list(stream)
-        points = execution_points(
-            day, symbol, [row for _, row in rows[CAPABILITY]], rows[OPEN_CAPABILITY]
-        )
-        stamped.extend((datetime.fromisoformat(row["timestamp"]), row) for row in points)
+        daily = [row for _, row in rows[CAPABILITY]]
+        if daily_close:
+            stamped.append(close_execution_point(daily, symbol))
+        else:
+            points = execution_points(day, symbol, daily, rows[OPEN_CAPABILITY])
+            stamped.extend((datetime.fromisoformat(row["timestamp"]), row) for row in points)
     return stamped
 
 

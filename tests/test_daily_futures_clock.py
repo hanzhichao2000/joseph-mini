@@ -530,3 +530,54 @@ def test_daily_next_close_end_preserves_position_and_cancels_pending_exit(tmp_pa
     assert tables["fills"].num_rows == 1
     position = tables["positions"].to_pylist()[-1]
     assert (position["trading_date"], position["quantity"]) == (date(2025, 1, 6), 1)
+
+
+def test_dynamic_close_admits_each_physical_contract_without_open(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch
+    from joseph_mini.daily_futures import dynamic_execution_points
+
+    day = date(2025, 1, 6)
+    symbols = {"SHFE.ag2502", "SHFE.ag2503"}
+    admitted = []
+    stamp = datetime.fromisoformat("2025-01-06T07:00:00+00:00")
+
+    def admit(config, capability, cells, *args, **kwargs):
+        (cell,) = cells
+        admitted.append((capability, cell.symbol))
+        return "fixture", cell
+
+    def events(capability, cell, cells):
+        yield (
+            stamp,
+            {
+                "symbol": cell.symbol,
+                "timestamp": stamp.isoformat(),
+                "volume": 0 if cell.symbol.endswith("2502") else 42,
+                "extra": {},
+            },
+        )
+
+    monkeypatch.setattr(batch, "_admit_cached", admit)
+    monkeypatch.setattr(batch, "_merged_events", events)
+    monkeypatch.setattr(batch, "_read_provenance", lambda *args: {})
+    config = SimpleNamespace(dal=SimpleNamespace(revisions={}))
+    points = dynamic_execution_points(
+        day, symbols, config, {}, {}, tmp_path, None, {}, tmp_path, [], daily_close=True
+    )
+    assert admitted == [("futures_bars", symbol) for symbol in sorted(symbols)]
+    assert [(row["symbol"], row["volume"]) for _, row in points] == [
+        ("SHFE.ag2502", 0),
+        ("SHFE.ag2503", 42),
+    ]
+    assert all(at == stamp and row["_point_observation"] for at, row in points)
+
+
+def test_close_observation_rejects_missing_or_wrong_contract():
+    from joseph_mini.daily_futures import close_execution_point
+
+    with pytest.raises(ValueError, match="one daily close"):
+        close_execution_point([], "SHFE.ag2502")
+    with pytest.raises(ValueError, match="one daily close"):
+        close_execution_point([{"symbol": "SHFE.ag2503"}], "SHFE.ag2502")
