@@ -89,3 +89,108 @@ def label_overlap_summary(starts: Sequence[date], ends: Sequence[date]) -> Label
             disjoint_count += 1
             last_end = end
     return LabelOverlapSummary(len(windows), overlapping_pairs, disjoint_count)
+
+
+@dataclass(frozen=True)
+class MeanWindow:
+    start: int
+    end: int
+    mean_difference: float
+    stride: int = 1
+    count: int = 0
+
+
+@dataclass(frozen=True)
+class PairedSensitivity:
+    hac: tuple[PairedLossComparison, ...]
+    offsets: tuple[MeanWindow, ...]
+    bootstrap_lower: float
+    bootstrap_upper: float
+    block_length: int
+    trials: int
+    seed: int
+    bootstrap_method: str
+    subperiods: tuple[MeanWindow, ...]
+    rolling: tuple[MeanWindow, ...]
+
+
+def paired_sensitivity(
+    model_loss: ArrayLike,
+    baseline_loss: ArrayLike,
+    *,
+    lags: Sequence[int],
+    horizon: int,
+    block_length: int,
+    trials: int,
+    seed: int,
+    subperiods: Sequence[tuple[int, int]],
+    rolling_window: int,
+) -> PairedSensitivity:
+    """Summarize a complete ordered grid; windows use zero-based half-open indices.
+
+    Offsets select every horizon-th row, starting at each possible offset. Bootstrap
+    samples contiguous non-wrapping blocks jointly from paired differences, truncating
+    the concatenation to n. Its percentile interval and HAC intervals are pointwise.
+    """
+    if not lags:
+        raise ValueError("at least one predeclared lag is required")
+    hac = tuple(paired_loss_comparison(model_loss, baseline_loss, lag=lag) for lag in lags)
+    d = np.asarray(model_loss, dtype=float) - np.asarray(baseline_loss, dtype=float)
+    n = len(d)
+    for value, name in (
+        (horizon, "horizon"),
+        (block_length, "block_length"),
+        (rolling_window, "rolling_window"),
+    ):
+        if type(value) is not int or not 1 <= value <= n:
+            raise ValueError(f"{name} must be an integer between 1 and n")
+    if block_length == n:
+        raise ValueError("block_length must be less than n")
+    if type(trials) is not int or trials < 2 or type(seed) is not int or seed < 0:
+        raise ValueError("trials must be at least 2 and seed a nonnegative integer")
+    scale = float(np.max(np.abs(d))) or 1.0
+    scaled = d / scale
+
+    def window(start: int, end: int) -> MeanWindow:
+        if type(start) is not int or type(end) is not int or not 0 <= start < end <= n:
+            raise ValueError("invalid subperiod")
+        return MeanWindow(start, end, float(np.mean(scaled[start:end]) * scale), 1, end - start)
+
+    offsets = tuple(
+        MeanWindow(
+            i, n, float(np.mean(scaled[i::horizon]) * scale), horizon, len(scaled[i::horizon])
+        )
+        for i in range(horizon)
+    )
+    periods = tuple(window(start, end) for start, end in subperiods)
+    rolling = tuple(window(i, i + rolling_window) for i in range(n - rolling_window + 1))
+    rng = np.random.default_rng(seed)
+    blocks = (n + block_length - 1) // block_length
+    means = np.empty(trials)
+    for i in range(trials):
+        starts = rng.integers(0, n - block_length + 1, size=blocks)
+        indices = (starts[:, None] + np.arange(block_length)).ravel()[:n]
+        means[i] = np.mean(scaled[indices])
+    lower, upper = np.quantile(means, [0.025, 0.975]) * scale
+    if not np.isfinite(
+        [
+            lower,
+            upper,
+            *(x.mean_difference for x in offsets),
+            *(x.mean_difference for x in periods),
+            *(x.mean_difference for x in rolling),
+        ]
+    ).all():
+        raise ValueError("sensitivity summaries must be finite")
+    return PairedSensitivity(
+        hac,
+        offsets,
+        float(lower),
+        float(upper),
+        block_length,
+        trials,
+        seed,
+        "moving-block percentile 95%",
+        periods,
+        rolling,
+    )

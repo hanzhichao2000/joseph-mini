@@ -493,6 +493,34 @@ favor the model. The pointwise normal 95% interval uses Bartlett HAC with lag in
 Use `label_overlap_summary(starts, ends)` with half-open date windows to count overlapping
 pairs and the largest disjoint subset. Neither count estimates independent observations.
 
+`paired_sensitivity(model_loss, baseline_loss, lags=[0, 2], horizon=5,
+block_length=5, trials=1000, seed=42, subperiods=[(0, 20)],
+rolling_window=10)` returns HAC intervals, every horizon offset mean, a seeded
+contiguous moving-block bootstrap percentile 95% interval for the paired mean,
+subperiod means and rolling means. Indices are zero-based and half-open; each
+offset records its stride and count. Require `1 <= block_length < n` and at least
+two bootstrap trials; these bounds do not guarantee a nondegenerate interval. Declare
+lags and windows before looking at results. Supply a complete, equally spaced,
+ordered grid; no missing pairs may be removed or compressed. Confirm the actual
+label intervals and their overlap separately: row spacing and horizon alone do
+not establish disjointness or independence. Offset samples need not be independent.
+All intervals are pointwise diagnostics, not simultaneous bands.
+
+`search_simulation(..., fresh=True)` also rescores every base and variant candidate
+on independent fresh observations, retaining each original selected parent and
+candidate identity. The fresh result records parents, all rescored identities and
+survivors; it does not select new definitions. This is a fresh screen of all
+candidates, not one-time confirmation of discovery survivors. The screening budget
+is unchanged. Set `fresh_seed` to a distinct nonnegative integer for explicit
+reproduction. With `student=True, fresh=True`, the null arms also screen the same
+discovery and fresh candidate arrays using classical iid Student t scores; the
+adaptive parent remains the one selected by discovery HAC. The optional SciPy
+dependency is needed for this matched Student control.
+`iid_null_calibration(rounds=1000, observations=250, seed=42)` compares HAC
+normal rejection against the classical Student t test for iid Gaussian nulls on
+the same samples. This optional control requires SciPy installed separately in
+the analysis environment; it is not a core dependency.
+
 Each simulated round shares inputs between fixed and adaptive searches. The adaptive
 search makes variants of the strongest first-batch candidate by absolute t statistic.
 Both use the default whole-budget screen. A round can both select an unrelated candidate
