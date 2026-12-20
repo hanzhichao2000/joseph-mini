@@ -198,6 +198,34 @@ class CountingInverse(Inverse):
         CountingInverse.constructed += 1
 
 
+class UnboundGross(Equal):
+    def __init__(self, gross=1.0):
+        pass  # accepts the configured gross but keeps no budget attribute
+
+    def compose(self, snapshots, *, as_of, universe, risk=None):
+        selected = _selected(snapshots, universe)
+        share = 2.0 / len(selected) if selected else 0.0
+        return _decision(as_of, 2.0, selected, lambda asset: share)
+
+
+class IllegalGross(Equal):
+    def __init__(self, gross=1.0):
+        self.gross = -1.0
+
+    def compose(self, snapshots, *, as_of, universe, risk=None):
+        return UnboundGross.compose(self, snapshots, as_of=as_of, universe=universe, risk=risk)
+
+
+class HalfGross(Equal):
+    def __init__(self, gross=0.5):
+        super().__init__(gross)
+
+
+class FixedGross(Equal):
+    def __init__(self, gross=0.5):
+        super().__init__(0.5)  # keeps its default whatever the configuration declares
+
+
 class WrongSource(TopPositive):
     def publish(self, signal, *, universe, strategy_id, granularity=None, identities=None):
         return SimpleNamespace(
@@ -250,7 +278,8 @@ STRATEGIES = {"TopPositive": TopPositive, "KTop": KTop, "FlippingTop": FlippingT
               "TestSelectAll": TestSelectAll}
 PORTFOLIOS = {"Equal": Equal, "Inverse": Inverse, "SkippedInverse": SkippedInverse,
               "OverwrittenInverse": OverwrittenInverse, "NoCompose": NoCompose,
-              "CountingInverse": CountingInverse}
+              "CountingInverse": CountingInverse, "UnboundGross": UnboundGross,
+              "IllegalGross": IllegalGross, "HalfGross": HalfGross, "FixedGross": FixedGross}
 FACTORS = {"Windowless": Windowless, "Fragile": Fragile}
 """
 
@@ -1517,7 +1546,12 @@ TAMPER_MODULE = """
 from datetime import timedelta
 from types import SimpleNamespace
 
-from joseph_alpha.composition import Contribution, LogicalTarget, PortfolioDecision
+from joseph_alpha.composition import (
+    Contribution,
+    LogicalTarget,
+    PortfolioDecision,
+    compose_decision,
+)
 from joseph_alpha.components import EqualWeight
 
 
@@ -1598,6 +1632,26 @@ class MutatingGross(EqualWeight):
         return super().compose(snapshots, as_of=as_of, universe=universe, risk=risk)
 
 
+class UnboundGross(EqualWeight):
+    def __init__(self, gross=1.0, **params):
+        pass  # accepts the configured gross but keeps no budget attribute
+
+    def compose(self, snapshots, *, as_of, universe, risk=None):
+        return compose_decision(
+            self.allocate, snapshots, as_of=as_of, universe=universe, risk=risk, gross=2.0
+        )
+
+
+class IllegalGross(EqualWeight):
+    def __init__(self, gross=1.0, **params):
+        self.gross = -1.0
+
+    def compose(self, snapshots, *, as_of, universe, risk=None):
+        return compose_decision(
+            self.allocate, snapshots, as_of=as_of, universe=universe, risk=risk, gross=2.0
+        )
+
+
 class OverBudget(EqualWeight):
     def compose(self, snapshots, *, as_of, universe, risk=None):
         decision = super().compose(snapshots, as_of=as_of, universe=universe, risk=risk)
@@ -1622,6 +1676,7 @@ PORTFOLIOS = {"AddUnselected": AddUnselected, "FutureDecision": FutureDecision,
               "ForgedSource": ForgedSource, "OutsideScope": OutsideScope,
               "FlippedDirection": FlippedDirection, "DoubledGross": DoubledGross,
               "InflatedGross": InflatedGross, "MutatingGross": MutatingGross,
+              "UnboundGross": UnboundGross, "IllegalGross": IllegalGross,
               "OverBudget": OverBudget, "ZeroWeight": ZeroWeight}
 """
 
@@ -1630,7 +1685,7 @@ PORTFOLIOS = {"AddUnselected": AddUnselected, "FutureDecision": FutureDecision,
 # and one-share lots, the unselected C and the misattributed B would cost 9 and 8
 # shares at the execution close. The gross cases cover a doubled budget, an inflated
 # declaration, a plugin mutating its own gross after compose, and a duck-typed
-# over-allocation; the budget is the one verified when the portfolio was bound.
+# over-allocation; the budget is the one bound when the portfolio was constructed.
 TAMPERS = {
     "AddUnselected": "no strategy selected",
     "FutureDecision": "as_of does not match",
@@ -1684,8 +1739,29 @@ def test_real_candidate_refuses_a_portfolio_that_leaves_the_intents(
     assert not built._snapshots["decision"].intents
 
 
-@pytest.mark.parametrize("klass", ["AddUnselected", "FutureDecision", "ForgedSource"])
-def test_cli_refuses_a_tampered_portfolio_before_any_order(candidate, tmp_path, monkeypatch, klass):
+# UnboundGross keeps no gross attribute and IllegalGross stores -1.0 although both
+# are configured with gross = 1.0; each declares 2.0 from its first review on. The
+# configured budget is the one bound, so every review is refused and nothing commits.
+@pytest.mark.parametrize("klass", ["UnboundGross", "IllegalGross"])
+def test_real_candidate_binds_the_configured_gross_over_the_instance(
+    candidate, tmp_path, monkeypatch, klass
+):
+    doc = _tampered(tmp_path, monkeypatch, klass)
+    built = host(_load_plugins(["tamper"], composed=True)[0], doc)
+    assert built._gross == 1.0
+    for index in (2, 3):
+        with pytest.raises(ValueError, match="changed its declared gross"):
+            built.decide(stamp(index), view(index))
+        assert built.trace == [] and built._held == {} and built._snapshots == {}
+
+
+@pytest.mark.parametrize(
+    "klass, reviews",
+    [("AddUnselected", 1), ("FutureDecision", 1), ("ForgedSource", 1), ("UnboundGross", 0)],
+)
+def test_cli_refuses_a_tampered_portfolio_before_any_order(
+    candidate, tmp_path, monkeypatch, klass, reviews
+):
     from joseph_trading_gw_bar import BarGateway
 
     from joseph_mini.trading.sizing import WholeLots
@@ -1723,10 +1799,11 @@ def test_cli_refuses_a_tampered_portfolio_before_any_order(candidate, tmp_path, 
         submitted,
         fills,
     )
-    # The refusal came before any state: the empty first review is all that remains.
+    # The refusal came before any state: only the reviews before the tampered one
+    # remain, and an unbound gross declares another budget from its first review.
     (built,) = seen
-    assert len(built.trace) == 1 and built._held == {}
-    assert not built._snapshots["decision"].intents
+    assert len(built.trace) == reviews and built._held == {}
+    assert all(not current.intents for current in built._snapshots.values())
 
 
 def test_cli_keeps_a_legitimate_rebalance_and_its_explicit_exit(candidate, tmp_path, monkeypatch):
@@ -1750,6 +1827,59 @@ def test_cli_keeps_a_legitimate_rebalance_and_its_explicit_exit(candidate, tmp_p
     assert weights[(replay[3], SYMBOLS[0])] > 0 and weights[(replay[3], SYMBOLS[2])] > 0
     assert (replay[1], SYMBOLS[1], 4.0) in _fills(published)
     assert any(day == replay[3] and symbol == SYMBOLS[1] for day, symbol, _ in _fills(published))
+
+
+# The budget the host enforces is bound once when the portfolio is constructed: the
+# declared parameter when there is one, else the constructed default. A plugin that
+# keeps no gross attribute, stores an illegal one or ignores the declaration spends
+# against that bound, and a value that cannot be bound fails before any data.
+
+
+@pytest.mark.parametrize("klass", ["UnboundGross", "IllegalGross"])
+def test_configured_gross_binds_over_a_missing_or_illegal_instance_attribute(roles, klass):
+    built = host(
+        roles, document(portfolios=[{"id": "p", "klass": klass, "params": {"gross": 1.0}}])
+    )
+    assert built._gross == 1.0
+    for index in (2, 3):
+        with pytest.raises(ValueError, match="changed its declared gross"):
+            built.decide(stamp(index), view(index))
+        assert built.trace == [] and built._held == {} and built._snapshots == {}
+
+
+def test_configured_gross_binds_over_the_constructed_default(roles):
+    built = host(
+        roles, document(portfolios=[{"id": "p", "klass": "FixedGross", "params": {"gross": 1.0}}])
+    )
+    assert built._gross == 1.0
+    with pytest.raises(ValueError, match="changed its declared gross"):
+        built.decide(stamp(3), view(3))
+    assert built.trace == [] and built._held == {}
+
+
+@pytest.mark.parametrize(
+    "params, bound",
+    [({}, 0.5), ({"gross": 0.25}, 0.25), ({"gross": 1}, 1.0)],
+)
+def test_unconfigured_gross_binds_the_constructed_default(roles, params, bound):
+    built = host(roles, document(portfolios=[{"id": "p", "klass": "HalfGross", "params": params}]))
+    assert built._gross == bound
+    targets = built.decide(stamp(3), view(3))
+    assert targets and sum(abs(weight) for _, weight in targets) == pytest.approx(bound)
+
+
+@pytest.mark.parametrize("gross", [True, "1", None, float("nan"), float("inf"), 0, -1.0])
+def test_an_invalid_configured_gross_fails_before_any_data(roles, gross):
+    with pytest.raises(ConfigError, match="positive finite gross"):
+        host(
+            roles, document(portfolios=[{"id": "p", "klass": "Equal", "params": {"gross": gross}}])
+        )
+
+
+@pytest.mark.parametrize("klass", ["UnboundGross", "IllegalGross"])
+def test_an_unconfigured_gross_needs_a_legal_constructed_value(roles, klass):
+    with pytest.raises(ConfigError, match="positive finite gross"):
+        host(roles, document(portfolios=[{"id": "p", "klass": klass}]))
 
 
 def test_signal_free_clock_and_required_signal(roles):
