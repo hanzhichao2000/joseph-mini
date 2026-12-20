@@ -95,3 +95,43 @@ def test_adaptive_batches_share_one_budget_across_runs(tmp_path, monkeypatch):
     assert [r.trial.run_id for r in ledger.test_set()] == ["A", "A", "A", "B", "B"]
     with pytest.raises(ValueError, match="search_budget_exhausted"):
         ledger.record(replace(trial, formula_hash="extra", run_id="C"), recorded_at=now)
+
+
+def test_fresh_rescores_original_candidates_without_changing_screen(monkeypatch):
+    groups = []
+    select = search.select_survivors
+
+    def capture(candidates):
+        groups.append(candidates)
+        return select(candidates)
+
+    monkeypatch.setattr(search, "select_survivors", capture)
+    rows = search.search_simulation(rounds=2, budget=5, seed=42, fresh=True)
+    assert rows == search.search_simulation(rounds=2, budget=5, seed=42, fresh=True)
+    for screen, fresh in zip(groups[::2], groups[1::2], strict=True):
+        assert [x.candidate_id for x in screen] == [x.candidate_id for x in fresh]
+        assert screen != fresh
+    baseline = search.search_simulation(rounds=2, budget=5, seed=42)
+    assert [replace(row, fresh=None) for row in rows] == list(baseline)
+    for row in rows:
+        assert row.fresh is not None
+        assert len(row.fresh.rescored) == 2
+        assert all(len(ids) == 5 for ids in row.fresh.rescored)
+        assert all(
+            set(selected) <= set(ids)
+            for ids, selected in zip(row.fresh.rescored, row.fresh.selected, strict=True)
+        )
+
+
+def test_iid_null_calibration():
+    pytest.importorskip("scipy")
+    result = search.iid_null_calibration(rounds=500, observations=60, seed=7)
+    assert result == search.iid_null_calibration(rounds=500, observations=60, seed=7)
+    assert 0.015 < result.student.rate < 0.10
+    assert 0.015 < result.hac.rate < 0.15
+
+
+@pytest.mark.parametrize("args", [(0, 10, 0), (1, 2, 0), (1, 10, -1), (True, 10, 0)])
+def test_invalid_calibration(args):
+    with pytest.raises(ValueError):
+        search.iid_null_calibration(rounds=args[0], observations=args[1], seed=args[2])

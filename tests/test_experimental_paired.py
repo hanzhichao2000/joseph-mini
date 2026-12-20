@@ -95,3 +95,59 @@ def test_unrepresentable_interval_is_rejected():
     largest = np.finfo(float).max
     with pytest.raises(ValueError):
         paired_loss_comparison([largest, 0], [0, largest], lag=0)
+
+
+def test_sensitivity_windows_offsets_and_bootstrap():
+    from joseph_mini.experimental.paired import paired_sensitivity
+
+    kwargs = {
+        "lags": [0, 1],
+        "horizon": 2,
+        "block_length": 2,
+        "trials": 100,
+        "seed": 7,
+        "subperiods": [(0, 3), (3, 6)],
+        "rolling_window": 3,
+    }
+    result = paired_sensitivity([0, 1, 2, 3, 4, 5], [0] * 6, **kwargs)
+    assert result == paired_sensitivity([0, 1, 2, 3, 4, 5], [0] * 6, **kwargs)
+    assert [x.mean_difference for x in result.offsets] == [2, 3]
+    assert [x.mean_difference for x in result.subperiods] == [1, 4]
+    assert [x.mean_difference for x in result.rolling] == [1, 2, 3, 4]
+    rng = np.random.default_rng(7)
+    means = [
+        np.mean(np.concatenate([np.arange(i, i + 2) for i in rng.integers(0, 5, 3)]))
+        for _ in range(100)
+    ]
+    assert [result.bootstrap_lower, result.bootstrap_upper] == pytest.approx(
+        np.quantile(means, [0.025, 0.975])
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"horizon": 0},
+        {"block_length": 7},
+        {"trials": 0},
+        {"seed": -1},
+        {"rolling_window": 0},
+        {"subperiods": [(2, 7)]},
+        {"lags": []},
+    ],
+)
+def test_sensitivity_rejects_invalid_settings(change):
+    from joseph_mini.experimental.paired import paired_sensitivity
+
+    kwargs = {
+        "lags": [0],
+        "horizon": 2,
+        "block_length": 2,
+        "trials": 5,
+        "seed": 0,
+        "subperiods": [(0, 6)],
+        "rolling_window": 2,
+    }
+    kwargs.update(change)
+    with pytest.raises(ValueError):
+        paired_sensitivity([0, 1, 2, 3, 4, 5], [0] * 6, **kwargs)
