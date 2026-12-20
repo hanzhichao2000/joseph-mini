@@ -1094,22 +1094,18 @@ def _validate_account_details(run: Any, daily: Mapping[str, Sequence[str]]) -> N
         raise ValueError("account_daily does not match declared account dates")
 
 
-def write_results(
-    path: Path,
+def _compose_results(
     start: date,
     end: date,
     instances: Sequence[BatchInstanceResult],
     *,
-    date_source: str | None = None,
-    configuration: Any = None,
-    base_dir: Path | None = None,
-    runtime_config: dict[str, str] | None = None,
-    contract_authority: dict[str, Any] | None = None,
-) -> None:
-    """Write instance files and traced run metadata, then atomically publish the manifest."""
-    reservation = path / _INCOMPLETE
-    if set(path.iterdir()) != {reservation}:
-        raise ValueError("batch output requires a fresh reservation")
+    date_source: str | None,
+    configuration: Any,
+    base_dir: Path | None,
+    runtime_config: dict[str, str] | None,
+    contract_authority: dict[str, Any] | None,
+) -> tuple[_Manifest, dict[str, PublishedInstance], dict[str, Any] | None]:
+    """Validate and build one complete batch: its manifest, instance tables and run document."""
     if start > end:
         raise ValueError("invalid batch result interval")
     trace = date_source is not None
@@ -1143,6 +1139,7 @@ def write_results(
         ],
     )
     daily: dict[str, list[dict[str, Any]]] = {}
+    published: dict[str, PublishedInstance] = {}
     for instance, registration in zip(instances, manifest.instances, strict=True):
         if not trace and instance.instance_id != f"strategy-{len(daily) + 1}":
             raise ValueError("invalid legacy batch instance ID")
@@ -1151,7 +1148,6 @@ def write_results(
         dates = [day for day, _ in instance.days]
         if not dates or dates != sorted(set(dates)) or dates[0] < start or dates[-1] > end:
             raise ValueError(f"invalid replay days for {instance.instance_id}")
-        (path / instance.instance_id).mkdir()
         rows = _instance_rows(instance, trace)
         transfers: dict[date, float] = {}
         for entry in rows["ledger"]:
@@ -1176,16 +1172,16 @@ def write_results(
             total_fees=fsum(row["fee"] for row in rows["fills"]),
             fill_count=len(rows["fills"]),
         )
-        _write_json(path / registration.files["summary"], summary.model_dump())
         schemas = {**_SCHEMAS, **_SPLIT_SCHEMAS} if instance.split_trace else _SCHEMAS
+        tables: dict[str, pa.Table] = {}
         for name, schema in schemas.items():
             if name == "orders" and instance.split_trace:
                 schema = _SPLIT_ORDERS_SCHEMA
             if name not in registration.files:
                 continue
-            table = pa.Table.from_pylist(rows[name], schema=schema)
-            with (path / registration.files[name]).open("xb") as file:
-                pq.write_table(table, file)
+            tables[name] = pa.Table.from_pylist(rows[name], schema=schema)
+        published[instance.instance_id] = PublishedInstance(summary.model_dump(), tables)
+    run_document: dict[str, Any] | None = None
     if date_source is not None:
         run_document = {
             **_run_document(
@@ -1209,6 +1205,76 @@ def write_results(
                 for instance, rows in daily.items()
             },
         )
+    return manifest, published, run_document
+
+
+def build_results(
+    start: date,
+    end: date,
+    instances: Sequence[BatchInstanceResult],
+    *,
+    date_source: str | None = None,
+    configuration: Any = None,
+    base_dir: Path | None = None,
+    runtime_config: dict[str, str] | None = None,
+    contract_authority: dict[str, Any] | None = None,
+) -> PublishedBatch:
+    """Build the complete result of one batch in memory through the publication contract.
+
+    The instance tables and run document are the ones ``write_results`` would publish, and
+    the manifest is the reader's validated view of the document it would write; nothing is
+    written or read.
+    """
+    manifest, published, run_document = _compose_results(
+        start,
+        end,
+        instances,
+        date_source=date_source,
+        configuration=configuration,
+        base_dir=base_dir,
+        runtime_config=runtime_config,
+        contract_authority=contract_authority,
+    )
+    document = _Manifest.model_validate_json(
+        json.dumps(_manifest_document(manifest), allow_nan=False)
+    )
+    return PublishedBatch(_manifest_view(document), published, run_document)
+
+
+def write_results(
+    path: Path,
+    start: date,
+    end: date,
+    instances: Sequence[BatchInstanceResult],
+    *,
+    date_source: str | None = None,
+    configuration: Any = None,
+    base_dir: Path | None = None,
+    runtime_config: dict[str, str] | None = None,
+    contract_authority: dict[str, Any] | None = None,
+) -> None:
+    """Write instance files and traced run metadata, then atomically publish the manifest."""
+    reservation = path / _INCOMPLETE
+    if set(path.iterdir()) != {reservation}:
+        raise ValueError("batch output requires a fresh reservation")
+    manifest, published, run_document = _compose_results(
+        start,
+        end,
+        instances,
+        date_source=date_source,
+        configuration=configuration,
+        base_dir=base_dir,
+        runtime_config=runtime_config,
+        contract_authority=contract_authority,
+    )
+    for instance, registration in zip(instances, manifest.instances, strict=True):
+        composed = published[instance.instance_id]
+        (path / instance.instance_id).mkdir()
+        _write_json(path / registration.files["summary"], composed.summary)
+        for name, table in composed.tables.items():
+            with (path / registration.files[name]).open("xb") as file:
+                pq.write_table(table, file)
+    if run_document is not None:
         _write_json(path / _RUN, run_document)
     temporary_manifest = path / ".manifest.json.tmp"
     _write_json(temporary_manifest, _manifest_document(manifest))
@@ -1256,14 +1322,19 @@ def resolve_manifest_receipts(manifest: Mapping[str, Any]) -> dict[str, Any]:
     return resolved
 
 
+def _manifest_view(manifest: _Manifest) -> dict[str, Any]:
+    """The manifest as results expose it: only v3 keeps its receipts table."""
+    return manifest.model_dump(
+        mode="json", exclude={"receipts"} if manifest.format_version != "v3" else set()
+    )
+
+
 def read_results(path: Path) -> PublishedBatch:
     """Load a complete v1, v2 or v3 manifest and all required files."""
     manifest = _Manifest.model_validate_json(_required_file(path / _MANIFEST).read_bytes())
     if manifest.start > manifest.end:
         raise ValueError("invalid batch result interval")
-    document = manifest.model_dump(
-        mode="json", exclude={"receipts"} if manifest.format_version != "v3" else set()
-    )
+    document = _manifest_view(manifest)
     if manifest.format_version == "v3":
         if manifest.receipts is None:
             raise ValueError("v3 manifest requires receipts table")

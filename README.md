@@ -665,3 +665,19 @@ terminals and accepts `--no-progress` to turn it off. Only a successful run show
 Batch output and diagnostic logs remain in a private local directory; `run.output` identifies the
 published results for independent checks. The command must be installed in the notebook kernel's
 Python environment.
+
+### Daily research in memory
+
+Use trusted configuration and plugins only. For in-process runs, declare both
+`daily_bars` and `trading_calendar` under `dal.sources` and configure both
+registrations under `dal.memory.providers` with the same exchange calendar.
+Daily bars require an explicit symbol mapping. The installed DAL must support
+memory admission. With the Tiingo memory extra, supply `JOSEPH_TIINGO_TOKEN`
+privately. Use `notebook.run(config)` and pass its return value directly to
+`notebook.read_results`. Output directories, cache settings, revisions and
+mixed file sources are rejected. Keep notebook outputs private and unsaved.
+
+Bind momentum to `adj_close` for the vendor's adjusted series. Fills use
+raw prices. The Tiingo adapter assumes session-close visibility and credits
+dividends on the ex-date. These assumptions do not establish historical
+receipt or actual payment times. Splits in traded symbols stop this run.

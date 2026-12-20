@@ -179,8 +179,28 @@ def adapt_daily(strategy: Any, config: Any, providers: Any) -> Any:
             sources,
             providers,
         )
-    terms = _daily_terms(provider, config, expected)
-    security = DailySecurity(strategy, tuple(item.symbol for item in config.universe), terms)
+    memory = getattr(config.dal, "memory", None)
+    memory_bound = memory is not None and sources[0] in memory.providers
+    terms = ({}, {}) if memory_bound else _daily_terms(provider, config, expected)
+    auxiliary: set[str] = set()
+    if memory_bound:
+        if getattr(providers[sources[0]], "memory_batch", False) is not True:
+            raise ValueError("bound daily memory source is not a memory provider")
+        auxiliary = {
+            symbol
+            for entry in config.strategies
+            for columns in (getattr(entry, "auxiliary_signals", None) or {}).values()
+            for symbol in columns
+        }
+        if any(auxiliary.intersection(entry.instruments) for entry in config.strategies):
+            raise ValueError("read-only auxiliary instrument cannot be a trading target")
+    security = DailySecurity(
+        strategy,
+        tuple(item.symbol for item in config.universe),
+        terms,
+        memory_rows=memory_bound,
+        auxiliary=auxiliary,
+    )
     if expected is not None and expected.window is not None:
         security.action_window = (expected.window.start, expected.window.end)
     return security
@@ -198,6 +218,9 @@ class DailySecurity:
         strategy: Any,
         symbols: tuple[str, ...],
         terms: tuple[dict[str, date], dict[tuple[date, str], dict[str, Any]]] | None = None,
+        *,
+        memory_rows: bool = False,
+        auxiliary: set[str] | None = None,
     ):
         self.source = strategy
         self.symbol = strategy.primary_instrument
@@ -209,7 +232,10 @@ class DailySecurity:
         self.warmup_days: Callable[[Sequence[date], date], list[date]] | None = getattr(
             strategy, "warmup_days", None
         )
-        self.auxiliary = frozenset(getattr(strategy, "auxiliary_instruments", ()))
+        self.memory_rows = memory_rows
+        self.auxiliary = frozenset(getattr(strategy, "auxiliary_instruments", ())) | frozenset(
+            auxiliary or ()
+        )
         self.lot_size = _declared_unit(strategy)
         self.weights: dict[str, float] = {}
         # Dated terms are consumed here per day; the decision only sees as-of rows.
@@ -302,7 +328,7 @@ class DailySecurity:
         return dict(visible)
 
     def _security_rows(self, rows: Any) -> Any:
-        """Attach dated terms to raw bars. Only explicit suspensions may use a prior mark."""
+        """Keep memory rows authoritative; legacy terms can supply suspensions and actions."""
         terms = self.security_events
         raw = {}
         for row in rows:
@@ -344,8 +370,31 @@ class DailySecurity:
                     row.pop("round_up", None)
                 if row is None:
                     raise ValueError("missing raw daily observation")
+                # Memory observations carry vendor prices and actions explicitly.
+                if self.memory_rows:
+                    required = {
+                        "asset_type",
+                        "tradable",
+                        "dividend",
+                        "split",
+                        "payment",
+                        "adj_close",
+                    }
+                    if not required <= row.keys():
+                        raise ValueError("incomplete memory daily observation")
+                    adjusted = row["adj_close"]
+                    if (
+                        type(adjusted) not in (int, float)
+                        or not isfinite(adjusted)
+                        or adjusted <= 0
+                    ):
+                        raise ValueError("memory daily observation requires vendor adjusted close")
+                    if row["split"] != 1 and symbol not in self.auxiliary:
+                        raise ValueError(
+                            "traded instrument split is unsupported for memory daily data"
+                        )
                 # Dated terms override the raw flags; absent both keep the raw evidence.
-                bar = dict(row, asset_type="ETF")
+                bar = dict(row) if self.memory_rows else dict(row, asset_type="ETF")
                 for name, default in (
                     ("tradable", True),
                     ("dividend", 0.0),
@@ -358,10 +407,13 @@ class DailySecurity:
                 # a split without one.
                 if bar["split"] == 1:
                     bar.setdefault("round_up", False)
-                growth = (
-                    bar["close"] * bar["split"] / (last["close"] - bar["dividend"]) if last else 1.0
-                )
-                bar["adj_close"] = growth * (last["adj_close"] if last else 1.0)
+                if not self.memory_rows:
+                    growth = (
+                        bar["close"] * bar["split"] / (last["close"] - bar["dividend"])
+                        if last
+                        else 1.0
+                    )
+                    bar["adj_close"] = growth * (last["adj_close"] if last else 1.0)
                 prior[symbol] = bar
                 yield bar
         if raw:
@@ -389,7 +441,11 @@ class DailySecurity:
                     row["dividend"]
                     and (not row.get("payment") or date.fromisoformat(row["payment"]) < day)
                 )
-                or (row["split"] != 1 and type(row.get("round_up")) is not bool)
+                or (
+                    row["split"] != 1
+                    and not (self.memory_rows and symbol in self.auxiliary)
+                    and type(row.get("round_up")) is not bool
+                )
                 or type(row["tradable"]) is not bool
                 or any(type(v) not in (int, float) or not isfinite(v) for v in (price, volume))
                 or price <= 0
@@ -449,6 +505,7 @@ class DailySecurity:
                 limit_down=row.get("limit_down"),
             )
             for symbol, row in rows.items()
+            if not (self.memory_rows and symbol in self.auxiliary)
         }
         return bars, local, stamp
 
@@ -507,6 +564,7 @@ class DailySecurity:
         weights = dict(pairs)
         if (
             len(weights) != len(pairs)
+            or (self.memory_rows and bool(set(weights) & self.auxiliary))
             or not {symbol for symbol, w in weights.items() if w > 0} <= set(self.rows[day])
             or any(
                 type(w) not in (int, float) or not isfinite(w) or w < 0 for w in weights.values()
@@ -623,7 +681,10 @@ def _run_direct_days(
         margin_rates.update(plan.margin_rates)
         if isinstance(strategy, DailySecurity):
             actions = {
-                k: r for k, r in strategy.rows[day].items() if r["dividend"] or r["split"] != 1
+                k: r
+                for k, r in strategy.rows[day].items()
+                if (r["dividend"] or r["split"] != 1)
+                and not (strategy.memory_rows and k in strategy.auxiliary)
             }
             if actions:
                 options["security_actions"] = actions

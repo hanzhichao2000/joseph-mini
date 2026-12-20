@@ -11,6 +11,7 @@ from gateway_stub import gateway_engine as TradingDayEngine
 
 from joseph_mini.batch_results import (
     BatchInstanceResult,
+    build_results,
     read_results,
     reserve_output,
     write_results,
@@ -117,6 +118,22 @@ def test_round_trip_keeps_settlement_and_counts_cumulative_ledger_once(tmp_path,
     with pytest.raises(ValueError, match="new or empty"):
         reserve_output(cold)
     assert read_results(cold) == result
+
+
+@pytest.mark.parametrize("traced", [False, True])
+def test_build_results_is_the_reader_view_of_what_write_results_publishes(
+    tmp_path, instance, traced
+):
+    published = tmp_path / "out"
+    reserve_output(published)
+    date_source = "cli" if traced else None
+    write_results(published, START, END, [instance], date_source=date_source)
+    files = sorted(item.relative_to(published) for item in published.rglob("*"))
+    memory = build_results(START, END, [instance], date_source=date_source)
+    assert memory == read_results(published)
+    assert memory.manifest["format_version"] == ("v3" if traced else "v1")
+    assert (memory.run is not None) is traced
+    assert sorted(item.relative_to(published) for item in published.rglob("*")) == files
 
 
 def test_flat_no_signal_days_keep_daily_equity(tmp_path):

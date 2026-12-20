@@ -43,8 +43,15 @@ def _provenance(capability: str, provider: str, result: PreflightResult) -> dict
                 "scope": row["scope"],
             }
         )
-    return {
+    entry: dict[str, Any] = {
         "capability": capability,
         "provider": provider,
         "revisions": revisions,
     }
+    if result.manifest.get("mode") == "memory":
+        # The rows never left this process. The availability label names the assumption
+        # behind each arrival instant; it is not a receipt and must not be read as one.
+        entry["mode"] = "memory"
+        entry["availability"] = result.manifest.get("availability")
+        entry["rows"] = result.manifest.get("rows")
+    return entry

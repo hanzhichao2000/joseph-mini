@@ -50,9 +50,12 @@ class Config:
 
 @dataclass(frozen=True)
 class Run:
+    """A finished batch: its files under ``output``, or ``published`` in memory with no paths."""
+
     config: Config
-    output: Path
-    work: Path
+    output: Path | None
+    work: Path | None
+    published: PublishedBatch | None = None
 
 
 def load(path: str | Path, *, revisions_root: str | Path | None = None) -> Config:
@@ -250,7 +253,23 @@ def show_config(config: Config) -> None:
         Console(width=120).print(tree, markup=False, highlight=False)
 
 
+def _display(progress: bool | None) -> Any:
+    """One updatable notebook display for progress; None when the run cannot show it."""
+    if progress is False or os.name != "posix" or os.environ.get("CI"):
+        return None
+    try:
+        shell = import_module("IPython").get_ipython()
+        if progress or getattr(shell, "kernel", None) is not None:
+            return import_module("IPython.display").display("Batch: starting", display_id=True)
+    except ImportError:
+        pass
+    return None
+
+
 def run(config: Config, *, progress: bool | None = None) -> Run:
+    dal = config.data.get("dal")
+    if isinstance(dal, dict) and dal.get("memory") is not None:
+        return _run_in_memory(config, progress)
     work = Path(tempfile.mkdtemp(prefix="joseph-batch-"))
     work.chmod(0o700)
     try:
@@ -271,16 +290,7 @@ def run(config: Config, *, progress: bool | None = None) -> Run:
         config_path.chmod(0o600)
         env = {key: val for key, val in os.environ.items() if key != "PYTHONPATH"}
         started = monotonic()
-        display_handle = None
-        if progress is not False and os.name == "posix" and not os.environ.get("CI"):
-            try:
-                shell = import_module("IPython").get_ipython()
-                if progress or getattr(shell, "kernel", None) is not None:
-                    display_handle = import_module("IPython.display").display(
-                        "Batch: starting", display_id=True
-                    )
-            except ImportError:
-                pass
+        display_handle = _display(progress)
         progress = display_handle is not None
         read_fd, write_fd = os.pipe() if progress else (-1, -1)
         command_args = [
@@ -339,6 +349,40 @@ def run(config: Config, *, progress: bool | None = None) -> Run:
         raise NotebookRunError(f"Batch failed; inspect protected run {work.name}.") from None
 
 
+def _run_in_memory(config: Config, progress: bool | None) -> Run:
+    """Run a batch whose providers serve rows in memory; no file, log or directory is kept."""
+    from joseph_mini.batch import BatchError, run_batch, runtime_context
+    from joseph_mini.batch_config import ConfigError, validate_batch_config
+
+    started = monotonic()
+    display_handle = _display(progress)
+
+    def update(phase: str, completed: int, total: int) -> None:
+        display_handle.update(progress_text(phase, completed, total))
+
+    try:
+        validated = validate_batch_config(config.data)
+        published = run_batch(
+            validated,
+            base_dir=config.source.parent,
+            runtime=runtime_context(validated),
+            progress=update if display_handle is not None else None,
+        )
+    except (BatchError, ConfigError) as exc:
+        if display_handle is not None:
+            display_handle.update("Batch failed")
+        raise NotebookRunError(f"Batch failed: {exc}") from None
+    except Exception as exc:  # noqa: BLE001
+        if display_handle is not None:
+            display_handle.update("Batch failed")
+        raise NotebookRunError(
+            f"Batch failed ({type(exc).__name__}); the in-memory run kept no files."
+        ) from None
+    if display_handle is not None:
+        display_handle.update(f"Batch complete · {monotonic() - started:.1f} s")
+    return Run(config, None, None, published)
+
+
 def _action_summary(records: list[dict[str, Any]], result: PublishedBatch) -> list[str]:
     # One shared input revision, but an event can affect several funded accounts.
     sources = [item["identity"]["source_actions"] for item in records]
@@ -373,7 +417,12 @@ def read_results(run: Run, *, calendar: str) -> PublishedBatch:
         sessions = [day.date() for day in xc.get_calendar(calendar, start=start, end=end).sessions]
         if not sessions:
             raise ValueError("empty calendar")
-        result = _read_results(run.output)
+        if run.published is not None:
+            result = run.published
+        elif run.output is not None:
+            result = _read_results(run.output)
+        else:
+            raise ValueError("run has no results")
         if result.manifest.get("status") != "complete" or result.run is None:
             raise ValueError("incomplete run")
         owners = {row["id"]: row["accounts"][0] for row in settings["strategies"]}
@@ -406,12 +455,17 @@ def read_results(run: Run, *, calendar: str) -> PublishedBatch:
         )
         account_word = "account" if len(owners) == 1 else "accounts"
         print(
-            f"Results: {len(owners)} {account_word}, {len(sessions)} sessions; run {run.work.name}"
+            f"Results: {len(owners)} {account_word}, {len(sessions)} sessions; "
+            f"run {run.work.name if run.work is not None else 'in memory'}"
         )
         for line in summary:
             print(line)
         return result
     except (OSError, ValueError, TypeError, KeyError, IndexError):
+        if run.work is None:
+            raise NotebookRunError(
+                "Batch results failed validation; the in-memory run kept no files."
+            ) from None
         (run.work / "diagnostic.log").write_text(traceback.format_exc(), encoding="utf-8")
         raise NotebookRunError(
             f"Batch results failed validation; inspect protected run {run.work.name}."

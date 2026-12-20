@@ -35,6 +35,7 @@ from joseph_dal.preflight import GapError, PreflightResult
 from joseph_dal.streaming import ScopedRevision, Stream, open_stream
 from joseph_dal.verify import AdmittedRevision
 
+from joseph_mini import batch_memory
 from joseph_mini.as_of import (
     AsOfView,
     _instant,
@@ -57,9 +58,17 @@ from joseph_mini.batch_config import (
 )
 from joseph_mini.batch_pin import _provenance, read_expected_record
 from joseph_mini.batch_progress import Progress, ReplayProgress, report
+from joseph_mini.batch_providers import BatchError as BatchError  # noqa: PLC0414
+from joseph_mini.batch_providers import (
+    _admission_error_message,
+    _insufficient_coverage,
+    offline_settings,
+)
 from joseph_mini.batch_results import (
     BatchInstanceResult,
+    PublishedBatch,
     _WindowReceipt,
+    build_results,
     reserve_output,
     write_results,
 )
@@ -67,7 +76,7 @@ from joseph_mini.daily_securities import DailySecurity, _run_direct_days, adapt_
 from joseph_mini.decision_host import build_decision_hosts, decision_registries
 from joseph_mini.oms import discover_order_owners
 from joseph_mini.portfolio import EqualNotionalAllocation, SessionCapital, SessionFunding
-from joseph_mini.runtime import RuntimeContext
+from joseph_mini.runtime import RuntimeContext, bootstrap_context
 from joseph_mini.trading.day_engine import CostInputs, DayResult, TargetCallback, TradingDayEngine
 from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.models import Bar, Position
@@ -82,10 +91,6 @@ from joseph_mini.weights import (
 )
 
 CALENDAR = "trading_calendar"
-
-
-class BatchError(ValueError):
-    """An error with a diagnostic safe to show at the CLI boundary."""
 
 
 def _enter_replay_verification(
@@ -210,6 +215,10 @@ def _merged_events(
 
         yield from daily_events(result, cells)
         return
+    if result.manifest.get("mode") == "memory":
+        # Rows stay in this process; the source's ordered events replace revision streams.
+        yield from cast(Any, result).events()
+        return
     with ExitStack() as stack:
         streams = []
         for revision in sorted(result.revisions, key=lambda item: item.revision.record.revision_id):
@@ -319,6 +328,13 @@ def _load_plugins(
     return load_plugins(names, composed=composed, importer=import_module, error_type=BatchError)
 
 
+def runtime_context(config: BatchConfig) -> RuntimeContext:
+    """Register the selected providers' offline declarations in one runtime context."""
+    modules, _ = _load_plugins(config.plugins, composed=config.decision_path is not None)
+    declarations, reservations = offline_settings(config, modules)
+    return bootstrap_context(declarations=declarations, reservations=reservations)
+
+
 def _record_date(value: Any) -> date:
     return value if type(value) is date else date.fromisoformat(str(value)[:10])
 
@@ -327,41 +343,6 @@ def _window(config: BatchConfig) -> tuple[date, date]:
     if config.start is None or config.end is None:
         raise BatchError("start and end dates are required")
     return config.start, config.end
-
-
-_DAL_LAYER_ROOTS = frozenset(
-    {"joseph_dal", "joseph_dal_tsl", "joseph_dal_universe_futures", "joseph_api"}
-)
-# DAL reports designed, command-boundary-safe diagnostics as DalHostError or
-# ValueError (for example "cache overlap conflict ..."); anything else may
-# carry paths or provider-internal detail.
-_DESIGNED_DIAGNOSTICS = (DalHostError, ValueError)
-
-
-def _raised_in_dal_layer(exc: BaseException) -> bool:
-    trace = exc.__traceback__
-    while trace is not None and trace.tb_next is not None:
-        trace = trace.tb_next
-    module = trace.tb_frame.f_globals.get("__name__", "") if trace is not None else ""
-    return module.split(".")[0] in _DAL_LAYER_ROOTS
-
-
-def _admission_error_message(exc: Exception) -> str:
-    """Expose messages the DAL layer designs for the command boundary; type only otherwise.
-
-    First-party exception classes are shown as designed wherever they are
-    raised, and designed ValueError/DalHostError diagnostics are shown when
-    raised inside the DAL layer; such messages may name local files (the
-    user's own paths, as DAL's receipt errors do). Anything else is reduced to
-    its exception type so provider-internal detail cannot leak. These checks
-    are a presentation policy, not a security boundary against in-process
-    plugins, which can spoof module metadata.
-    """
-    if type(exc).__module__.split(".")[0] in _DAL_LAYER_ROOTS:
-        return str(exc)
-    if isinstance(exc, _DESIGNED_DIAGNOSTICS) and _raised_in_dal_layer(exc):
-        return str(exc)
-    return type(exc).__name__
 
 
 def _admit(
@@ -379,6 +360,8 @@ def _admit(
     """Select and preflight revisions once for a capability's combined demand."""
     if capability not in config.dal.sources:
         raise BatchError(f"configure a source for {capability}")
+    if (memory := batch_memory.registration(config, capability, providers)) is not None:
+        return batch_memory.admit(config, capability, cells, memory)
     try:
         provider_id, result = select_preflight(
             cells,
@@ -398,19 +381,6 @@ def _admit(
             f"data access failed for {capability}: {_admission_error_message(exc)}"
         ) from exc
     return provider_id, result
-
-
-def _insufficient_coverage(capability: str, gaps: Iterable[CoverageCell]) -> BatchError:
-    """Name the cells no selected revision covers."""
-    missing = frozenset(gaps)
-    missing_days = sorted({cell.day.isoformat() for cell in missing if cell.day})
-    dates = ", ".join(missing_days[:5])
-    if len(missing_days) > 5:
-        dates += ", …"
-    return BatchError(
-        f"insufficient coverage for {capability}: {len(missing)} missing cells"
-        + (f" on {dates}" if dates else "")
-    )
 
 
 def _admit_cached(
@@ -1272,12 +1242,25 @@ def run_batch(
     config: BatchConfig,
     *,
     base_dir: Path,
-    output: Path,
+    output: Path | None = None,
     date_source: str = "config",
     runtime: RuntimeContext | None = None,
     progress: Progress | None = None,
-) -> None:
-    """Validate registrations, plan sessions, resolve demands, then replay and publish a batch."""
+) -> PublishedBatch | None:
+    """Validate registrations, plan sessions, resolve demands, then replay and publish a batch.
+
+    A configuration with in-memory providers returns its complete result and writes nothing;
+    naming an output directory for it is refused before any plugin or provider is consulted.
+    Every other configuration publishes to ``output`` and returns None.
+    """
+    memory = config.dal.memory is not None
+    if memory and output is not None:
+        raise BatchError(
+            "dal.memory providers serve rows in memory only and cannot publish "
+            "to an output directory"
+        )
+    if not memory and output is None:
+        raise BatchError("output directory is required")
     report(progress, "validation")
     modules, registrations = _load_plugins(
         config.plugins, composed=config.decision_path is not None
@@ -1344,11 +1327,17 @@ def run_batch(
         if any(provider not in providers for provider in priority):
             raise BatchError("source priority references an unregistered provider")
 
+        for provider in priority:
+            if (getattr(providers[provider], "memory_batch", False) is True) != memory:
+                raise BatchError("source registration must match dal.memory for every provider")
+
     pinned = bool((config.dal.revisions.keys() - {AUTHORITY}) or config.dal.replay_manifests)
     override = base_dir / config.dal.cache_dir if config.dal.cache_dir is not None else None
-    cache = None if pinned else resolve_cache_root(override)
-    if cache is not None and (
-        cache.is_relative_to(output.resolve()) or output.resolve().is_relative_to(cache)
+    cache = None if pinned or memory else resolve_cache_root(override)
+    if (
+        output is not None
+        and cache is not None
+        and (cache.is_relative_to(output.resolve()) or output.resolve().is_relative_to(cache))
     ):
         raise BatchError("cache and output directories must be disjoint")
 
@@ -1480,7 +1469,7 @@ def run_batch(
             manifests[capability] = manifest
         except (OSError, TypeError, ValueError) as exc:
             raise BatchError(f"invalid DAL replay manifest for {capability}") from exc
-    if output.exists() and (output.is_symlink() or any(output.iterdir())):
+    if output is not None and output.exists() and (output.is_symlink() or any(output.iterdir())):
         raise BatchError("output directory must be new or empty")
 
     for share, (_, strategy, declaration, _) in zip(shares, validated, strict=True):
@@ -1681,10 +1670,11 @@ def run_batch(
                 cache_dir=cache,
             )
 
-        try:
-            reserve_output(output)
-        except (FileExistsError, ValueError) as exc:
-            raise BatchError("output directory must be new or empty") from exc
+        if output is not None:
+            try:
+                reserve_output(output)
+            except (FileExistsError, ValueError) as exc:
+                raise BatchError("output directory must be new or empty") from exc
         published: list[BatchInstanceResult] = []
         pending_weights: list[tuple[int, Any, Any]] = []
         # Each instance is budgeted within its own account.
@@ -1961,6 +1951,18 @@ def run_batch(
             for worker, _ in workers.values():
                 worker.close()
     report(progress, "publication")
+    runtime_config = runtime.redacted_config() if runtime is not None else None
+    if output is None:
+        return build_results(
+            start,
+            end,
+            published,
+            date_source=date_source,
+            configuration=config,
+            base_dir=base_dir,
+            runtime_config=runtime_config,
+            contract_authority=authority_provenance,
+        )
     write_results(
         output,
         start,
@@ -1969,9 +1971,10 @@ def run_batch(
         date_source=date_source,
         configuration=config,
         base_dir=base_dir,
-        runtime_config=runtime.redacted_config() if runtime is not None else None,
+        runtime_config=runtime_config,
         contract_authority=authority_provenance,
     )
+    return None
 
 
 def _instruments(strategy: Strategy) -> tuple[str, ...]:

@@ -958,3 +958,186 @@ def test_verified_daily_terms_reject_missing_scope_and_wrong_revision():
     provider.verified_daily_terms = lambda _: ({SYMBOL: day}, {(date(2025, 1, 3), SYMBOL): {}}, pin)
     with pytest.raises(ValueError, match="outside action coverage"):
         _daily_terms(provider, config, pin)
+
+
+def test_memory_daily_preserves_vendor_levels_and_isolates_auxiliary():
+    from joseph_mini.daily_securities import DailySecurity
+
+    hurdle = "TEST.HURDLE"
+    day = date.fromisoformat(DAYS[0])
+    stamp = local(DAYS[0], "21:00")
+    security = DailySecurity(DailyETF(1), (SYMBOL, hurdle), memory_rows=True, auxiliary={hurdle})
+    security.calendar = (day,)
+    base = {
+        "day": DAYS[0],
+        "timestamp": stamp,
+        "known_at": stamp,
+        "asset_type": "ETF",
+        "close": 10.0,
+        "volume": 1000,
+        "tradable": True,
+        "dividend": 0.0,
+        "split": 1.0,
+        "payment": None,
+        "adj_close": 7.0,
+    }
+    traded = {**base, "symbol": SYMBOL, "subject": SYMBOL, "dividend": 0.25, "payment": DAYS[0]}
+    auxiliary = {**base, "symbol": hurdle, "subject": hurdle, "split": 2.0, "adj_close": 8.0}
+    admitted = list(security._security_rows([traded, auxiliary]))
+    assert [row["adj_close"] for row in admitted] == [7.0, 8.0]
+    assert admitted[0]["dividend"] == 0.25 and admitted[0]["payment"] == DAYS[0]
+    security.rows[day] = {row["symbol"]: row for row in admitted}
+    bars, _, _ = security._session_bars(day)
+    assert set(bars) == {SYMBOL}
+    security.calendar = (day,)
+    security.source.decide = lambda *_: [(hurdle, 1.0)]
+    with pytest.raises(ValueError, match="invalid funded target"):
+        security._publish(day)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("adj_close", None),
+        ("adj_close", 0.0),
+        ("adj_close", float("nan")),
+        ("split", 2.0),
+        ("payment", ...),
+        ("tradable", ...),
+    ],
+)
+def test_memory_daily_rejects_missing_values_and_traded_splits(field, value):
+    from joseph_mini.daily_securities import DailySecurity
+
+    day = date.fromisoformat(DAYS[0])
+    stamp = local(DAYS[0], "21:00")
+    security = DailySecurity(DailyETF(1), (SYMBOL,), memory_rows=True)
+    security.calendar = (day,)
+    row = {
+        "day": DAYS[0],
+        "symbol": SYMBOL,
+        "subject": SYMBOL,
+        "timestamp": stamp,
+        "known_at": stamp,
+        "asset_type": "ETF",
+        "close": 10.0,
+        "volume": 1000,
+        "tradable": True,
+        "dividend": 0.0,
+        "split": 1.0,
+        "payment": None,
+        "adj_close": 7.0,
+    }
+    if value is ...:
+        del row[field]
+    else:
+        row[field] = value
+    with pytest.raises(ValueError):
+        list(security._security_rows([row]))
+
+
+def test_memory_actions_exclude_auxiliary_from_engine():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from joseph_mini.daily_securities import DailySecurity, _run_direct_days
+
+    day = date.fromisoformat(DAYS[0])
+    hurdle = "TEST.HURDLE"
+    security = DailySecurity(DailyETF(1), (SYMBOL, hurdle), memory_rows=True, auxiliary={hurdle})
+    security.rows[day] = {
+        SYMBOL: {"dividend": 0.25, "split": 1, "payment": DAYS[0]},
+        hurdle: {"dividend": 0.1, "split": 2},
+    }
+    result = SimpleNamespace(positions=(), allocations=(), fills=())
+    engine = SimpleNamespace(replay_batch_day=Mock(return_value=result))
+    plan = SimpleNamespace(
+        multiplier={},
+        margin_rates={},
+        opportunities=(),
+        bars=[],
+        settlement_price={},
+        settlement_timestamp=None,
+    )
+    _run_direct_days(
+        engine,
+        security,
+        [day],
+        {day: lambda _: plan},
+        {},
+        {},
+        SimpleNamespace(timing="immediate", callback=None),
+    )
+    actions = engine.replay_batch_day.call_args.kwargs["security_actions"]
+    assert set(actions) == {SYMBOL} and actions[SYMBOL]["payment"] == DAYS[0]
+
+
+def test_memory_mode_requires_binding_and_protects_auxiliary_across_accounts(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from joseph_mini import daily_securities
+
+    hurdle = "TEST.HURDLE"
+    entries = [
+        NS(instruments=[SYMBOL], accounts=["first"], auxiliary_signals={"score": [hurdle]}),
+        NS(instruments=[SYMBOL], accounts=["second"], auxiliary_signals=None),
+    ]
+    provider = NS(validate_daily_universe=lambda _: True)
+    registration = NS(provider=provider, capabilities={"daily_bars"}, memory_batch=True)
+    config = NS(
+        dal=NS(
+            sources={"daily_bars": ["provider"]},
+            memory=NS(providers={"provider": NS()}),
+            corporate_actions=None,
+        ),
+        universe=[NS(symbol=SYMBOL), NS(symbol=hurdle)],
+        execution="immediate",
+        order_owner="mini-reference",
+        strategies=entries,
+        session_close=None,
+        settlement_cutoffs=None,
+        trading_gateway=NS(params={"participation": 1}),
+        model_dump=dict,
+    )
+    monkeypatch.setattr(daily_securities, "_admitted_portfolios", lambda *_: True)
+    adapted = daily_securities.adapt_daily(DailyETF(1), config, {"provider": registration})
+    assert adapted.memory_rows and adapted.auxiliary == {hurdle} and not adapted.listings
+    entries[1].instruments = [hurdle]
+    with pytest.raises(ValueError, match="read-only auxiliary"):
+        daily_securities.adapt_daily(DailyETF(1), config, {"provider": registration})
+    entries[1].instruments = [SYMBOL]
+    registration.memory_batch = False
+    with pytest.raises(ValueError, match="not a memory provider"):
+        daily_securities.adapt_daily(DailyETF(1), config, {"provider": registration})
+    config.dal.memory = None
+    assert not daily_securities.adapt_daily(
+        DailyETF(1), config, {"provider": registration}
+    ).memory_rows
+
+
+def test_memory_adjusted_closes_are_not_rebased_or_recalculated():
+    from joseph_mini.daily_securities import DailySecurity
+
+    security = DailySecurity(DailyETF(1), (SYMBOL,), memory_rows=True)
+    security.calendar = tuple(date.fromisoformat(day) for day in DAYS[:2])
+    rows = []
+    for day, adjusted in zip(DAYS[:2], (7.0, 11.0), strict=True):
+        stamp = local(day, "21:00")
+        rows.append(
+            {
+                "day": day,
+                "symbol": SYMBOL,
+                "subject": SYMBOL,
+                "timestamp": stamp,
+                "known_at": stamp,
+                "asset_type": "ETF",
+                "close": 10.0,
+                "volume": 1000,
+                "tradable": True,
+                "dividend": 0.0,
+                "split": 1.0,
+                "payment": None,
+                "adj_close": adjusted,
+            }
+        )
+    assert [row["adj_close"] for row in security._security_rows(rows)] == [7.0, 11.0]

@@ -40,7 +40,7 @@ def test_json_and_yaml_share_configuration(tmp_path, config):
 
 
 def test_cli_dates_override_invalid_configured_window(tmp_path, config, monkeypatch):
-    monkeypatch.setattr("joseph_mini.batch_cli._load_plugins", lambda *_, **__: ([], {}))
+    monkeypatch.setattr("joseph_mini.batch._load_plugins", lambda *_, **__: ([], {}))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     config["start"] = "invalid"
     config.pop("end")
@@ -91,7 +91,7 @@ def test_cli_bootstraps_plugin_declarations_once_and_passes_context(tmp_path, co
         lambda config, **kw: received.append(kw),
     )
     monkeypatch.setattr(
-        "joseph_mini.batch_cli.bootstrap_context",
+        "joseph_mini.batch.bootstrap_context",
         lambda **kw: bootstraps.append(kw) or context,
     )
     path = tmp_path / "config.json"
@@ -209,7 +209,7 @@ def test_cli_rejects_invalid_declaration_fields(
     declaration = Declaration(**values)
     module = ModuleType("example_plugin")
     module.DAL_PROVIDERS = {"example": SimpleNamespace(offline_declarations=(declaration,))}
-    monkeypatch.setattr("joseph_mini.batch_cli._load_plugins", lambda *_, **__: ([module], {}))
+    monkeypatch.setattr("joseph_mini.batch._load_plugins", lambda *_, **__: ([module], {}))
     monkeypatch.setattr("joseph_mini.batch_cli.run_batch", lambda *a, **kw: None)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     path = tmp_path / "config.json"
@@ -231,7 +231,7 @@ def test_cli_rejects_authority_expected_record(tmp_path, config, monkeypatch, ca
     path = tmp_path / "config.json"
     path.write_text(json.dumps(config))
     monkeypatch.setattr(
-        "joseph_mini.batch_cli._load_plugins", lambda *_, **__: pytest.fail("loaded plugins")
+        "joseph_mini.batch._load_plugins", lambda *_, **__: pytest.fail("loaded plugins")
     )
     assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 1
     error = capsys.readouterr().err
@@ -411,7 +411,7 @@ def test_account_bindings_fail_before_provider_access(
             "duplicate": ["main", "main"],
             "unknown": ["unknown"],
         }[case]
-    monkeypatch.setattr("joseph_mini.batch_cli._load_plugins", _no_data)
+    monkeypatch.setattr("joseph_mini.batch._load_plugins", _no_data)
     monkeypatch.setattr("joseph_mini.batch_cli.run_batch", _no_data)
     path = tmp_path / ("config." + extension)
     path.write_text(json.dumps(config) if extension == "json" else yaml.safe_dump(config))

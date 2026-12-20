@@ -22,8 +22,10 @@ src/joseph_mini/batch.py
 src/joseph_mini/batch_authority.py
 src/joseph_mini/batch_cli.py
 src/joseph_mini/batch_config.py
+src/joseph_mini/batch_memory.py
 src/joseph_mini/batch_pin.py
 src/joseph_mini/batch_progress.py
+src/joseph_mini/batch_providers.py
 src/joseph_mini/batch_results.py
 src/joseph_mini/batch_signals.py
 src/joseph_mini/cli.py
@@ -106,6 +108,7 @@ tests/test_batch_account_binding.py
 tests/test_batch_admit_errors.py
 tests/test_batch_cli.py
 tests/test_batch_margin_recheck.py
+tests/test_batch_memory.py
 tests/test_batch_next_open.py
 tests/test_batch_planning.py
 tests/test_batch_results.py
