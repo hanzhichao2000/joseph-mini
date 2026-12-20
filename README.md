@@ -64,7 +64,9 @@ gross across active instruments. Both require an Alpha build registering the
 selected class and a strategy publishing snapshots on a verified common grid.
 Each boundary produces one portfolio decision. The portfolio ID identifies
 one execution ledger. Its decisions retain strategy IDs, contributions and
-the final signed weights. Mini resolves contracts and sizes physical legs.
+the final signed weights. Each target's contributions must match the current
+strategy snapshots for that selector; inconsistent portfolio output is rejected.
+Mini resolves contracts and sizes physical legs.
 The former Mini allocation class path is rejected. Historical short policies
 `EqualNotional` and `ActiveEqualNotional` retain independent ledgers for older
 inputs. Registered class paths are checked without importing arbitrary names.

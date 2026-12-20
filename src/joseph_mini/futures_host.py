@@ -143,6 +143,19 @@ class FuturesHost:
             len(targets) != len(result.targets)
             or not targets.keys() <= set(self.universe)
             or result.as_of != as_of
+            or any(
+                tuple(
+                    (item.source, item.rank, item.direction, item.strength)
+                    for item in target.contributions
+                )
+                != tuple(
+                    (source, intent.rank, intent.direction, intent.strength)
+                    for source in sorted(current)
+                    for intent in current[source].intents
+                    if intent.asset == target.asset
+                )
+                for target in result.targets
+            )
         ):
             raise ValueError("invalid portfolio output")
         self.latest = current
