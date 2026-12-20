@@ -101,6 +101,7 @@ class FuturesHost:
         self.latest: dict[str, Any] = {}
         # Strategy claims are retained for the replay to verify against admitted inputs.
         self.research_evidence: dict[str, Any] = {}
+        self.research_held_selectors: set[str] = set()
 
     @property
     def has_listing_budget(self) -> bool:
@@ -122,6 +123,7 @@ class FuturesHost:
         self._bound_day = None
         self._tradable = self._budget = self.universe
         self.research_evidence.clear()
+        self.research_held_selectors.clear()
         for c in self.children.values():
             c.plan(sessions, warmup_sessions)
 
@@ -300,12 +302,28 @@ class FuturesHost:
         self.latest = current
         self.research_evidence = evidence
         rows = []
+        execution_day = None
+        if self.clock == "research-decision-clock":
+            clocks = [row for row in view.rows(self.clock) if row["day"] == day.isoformat()]
+            if len(clocks) != 1 or clocks[0].get("is_decision_day") is not True:
+                raise ValueError("research update requires an admitted decision session")
+            try:
+                execution_day = date.fromisoformat(clocks[0]["next_trading_day"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("research update requires the next trading session") from exc
+            if execution_day <= day:
+                raise ValueError("research execution session must follow the decision")
         if getattr(self, "_day", None) != day:
             self._day = day
             self._index = 0
         for product, selector in zip(self.products, self.universe, strict=True):
             if selector not in self._tradable:
                 continue
+            if self.clock == "research-decision-clock":
+                if selector not in targets and selector not in self.research_held_selectors:
+                    continue
+                if selector not in evidence:
+                    raise ValueError("missing research evidence for a target or held product")
             target = targets.get(selector)
             sources = [
                 k
@@ -318,6 +336,7 @@ class FuturesHost:
                     "decision_id": f"{day}#{self._index}",
                     "trading_date": day,
                     "timestamp": local,
+                    **({"execution_date": execution_day} if execution_day is not None else {}),
                     "symbol": product,
                     "weight": weight,
                     "inputs": {

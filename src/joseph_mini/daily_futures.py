@@ -259,7 +259,17 @@ def dynamic_execution_points(
                 rows[capability] = list(stream)
         daily = [row for _, row in rows[CAPABILITY]]
         if daily_close:
-            stamped.append(close_execution_point(daily, symbol))
+            at, point = close_execution_point(daily, symbol)
+            visible = point["extra"].get("visibility_assumption")
+            if visible is not None:
+                try:
+                    known = datetime.fromisoformat(visible)
+                    if known.utcoffset() is None or known < at:
+                        raise ValueError("invalid daily visibility time")
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("invalid daily visibility time") from exc
+                point["known_at"] = known.isoformat()
+            stamped.append((at, point))
         else:
             points = execution_points(day, symbol, daily, rows[OPEN_CAPABILITY])
             stamped.extend((datetime.fromisoformat(row["timestamp"]), row) for row in points)
@@ -526,6 +536,172 @@ def validate_research_clock(day: date, calendar: Any, stamp: datetime, row: Any)
     ):
         raise ValueError("research clock conflicts with the session calendar")
     return flag
+
+
+def plan_research_inputs(config: Any, strategy: Any) -> None:
+    """Require an explicitly configured daily gateway and physical bar source."""
+    from math import isfinite
+
+    from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
+    from joseph_mini.batch_providers import BatchError
+
+    participation = config.trading_gateway.params.get("participation")
+    close_time = config.trading_gateway.params.get("post_close_time")
+    if (
+        config.gateway != DEFAULT_BAR_GATEWAY
+        or getattr(strategy, "timezone", None) != "Asia/Shanghai"
+        or isinstance(participation, bool)
+        or not isinstance(participation, (int, float))
+        or not isfinite(participation)
+        or not 0 < participation <= 1
+        or not isinstance(close_time, str)
+        or not config.dal.sources.get(CAPABILITY)
+    ):
+        raise BatchError("research next_close requires a configured local daily gateway and bars")
+
+
+def research_target_quantity(
+    sizing: Any, symbol: str, expected_symbol: str, equity: float
+) -> float:
+    """Size a research target from one settled equity snapshot and visible price."""
+    from math import floor, isfinite
+
+    from joseph_mini.batch_providers import BatchError
+
+    if sizing is None or symbol != expected_symbol or not isfinite(equity) or equity < 0:
+        raise BatchError("research decision lacks valid sizing evidence")
+    _, weight, price, multiplier = sizing
+    if not all(isfinite(value) for value in (weight, price, multiplier)) or (
+        price <= 0 or multiplier <= 0
+    ):
+        raise BatchError("research decision has invalid sizing inputs")
+    lots = floor(equity * abs(weight) / (price * multiplier))
+    return float(lots if weight >= 0 else -lots)
+
+
+def research_day_decisions(
+    day: date,
+    calendar: Any,
+    cutoff: datetime | None,
+    strategy: Any,
+    replay: Any,
+    ordered: Any,
+    carried: set[str],
+    snapshots: Any,
+) -> tuple[Any, Any]:
+    """Bind this decision's selected contracts after the strategy publishes evidence."""
+    from joseph_mini.batch_providers import BatchError
+    from joseph_mini.futures_host import FuturesHost
+
+    if cutoff is None or not isinstance(strategy, FuturesHost):
+        raise BatchError("research replay requires a verified shared clock")
+    previous = [
+        item
+        for (snapshot_day, _), item in replay._selector_snapshots.items()
+        if snapshot_day < day and item.contract in carried
+    ]
+    strategy.research_held_selectors = {item.selector for item in previous}
+    if carried - {item.contract for item in previous}:
+        raise BatchError("research holdings have no verified selector binding")
+    value = next(ordered)
+    assert isinstance(value, tuple)
+    decisions, day_views = value
+    selectors = {item["selector"] for decision in decisions for item in (decision.composite or ())}
+    evidence = strategy.research_evidence
+    if not selectors <= evidence.keys():
+        raise BatchError("research decision lacks selection evidence")
+    if not selectors:
+        return None, value
+    child = next(iter(strategy.children.values()))
+    view = day_views.get(cutoff)
+    if view is None:
+        raise BatchError("research decision lacks an admitted view")
+    index = calendar.index(day)
+    if index == 0:
+        raise BatchError("research decision requires a previous trading session")
+    try:
+        resolved = replay.prepare_research_snapshots(
+            day=day,
+            previous_day=calendar[index - 1],
+            cutoff=cutoff,
+            calendar=calendar,
+            rows=view.rows("research-futures-day"),
+            evidence={selector: evidence[selector] for selector in selectors},
+            symbol_maps=child.symbol_maps,
+        )
+    except (ValueError, TypeError, KeyError) as exc:
+        raise BatchError("research selection evidence rejected") from exc
+    snapshots[day] = resolved
+    return resolved[0], value
+
+
+def research_clock_decisions(
+    stream: Any,
+    strategy: Any,
+    declaration: Any,
+    inputs: Any,
+    day: date,
+    calendar: Any,
+    cache: Any,
+    keep_views: bool,
+    selection_history: Any,
+) -> Generator[Any, None, None]:
+    """Validate the single admitted clock event before exposing it to a strategy."""
+    from joseph_mini.batch import _weight_decisions
+    from joseph_mini.batch_providers import BatchError
+
+    events = list(stream)
+    if len(events) != 1:
+        raise BatchError(f"expected one research decision clock on {day}")
+    stamp, row = events[0]
+    try:
+        validate_research_clock(day, calendar, stamp, row)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise BatchError(f"invalid research decision clock on {day}") from exc
+    yield stamp
+    views: dict[datetime, Any] = {}
+    decision = _weight_decisions(
+        strategy,
+        declaration,
+        inputs,
+        day,
+        calendar,
+        stamp,
+        cache,
+        "research-decision-clock",
+        views if keep_views else None,
+        selection_history,
+    )
+    yield [decision], views
+
+
+def research_resize_callback(replay: Any, plan: Any, day: date) -> Any:
+    """Build an engine callback using the shared post-settlement equity."""
+
+    def resize(
+        index: int, symbol: str, quantity: float, active: bool, pending: bool, equity: float
+    ) -> float:
+        sizing = replay.opportunity_sizing.get((day, index))
+        target = research_target_quantity(sizing, symbol, plan.opportunities[index][0], equity)
+        assert sizing is not None
+        _, weight, _, _ = sizing
+        replay.context[(day, index)].update(share=equity, notional=equity * abs(weight))
+        return target
+
+    return resize
+
+
+def research_engine_options(replay: Any, plan: Any, day: date) -> dict[str, Any]:
+    """Supply the engine's explicit post-settlement timing and sizing contract."""
+    return {
+        "funding_timestamp": min(
+            (bar.timestamp for group in plan.bars for bar in group.values()),
+            default=plan.settlement_timestamp,
+        ),
+        "post_settlement_decision_times": plan.decision_times,
+        "post_settlement_margin_rates": plan.post_settlement_margin_rates,
+        "post_settlement_resize_target": research_resize_callback(replay, plan, day),
+    }
 
 
 def plan_execution_inputs(

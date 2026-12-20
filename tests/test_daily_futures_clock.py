@@ -555,7 +555,7 @@ def test_dynamic_close_admits_each_physical_contract_without_open(monkeypatch, t
                 "symbol": cell.symbol,
                 "timestamp": stamp.isoformat(),
                 "volume": 0 if cell.symbol.endswith("2502") else 42,
-                "extra": {},
+                "extra": {"visibility_assumption": "2025-01-06T09:00:00+00:00"},
             },
         )
 
@@ -572,6 +572,7 @@ def test_dynamic_close_admits_each_physical_contract_without_open(monkeypatch, t
         ("SHFE.ag2503", 42),
     ]
     assert all(at == stamp and row["_point_observation"] for at, row in points)
+    assert all(row["known_at"] == "2025-01-06T09:00:00+00:00" for _, row in points)
 
 
 def test_close_observation_rejects_missing_or_wrong_contract():
@@ -689,6 +690,34 @@ def test_research_window_recomputes_visible_physical_selection():
     wrong["sources"][day.isoformat()]["bars"]["SHFE.ag2503"] = "e" * 64
     with pytest.raises(ValueError, match="does not match"):
         verify_research_evidence(**{**kwargs, "evidence": wrong})
+    from types import SimpleNamespace
+
+    from joseph_mini.portfolio import EpisodeSizing
+    from joseph_mini.weights import WeightReplay, WeightStrategyError
+
+    replay = WeightReplay(
+        ("SHFE.ag",), "Asia/Shanghai", EpisodeSizing(1000), 1000, "fixture", SimpleNamespace()
+    )
+    binding = {
+        "day": day,
+        "previous_day": date(2025, 1, 3),
+        "cutoff": args["as_of"],
+        "calendar": (day,),
+        "rows": [row],
+        "evidence": {"SHFE.ag%1": wrong},
+        "symbol_maps": maps,
+    }
+    with pytest.raises(WeightStrategyError, match="invalid research selection evidence"):
+        replay.prepare_research_snapshots(**binding)
+    assert replay._selector_snapshots == {}
+    binding["evidence"] = {"SHFE.ag%1": evidence}
+    (snapshot,) = replay.prepare_research_snapshots(**binding)
+    assert snapshot.contract == "SHFE.ag2503"
+    assert replay._selector_snapshots[(day, "SHFE.ag%1")] == snapshot
+    replay.builder.lookback_sessions = 1
+    binding["calendar"] = (date(2025, 1, 3), day)
+    with pytest.raises(WeightStrategyError, match="invalid research snapshot identity"):
+        replay.prepare_research_snapshots(**binding)
 
 
 def test_research_binding_uses_registered_provider_and_pinned_receipts(monkeypatch, tmp_path):
@@ -769,3 +798,89 @@ def test_research_clock_checks_observation_and_next_session():
     assert validate_research_clock(friday, (friday,), stamp, unknown) is None
     with pytest.raises(ValueError, match="no next session"):
         validate_research_clock(friday, (friday,), stamp, {**unknown, "is_decision_day": True})
+
+
+def test_research_plan_requires_local_opt_in_gateway_and_bar_source():
+    from types import SimpleNamespace
+
+    from joseph_mini.batch_providers import BatchError
+    from joseph_mini.daily_futures import plan_research_inputs
+
+    gateway = SimpleNamespace(params={"participation": 1, "post_close_time": "15:00"})
+    config = SimpleNamespace(
+        gateway="NaiveBarGateway", trading_gateway=gateway, dal=SimpleNamespace(sources={})
+    )
+    strategy = SimpleNamespace(timezone="Asia/Shanghai")
+    with pytest.raises(BatchError, match="gateway and bars"):
+        plan_research_inputs(config, strategy)
+    config.dal.sources["futures_bars"] = ["fixture"]
+    plan_research_inputs(config, strategy)
+    strategy.timezone = "UTC"
+    with pytest.raises(BatchError, match="gateway and bars"):
+        plan_research_inputs(config, strategy)
+
+
+def test_research_sizing_rejects_missing_or_invalid_inputs():
+    from joseph_mini.batch_providers import BatchError
+    from joseph_mini.daily_futures import research_target_quantity
+
+    valid = ("SHFE.ag", 0.1, 100.0, 10.0)
+    assert research_target_quantity(valid, "SHFE.ag2502", "SHFE.ag2502", 1900) == 0
+    assert research_target_quantity(valid, "SHFE.ag2502", "SHFE.ag2502", 10000) == 1
+    for bad, symbol, equity in (
+        (None, "SHFE.ag2502", 10000),
+        (valid, "SHFE.ag2503", 10000),
+        (("SHFE.ag", 0.1, 0, 10), "SHFE.ag2502", 10000),
+        (("SHFE.ag", float("nan"), 100, 10), "SHFE.ag2502", 10000),
+        (valid, "SHFE.ag2502", float("nan")),
+    ):
+        with pytest.raises(BatchError, match="research decision"):
+            research_target_quantity(bad, symbol, "SHFE.ag2502", equity)
+
+
+def test_research_decision_prices_visible_same_day_close_without_retiming():
+    from datetime import UTC
+    from types import SimpleNamespace
+
+    from joseph_mini.portfolio import EpisodeSizing
+    from joseph_mini.trading.models import Bar as TradingBar
+    from joseph_mini.weights import WeightReplay, WeightStrategyError
+
+    day = date(2025, 1, 6)
+    symbol = "SHFE.ag2502"
+    close = datetime(2025, 1, 6, 15)
+    cutoff = datetime(2025, 1, 6, 18)
+    replay = WeightReplay(
+        ("SHFE.ag",),
+        "Asia/Shanghai",
+        EpisodeSizing(1000),
+        1000,
+        "fixture",
+        SimpleNamespace(clock="research-decision-clock"),
+    )
+    bar = TradingBar(
+        timestamp=close,
+        open_time=close,
+        trading_date=day,
+        symbol=symbol,
+        open=100,
+        high=100,
+        low=100,
+        close=100,
+        volume=10,
+    )
+    key = (day, close, symbol)
+    replay.bars[key] = bar
+    replay.bars_by_day[day] = {symbol: [bar]}
+    replay._bar_rows[key] = {
+        "day": day.isoformat(),
+        "symbol": symbol,
+        "timestamp": "2025-01-06T07:00:00+00:00",
+        "known_at": "2025-01-06T09:00:00+00:00",
+        "close": 100,
+    }
+    replay._bar_arrivals[key] = datetime(2025, 1, 6, 9, tzinfo=UTC)
+    assert replay._bar(day, cutoff, symbol, datetime(2025, 1, 6, 10, tzinfo=UTC)) is bar
+    assert replay._opportunity(day, cutoff, {symbol})[symbol].timestamp == close
+    with pytest.raises(WeightStrategyError, match="missing contract bar"):
+        replay._bar(day, cutoff, symbol, datetime(2025, 1, 6, 8, tzinfo=UTC))

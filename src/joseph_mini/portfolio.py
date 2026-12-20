@@ -1,9 +1,46 @@
 """Account funding and physical sizing for an open position episode."""
 
 from dataclasses import dataclass, field
-from typing import Protocol
+from datetime import date, datetime
+from typing import Any, Protocol
 
 from joseph_mini.trading.sizing import FractionalContracts, PositionSizer, SizingTarget
+
+
+def episode_resize_callback(
+    replay: Any, plan: Any, policy: Any, day: date, instance: str, sizing_inputs: Any
+) -> Any:
+    """Preserve a shared episode's existing per-contract sizing behavior."""
+    last_resize: datetime | None = None
+
+    def resize(index: int, symbol: str, quantity: float, active: bool, pending: bool) -> float:
+        nonlocal last_resize
+        sizing = replay.opportunity_sizing.get((day, index))
+        if sizing is None:
+            return quantity
+        product, weight, price, multiplier = sizing
+        _, _, managed, bars = plan.opportunities[index]
+        stamp = bars[symbol].timestamp
+        if (
+            stamp != last_resize
+            and not active
+            and not pending
+            and instance in policy._episode_shares
+        ):
+            policy.release(instance)
+            sizing_inputs.clear()
+        last_resize = stamp
+        for old in managed - {symbol}:
+            policy.sizings.pop((instance, old), None)
+            sizing_inputs.pop(old, None)
+        if symbol not in sizing_inputs or sizing_inputs[symbol][1] != weight:
+            sizing_inputs[symbol] = (symbol, weight, price, multiplier)
+        quantity = policy.target(product, symbol, weight, price, multiplier, instance=instance)
+        share = policy.episode_share(product, instance)
+        replay.context[(day, index)].update(share=share, notional=share * abs(weight))
+        return float(quantity)
+
+    return resize
 
 
 @dataclass(frozen=True)

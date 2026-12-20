@@ -599,9 +599,32 @@ Use whole lots, `NaiveBarGateway` and explicit participation in (0, 1].
 Require a native daily bar for that contract on each planned session.
 Dynamic selection is unsupported. No independent opening observation is needed.
 
-The shared futures portfolio host can compose a multi-product strategy using a
-`research-decision-clock`. This is a composition interface only: it does not yet
-admit research contract selection or enable dynamic next-close execution.
+The shared futures host also supports a multi-product strategy with a
+`research-decision-clock` and `next_close`. Its registered data providers must
+offer pinned, admitted research observations, a daily clock and a physical
+contract mapping. The host checks the selection evidence against those inputs
+and freezes the selected contract before submitting an order. A strategy may
+return no update on a session or publish an empty snapshot to exit its holdings;
+missing evidence is an error, not an exit signal. The research path uses the
+declared Asia/Shanghai clock and requires explicit gateway participation and
+`post_close_time` in that local time zone.
+
+The day engine's optional `post_settlement_decision_times` settles before these
+decisions while retaining the original observation timestamps. Orders may fill
+only on the next session's actual close and volume. The gateway must explicitly
+support post-close orders; the currently locked gateway does not, so using this
+research path requires a separately verified compatible gateway installation.
+The path rejects missing prices, mappings, costs and known margin inputs. Its
+data and any assumed availability times remain research inputs, not evidence
+of historical order execution.
+For an admitted daily bar, an optional timezone-aware
+`extra.visibility_assumption` sets when its close becomes available to a
+decision; it must not precede the actual close timestamp.
+Research decision records carry the next trading session from the admitted clock
+as their planned execution date, including targets rounded to zero lots. Actual
+fills retain their own times. Research sizing uses a settlement-equity callback;
+its requested and admitted quantities appear in allocations, while the sizing
+table is reserved for actual position-sizer calls.
 
 A decision at the end of a bar is eligible only at the next trading session's
 close. The gateway uses that close and the session volume times participation,

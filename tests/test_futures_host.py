@@ -59,7 +59,14 @@ def test_research_host_composes_one_cross_product_snapshot():
     view = SimpleNamespace(
         verified_clock=host.clock,
         rows=lambda clock: (
-            [{"subject": None}]
+            [
+                {
+                    "subject": None,
+                    "day": DAY.isoformat(),
+                    "next_trading_day": "2025-01-03",
+                    "is_decision_day": True,
+                }
+            ]
             if clock == host.clock
             else [{"subject": "SHFE.ag"}, {"subject": "SHFE.au"}, {"subject": "DCE.i"}]
         ),
@@ -70,9 +77,14 @@ def test_research_host_composes_one_cross_product_snapshot():
         ("SHFE.au%1", -0.5),
     ]
     assert set(host.research_evidence) == set(host.universe)
+    assert [record["execution_date"].isoformat() for record in host.decisions] == [
+        "2025-01-03",
+        "2025-01-03",
+    ]
     strategy.mode = "no_update"
     assert host.decide_composite(STAMP, view) == []
     strategy.mode = "exit"
+    host.research_held_selectors = set(host.universe)
     assert [item["weight"] for item in host.decide_composite(STAMP, view)] == [0, 0]
     assert host.incremental_clock_request() is None
 

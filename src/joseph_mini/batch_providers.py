@@ -1,17 +1,39 @@
 """Validate provider declarations and present safe Batch admission diagnostics."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from types import ModuleType
+from typing import Any
 
 from joseph_api.env import Declaration
 from joseph_dal import CoverageCell
 from joseph_dal.exceptions import DalHostError
+from joseph_dal.streaming import ScopedRevision
+from joseph_dal.verify import AdmittedRevision
 
 from joseph_mini.batch_config import BatchConfig
 
 
 class BatchError(ValueError):
     """An error with a diagnostic safe to show at the CLI boundary."""
+
+
+def coalesce_scoped_revisions(
+    revisions: Sequence[ScopedRevision[AdmittedRevision]],
+) -> tuple[ScopedRevision[AdmittedRevision], ...]:
+    entries: list[tuple[AdmittedRevision, set[CoverageCell], Any]] = []
+    first_index: dict[tuple[int, int], int] = {}
+    for scoped in revisions:
+        key = (id(scoped.revision), id(scoped.provider))
+        index = first_index.get(key)
+        if index is not None and not entries[index][1] & scoped.scope:
+            entries[index][1].update(scoped.scope)
+        else:
+            first_index.setdefault(key, len(entries))
+            entries.append((scoped.revision, set(scoped.scope), scoped.provider))
+    return tuple(
+        ScopedRevision(revision, frozenset(scope), provider)
+        for revision, scope, provider in entries
+    )
 
 
 _DAL_LAYER_ROOTS = frozenset(

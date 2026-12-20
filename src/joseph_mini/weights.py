@@ -309,6 +309,86 @@ class WeightReplay:
         default_factory=dict, init=False
     )
 
+    def prepare_research_snapshots(
+        self,
+        *,
+        day: date,
+        previous_day: date,
+        cutoff: datetime,
+        calendar: Sequence[date],
+        rows: Sequence[Mapping[str, Any]],
+        evidence: Mapping[str, Any],
+        symbol_maps: Mapping[str, Any],
+    ) -> tuple[DailySnapshot, ...]:
+        """Verify all research claims before binding physical identities for a decision."""
+        import json
+        from hashlib import sha256
+        from importlib.metadata import version
+
+        from joseph_dal.universe_filter import Receipt
+
+        from joseph_mini.daily_futures import verify_research_evidence
+
+        if previous_day >= day or cutoff.utcoffset() is None:
+            raise WeightStrategyError("invalid research snapshot clock")
+        lookback = getattr(self.builder, "lookback_sessions", None)
+        expected_sessions = None
+        if lookback is not None:
+            if type(lookback) is not int or lookback < 0 or day not in calendar:
+                raise WeightStrategyError("invalid research lookback")
+            end = calendar.index(day) + 1
+            if end <= lookback:
+                raise WeightStrategyError("insufficient research warmup")
+            expected_sessions = tuple(d.isoformat() for d in calendar[end - lookback - 1 : end])
+        prepared = []
+        for selector, claim in sorted(evidence.items()):
+            if (
+                not isinstance(claim, Mapping)
+                or selector != claim.get("selector")
+                or claim.get("product") not in self.products
+                or (
+                    expected_sessions is not None
+                    and (
+                        not isinstance(claim.get("sessions"), (list, tuple))
+                        or tuple(claim["sessions"]) != expected_sessions
+                    )
+                )
+            ):
+                raise WeightStrategyError("invalid research snapshot identity")
+            try:
+                physical = verify_research_evidence(
+                    evidence=claim,
+                    calendar=calendar,
+                    as_of=cutoff,
+                    rows=rows,
+                    symbol_maps=symbol_maps,
+                )
+                digest = sha256(
+                    json.dumps(claim, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest()
+            except (KeyError, TypeError, ValueError) as exc:
+                raise WeightStrategyError("invalid research selection evidence") from exc
+            receipt = Receipt(
+                "research",
+                "point_in_time_window",
+                selector,
+                self.instance or self.identity,
+                (("evidence_sha256", digest),),
+                (f"sha256:{digest}",),
+                day,
+                previous_day,
+                cutoff,
+                version("joseph-dal"),
+            )
+            prepared.append(
+                DailySnapshot(day, previous_day, selector, cutoff, physical, receipt=receipt)
+            )
+        for snapshot in prepared:
+            self._selector_snapshots[(day, snapshot.selector)] = snapshot
+        if prepared:
+            self._daily_snapshots[day] = prepared[0]
+        return tuple(prepared)
+
     def prepare_snapshot(
         self,
         day: date,
@@ -553,6 +633,9 @@ class WeightReplay:
         unfinished_contracts: Iterable[str] = (),
     ) -> "ReplayDay":
         """Build the engine's day using its prepared daily snapshot."""
+        research = getattr(self.builder, "clock", None) == "research-decision-clock"
+        if research:
+            decisions = tuple(d for d in decisions if d.weights or d.composite)
         self.target_counts[day] = sum(
             len(decision.composite) if decision.composite is not None else len(decision.weights)
             for decision in decisions
@@ -573,6 +656,7 @@ class WeightReplay:
         # Overnight orders can fill before today's first target is executed.
         carried = held | set(unfinished_contracts)
         opportunities: list[tuple[str, float, set[str], dict[str, Bar]]] = []
+        opportunity_times: list[datetime] = []
         consumed = 0
         if snapshot is not None and any(
             decision.as_of.utcoffset() is None or decision.as_of < snapshot.cutoff
@@ -620,6 +704,7 @@ class WeightReplay:
                 opportunities.append(
                     (symbol, 0.0, {symbol}, self._opportunity(day, stamp, {symbol}))
                 )
+                opportunity_times.append(stamp)
             decisions = ()
         products_at_cutoff: dict[tuple[str, datetime], str] = {}
         for weight_decision in decisions:
@@ -808,6 +893,7 @@ class WeightReplay:
                 opportunities.append(
                     (contract, quantity, managed, self._opportunity(day, stamp, managed))
                 )
+                opportunity_times.append(stamp)
             consumed += (
                 len(weight_decision.composite)
                 if weight_decision.composite is not None
@@ -839,6 +925,7 @@ class WeightReplay:
                     },
                 )
             opportunities = [opportunities[i] for i in order]
+            opportunity_times = [opportunity_times[i] for i in order]
         from joseph_mini.batch import ReplayDay
 
         day_rows = tuple(self._day_rows(day))
@@ -876,8 +963,9 @@ class WeightReplay:
             )
             if final_bar != session_end and not (final_bar is None and empty_universe):
                 raise WeightStrategyError(f"incomplete session close bars for {day}")
+            checked_stamps = stamps - decision_stamps if research else stamps | decision_stamps
             if settlement_timestamp.date() != day or any(
-                stamp >= settlement_timestamp for stamp in stamps | decision_stamps
+                stamp >= settlement_timestamp for stamp in checked_stamps
             ):
                 raise WeightStrategyError(f"invalid settlement cutoff for {day}")
         elif day_rows:
@@ -889,13 +977,41 @@ class WeightReplay:
         settlement_cutoff = self._aware(settlement_timestamp)
         settlement_prices = self._settlement_prices(day_rows, required, day, settlement_cutoff)
         fill_cutoff = self._aware(min(stamps, default=settlement_timestamp))
+        post_rates: dict[str, float] = {}
+        if research and opportunity_times:
+            index = self.calendar.index(day)
+            if index + 1 >= len(self.calendar):
+                raise WeightStrategyError("research decision requires the next trading session")
+            next_day = self.calendar[index + 1]
+            decision_cutoff = self._aware(min(opportunity_times))
+            post_rates = {
+                name: float(self._economic_field(next_day, name, "margin_rate", decision_cutoff))
+                for name in required
+            }
+        rates = {
+            name: (
+                post_rates[name]
+                if research and name not in carried and name in post_rates
+                else float(self._economic_field(day, name, "margin_rate", settlement_cutoff))
+            )
+            for name in required
+        }
+        initial_rates = (
+            {
+                name: (
+                    float(self._economic_field(day, name, "margin_rate", fill_cutoff))
+                    if name in carried
+                    else rates[name]
+                )
+                for name in required
+            }
+            if research
+            else rates
+        )
         replay = ReplayDay(
             opportunities=opportunities,
             settlement_price=settlement_prices,
-            margin_rates={
-                name: float(self._economic_field(day, name, "margin_rate", settlement_cutoff))
-                for name in required
-            },
+            margin_rates=rates,
             multiplier={
                 name: float(self._economic_field(day, name, "multiplier", settlement_cutoff))
                 for name in required
@@ -903,15 +1019,26 @@ class WeightReplay:
             settlement_timestamp=settlement_timestamp,
             bars=list(_bars_of_the_day(self.bars_by_day.get(day, {})).values()),
             economic_updates=economic_updates,
-            fill_margin_rates={
-                name: float(self._economic_field(day, name, "margin_rate", fill_cutoff))
-                for name in required
-            },
+            fill_margin_rates=(
+                initial_rates
+                if research
+                else {
+                    name: float(self._economic_field(day, name, "margin_rate", fill_cutoff))
+                    for name in required
+                }
+            ),
+            decision_times=opportunity_times if research else (),
+            post_settlement_margin_rates=post_rates,
         )
         return replay
 
     def _opportunity(self, day: date, timestamp: datetime, managed: set[str]) -> dict[str, Bar]:
-        return {name: self._bar(day, timestamp, name) for name in sorted(managed)}
+        as_of = (
+            self._aware(timestamp)
+            if getattr(self.builder, "clock", None) == "research-decision-clock"
+            else None
+        )
+        return {name: self._bar(day, timestamp, name, as_of) for name in sorted(managed)}
 
     def _economic_field(self, day: date, contract: str, name: str, as_of: datetime) -> Any:
         key = (day, contract, name)
@@ -1021,6 +1148,18 @@ class WeightReplay:
         self, day: date, timestamp: datetime, symbol: str, as_of: datetime | None = None
     ) -> Bar:
         key = (day, timestamp, symbol)
+        if (
+            key not in self.bars
+            and as_of is not None
+            and getattr(self.builder, "clock", None) == "research-decision-clock"
+        ):
+            candidates = [
+                bar.timestamp
+                for bar in self.bars_by_day.get(day, {}).get(symbol, ())
+                if bar.timestamp <= timestamp
+            ]
+            if candidates:
+                key = (day, max(candidates), symbol)
         try:
             if as_of is not None:
                 row = _visible_row(self._bar_rows[key], as_of, False)
