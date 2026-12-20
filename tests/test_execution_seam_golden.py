@@ -48,3 +48,27 @@ def test_run_record_version_list_is_not_extended():
         "joseph-trading-gw-bar",
         "pyarrow",
     )
+
+
+def test_run_record_hash_keeps_futures_receipt_version(tmp_path):
+    def record(version):
+        path = tmp_path / "run.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "strategies": [
+                        {
+                            "universe": [
+                                {
+                                    "rule": {"name": "%1", "version": version},
+                                    "receipt": {"plugin_version": version},
+                                }
+                            ]
+                        }
+                    ]
+                }
+            )
+        )
+        return digest(tmp_path)["run.json"]
+
+    assert record("0.1.0") != record("0.4.2")

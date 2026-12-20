@@ -39,8 +39,9 @@ python3 -m venv "$wheel_dir/venv"
 
 ## Dependencies and releases
 
-During development, Joseph dependencies may reference upstream `main`; refresh their locked
-commits explicitly with `uv lock --upgrade-package <name>`, rather than editing a SHA. Refresh
+During development, Joseph dependencies may reference upstream `main`; explicitly select newer
+DAL code with `uv lock --refresh --upgrade-package joseph-dal`, rather than editing a SHA. Check
+that the locked commit matches the intended upstream `main` before `uv sync --locked`. Refresh
 packages from the same upstream together and confirm their locked commits match. A locked install
 uses the recorded commits and does not automatically follow new upstream commits. A wheel
 built from `main` carries that moving reference; pip does not read `uv.lock`. Reproducible
@@ -54,6 +55,10 @@ except the policy's confirmed no-tags fallback. The dependency policy is the
 `jeco-dependency-versioning` skill in `joseph-dev`.
 Declare third-party dependencies with `>=` lower bounds; exact versions live in `uv.lock`.
 Regenerate the lock in the same change as a dependency edit; CI fails when the lock is stale.
+
+The futures universe filter is built into DAL; do not install the retired standalone futures
+distribution. New filter receipts identify the DAL distribution version. Existing receipts may
+contain the earlier provider version and must not be silently rewritten during migration.
 
 A release is one `release/vX.Y.Z` pull request from `main` that carries the version bump and
 any re-pin. After it merges and the `main` CI is green on the merge commit, place the annotated

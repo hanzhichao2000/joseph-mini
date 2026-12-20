@@ -29,7 +29,7 @@ def build_case(tmp_path, monkeypatch, mode, missing):
         str(Path(__file__).resolve().parents[1] / "examples" / "batch-fixture")
     )
     import batch_fixture
-    from joseph_dal_universe_futures import FuturesUniverseFilter
+    from joseph_dal.futures_universe import FuturesUniverseFilter
     from weight_stub import WeightStub
 
     _activate_selector_fixture(monkeypatch)

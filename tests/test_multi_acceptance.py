@@ -15,7 +15,7 @@ from test_batch_weights import env_builder, run
 
 def configured(tmp_path, monkeypatch, second, data=None):
     import weight_stub
-    from joseph_dal_universe_futures import FuturesUniverseFilter
+    from joseph_dal.futures_universe import FuturesUniverseFilter
 
     _activate_selector_fixture(monkeypatch)
     data = data if data is not None else _selector_data_with_null_on(None)
