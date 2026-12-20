@@ -457,8 +457,8 @@ inside those instruments.
 Factor and signal subscriptions may be omitted when their daily input is implied.
 - `strategies`: consume one signal inside their `instruments`, or no signal only when
 the registered strategy declares `accepts_no_signal = True`, and declare
-`schedule: {at: trading_day_close, every_trading_days: N}` with optional
-`once_when_ready: true` inside `schedule`. The existing clock subscription
+`schedule: {at: trading_day_close, every_trading_days: N}` or
+`schedule: {at: month_last_close}`. Both accept `once_when_ready: true`. The existing clock subscription
 `{event: clock, schedule: session_close, every_sessions: N}` remains supported;
 declaring both forms is an error. A constructor parameter `factor` or
 `rebalance_interval` receives the signal's factor (or `None`) and the clock interval; an
@@ -466,6 +466,17 @@ explicit value must agree.
 - `portfolios`: `params` reach the constructor unchanged, so gross exposure stays
 with the portfolio. A portfolio that names a risk factor must reference a declared
 factor; its only subscription is `{event: snapshot}`.
+
+For monthly returns, set `sampling: month_end` on the factor. A 12-month
+lookback needs 13 month-end closes. The admitted calendar determines the
+warm-up and must include a session in the following month to confirm a month-end.
+The final session does not trigger a new order.
+
+For a read-only comparison, include the instrument in the data universe and
+in the factor and signal scopes. List only tradable instruments in the strategy's
+`instruments`. Declare `auxiliary_signals: {score: [SYMBOL]}` on that strategy.
+Its registered class must declare the same `auxiliary_instruments`. A missing
+required observation prevents publication. The comparison grants no trading rights.
 
 Omitted component `instruments` inherit the ordered declared universe; an explicit
 empty list is invalid and an explicit subset narrows the scope. Signal-free roles

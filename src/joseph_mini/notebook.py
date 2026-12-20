@@ -120,7 +120,7 @@ def show_config(config: Config) -> None:
             for name, providers in dal["sources"].items()
         ]
         if dal.get("corporate_actions") == {"source": "daily_bars"}:
-            groups["Data sources"].append("Corporate actions: daily_bars (same revision)")
+            groups["Data sources"].append("Corporate actions: daily_bars")
     if (
         data.get("decision_path") == "composed"
         and isinstance(universe, list)
@@ -178,6 +178,19 @@ def show_config(config: Config) -> None:
                     refs.append(f"{key}={_public_name(value)}")
                 elif isinstance(value, list) and value:
                     refs.append(f"{key}={','.join(_public_name(v) for v in value)}")
+            if role == "factors" and item.get("sampling") is not None:
+                refs.append(f"sampling={_public_name(item['sampling'])}")
+            auxiliary = item.get("auxiliary_signals")
+            if auxiliary is not None:
+                if not isinstance(auxiliary, dict):
+                    raise ValueError("Invalid auxiliary signals.")
+                for signal, columns in auxiliary.items():
+                    if not isinstance(columns, list) or not columns:
+                        raise ValueError("Invalid auxiliary signals.")
+                    refs.append(
+                        f"auxiliary_signals (read-only): {_public_name(signal)}="
+                        + ",".join(_public_name(column) for column in columns)
+                    )
             accounts = item.get("accounts")
             if isinstance(accounts, list) and accounts and accounts != [name]:
                 refs.append(f"accounts={','.join(_public_name(v) for v in accounts)}")
@@ -190,9 +203,14 @@ def show_config(config: Config) -> None:
                     schedule.get("every_trading_days"),
                     schedule.get("once_when_ready", False),
                 )
-                if type(every) is not int or type(once) is not bool:
+                if type(once) is not bool:
                     raise ValueError("Invalid strategy schedule.")
-                label = f"{at}, every {every} trading days"
+                if at == "month_last_close" and every is None:
+                    label = at
+                elif at == "trading_day_close" and type(every) is int and every > 0:
+                    label = f"{at}, every {every} trading days"
+                else:
+                    raise ValueError("Invalid strategy schedule.")
                 if once:
                     label += ", once when ready"
                 clocks.setdefault(label, []).append(name)

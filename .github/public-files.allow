@@ -156,6 +156,7 @@ tests/test_gateway_pricing.py
 tests/test_intraday_callback.py
 tests/test_margin_release_points.py
 tests/test_missing_snapshot.py
+tests/test_month_end_decision.py
 tests/test_multi_acceptance.py
 tests/test_multi_selector_integration.py
 tests/test_multi_selector_planning.py

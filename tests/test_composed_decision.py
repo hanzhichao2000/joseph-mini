@@ -1136,6 +1136,14 @@ def test_ordinary_path_rejects_every_composed_field():
         validate_batch_config(
             legacy(accounts=[{"id": "main", "initial_capital": 1000, "lot_size": 100}])
         )
+    with pytest.raises(ConfigError, match="decision_path"):
+        validate_batch_config(
+            legacy(
+                strategies=[{**legacy()["strategies"][0], "auxiliary_signals": {"score": [EXTRA]}}]
+            )
+        )
+    with pytest.raises(ConfigError, match="decision_path"):
+        validate_batch_config(legacy(factors=[{**legacy()["factors"][0], "sampling": "month_end"}]))
 
 
 def test_unbound_composed_shapes_are_rejected_before_plugins():

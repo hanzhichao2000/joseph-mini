@@ -204,6 +204,12 @@ class DailySecurity:
         self.symbols = symbols
         self.warmup_sessions = strategy.warmup_sessions
         self.lookback_sessions = strategy.lookback_sessions
+        # A composed source may narrow its warm-up and window once the calendar is known,
+        # and may read auxiliary columns that never receive a target.
+        self.warmup_days: Callable[[Sequence[date], date], list[date]] | None = getattr(
+            strategy, "warmup_days", None
+        )
+        self.auxiliary = frozenset(getattr(strategy, "auxiliary_instruments", ()))
         self.lot_size = _declared_unit(strategy)
         self.weights: dict[str, float] = {}
         # Dated terms are consumed here per day; the decision only sees as-of rows.
@@ -263,6 +269,10 @@ class DailySecurity:
                 ),
             )
         self.source.plan(list(sessions), list(warmup))
+        window = self.source.lookback_sessions
+        if type(window) is not int or window < 0:
+            raise ValueError("daily strategy must declare a non-negative integer lookback_sessions")
+        self.lookback_sessions = window
 
     def demands(self, start: date, end: date) -> set[CoverageCell]:
         grid = {(day, symbol) for day in self.calendar for symbol in self.symbols}
@@ -467,6 +477,8 @@ class DailySecurity:
         """
         _, _, stamp = self._session_bars(day)
         idx = self.calendar.index(day)
+        # The window spans every close a review reads: lookback + 1 sessions, or as many
+        # sessions as the oldest month-end of a month-end factor lies back.
         view = AsOfView(
             {
                 "daily_bars": [
@@ -546,10 +558,12 @@ class DailySecurity:
         # A suspension anywhere in the basket skips the whole rebalance at this
         # close; the next review trades again from what is actually held.
         suspended = tuple(s for s in sorted(involved) if not self.rows[day][s]["tradable"])
+        # Read-only auxiliary columns hold no trading authority: no exit target is even
+        # offered for them, so the sizer and gateway never see the instrument.
         opportunities = [(symbol, weight, {symbol}, bars) for symbol, weight in members] + [
             (symbol, 0.0, {symbol}, bars)
             for symbol in self.symbols
-            if symbol not in named and symbol in bars
+            if symbol not in named and symbol in bars and symbol not in self.auxiliary
         ]
         inputs = dict(self.traces.get(review, {}))
         if suspended:

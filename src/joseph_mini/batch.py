@@ -1238,17 +1238,26 @@ def _plan(
     with closing(events):
         days = _calendar_days(events, expiry_schedule if last > end else None)
     sessions = sorted(day for day in days if start <= day <= end)
-    warmup = sorted(day for day in days if day < start)[-count:] if count else []
     if not sessions:
         raise BatchError(f"calendar has no sessions between {start} and {end}")
-    if len(warmup) < count:
-        if missing_prefix is not None:
-            raise missing_prefix
-        earliest = min(days).isoformat() if days else "none"
-        raise BatchError(
-            f"calendar supplies {len(warmup)} of {count} warm-up sessions before {start} "
-            f"(earliest admitted calendar date {earliest})"
-        )
+    select = getattr(strategy, "warmup_days", None)
+    if callable(select):
+        # A month-end host names the sessions its first review reads; the count above
+        # only sized the admission.
+        try:
+            warmup = list(select(days, start))
+        except ValueError as exc:
+            raise BatchError(str(exc)) from exc
+    else:
+        warmup = sorted(day for day in days if day < start)[-count:] if count else []
+        if len(warmup) < count:
+            if missing_prefix is not None:
+                raise missing_prefix
+            earliest = min(days).isoformat() if days else "none"
+            raise BatchError(
+                f"calendar supplies {len(warmup)} of {count} warm-up sessions before {start} "
+                f"(earliest admitted calendar date {earliest})"
+            )
     plan = getattr(strategy, "plan", None)
     if callable(plan):
         plan(sessions, warmup)

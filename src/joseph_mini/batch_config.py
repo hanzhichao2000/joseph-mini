@@ -235,7 +235,7 @@ class SubscriptionConfig(BaseModel):
     event: Literal["bar", "clock", "snapshot"]
     instruments: list[str] | None = None
     interval: str | None = None
-    schedule: str | None = None
+    schedule: Literal["session_close", "month_last_close"] | None = None
     every_sessions: int | None = None
     once_when_ready: bool = Field(default=False, strict=True)
 
@@ -253,14 +253,18 @@ class SubscriptionConfig(BaseModel):
                 raise ConfigError("a bar subscription declares 1d bars for explicit instruments")
             _check_instruments(self.instruments, None, "bar subscription")
         elif self.event == "clock":
+            monthly = self.schedule == "month_last_close"
+            counted = type(self.every_sessions) is int and self.every_sessions >= 1
             if (
                 self.instruments is not None
                 or self.interval is not None
-                or self.schedule != "session_close"
-                or type(self.every_sessions) is not int
-                or self.every_sessions < 1
+                or (self.schedule == "session_close") != counted
+                or not (monthly or counted)
             ):
-                raise ConfigError("a clock subscription declares session_close and every_sessions")
+                raise ConfigError(
+                    "a clock subscription declares session_close with every_sessions "
+                    "or month_last_close alone"
+                )
         elif (
             any(
                 value is not None
@@ -285,6 +289,9 @@ def _check_instruments(values: list[str], universe: list[str] | None, label: str
 
 class FactorConfig(ComponentConfig):
     inputs: list[Literal["adj_close"]] | None = Field(default=None, exclude_if=lambda v: v is None)
+    # month_end samples the exchange calendar's complete month-end closes instead
+    # of every session; the window length stays the factor's lookback.
+    sampling: Literal["month_end"] | None = Field(default=None, exclude_if=_unset)
 
     @field_validator("inputs", mode="before")
     @classmethod
@@ -308,19 +315,36 @@ class PortfolioConfig(ComponentConfig):
 
 
 class StrategySchedule(BaseModel):
-    """Session-close review cadence, expressed without transport subscriptions."""
+    """Review cadence at session closes, expressed without transport subscriptions.
+
+    `month_last_close` reviews at each complete month-end of the admitted exchange
+    calendar; the final session of a calendar never closes a month.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    at: Literal["trading_day_close"]
-    every_trading_days: int = Field(gt=0, strict=True)
+    at: Literal["trading_day_close", "month_last_close"]
+    every_trading_days: int | None = Field(default=None, gt=0, strict=True)
     once_when_ready: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def check_cadence(self) -> Self:
+        if (self.at == "month_last_close") != (self.every_trading_days is None):
+            raise ConfigError(
+                "trading_day_close requires every_trading_days; month_last_close takes none"
+            )
+        return self
 
 
 class StrategyConfig(ComponentConfig):
     portfolio: str = Field(min_length=1)
     accounts: list[str] = Field(min_length=1)
     signals: list[str] = Field(default_factory=list, exclude_if=_unset)
+    # Read-only columns of a consumed signal, by signal ID. They widen the data
+    # demand and the snapshot handed to the strategy, never its trading scope.
+    auxiliary_signals: dict[Name, Annotated[list[Name], Field(min_length=1)]] | None = Field(
+        default=None, exclude_if=_unset
+    )
     schedule: StrategySchedule | None = Field(default=None, exclude_if=_unset)
     instruments: list[str] = Field(default_factory=list, exclude_if=_unset)
     subscriptions: list[SubscriptionConfig] = Field(default_factory=list, exclude_if=_unset)
@@ -329,7 +353,11 @@ class StrategyConfig(ComponentConfig):
         if self.schedule is not None:
             return SubscriptionConfig(
                 event="clock",
-                schedule="session_close",
+                schedule=(
+                    "month_last_close"
+                    if self.schedule.at == "month_last_close"
+                    else "session_close"
+                ),
                 every_sessions=self.schedule.every_trading_days,
                 once_when_ready=self.schedule.once_when_ready,
             )
@@ -714,12 +742,18 @@ class BatchConfig(BaseModel):
         if any("lot_size" in account.model_fields_set for account in self.accounts):
             raise ConfigError("account lot_size requires decision_path")
         for strategy in self.strategies:
-            if strategy.model_fields_set & {"signals", "instruments", "subscriptions", "schedule"}:
+            if strategy.model_fields_set & {
+                "signals",
+                "instruments",
+                "subscriptions",
+                "schedule",
+                "auxiliary_signals",
+            }:
                 raise ConfigError(
                     "strategy signals, instruments and subscriptions need decision_path"
                 )
         for factor in self.factors:
-            if factor.model_fields_set & {"instruments", "subscriptions", "inputs"}:
+            if factor.model_fields_set & {"instruments", "subscriptions", "inputs", "sampling"}:
                 raise ConfigError("factor instruments and subscriptions require decision_path")
         if any("subscriptions" in portfolio.model_fields_set for portfolio in self.portfolios):
             raise ConfigError("portfolio subscriptions require decision_path")
@@ -782,6 +816,20 @@ class BatchConfig(BaseModel):
                 signals[strategy.signals[0]].instruments
             ):
                 raise ConfigError("the signal does not cover the strategy instruments")
+            if strategy.auxiliary_signals is not None and not strategy.auxiliary_signals:
+                raise ConfigError("auxiliary_signals must declare at least one column")
+            auxiliary: set[str] = set()
+            for signal_id, columns in (strategy.auxiliary_signals or {}).items():
+                if signal_id not in strategy.signals:
+                    raise ConfigError("auxiliary signals must name a signal the strategy consumes")
+                _check_instruments(
+                    columns, universe, f"auxiliary signals of strategy {strategy.id}"
+                )
+                if not set(columns) <= set(signals[signal_id].instruments):
+                    raise ConfigError("the signal does not cover a declared auxiliary instrument")
+                auxiliary.update(columns)
+            if auxiliary & set(strategy.instruments):
+                raise ConfigError("an auxiliary instrument cannot also be a trading target")
             clocks = [sub for sub in strategy.subscriptions if sub.event == "clock"]
             if strategy.schedule is not None:
                 if "subscriptions" in strategy.model_fields_set:

@@ -351,3 +351,29 @@ def test_progress_counts_sessions_across_accounts():
     for _ in range(5):
         replay.advance()
     assert seen == [("replay", i, 5) for i in range(6)]
+
+
+def test_show_month_end_declarations_without_execution_claims(capsys):
+    data = settings()
+    data["decision_path"] = "composed"
+    data["universe"] = [{"symbol": "NYSE_ARCA.SPY"}]
+    data["factors"] = [
+        {
+            "id": "trend",
+            "klass": "example.Momentum",
+            "inputs": ["adj_close"],
+            "sampling": "month_end",
+            "params": {"lookback": 12},
+        }
+    ]
+    data["strategies"][0].update(
+        signals=["score"],
+        auxiliary_signals={"score": ["NYSE_ARCA.BIL"]},
+        schedule={"at": "month_last_close", "once_when_ready": True},
+    )
+    batch.show_config(batch.Config(data, Path("batch.yaml")))
+    shown = capsys.readouterr().out
+    assert "inputs=adj_close" in shown and "sampling=month_end" in shown
+    assert "auxiliary_signals (read-only): score=NYSE_ARCA.BIL" in shown
+    assert "month_last_close, once when ready" in shown
+    assert "every" not in shown and "Execution and valuation" not in shown
