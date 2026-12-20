@@ -310,6 +310,12 @@ class SignalGeneratorConfig(ComponentConfig):
     subscriptions: list[SubscriptionConfig] = Field(default_factory=list)
 
 
+def allocation_name(klass: str) -> str:
+    if klass == "joseph_mini.portfolio.EqualNotionalAllocation":
+        return "EqualNotional"
+    return klass
+
+
 class PortfolioConfig(ComponentConfig):
     subscriptions: list[SubscriptionConfig] = Field(default_factory=list, exclude_if=_unset)
 
@@ -816,9 +822,9 @@ class BatchConfig(BaseModel):
         for strategy in self.strategies:
             if not valid_instance_id(strategy.id):
                 raise ConfigError("invalid strategy ID for result directory")
-        policies = {p.id: p.klass for p in self.portfolios}
+        policies = {p.id: allocation_name(p.klass) for p in self.portfolios}
         if self.decision_path is None and any(
-            p.klass not in ("EqualNotional", "ActiveEqualNotional") or p.params
+            policies[p.id] not in ("EqualNotional", "ActiveEqualNotional") or p.params
             for p in self.portfolios
         ):
             raise ConfigError("unknown futures allocation or unexpected portfolio parameters")

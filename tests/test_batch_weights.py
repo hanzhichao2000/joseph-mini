@@ -2142,3 +2142,22 @@ def test_duplicate_decision_view_keys_are_rejected(tmp_path, env, monkeypatch):
     monkeypatch.setattr(batch, "_ordered_weight_days", ordered)
     with pytest.raises(BatchError, match="duplicate decision view"):
         run(tmp_path, env(rows()))
+
+
+def test_registered_weight_paths_preserve_fixed_share_results(tmp_path, env):
+    path = env(rows())
+    data = yaml.safe_load(path.read_text())
+    data["portfolios"][0]["klass"] = "EqualNotional"
+    path.write_text(yaml.safe_dump(data))
+    short = run(tmp_path, path, "short")
+    data["portfolios"][0]["klass"] = "joseph_mini.portfolio.EqualNotionalAllocation"
+    data["strategies"][0]["klass"] = "weight_stub.WeightStub"
+    path.write_text(yaml.safe_dump(data))
+    full = run(tmp_path, path, "full")
+    assert full.manifest["instances"][0]["klass"] == "weight_stub.WeightStub"
+    for key, table in short.instances["strategy-1"].tables.items():
+        assert table.equals(full.instances["strategy-1"].tables[key])
+    data["strategies"][0]["klass"] = "wrong_module.WeightStub"
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(BatchError, match="unregistered strategy class"):
+        run(tmp_path, path, "invalid")

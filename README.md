@@ -56,7 +56,11 @@ and account commission fields are rejected. A strategy must explicitly provide
 `account: simulation` or omitted account binding with that list; both old forms
 are rejected.
 
-For futures, `EqualNotional` reserves a fixed share per instance.
+For futures, `joseph_mini.portfolio.EqualNotionalAllocation` reserves a fixed
+share per instance. Its short name `EqualNotional` remains supported. Use the
+defining module and class name for a registered strategy. Mini verifies both
+against the strategy registered under the class name in the selected plugins.
+It never imports modules from `klass`.
 `ActiveEqualNotional` splits the budget among active instances. Use one
 allocation policy per account. The reference owner uses whole lots and accepts
 an optional positive account `leverage_limit`. Only a virtual account can opt

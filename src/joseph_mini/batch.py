@@ -73,7 +73,7 @@ from joseph_mini.batch_results import (
     write_results,
 )
 from joseph_mini.daily_securities import DailySecurity, _run_direct_days, adapt_daily
-from joseph_mini.decision_host import build_decision_hosts, decision_registries
+from joseph_mini.decision_host import build_decision_hosts, decision_registries, registered_factory
 from joseph_mini.oms import discover_order_owners
 from joseph_mini.portfolio import EqualNotionalAllocation, SessionCapital, SessionFunding
 from joseph_mini.runtime import RuntimeContext, bootstrap_context
@@ -1343,12 +1343,11 @@ def run_batch(
 
     validated: list[tuple[str, Strategy, _WeightDecisionDeclaration | None, _DecisionSettings]] = []
     for entry in config.strategies:
-        if composed is None and entry.klass not in registrations:
+        factory = registered_factory(registrations, entry.klass) if composed is None else None
+        if composed is None and factory is None:
             raise BatchError("unregistered strategy class")
         try:
-            strategy = (
-                registrations[entry.klass](**entry.params) if composed is None else hosts[entry.id]
-            )
+            strategy = factory(**entry.params) if factory is not None else hosts[entry.id]
             if attach is not None:
                 attach(strategy, entry)
             if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
