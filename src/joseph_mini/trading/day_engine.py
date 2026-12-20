@@ -1022,6 +1022,23 @@ def replay_day(
                             trace=sizing,
                         )
                     else:
+                        open_positions = positions.get_all_positions()
+                        for position in open_positions:
+                            mark = latest.get(position.symbol)
+                            multiplier = multipliers.get(position.symbol)
+                            if (
+                                mark is None
+                                or mark.timestamp != batch_stamp
+                                or not isfinite(mark.close)
+                                or mark.close <= 0
+                                or multiplier is None
+                                or not isfinite(multiplier)
+                                or multiplier <= 0
+                            ):
+                                raise ValueError(
+                                    f"missing or invalid decision-time futures mark or multiplier "
+                                    f"for {position.symbol} at {batch_stamp.isoformat()}"
+                                )
                         requests = _sized_requests(
                             _sizer,
                             requests,
@@ -1039,7 +1056,7 @@ def replay_day(
                                 * p.quantity
                                 * multipliers[p.symbol]
                                 * (1 if p.direction == "LONG" else -1)
-                                for p in positions.get_all_positions()
+                                for p in open_positions
                             ),
                         )
 
