@@ -99,6 +99,8 @@ class FuturesHost:
         self._bound_day: date | None = None
         self.decisions: list[dict[str, Any]] = []
         self.latest: dict[str, Any] = {}
+        # Strategy claims are retained for the replay to verify against admitted inputs.
+        self.research_evidence: dict[str, Any] = {}
 
     @property
     def has_listing_budget(self) -> bool:
@@ -119,6 +121,7 @@ class FuturesHost:
         self.latest.clear()
         self._bound_day = None
         self._tradable = self._budget = self.universe
+        self.research_evidence.clear()
         for c in self.children.values():
             c.plan(sessions, warmup_sessions)
 
@@ -238,8 +241,10 @@ class FuturesHost:
         if any(self._budget_from.values()) and self._bound_day != day:
             raise ValueError("missing current listing evidence")
         updates = {}
+        evidence: dict[str, Any] = {}
         for key, c in self.children.items():
-            snap = c.publish(as_of, _Subject(view, c.products), strategy_id=key)
+            subject = _Subject(view, c.products)
+            snap = c.publish(as_of, subject, strategy_id=key)
             if snap is None:
                 continue
             if (
@@ -252,8 +257,21 @@ class FuturesHost:
             ):
                 raise ValueError("invalid strategy snapshot")
             # Keep each index stream warm before its first executable contract.
-            if c.primary_instrument in self._tradable:
-                updates[key] = snap
+            if c.primary_instrument not in self._tradable:
+                continue
+            if self.clock == "research-decision-clock":
+                get_evidence = getattr(c, "selection_evidence", None)
+                if not callable(get_evidence):
+                    raise ValueError("research strategy requires selection evidence")
+                supplied = get_evidence(as_of, subject)
+                if not isinstance(supplied, dict) or any(
+                    item.asset not in supplied for item in snap.intents
+                ):
+                    raise ValueError("research strategy omitted selection evidence")
+                if evidence.keys() & supplied.keys():
+                    raise ValueError("conflicting research selection evidence")
+                evidence.update(supplied)
+            updates[key] = snap
         if not updates:
             return []
         current = self.latest | updates
@@ -280,6 +298,7 @@ class FuturesHost:
         ):
             raise ValueError("invalid portfolio output")
         self.latest = current
+        self.research_evidence = evidence
         rows = []
         if getattr(self, "_day", None) != day:
             self._day = day

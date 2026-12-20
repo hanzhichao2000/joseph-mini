@@ -31,6 +31,12 @@ def test_research_host_composes_one_cross_product_snapshot():
         def decide(self, as_of, view):
             raise AssertionError("must consume published snapshots")
 
+        def selection_evidence(self, as_of, view):
+            return {
+                name: {"selector": name}
+                for name in (self.primary_instrument, *self.additional_instruments)
+            }
+
         def publish(self, as_of, view, *, strategy_id):
             assert {r["subject"] for r in view.rows("research-futures-day")} == set(self.products)
             assert view.rows(self.clock)[0]["subject"] is None
@@ -63,6 +69,7 @@ def test_research_host_composes_one_cross_product_snapshot():
         ("SHFE.ag%1", 0.5),
         ("SHFE.au%1", -0.5),
     ]
+    assert set(host.research_evidence) == set(host.universe)
     strategy.mode = "no_update"
     assert host.decide_composite(STAMP, view) == []
     strategy.mode = "exit"
