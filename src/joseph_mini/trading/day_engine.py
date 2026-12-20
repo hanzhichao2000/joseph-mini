@@ -352,6 +352,7 @@ def _funded_requests(
         owner=owner,
         costs=costs,
         trace=trace,
+        funded=True,
     )
     snapshot[0] = weights
     return sized
@@ -370,15 +371,24 @@ def _sized_requests(
     owner: Any,
     costs: Callable[[str, datetime], Any],
     trace: list[SizingRecord] | None = None,
+    funded: bool = False,
+    unrealized_pnl: float = 0.0,
 ) -> list[WeightTarget]:
     """Convert one batch of nominal weights once, at the visible marks, under one budget."""
     held = {
         row.symbol: max(0.0, float(row.current_long) - float(row.current_short)) for row in holdings
     }
-    budget = Decimal(str(ledger.balance())) + sum(
-        (Decimal(str(quantity)) * Decimal(str(marks[symbol])) for symbol, quantity in held.items()),
-        Decimal(0),
-    )
+    budget = Decimal(str(ledger.balance()))
+    if funded:
+        budget += sum(
+            (
+                Decimal(str(quantity)) * Decimal(str(marks[symbol]))
+                for symbol, quantity in held.items()
+            ),
+            Decimal(0),
+        )
+    else:
+        budget += Decimal(str(unrealized_pnl))
     estimate_fee = getattr(owner, "estimate_fee", None)
     estimate_price = getattr(owner, "estimate_price", None)
     fees: list[tuple[str, float, float]] = []
@@ -455,10 +465,14 @@ def replay_day(
     _next_close: bool = False,
     _funded: bool = False,
     _decision_bars_to_feed: bool = True,
+    _decision_times: Sequence[datetime] | None = None,
+    _post_settlement_rates: Mapping[str, float] | None = None,
     _bars: Sequence[Mapping[str, Bar]] | None = None,
     _economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
     _on_opportunity: TargetCallback | None = None,
     _resize_target: Callable[[int, str, float, bool, bool], float] | None = None,
+    _post_settlement_resize_target: Callable[[int, str, float, bool, bool, float], float]
+    | None = None,
     _execution: joseph_exec.Execution | None = None,
     _decision_views: Mapping[datetime, joseph_exec.AsOfView] | None = None,
     _owner_touched: list[bool] | None = None,
@@ -474,7 +488,11 @@ def replay_day(
     """Replay index futures with scalar or per-contract fill economics."""
     if not isfinite(initial_capital) or initial_capital < 0:
         raise ValueError("invalid economics")
-    if _sizer is not None and (_on_opportunity is not None or _resize_target is not None):
+    if _sizer is not None and (
+        _on_opportunity is not None
+        or _resize_target is not None
+        or _post_settlement_resize_target is not None
+    ):
         raise ValueError("sized targets cannot also use an intraday or resize callback")
     if _funded and _sizer is None:
         raise ValueError("funded targets require a position sizer")
@@ -643,6 +661,20 @@ def replay_day(
     remainders: list[RemainderRecord] = []
     physical_logical_ids: dict[str, str | None] = {}
     external_orders: dict[str, OrderSnapshot] = {}
+    settled_equity: float | None = None
+
+    def resized(index: int, symbol: str, quantity: float, active: bool, pending: bool) -> float:
+        if _post_settlement_resize_target is not None:
+            if settled_equity is None:
+                raise ValueError("post-settlement sizing requires settled equity")
+            return _post_settlement_resize_target(
+                index, symbol, quantity, active, pending, settled_equity
+            )
+        return (
+            _resize_target(index, symbol, quantity, active, pending)
+            if _resize_target is not None
+            else quantity
+        )
 
     def collect_planned(at: datetime) -> None:
         if planner is None:
@@ -874,7 +906,12 @@ def replay_day(
             datetime, list[tuple[int, tuple[str, float, set[str], Mapping[str, Bar]]]]
         ] = {}
         for row in enumerate(opportunities):
-            decisions.setdefault(next(iter(row[1][3].values())).timestamp, []).append(row)
+            at = (
+                _decision_times[row[0]]
+                if _decision_times is not None
+                else next(iter(row[1][3].values())).timestamp
+            )
+            decisions.setdefault(at, []).append(row)
         arriving: dict[datetime, dict[str, Bar]] = {}
         for mapping in _bars or ():
             for bar in mapping.values():
@@ -882,7 +919,10 @@ def replay_day(
         # Every bar of a moment is pushed once, before anything is decided at that moment.
         observed_fills: tuple[ObservedFill, ...] = ()
         updates = _economic_updates or {}
-        for batch_stamp in sorted(decisions.keys() | arriving.keys() | updates.keys()):
+        timeline = decisions.keys() | arriving.keys() | updates.keys()
+        if _decision_times is not None:
+            timeline = timeline | {settlement_timestamp}
+        for batch_stamp in sorted(timeline):
             multipliers.update(updates.get(batch_stamp, {}))
             moment = arriving.get(batch_stamp, {})
             for _, (_, _, _, opportunity) in decisions.get(batch_stamp, ()):
@@ -901,6 +941,8 @@ def replay_day(
                 )
                 last_pushed = observed.timestamp
             yield "drain"
+            if _decision_times is not None and batch_stamp == settlement_timestamp:
+                yield "settle"
             batch = decisions.get(batch_stamp)
             if not batch:
                 continue
@@ -987,8 +1029,7 @@ def replay_day(
                     if symbol not in opportunity:
                         raise ValueError(f"missing bar for {symbol}")
                     marks[symbol] = opportunity[symbol].close
-                    if _resize_target is not None:
-                        quantity = _resize_target(index, symbol, quantity, active, pending)
+                    quantity = resized(index, symbol, quantity, active, pending)
                     requests.append(
                         WeightTarget(
                             index, symbol, float(quantity), tuple(sorted(managed)), trading_date
@@ -1012,6 +1053,23 @@ def replay_day(
                             trace=sizing,
                         )
                     else:
+                        open_positions = positions.get_all_positions()
+                        for position in open_positions:
+                            mark = latest.get(position.symbol)
+                            multiplier = multipliers.get(position.symbol)
+                            if (
+                                mark is None
+                                or mark.timestamp != batch_stamp
+                                or not isfinite(mark.close)
+                                or mark.close <= 0
+                                or multiplier is None
+                                or not isfinite(multiplier)
+                                or multiplier <= 0
+                            ):
+                                raise ValueError(
+                                    f"missing or invalid decision-time futures mark or multiplier "
+                                    f"for {position.symbol} at {batch_stamp.isoformat()}"
+                                )
                         requests = _sized_requests(
                             _sizer,
                             requests,
@@ -1024,6 +1082,13 @@ def replay_day(
                             owner=owner,
                             costs=context.cost,
                             trace=sizing,
+                            unrealized_pnl=sum(
+                                (marks[p.symbol] - p.avg_price)
+                                * p.quantity
+                                * multipliers[p.symbol]
+                                * (1 if p.direction == "LONG" else -1)
+                                for p in open_positions
+                            ),
                         )
 
                 def admit(
@@ -1108,9 +1173,9 @@ def replay_day(
                             AllocationRequest(index, symbol, quantity, None, "order pending")
                         )
                         continue
-                    if _resize_target is not None:
+                    if _resize_target is not None or _post_settlement_resize_target is not None:
                         pending = any(owner.has_open_order(item) for item in symbols)
-                        quantity = _resize_target(index, symbol, quantity, active, pending)
+                        quantity = resized(index, symbol, quantity, active, pending)
                     requested = quantity
                     if symbol not in opportunity:
                         raise ValueError(f"missing bar for {symbol}")
@@ -1154,6 +1219,7 @@ def replay_day(
                 quantity: float,
                 managed: set[str],
                 opportunity: Mapping[str, Bar],
+                decision_at: datetime = batch_stamp,
             ) -> Generator[_Submit, AdmissionResult | None, None]:
                 if _next_open or _next_close:
                     plan = plan_target_legs(
@@ -1190,7 +1256,7 @@ def replay_day(
                         used_ids.add(order_id)
                         candidate = Order(
                             order_id=order_id,
-                            timestamp=current.timestamp,
+                            timestamp=decision_at,
                             symbol=leg.symbol,
                             side=leg.side,
                             offset=leg.offset,
@@ -1332,12 +1398,32 @@ def replay_day(
         event_stream = execution_events()
         admission: AdmissionResult | None = None
         sizing: list[SizingRecord] = []
+        settled_pnl: float | None = None
         while True:
             try:
                 event = event_stream.send(admission)
             except StopIteration:
                 break
             admission = None
+            if event == "settle":
+                advance(settlement_timestamp)
+                multipliers.update(final_multipliers)
+                settled_pnl = settle_day(
+                    positions,
+                    ledger,
+                    prices,
+                    multipliers,
+                    settlement_timestamp,
+                    margin_rates=margin_rates,
+                )
+                settled_equity = ledger.balance()
+                if ledger.balance() < account_collateral_margin(
+                    positions.get_all_positions(), margin_basis=basis
+                ):
+                    raise ValueError("settlement would create an account deficit")
+                if _post_settlement_rates is not None:
+                    fill_rates.update(_post_settlement_rates)
+                continue
             if isinstance(event, _Submit):
                 order, bar = event.order, event.bar
                 if should_submit is not None and not should_submit(
@@ -1346,7 +1432,7 @@ def replay_day(
                     tuple(fill.model_copy(deep=True) for fill in fills),
                 ):
                     continue
-                context.cost(order.symbol, bar.timestamp)
+                context.cost(order.symbol, order.timestamp)
                 values = {
                     "order_id": order.order_id,
                     "symbol": order.symbol,
@@ -1362,7 +1448,7 @@ def replay_day(
                     else "next_open"
                     if _next_open and order.intent_source != "BACKTEST_FINALIZE"
                     else "same_close",
-                    "as_of": bar.timestamp,
+                    "as_of": order.timestamp,
                     "after": event.after,
                 }
                 marks = {symbol: item.close for symbol, item in latest.items()}
@@ -1375,7 +1461,7 @@ def replay_day(
                             {**values, "decision_id": event.decision_id, "leg": event.leg}
                         ),
                         marks=marks,
-                        at=bar.timestamp,
+                        at=order.timestamp,
                     )
                 else:
                     admission = owner.submit_physical(
@@ -1383,9 +1469,9 @@ def replay_day(
                             {**values, "logical_order_id": None, "deadline": None}
                         ),
                         marks=marks,
-                        at=bar.timestamp,
+                        at=order.timestamp,
                     )
-                collect_planned(bar.timestamp)
+                collect_planned(order.timestamp)
                 if begin_day is None:
                     for physical in admission.admitted:
                         if physical.order_id not in external_orders:
@@ -1396,7 +1482,7 @@ def replay_day(
                                 physical.offset,
                                 require_fixed_quantity(physical.quantity),
                                 "ACCEPTED",
-                                submitted_at=bar.timestamp,
+                                submitted_at=order.timestamp,
                             )
                     for refusal in admission.refused:
                         observed_order(refusal.order_id, "REJECTED", refusal.reason)
@@ -1419,7 +1505,7 @@ def replay_day(
                             physical.side,
                             physical.offset,
                         )
-                    advance(bar.timestamp)
+                    advance(order.timestamp)
             else:
                 drain = getattr(owner, "drain", None)
                 recheck = getattr(owner, "recheck", None)
@@ -1431,15 +1517,20 @@ def replay_day(
                 elif last_pushed is not None:
                     advance(last_pushed)
         multipliers.update(final_multipliers)
-        advance(settlement_timestamp, window_end=_finalize)
+        end_timestamp = (
+            max((settlement_timestamp, *(_decision_times or ())))
+            if _decision_times is not None
+            else settlement_timestamp
+        )
+        advance(end_timestamp, window_end=_finalize)
         if not _finalize and begin_day is not None:
             recheck = getattr(owner, "recheck", None)
             drain = getattr(owner, "drain", None)
-            if recheck is not None and drain is not None and recheck(settlement_timestamp):
+            if recheck is not None and drain is not None and recheck(end_timestamp):
                 drain()
         if _finalize:
             _feed.close()
-            advance(settlement_timestamp)
+            advance(end_timestamp)
     finally:
         end_day = getattr(owner, "end_day", None)
         unbind_batch_account = getattr(owner, "unbind_batch_account", None)
@@ -1481,6 +1572,8 @@ def replay_day(
         if not callable(reserve):
             raise ValueError("funded account requires a reservation view")
         available_cash = ledger.balance() - reserve()
+    elif settled_pnl is not None:
+        settlement_pnl = settled_pnl
     else:
         settlement_pnl = settle_day(
             positions,
@@ -1685,12 +1778,16 @@ class TradingDayEngine:
         funded: bool = False,
         security_actions: Mapping[str, Mapping[str, Any]] | None = None,
         decision_bars_to_feed: bool = True,
+        post_settlement_decision_times: Sequence[datetime] | None = None,
+        post_settlement_margin_rates: Mapping[str, float] | None = None,
         contract_bars: Sequence[Mapping[str, Bar]] | None = None,
         economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
         portfolio_transfer: float = 0.0,
         funding_timestamp: datetime | None = None,
         on_opportunity: TargetCallback | None = None,
         resize_target: Callable[[int, str, float, bool, bool], float] | None = None,
+        post_settlement_resize_target: Callable[[int, str, float, bool, bool, float], float]
+        | None = None,
         sizer: PositionSizer | None = None,
         lot_size: int | None = None,
     ) -> DayResult:
@@ -1723,6 +1820,30 @@ class TradingDayEngine:
                     raise ValueError("at least one event or carried position is required")
         elif any(value is not None for value in (symbol, target_quantity, managed_symbols, bars)):
             raise ValueError("choose single target or opportunities")
+        if post_settlement_decision_times is not None and (
+            not next_close
+            or funded
+            or decision_bars_to_feed
+            or on_opportunity is not None
+            or len(post_settlement_decision_times) != len(opportunities)
+            or any(
+                stamp.date() != trading_date or stamp <= settlement_timestamp
+                for stamp in post_settlement_decision_times
+            )
+        ):
+            raise ValueError("invalid post-settlement decision times")
+        if post_settlement_resize_target is not None and (
+            post_settlement_decision_times is None or resize_target is not None
+        ):
+            raise ValueError("post-settlement sizing requires the post-settlement stage")
+        if post_settlement_margin_rates is not None and (
+            post_settlement_decision_times is None
+            or any(
+                not isfinite(rate) or not 0 < rate <= 1
+                for rate in post_settlement_margin_rates.values()
+            )
+        ):
+            raise ValueError("invalid post-settlement margin rates")
         events: list[tuple[Order, Bar]] = []
         for target_symbol, quantity, managed, opportunity in opportunities:
             plan_target_execution(
@@ -1905,10 +2026,13 @@ class TradingDayEngine:
                 _next_close=next_close,
                 _funded=funded,
                 _decision_bars_to_feed=decision_bars_to_feed,
+                _decision_times=post_settlement_decision_times,
+                _post_settlement_rates=post_settlement_margin_rates,
                 _bars=contract_bars,
                 _economic_updates=economic_updates,
                 _on_opportunity=on_opportunity,
                 _resize_target=resize_target,
+                _post_settlement_resize_target=post_settlement_resize_target,
                 _sizer=sizer,
                 _lot_size=lot_size,
                 _snapshot=snapshot,

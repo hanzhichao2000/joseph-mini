@@ -64,6 +64,9 @@ from joseph_mini.batch_providers import (
     _insufficient_coverage,
     offline_settings,
 )
+from joseph_mini.batch_providers import (
+    coalesce_scoped_revisions as _coalesce_scoped_revisions,
+)
 from joseph_mini.batch_results import (
     BatchInstanceResult,
     PublishedBatch,
@@ -76,7 +79,12 @@ from joseph_mini.daily_securities import DailySecurity, _run_direct_days, adapt_
 from joseph_mini.decision_host import build_decision_hosts, decision_registries, registered_factory
 from joseph_mini.futures_host import FuturesHost, bind_futures
 from joseph_mini.oms import discover_order_owners
-from joseph_mini.portfolio import EpisodeSizing, SessionCapital, SessionFunding
+from joseph_mini.portfolio import (
+    EpisodeSizing,
+    SessionCapital,
+    SessionFunding,
+    episode_resize_callback,
+)
 from joseph_mini.runtime import RuntimeContext, bootstrap_context
 from joseph_mini.trading.day_engine import CostInputs, DayResult, TargetCallback, TradingDayEngine
 from joseph_mini.trading.gateway_feed import GatewayFeed
@@ -89,6 +97,9 @@ from joseph_mini.weights import (
     WeightDecision,
     WeightReplay,
     WeightStrategyError,
+)
+from joseph_mini.weights import (
+    framework_cells as _framework_cells,
 )
 
 CALENDAR = "trading_calendar"
@@ -114,6 +125,8 @@ class ReplayDay:
     bars: Sequence[Mapping[str, Bar]] = ()
     economic_updates: Mapping[datetime, Mapping[str, float]] = field(default_factory=dict)
     fill_margin_rates: Mapping[str, float] = field(default_factory=dict)
+    decision_times: Sequence[datetime] = ()
+    post_settlement_margin_rates: Mapping[str, float] = field(default_factory=dict)
 
 
 @runtime_checkable
@@ -1348,6 +1361,10 @@ def run_batch(
             if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
                 raise TypeError("strategy must not declare capital or commission")
             strategy = adapt_daily(strategy, config, providers)
+            if getattr(strategy, "clock", None) == "research-decision-clock":
+                from joseph_mini.daily_futures import bind_research_inputs
+
+                bind_research_inputs(config, strategy, providers, modules, base_dir)
             weights = getattr(strategy, "target_kind", None) == "weights"
             intraday = hasattr(strategy, "on_opportunity")
             callback = getattr(strategy, "on_opportunity", None)
@@ -1365,7 +1382,8 @@ def run_batch(
                 ("same_close", "next_open") if weights or intraday else ("same_close",)
             )
             if isinstance(strategy, DailySecurity) or (
-                weights and getattr(strategy, "clock", None) == "futures_bars"
+                weights
+                and getattr(strategy, "clock", None) in ("futures_bars", "research-decision-clock")
             ):
                 allowed += ("next_close",)
             if (not intraday and not isinstance(strategy, Strategy)) or timing not in allowed:
@@ -1568,10 +1586,21 @@ def run_batch(
                         plan_execution_inputs(
                             config, strategy, products, sessions, uses_selector, demands
                         )
+                    elif declaration.clock == "research-decision-clock":
+                        from joseph_mini.daily_futures import plan_research_inputs
+
+                        plan_research_inputs(config, strategy)
                     for product in products:
                         for cell in _framework_cells(
                             history, () if uses_selector or daily else sessions, product
                         ):
+                            if (
+                                declaration.clock == "research-decision-clock"
+                                and cell.capability_id == CONTRACT_DAY
+                                and CoverageCell("research-futures-day", cell.day, product)
+                                not in strategy_cells.get("research-futures-day", set())
+                            ):
+                                continue
                             demands.setdefault(cell.capability_id, set()).add(cell)
             except _WeightDeclarationError as exc:
                 raise BatchError(str(exc)) from exc
@@ -2034,15 +2063,6 @@ def _weight_products(strategy: Strategy, config: BatchConfig) -> tuple[str, ...]
     return products
 
 
-def _framework_cells(
-    history: Sequence[date], sessions: Sequence[date], product: str
-) -> list[CoverageCell]:
-    """Contract-day rows for every planned trading day and bars for the replay sessions."""
-    cells = [CoverageCell(CONTRACT_DAY, day, product) for day in history]
-    cells.extend(CoverageCell(CONTRACT_BARS, day, product) for day in sessions)
-    return cells
-
-
 def _window_days(day: date, calendar: tuple[date, ...], lookback: int) -> tuple[date, ...]:
     index = bisect_left(calendar, day)
     return calendar[max(0, index - lookback) : index + 1]
@@ -2232,25 +2252,6 @@ def _weight_decisions(
     return decision
 
 
-def _coalesce_scoped_revisions(
-    revisions: Sequence[ScopedRevision[AdmittedRevision]],
-) -> tuple[ScopedRevision[AdmittedRevision], ...]:
-    entries: list[tuple[AdmittedRevision, set[CoverageCell], Any]] = []
-    first_index: dict[tuple[int, int], int] = {}
-    for scoped in revisions:
-        key = (id(scoped.revision), id(scoped.provider))
-        index = first_index.get(key)
-        if index is not None and not entries[index][1] & scoped.scope:
-            entries[index][1].update(scoped.scope)
-        else:
-            first_index.setdefault(key, len(entries))
-            entries.append((scoped.revision, set(scoped.scope), scoped.provider))
-    return tuple(
-        ScopedRevision(revision, frozenset(scope), provider)
-        for revision, scope, provider in entries
-    )
-
-
 def _ordered_weight_days(
     strategy: _WeightStrategy,
     declaration: _WeightDecisionDeclaration,
@@ -2343,6 +2344,21 @@ def _ordered_weight_days(
         decisions: list[WeightDecision] = []
         day_views = {}
         with closing(stream := _weight_events(inputs, clock, _cells_on(cells, (day,)))):
+            if clock == "research-decision-clock":
+                from joseph_mini.daily_futures import research_clock_decisions
+
+                yield from research_clock_decisions(
+                    stream,
+                    strategy,
+                    declaration,
+                    inputs,
+                    day,
+                    calendar,
+                    cache,
+                    keep_views,
+                    selection_history,
+                )
+                continue
             day_events = (
                 (stamp, row) for stamp, row in stream if _trading_day(row.get("day"), clock) == day
             )
@@ -2410,6 +2426,7 @@ def _replay_weights(
     calendar = tuple(sorted({*getattr(strategy, "warmup_dates", ()), *days}))
     daily_open = declaration.clock == "futures_bars" and decision_timing == "next_open"
     daily_close = decision_timing == "next_close"
+    research = declaration.clock == "research-decision-clock"
     if (daily_open or daily_close) and account.fractional_diagnostic:
         raise BatchError(f"daily {decision_timing} requires whole lots")
     policy = EpisodeSizing(weight_capital)
@@ -2726,7 +2743,7 @@ def _replay_weights(
         inputs,
         days,
         calendar,
-        keep_views=bool(execution.capabilities),
+        keep_views=research or bool(execution.capabilities),
         selection_history=history_view,
     )
     previous_window: set[date] = set()
@@ -2770,7 +2787,21 @@ def _replay_weights(
             session_cutoff = yield cutoff
             assert session_cutoff is None or isinstance(session_cutoff, datetime)
             snapshot = None
-            if session_cutoff is not None:
+            early_decisions = None
+            if research:
+                from joseph_mini.daily_futures import research_day_decisions
+
+                snapshot, early_decisions = research_day_decisions(
+                    day,
+                    calendar,
+                    session_cutoff,
+                    strategy,
+                    replay,
+                    ordered,
+                    carried,
+                    current_snapshots,
+                )
+            elif session_cutoff is not None:
                 snapshot = before_day(day, session_cutoff)
             elif uses_selector:
                 # A flat, clockless session can establish a null without bars.
@@ -2793,12 +2824,14 @@ def _replay_weights(
                         raise
                     market_loaded = True
                     snapshot = before_day(day, session_cutoff)
-            if uses_selector and snapshot is not None:
+            if research or (uses_selector and snapshot is not None):
                 required = carried | {
-                    item.contract for item in current_snapshots[day] if item.contract is not None
+                    item.contract
+                    for item in current_snapshots.get(day, ())
+                    if item.contract is not None
                 }
                 if required:
-                    if daily_open:
+                    if daily_open or research:
                         from joseph_mini.daily_futures import dynamic_execution_points
 
                         stamped.extend(
@@ -2813,6 +2846,7 @@ def _replay_weights(
                                 manifests,
                                 base_dir,
                                 provenance,
+                                daily_close=research,
                             )
                         )
                     else:
@@ -2851,7 +2885,7 @@ def _replay_weights(
             }
             bar_rows = replay.load_bars((row for _, row in stamped), bar_arrivals)
             eligible = snapshot is None or any(
-                item.contract is not None for item in current_snapshots[day]
+                item.contract is not None for item in current_snapshots.get(day, ())
             )
             allocation = yield SessionCapital(
                 eligible, results[-1][1].capital if results else 0.0, bool(positions or unfinished)
@@ -2860,7 +2894,7 @@ def _replay_weights(
             count, transfer = allocation
             if eligible:
                 replay.share = policy.share(count)
-            value = next(ordered)
+            value = early_decisions if research else next(ordered)
             assert isinstance(value, tuple)
             decisions, day_views = value
             views: dict[datetime, AsOfView] = {}
@@ -2880,53 +2914,9 @@ def _replay_weights(
                 multiplier.update(plan.multiplier)
                 margin_rates.update(plan.fill_margin_rates)
 
-                last_resize: datetime | None = None
-
-                def resize_target(
-                    index: int,
-                    symbol: str,
-                    quantity: float,
-                    active: bool,
-                    pending: bool,
-                    *,
-                    session: date = day,
-                    current_plan: ReplayDay = plan,
-                    current_policy: EpisodeSizing = runtime_policy,
-                    sizing_inputs: dict[
-                        str, tuple[str, float, float, float]
-                    ] = runtime_sizing_inputs,
-                ) -> float:
-                    nonlocal last_resize
-                    sizing = replay.opportunity_sizing.get((session, index))
-                    if sizing is None:
-                        return quantity
-                    product, weight, price, contract_multiplier = sizing
-                    _, _, managed, bars = current_plan.opportunities[index]
-                    stamp = bars[symbol].timestamp
-                    # Simultaneous legs see the same pre-trade balances. Start the
-                    # episode once, before sizing the first leg of a flat account.
-                    if (
-                        stamp != last_resize
-                        and not active
-                        and not pending
-                        and instance_id in current_policy._episode_shares
-                    ):
-                        current_policy.release(instance_id)
-                        sizing_inputs.clear()
-                    last_resize = stamp
-                    for old in managed - {symbol}:
-                        current_policy.sizings.pop((instance_id, old), None)
-                        sizing_inputs.pop(old, None)
-                    if symbol not in sizing_inputs or sizing_inputs[symbol][1] != weight:
-                        sizing_inputs[symbol] = (symbol, weight, price, contract_multiplier)
-                    quantity = current_policy.target(
-                        product, symbol, weight, price, contract_multiplier, instance=instance_id
-                    )
-                    share = current_policy.episode_share(product, instance_id)
-                    replay.context[(session, index)].update(
-                        share=share, notional=share * abs(weight)
-                    )
-                    return quantity
+                resize_target = episode_resize_callback(
+                    replay, plan, runtime_policy, day, instance_id, runtime_sizing_inputs
+                )
 
                 engine.set_decision_views(views)
                 engine._strict_session_order = config.settlement_cutoffs is not None
@@ -2952,6 +2942,17 @@ def _replay_weights(
                     replay_day = partial(
                         engine.replay_batch_day, decision_bars_to_feed=False, next_close=daily_close
                     )
+                if research:
+                    from joseph_mini.daily_futures import research_engine_options
+
+                    replay_options = research_engine_options(replay, plan, day)
+                else:
+                    replay_options = {
+                        "funding_timestamp": replay._local(session_cutoff)
+                        if session_cutoff
+                        else None,
+                        "resize_target": resize_target,
+                    }
                 result = replay_day(
                     trading_date=day,
                     opportunities=plan.opportunities,
@@ -2967,8 +2968,7 @@ def _replay_weights(
                     finalize=day == days[-1],
                     next_open=decision_timing == "next_open",
                     portfolio_transfer=transfer,
-                    funding_timestamp=(replay._local(session_cutoff) if session_cutoff else None),
-                    resize_target=resize_target,
+                    **replay_options,
                 )
             finally:
                 engine._liquidation_timestamp = None

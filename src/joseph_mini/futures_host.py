@@ -13,16 +13,26 @@ from joseph_mini.decision_host import decision_registries, registered_factory
 
 
 class _Subject:
-    def __init__(self, view: Any, product: str):
+    def __init__(self, view: Any, products: tuple[str, ...]):
         self.view = view
-        self.product = product
+        self.products = frozenset(products)
         self.verified_clock = view.verified_clock
 
     def rows(self, clock: str) -> tuple[Any, ...]:
-        return tuple(r for r in self.view.rows(clock) if r["subject"] == self.product)
+        return tuple(
+            r
+            for r in self.view.rows(clock)
+            if r["subject"] in self.products
+            or (clock == "research-decision-clock" and r["subject"] is None)
+        )
 
     def rows_after(self, clock: str, after: datetime) -> tuple[Any, ...]:
-        return tuple(r for r in self.view.rows_after(clock, after) if r["subject"] == self.product)
+        return tuple(
+            r
+            for r in self.view.rows_after(clock, after)
+            if r["subject"] in self.products
+            or (clock == "research-decision-clock" and r["subject"] is None)
+        )
 
 
 class FuturesHost:
@@ -41,10 +51,13 @@ class FuturesHost:
         self.warmup_sessions = first.warmup_sessions
         self.build_targets = first.build_targets
         self.build_composite_targets = first.build_composite_targets
+        pairs: dict[str, str] = {}
         for child in children.values():
+            instruments = (child.primary_instrument, *getattr(child, "additional_instruments", ()))
             if (
-                len(child.products) != 1
-                or bool(getattr(child, "additional_instruments", ()))
+                not child.products
+                or len(child.products) != len(instruments)
+                or (len(child.products) != 1 and child.clock != "research-decision-clock")
                 or hasattr(child, "initial_capital")
                 or hasattr(child, "commission_config")
                 or not callable(getattr(child, "publish", None))
@@ -65,11 +78,13 @@ class FuturesHost:
                 raise ConfigError(
                     "shared futures strategies require one synchronous clock and one product each"
                 )
-        self.products = tuple(dict.fromkeys(c.products[0] for c in children.values()))
-        self.universe = tuple(dict.fromkeys(c.primary_instrument for c in children.values()))
-        if len(self.products) != len(self.universe) or len(
-            {(c.primary_instrument, c.products[0]) for c in children.values()}
-        ) != len(self.products):
+            for product, instrument in zip(child.products, instruments, strict=True):
+                if product in pairs and pairs[product] != instrument:
+                    raise ConfigError("ambiguous futures product mapping")
+                pairs[product] = instrument
+        self.products = tuple(pairs)
+        self.universe = tuple(pairs.values())
+        if len(set(self.universe)) != len(self.universe):
             raise ConfigError("ambiguous futures product mapping")
         self.primary_instrument = self.universe[0]
         self.additional_instruments = self.universe[1:]
@@ -78,12 +93,19 @@ class FuturesHost:
             start = getattr(child, "budget_from", None)
             if start is not None and type(start) is not date:
                 raise ConfigError("budget_from requires a date")
-            if self._budget_from.setdefault(child.primary_instrument, start) != start:
-                raise ConfigError("conflicting budget_from dates")
+            for instrument in (
+                child.primary_instrument,
+                *getattr(child, "additional_instruments", ()),
+            ):
+                if self._budget_from.setdefault(instrument, start) != start:
+                    raise ConfigError("conflicting budget_from dates")
         self._tradable = self._budget = self.universe
         self._bound_day: date | None = None
         self.decisions: list[dict[str, Any]] = []
         self.latest: dict[str, Any] = {}
+        # Strategy claims are retained for the replay to verify against admitted inputs.
+        self.research_evidence: dict[str, Any] = {}
+        self.research_held_selectors: set[str] = set()
 
     @property
     def has_listing_budget(self) -> bool:
@@ -104,6 +126,8 @@ class FuturesHost:
         self.latest.clear()
         self._bound_day = None
         self._tradable = self._budget = self.universe
+        self.research_evidence.clear()
+        self.research_held_selectors.clear()
         for c in self.children.values():
             c.plan(sessions, warmup_sessions)
 
@@ -190,7 +214,9 @@ class FuturesHost:
             dict.fromkeys(cell for c in self.children.values() for cell in c.demands(start, end))
         )
 
-    def incremental_clock_request(self) -> tuple[dict[Any, Any], set[str]]:
+    def incremental_clock_request(self) -> tuple[dict[Any, Any], set[str]] | None:
+        if self.clock == "research-decision-clock":
+            return None
         grid: dict[Any, Any] = {}
         fields: set[str] = set()
         dates: dict[date, Any] = {}
@@ -221,19 +247,49 @@ class FuturesHost:
         if any(self._budget_from.values()) and self._bound_day != day:
             raise ValueError("missing current listing evidence")
         updates = {}
-        for key, c in self.children.items():
-            snap = c.publish(as_of, _Subject(view, c.products[0]), strategy_id=key)
+        evidence: dict[str, Any] = {}
+
+        def publications() -> Any:
+            for key, child in self.children.items():
+                subject = _Subject(view, child.products)
+                yield key, child, subject, child.publish(as_of, subject, strategy_id=key)
+
+        published = publications()
+        if self.clock == "research-decision-clock":
+            entries = list(published)
+            if any(item[3] is None for item in entries) and any(
+                item[3] is not None for item in entries
+            ):
+                raise ValueError("research strategies require synchronized updates")
+            published = iter(entries)
+        for key, c, subject, snap in published:
             if snap is None:
                 continue
             if (
                 snap.source != key
                 or snap.as_of != as_of
-                or any(i.asset != c.primary_instrument for i in snap.intents)
+                or any(
+                    i.asset not in (c.primary_instrument, *getattr(c, "additional_instruments", ()))
+                    for i in snap.intents
+                )
             ):
                 raise ValueError("invalid strategy snapshot")
             # Keep each index stream warm before its first executable contract.
-            if c.primary_instrument in self._tradable:
-                updates[key] = snap
+            if c.primary_instrument not in self._tradable:
+                continue
+            if self.clock == "research-decision-clock":
+                get_evidence = getattr(c, "selection_evidence", None)
+                if not callable(get_evidence):
+                    raise ValueError("research strategy requires selection evidence")
+                supplied = get_evidence(as_of, subject)
+                if not isinstance(supplied, dict) or any(
+                    item.asset not in supplied for item in snap.intents
+                ):
+                    raise ValueError("research strategy omitted selection evidence")
+                if evidence.keys() & supplied.keys():
+                    raise ValueError("conflicting research selection evidence")
+                evidence.update(supplied)
+            updates[key] = snap
         if not updates:
             return []
         current = self.latest | updates
@@ -259,22 +315,46 @@ class FuturesHost:
             )
         ):
             raise ValueError("invalid portfolio output")
-        self.latest = current
         rows = []
-        if getattr(self, "_day", None) != day:
-            self._day = day
-            self._index = 0
+        records = []
+        execution_day = None
+        if self.clock == "research-decision-clock":
+            clocks = [row for row in view.rows(self.clock) if row["day"] == day.isoformat()]
+            if len(clocks) != 1 or clocks[0].get("is_decision_day") is not True:
+                raise ValueError("research update requires an admitted decision session")
+            try:
+                execution_day = date.fromisoformat(clocks[0]["next_trading_day"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("research update requires the next trading session") from exc
+            if execution_day <= day:
+                raise ValueError("research execution session must follow the decision")
+            if not self.research_held_selectors <= set(self._tradable):
+                raise ValueError("held research product is not tradable")
+            if not (set(targets) | self.research_held_selectors) <= evidence.keys():
+                raise ValueError("missing research evidence for a target or held product")
+        index = self._index if getattr(self, "_day", None) == day else 0
         for product, selector in zip(self.products, self.universe, strict=True):
             if selector not in self._tradable:
                 continue
+            if (
+                self.clock == "research-decision-clock"
+                and selector not in targets
+                and selector not in self.research_held_selectors
+            ):
+                continue
             target = targets.get(selector)
-            sources = [k for k, c in self.children.items() if c.primary_instrument == selector]
+            sources = [
+                k
+                for k, c in self.children.items()
+                if selector in (c.primary_instrument, *getattr(c, "additional_instruments", ()))
+            ]
             weight = target.weight if target else 0.0
-            self.decisions.append(
+            records.append(
                 {
-                    "decision_id": f"{day}#{self._index}",
+                    "decision_id": f"{day}#{index}",
                     "trading_date": day,
                     "timestamp": local,
+                    **({"execution_date": execution_day} if execution_day is not None else {}),
                     "symbol": product,
                     "weight": weight,
                     "inputs": {
@@ -285,7 +365,7 @@ class FuturesHost:
                     },
                 }
             )
-            self._index += 1
+            index += 1
             rows.append(
                 {
                     "signal": ",".join(sources),
@@ -294,6 +374,11 @@ class FuturesHost:
                     "weight": weight,
                 }
             )
+        self.latest = current
+        self.research_evidence = evidence
+        self.decisions.extend(records)
+        self._day = day
+        self._index = index
         return rows
 
 

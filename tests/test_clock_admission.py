@@ -10,6 +10,43 @@ from joseph_dal.verify import admit_receipt_file
 from joseph_mini._clock_admission import _admit_incremental_clock
 
 
+def test_research_clock_is_verified_before_strategy_decision(monkeypatch):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+    from joseph_mini.weights import WeightDecision
+
+    day = date(2022, 3, 4)
+    next_day = date(2022, 3, 7)
+    stamp = datetime.fromisoformat("2022-03-04T10:00:00+00:00")
+    clock = "research-decision-clock"
+    cell = CoverageCell(clock, day, None)
+    row = {
+        "day": str(day),
+        "subject": None,
+        "timestamp": stamp.isoformat(),
+        "known_at": stamp.isoformat(),
+        "next_trading_day": str(next_day),
+        "is_decision_day": True,
+    }
+    seen = []
+    monkeypatch.setattr(batch, "_weight_events", lambda *a, **k: (item for item in ((stamp, row),)))
+    monkeypatch.setattr(
+        batch,
+        "_weight_decisions",
+        lambda *args: seen.append(args[7]) or WeightDecision(stamp, ()),
+    )
+    inputs = batch._WeightInputs({}, {clock: {cell}}, {}, ())
+    ordered = batch._ordered_weight_days(
+        SimpleNamespace(), _WeightDecisionDeclaration(clock, 0), inputs, (day,), (day, next_day)
+    )
+    assert next(ordered) == stamp
+    decisions, _ = next(ordered)
+    assert len(decisions) == 1
+    assert seen == [clock]
+
+
 @pytest.fixture
 def clock_data(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples/batch-fixture"))

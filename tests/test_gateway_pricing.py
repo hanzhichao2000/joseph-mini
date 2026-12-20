@@ -15,6 +15,209 @@ END = datetime(2025, 1, 2, 15)
 SYMBOL = "CFFEX.IF2503"
 
 
+@pytest.mark.parametrize("second_volume", [0, 100])
+def test_post_settlement_decision_uses_only_next_close(second_volume):
+    host = gateway_engine(
+        initial_capital=1000,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=Costs(multiplier=1),
+        integer_lots=True,
+        gateway_inputs={"bar_class": "daily", "participation": 1, "post_close_time": "15:00"},
+    )
+    first = engine_bar(2, "15:00", SYMBOL, 100)
+    result = host.replay_batch_day(
+        trading_date=first.trading_date,
+        opportunities=[(SYMBOL, 1, {SYMBOL}, {SYMBOL: first})],
+        contract_bars=[{SYMBOL: first}],
+        settlement_price={SYMBOL: 100},
+        margin_rates={SYMBOL: 0.1},
+        settlement_timestamp=datetime(2025, 1, 2, 17),
+        next_open=False,
+        next_close=True,
+        decision_bars_to_feed=False,
+        post_settlement_decision_times=[datetime(2025, 1, 2, 18)],
+    )
+    assert result.fills == ()
+    assert host.unfinished_contracts == {SYMBOL}
+    second = engine_bar(3, "15:00", SYMBOL, 101).model_copy(update={"volume": second_volume})
+    result = host.replay_batch_day(
+        trading_date=second.trading_date,
+        opportunities=[],
+        contract_bars=[{SYMBOL: second}],
+        settlement_price={SYMBOL: 101},
+        margin_rates={SYMBOL: 0.1},
+        settlement_timestamp=datetime(2025, 1, 3, 15),
+        next_open=False,
+        next_close=True,
+        decision_bars_to_feed=False,
+        post_settlement_decision_times=[],
+    )
+    if second_volume:
+        assert len(result.fills) == 1
+        assert result.fills[0].timestamp == second.timestamp
+        assert result.fills[0].fill_price == 101
+        assert result.orders[0].submitted_at == datetime(2025, 1, 2, 18)
+    else:
+        assert result.fills == ()
+        assert result.positions == ()
+
+
+def test_post_settlement_decision_sizes_from_settled_equity():
+    host = gateway_engine(
+        initial_capital=1000,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=Costs(multiplier=1),
+        integer_lots=True,
+        gateway_inputs={"bar_class": "daily", "participation": 1, "post_close_time": "15:00"},
+    )
+    seen = []
+
+    def day(n, price, target, *, resize=None):
+        mark = engine_bar(n, "15:00", SYMBOL, price)
+        return host.replay_batch_day(
+            trading_date=mark.trading_date,
+            opportunities=[] if target is None else [(SYMBOL, target, {SYMBOL}, {SYMBOL: mark})],
+            contract_bars=[{SYMBOL: mark}],
+            settlement_price={SYMBOL: price},
+            margin_rates={SYMBOL: 0.1},
+            settlement_timestamp=datetime(2025, 1, n, 17),
+            next_open=False,
+            next_close=True,
+            decision_bars_to_feed=False,
+            post_settlement_decision_times=[] if target is None else [datetime(2025, 1, n, 18)],
+            post_settlement_resize_target=resize,
+        )
+
+    day(2, 100, 1)
+    day(3, 100, None)
+
+    def resize(index, symbol, quantity, active, pending, settled_equity):
+        sized = math.floor(settled_equity * 0.2355 / 120)
+        seen.append((settled_equity, sized))
+        return sized
+
+    result = day(6, 120, 2, resize=resize)
+    assert result.settlement_pnl == 20
+    assert math.floor(1000 * 0.2355 / 120) == 1
+    assert seen == [(1020, 2)]
+    assert host.unfinished_contracts == {SYMBOL}
+
+
+def test_post_settlement_roll_waits_for_old_contract_exit():
+    host = gateway_engine(
+        initial_capital=1000,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=Costs(multiplier=1),
+        integer_lots=True,
+        gateway_inputs={"bar_class": "daily", "participation": 1, "post_close_time": "15:00"},
+    )
+    new = "CFFEX.IF2506"
+
+    def day(n, old_volume, *, target=None):
+        old = engine_bar(n, "15:00", SYMBOL, 100).model_copy(update={"volume": old_volume})
+        replacement = engine_bar(n, "15:00", new, 100)
+        marks = {SYMBOL: old, new: replacement}
+        return host.replay_batch_day(
+            trading_date=old.trading_date,
+            opportunities=[] if target is None else [(target, 1, set(marks), marks)],
+            contract_bars=[marks],
+            settlement_price={SYMBOL: 100, new: 100},
+            margin_rates={SYMBOL: 0.1, new: 0.1},
+            settlement_timestamp=datetime(2025, 1, n, 17),
+            next_open=False,
+            next_close=True,
+            decision_bars_to_feed=False,
+            post_settlement_decision_times=[] if target is None else [datetime(2025, 1, n, 18)],
+        )
+
+    day(2, 100, target=SYMBOL)
+    day(3, 100)
+    day(6, 100, target=new)
+    result = day(7, 0)
+    assert result.fills == ()
+    assert [(position.symbol, position.quantity) for position in result.positions] == [(SYMBOL, 1)]
+
+
+def test_post_settlement_batch_uses_one_equity_snapshot():
+    host = gateway_engine(
+        initial_capital=1000,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=Costs(multiplier=1),
+        integer_lots=True,
+        gateway_inputs={"bar_class": "daily", "participation": 1, "post_close_time": "15:00"},
+    )
+    second = "CFFEX.IH2503"
+    seen = []
+
+    def day(n, prices, decide):
+        marks = {symbol: engine_bar(n, "15:00", symbol, price) for symbol, price in prices.items()}
+
+        def resize(index, symbol, quantity, active, pending, equity):
+            seen.append((symbol, equity))
+            return quantity
+
+        return host.replay_batch_day(
+            trading_date=date(2025, 1, n),
+            opportunities=([(symbol, 1, {symbol}, marks) for symbol in marks] if decide else []),
+            contract_bars=[marks],
+            settlement_price=prices,
+            margin_rates=dict.fromkeys(marks, 0.1),
+            settlement_timestamp=datetime(2025, 1, n, 17),
+            next_open=False,
+            next_close=True,
+            decision_bars_to_feed=False,
+            post_settlement_decision_times=[datetime(2025, 1, n, 18)]
+            * (len(marks) if decide else 0),
+            post_settlement_resize_target=resize if decide else None,
+        )
+
+    day(2, {SYMBOL: 100, second: 100}, True)
+    day(3, {SYMBOL: 100, second: 100}, False)
+    seen.clear()
+    result = day(6, {SYMBOL: 120, second: 100}, True)
+    assert result.settlement_pnl == 20
+    assert seen == [(SYMBOL, 1020), (second, 1020)]
+
+
+def test_post_settlement_margin_change_does_not_precede_settlement():
+    host = gateway_engine(
+        initial_capital=25,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=Costs(multiplier=1),
+        integer_lots=True,
+        gateway_inputs={"bar_class": "daily", "participation": 1, "post_close_time": "15:00"},
+    )
+
+    def day(n, target, post_rate):
+        mark = engine_bar(n, "15:00", SYMBOL, 100)
+        return host.replay_batch_day(
+            trading_date=mark.trading_date,
+            opportunities=[(SYMBOL, target, {SYMBOL}, {SYMBOL: mark})],
+            contract_bars=[{SYMBOL: mark}],
+            settlement_price={SYMBOL: 100},
+            margin_rates={SYMBOL: 0.1},
+            settlement_timestamp=datetime(2025, 1, n, 17),
+            next_open=False,
+            next_close=True,
+            decision_bars_to_feed=False,
+            post_settlement_decision_times=[datetime(2025, 1, n, 18)],
+            post_settlement_margin_rates={SYMBOL: post_rate},
+        )
+
+    day(2, 1, 0.1)
+    result = day(3, 2, 0.2)
+    assert len(result.fills) == 1
+    assert result.fills[0].timestamp == datetime(2025, 1, 3, 15)
+    assert result.positions[0].margin == 10
+    assert result.allocations[0].admitted_quantity == 1
+    assert not host.unfinished_contracts
+
+
 def bar(symbol, hour=10):
     return Bar(
         timestamp=STAMP.replace(hour=hour),
