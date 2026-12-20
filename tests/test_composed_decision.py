@@ -1576,9 +1576,36 @@ class FlippedDirection(EqualWeight):
 class DoubledGross(EqualWeight):
     def compose(self, snapshots, *, as_of, universe, risk=None):
         decision = super().compose(snapshots, as_of=as_of, universe=universe, risk=risk)
+        if not decision.targets:
+            return decision
         return PortfolioDecision(as_of, 2 * decision.gross, tuple(
             LogicalTarget(t.rank, t.asset, 2 * t.weight, t.contributions) for t in decision.targets
         ))
+
+
+class InflatedGross(EqualWeight):
+    def compose(self, snapshots, *, as_of, universe, risk=None):
+        decision = super().compose(snapshots, as_of=as_of, universe=universe, risk=risk)
+        if not decision.targets:
+            return decision
+        return PortfolioDecision(as_of, 2 * decision.gross, decision.targets, decision.gross)
+
+
+class MutatingGross(EqualWeight):
+    def compose(self, snapshots, *, as_of, universe, risk=None):
+        if snapshots and any(s.intents for s in snapshots.values()):
+            self.gross *= 2
+        return super().compose(snapshots, as_of=as_of, universe=universe, risk=risk)
+
+
+class OverBudget(EqualWeight):
+    def compose(self, snapshots, *, as_of, universe, risk=None):
+        decision = super().compose(snapshots, as_of=as_of, universe=universe, risk=risk)
+        return SimpleNamespace(
+            as_of=decision.as_of, gross=decision.gross,
+            targets=[SimpleNamespace(rank=t.rank, asset=t.asset, weight=2 * t.weight)
+                     for t in decision.targets],
+        )
 
 
 class ZeroWeight(EqualWeight):
@@ -1594,20 +1621,26 @@ class ZeroWeight(EqualWeight):
 PORTFOLIOS = {"AddUnselected": AddUnselected, "FutureDecision": FutureDecision,
               "ForgedSource": ForgedSource, "OutsideScope": OutsideScope,
               "FlippedDirection": FlippedDirection, "DoubledGross": DoubledGross,
-              "ZeroWeight": ZeroWeight}
+              "InflatedGross": InflatedGross, "MutatingGross": MutatingGross,
+              "OverBudget": OverBudget, "ZeroWeight": ZeroWeight}
 """
 
 # Every tamper keeps the real candidate TopK, ReturnScore, Momentum and Volatility
 # roles; only the registered portfolio leaves the published intents. With 1000 cash
 # and one-share lots, the unselected C and the misattributed B would cost 9 and 8
-# shares at the execution close.
+# shares at the execution close. The gross cases cover a doubled budget, an inflated
+# declaration, a plugin mutating its own gross after compose, and a duck-typed
+# over-allocation; the budget is the one verified when the portfolio was bound.
 TAMPERS = {
     "AddUnselected": "no strategy selected",
     "FutureDecision": "as_of does not match",
     "ForgedSource": "no such intent",
     "OutsideScope": "outside the authorized scope",
     "FlippedDirection": "direction",
-    "DoubledGross": "gross",
+    "DoubledGross": "changed its declared gross",
+    "InflatedGross": "changed its declared gross",
+    "MutatingGross": "changed its declared gross",
+    "OverBudget": "exceeded its declared gross",
     "ZeroWeight": "nonzero",
 }
 FUNDED = {
@@ -1655,8 +1688,10 @@ def test_real_candidate_refuses_a_portfolio_that_leaves_the_intents(
 def test_cli_refuses_a_tampered_portfolio_before_any_order(candidate, tmp_path, monkeypatch, klass):
     from joseph_trading_gw_bar import BarGateway
 
+    from joseph_mini.trading.sizing import WholeLots
+
     path = _cli_config(tmp_path, monkeypatch, _tampered(tmp_path, monkeypatch, klass, **FUNDED))
-    seen, submitted = [], []
+    seen, sized, submitted = [], [], []
     original = build_decision_hosts
 
     def spy(config, registries):
@@ -1665,17 +1700,29 @@ def test_cli_refuses_a_tampered_portfolio_before_any_order(candidate, tmp_path, 
         return built
 
     monkeypatch.setattr("joseph_mini.batch.build_decision_hosts", spy)
-    submit = BarGateway.submit
+    size, submit = WholeLots.size, BarGateway.submit
+
+    def record_size(self, targets, *args, **kwargs):
+        sized.append([(target.symbol, target.weight) for target in targets])
+        return size(self, targets, *args, **kwargs)
 
     def record(self, command):
         submitted.append((command.symbol, command.quantity))
         return submit(self, command)
 
+    monkeypatch.setattr(WholeLots, "size", record_size)
     monkeypatch.setattr(BarGateway, "submit", record)
     out = tmp_path / "out"
     code = main(["batch", "--path-config", str(path), "--dir-output", str(out)])
     fills = _fills(read_results(out)) if code == 0 else []
-    assert code == 1 and not submitted and not fills, (code, submitted, fills)
+    # Nothing reached mapping, the sizer, the gateway or the ledger after the tampered
+    # review: the batch stops before any order exists.
+    assert code == 1 and not sized and not submitted and not fills, (
+        code,
+        sized,
+        submitted,
+        fills,
+    )
     # The refusal came before any state: the empty first review is all that remains.
     (built,) = seen
     assert len(built.trace) == 1 and built._held == {}

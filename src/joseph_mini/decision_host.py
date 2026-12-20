@@ -93,7 +93,7 @@ def _bound_params(factory: Any, params: dict[str, Any], **owned: Any) -> dict[st
 
 def _declared_roles(
     config: BatchConfig, registries: Mapping[str, Mapping[str, Any]]
-) -> tuple[dict[str, tuple[Any, int]], dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, tuple[Any, int]], dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Construct every declared role once so an unbound class or parameter fails before data."""
     factor_specs = {factor.id: factor for factor in config.factors}
     factors: dict[str, tuple[Any, int]] = {}
@@ -108,13 +108,16 @@ def _declared_roles(
         for spec in config.signal_generators
     }
     portfolios: dict[str, Any] = {}
+    gross: dict[str, Any] = {}
     for spec in config.portfolios:
         instance = _create(registries, "PORTFOLIOS", spec, dict(spec.params))
         risk = getattr(instance, "factor", None)
         if risk is not None and (not isinstance(risk, str) or risk not in factor_specs):
             raise ConfigError(f"portfolio {spec.id!r} names an undeclared risk factor")
+        # The verified budget is read once here; a plugin's later attribute is no authority.
+        gross[spec.id] = getattr(instance, "gross", None)
         portfolios[spec.id] = instance
-    return factors, generators, portfolios
+    return factors, generators, portfolios, gross
 
 
 # A 31-day month holds at most 23 five-day-week sessions. The product only sizes the
@@ -170,8 +173,8 @@ def build_decision_host(
     config: BatchConfig, entry: StrategyConfig, registries: Mapping[str, Mapping[str, Any]]
 ) -> ComposedDecision:
     """Construct the declared roles and bind one strategy, for callers outside a batch."""
-    factors, generators, portfolios = _declared_roles(config, registries)
-    return _bind(config, entry, registries, factors, generators, portfolios)
+    factors, generators, portfolios, gross = _declared_roles(config, registries)
+    return _bind(config, entry, registries, factors, generators, portfolios, gross)
 
 
 def _bind(
@@ -181,6 +184,7 @@ def _bind(
     factors: dict[str, tuple[Any, int]],
     generators: dict[str, Any],
     portfolios: dict[str, Any],
+    gross: Mapping[str, Any],
 ) -> ComposedDecision:
     factor_specs = {factor.id: factor for factor in config.factors}
     signal_spec = next(
@@ -258,6 +262,7 @@ def _bind(
         month_end=month_end,
         month_last_close=month_last_close,
         auxiliary=auxiliary,
+        gross=gross[entry.portfolio],
     )
 
 
@@ -274,8 +279,9 @@ def admit_portfolio_decision(
     Ranking, weighting and direction stay with the portfolio. The host only refuses an
     output that no published intent can account for: another instant, an instrument
     outside the authorized scope or selected by no strategy, a citation of a source
-    that published no such intent, a reversed direction, a weight outside the declared
-    gross, or a zero weight: only the host issues zero targets, as exits.
+    that published no such intent, a reversed direction, a gross other than the one
+    bound at configuration or a weight outside it, or a zero weight: only the host
+    issues zero targets, as exits.
     """
     if decision.as_of != as_of:
         raise ValueError("portfolio as_of does not match the review time")
@@ -320,17 +326,19 @@ def admit_portfolio_decision(
                     "which published no such intent"
                 )
         ranked.append((target.asset, float(weight)))
-    # The portfolio instance's configured gross is the authorized budget; a plugin
-    # without one is held to the gross its decision declares.
-    limit = declared
+    # `gross` is the budget verified when the portfolio was bound; a plugin that
+    # declares none is held to the gross its decision reports.
+    bound = declared
     if (
         isinstance(gross, (int, float))
         and not isinstance(gross, bool)
         and isfinite(gross)
         and gross > 0
     ):
-        limit = gross
-    if fsum(abs(weight) for _, weight in ranked) > limit * (1 + 1e-9):
+        bound = gross
+    if abs(declared - bound) > 1e-9 * bound:
+        raise ValueError("the portfolio changed its declared gross exposure")
+    if fsum(abs(weight) for _, weight in ranked) > bound * (1 + 1e-9):
         raise ValueError("the portfolio exceeded its declared gross exposure")
     return ranked
 
@@ -366,9 +374,11 @@ class ComposedDecision:
         month_end: frozenset[str] = frozenset(),
         month_last_close: bool = False,
         auxiliary: tuple[str, ...] = (),
+        gross: float | None = None,
     ) -> None:
         self.strategy_id = entry.id
         self.primary_instrument = instruments[0]
+        self._gross = gross
         self.timezone = timezone
         self.lot_size = lot_size
         self._month_end = month_end
@@ -717,7 +727,7 @@ class ComposedDecision:
             snapshots,
             as_of=as_of,
             universe=self._universe,
-            gross=getattr(self._portfolio, "gross", None),
+            gross=self._gross,
         )
         self._snapshots = snapshots
         # A once-when-ready clock fires on the first review whose snapshot selects
