@@ -497,7 +497,9 @@ pairs and the largest disjoint subset. Neither count estimates independent obser
 block_length=5, trials=1000, seed=42, subperiods=[(0, 20)],
 rolling_window=10)` returns HAC intervals, every horizon offset mean, a seeded
 contiguous moving-block bootstrap percentile 95% interval for the paired mean,
-subperiod means and rolling means. Indices are zero-based and half-open. Declare
+subperiod means and rolling means. Indices are zero-based and half-open; each
+offset records its stride and count. Require `1 <= block_length < n` and at least
+two bootstrap trials; these bounds do not guarantee a nondegenerate interval. Declare
 lags and windows before looking at results. Supply a complete, equally spaced,
 ordered grid; no missing pairs may be removed or compressed. Confirm the actual
 label intervals and their overlap separately: row spacing and horizon alone do
@@ -507,7 +509,13 @@ All intervals are pointwise diagnostics, not simultaneous bands.
 `search_simulation(..., fresh=True)` also rescores every base and variant candidate
 on independent fresh observations, retaining each original selected parent and
 candidate identity. The fresh result records parents, all rescored identities and
-survivors; it does not select new definitions. The screening budget is unchanged.
+survivors; it does not select new definitions. This is a fresh screen of all
+candidates, not one-time confirmation of discovery survivors. The screening budget
+is unchanged. Set `fresh_seed` to a distinct nonnegative integer for explicit
+reproduction. With `student=True, fresh=True`, the null arms also screen the same
+discovery and fresh candidate arrays using classical iid Student t scores; the
+adaptive parent remains the one selected by discovery HAC. The optional SciPy
+dependency is needed for this matched Student control.
 `iid_null_calibration(rounds=1000, observations=250, seed=42)` compares HAC
 normal rejection against the classical Student t test for iid Gaussian nulls on
 the same samples. This optional control requires SciPy installed separately in

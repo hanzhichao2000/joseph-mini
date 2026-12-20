@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from importlib import import_module
 from math import sqrt
 from statistics import NormalDist
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -31,6 +32,7 @@ class SearchSummary:
     false_selection: Rate
     detection: Rate | None
     fresh: "FreshSummary | None" = None
+    student: "StudentSummary | None" = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,15 @@ class FreshSummary:
     parents: tuple[int, ...]
     rescored: tuple[tuple[str, ...], ...]
     selected: tuple[tuple[str, ...], ...]
+    seed: int | None = None
+
+
+@dataclass(frozen=True)
+class StudentSummary:
+    discovery: Rate
+    fresh: Rate
+    discovery_selected: tuple[tuple[str, ...], ...]
+    fresh_selected: tuple[tuple[str, ...], ...]
 
 
 def _rate(count: int, rounds: int) -> Rate:
@@ -57,8 +68,32 @@ def _score(name: str, factor: NDArray[np.float64], target: NDArray[np.float64]) 
     return CandidateResult(name, result.p_value, result.t_stat)
 
 
+def _student_distribution() -> Any:
+    try:
+        return import_module("scipy.stats").t
+    except ImportError as exc:
+        raise ImportError("Student controls require optional scipy") from exc
+
+
+def _student_score(
+    name: str, x: NDArray[np.float64], y: NDArray[np.float64], distribution: Any
+) -> CandidateResult:
+    xc, yc = x - x.mean(), y - y.mean()
+    slope = float(xc @ yc / (xc @ xc))
+    residual = yc - slope * xc
+    se = sqrt(float(residual @ residual) / (len(x) - 2) / float(xc @ xc))
+    t = slope / se
+    return CandidateResult(name, float(2 * distribution.sf(abs(t), len(x) - 2)), t)
+
+
 def search_simulation(
-    *, rounds: int, budget: int, seed: int, fresh: bool = False
+    *,
+    rounds: int,
+    budget: int,
+    seed: int,
+    fresh: bool = False,
+    fresh_seed: int | None = None,
+    student: bool = False,
 ) -> tuple[SearchSummary, ...]:
     """Compare the same two-batch screen with and without feedback.
 
@@ -80,8 +115,21 @@ def search_simulation(
         raise ValueError("expected a nonnegative integer seed")
     if type(fresh) is not bool:
         raise ValueError("fresh must be a bool")
+    if type(student) is not bool or (student and not fresh):
+        raise ValueError("student must be a bool and requires fresh=True")
+    if fresh_seed is not None and (
+        type(fresh_seed) is not int or fresh_seed < 0 or fresh_seed == seed or not fresh
+    ):
+        raise ValueError("fresh_seed must be distinct, nonnegative, and requires fresh=True")
+    student_t = _student_distribution() if student else None
     rng = np.random.default_rng(seed)
-    fresh_rng = np.random.default_rng(np.random.SeedSequence([seed, 1])) if fresh else None
+    fresh_rng = (
+        np.random.default_rng(
+            fresh_seed if fresh_seed is not None else np.random.SeedSequence([seed, 1])
+        )
+        if fresh
+        else None
+    )
     size = (budget + 1) // 2
     false_counts = {(s, m): 0 for s in ("null", "weak") for m in ("fixed", "adaptive")}
     hits = false_counts.copy()
@@ -90,6 +138,8 @@ def search_simulation(
     records: dict[tuple[str, str], list[tuple[int, tuple[str, ...], tuple[str, ...]]]] = {
         key: [] for key in false_counts
     }
+    student_discovery: dict[str, list[tuple[str, ...]]] = {"fixed": [], "adaptive": []}
+    student_fresh: dict[str, list[tuple[str, ...]]] = {"fixed": [], "adaptive": []}
     for _ in range(rounds):
         factors = rng.normal(size=(size, 250))
         innovations = rng.normal(size=(budget - size, 250))
@@ -108,6 +158,16 @@ def search_simulation(
                     for i, eps in enumerate(innovations)
                 ]
                 selected = {c.candidate_id for c in select_survivors(first + variants)}
+                if student_t is not None and setting == "null":
+                    candidates = [(f"base:{i}", x) for i, x in enumerate(factors)]
+                    candidates += [
+                        (f"variant:{parent}:{i}", 0.8 * factors[parent] + 0.6 * eps)
+                        for i, eps in enumerate(innovations)
+                    ]
+                    scores = [_student_score(name, x, target, student_t) for name, x in candidates]
+                    student_discovery[strategy].append(
+                        tuple(c.candidate_id for c in select_survivors(scores))
+                    )
                 signal = {"base:0"} if setting == "weak" else set()
                 if parent == 0 and setting == "weak":
                     signal.update(c.candidate_id for c in variants)
@@ -129,6 +189,19 @@ def search_simulation(
                         for i, eps in enumerate(fresh_innovations)
                     ]
                     fresh_selected = tuple(c.candidate_id for c in select_survivors(rescored))
+                    if student_t is not None and setting == "null":
+                        fresh_candidates = [(f"base:{i}", x) for i, x in enumerate(fresh_factors)]
+                        fresh_candidates += [
+                            (f"variant:{parent}:{i}", 0.8 * fresh_factors[parent] + 0.6 * eps)
+                            for i, eps in enumerate(fresh_innovations)
+                        ]
+                        scores = [
+                            _student_score(name, x, fresh_target, student_t)
+                            for name, x in fresh_candidates
+                        ]
+                        student_fresh[strategy].append(
+                            tuple(c.candidate_id for c in select_survivors(scores))
+                        )
                     fresh_false[setting, strategy] += bool(set(fresh_selected) - signal)
                     fresh_hits[setting, strategy] += bool(set(fresh_selected) & signal)
                     records[setting, strategy].append(
@@ -149,8 +222,17 @@ def search_simulation(
                 tuple(r[0] for r in records[setting, strategy]),
                 tuple(r[1] for r in records[setting, strategy]),
                 tuple(r[2] for r in records[setting, strategy]),
+                fresh_seed,
             )
             if fresh
+            else None,
+            StudentSummary(
+                _rate(sum(bool(x) for x in student_discovery[strategy]), rounds),
+                _rate(sum(bool(x) for x in student_fresh[strategy]), rounds),
+                tuple(student_discovery[strategy]),
+                tuple(student_fresh[strategy]),
+            )
+            if student and setting == "null"
             else None,
         )
         for (setting, strategy), count in false_counts.items()
@@ -180,10 +262,7 @@ def iid_null_calibration(*, rounds: int, observations: int, seed: int) -> NullCa
         or seed < 0
     ):
         raise ValueError("invalid calibration parameters")
-    try:
-        student_t = import_module("scipy.stats").t
-    except ImportError as exc:
-        raise ImportError("iid_null_calibration requires optional scipy") from exc
+    student_t = _student_distribution()
     rng = np.random.default_rng(seed)
     hac_count = student_count = 0
     for _ in range(rounds):

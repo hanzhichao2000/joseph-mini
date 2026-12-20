@@ -111,9 +111,9 @@ def test_sensitivity_windows_offsets_and_bootstrap():
     }
     result = paired_sensitivity([0, 1, 2, 3, 4, 5], [0] * 6, **kwargs)
     assert result == paired_sensitivity([0, 1, 2, 3, 4, 5], [0] * 6, **kwargs)
-    assert [x.mean_difference for x in result.offsets] == [2, 3]
-    assert [x.mean_difference for x in result.subperiods] == [1, 4]
-    assert [x.mean_difference for x in result.rolling] == [1, 2, 3, 4]
+    assert [x.mean_difference for x in result.offsets] == pytest.approx([2, 3])
+    assert [x.mean_difference for x in result.subperiods] == pytest.approx([1, 4])
+    assert [x.mean_difference for x in result.rolling] == pytest.approx([1, 2, 3, 4])
     rng = np.random.default_rng(7)
     means = [
         np.mean(np.concatenate([np.arange(i, i + 2) for i in rng.integers(0, 5, 3)]))
@@ -151,3 +151,53 @@ def test_sensitivity_rejects_invalid_settings(change):
     kwargs.update(change)
     with pytest.raises(ValueError):
         paired_sensitivity([0, 1, 2, 3, 4, 5], [0] * 6, **kwargs)
+
+
+def test_sensitivity_large_finite_and_offset_metadata():
+    from joseph_mini.experimental.paired import paired_sensitivity
+
+    options = {
+        "lags": [0],
+        "horizon": 3,
+        "block_length": 2,
+        "trials": 30,
+        "seed": 8,
+        "subperiods": [(0, 4)],
+        "rolling_window": 2,
+    }
+    constant = paired_sensitivity([1e308] * 8, [0] * 8, **options)
+    assert constant.bootstrap_lower == pytest.approx(1e308)
+    assert constant.bootstrap_upper == pytest.approx(1e308)
+    assert [(x.start, x.end, x.stride, x.count) for x in constant.offsets] == [
+        (0, 8, 3, 3),
+        (1, 8, 3, 3),
+        (2, 8, 3, 2),
+    ]
+    mixed = paired_sensitivity([1e308, -1e308] * 50, [0] * 100, **options)
+    assert np.isfinite(
+        [
+            mixed.bootstrap_lower,
+            mixed.bootstrap_upper,
+            *(x.mean_difference for x in mixed.offsets),
+            *(x.mean_difference for x in mixed.subperiods),
+            *(x.mean_difference for x in mixed.rolling),
+        ]
+    ).all()
+
+
+@pytest.mark.parametrize("block_length,trials", [(4, 10), (2, 1)])
+def test_sensitivity_rejects_degenerate_bootstrap(block_length, trials):
+    from joseph_mini.experimental.paired import paired_sensitivity
+
+    with pytest.raises(ValueError):
+        paired_sensitivity(
+            [1, 2, 3, 4],
+            [0] * 4,
+            lags=[0],
+            horizon=2,
+            block_length=block_length,
+            trials=trials,
+            seed=0,
+            subperiods=[],
+            rolling_window=2,
+        )

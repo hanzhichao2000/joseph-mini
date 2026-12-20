@@ -135,3 +135,74 @@ def test_iid_null_calibration():
 def test_invalid_calibration(args):
     with pytest.raises(ValueError):
         search.iid_null_calibration(rounds=args[0], observations=args[1], seed=args[2])
+
+
+def test_matched_student_control_uses_same_candidates_and_data(monkeypatch):
+    pytest.importorskip("scipy")
+    import numpy as np
+
+    hac_seen, student_seen = [], []
+    hac_score, student_score = search._score, search._student_score
+
+    def hac(name, x, y):
+        hac_seen.append((name, x.copy(), y.copy()))
+        return hac_score(name, x, y)
+
+    def student(name, x, y, distribution):
+        student_seen.append((name, x.copy(), y.copy()))
+        return student_score(name, x, y, distribution)
+
+    monkeypatch.setattr(search, "_score", hac)
+    monkeypatch.setattr(search, "_student_score", student)
+    rows = search.search_simulation(
+        rounds=2, budget=5, seed=42, fresh=True, fresh_seed=20261220, student=True
+    )
+    assert len(student_seen) == 2 * 2 * 2 * 5
+    assert all(
+        any(
+            name == hname and np.array_equal(x, hx) and np.array_equal(y, hy)
+            for hname, hx, hy in hac_seen
+        )
+        for name, x, y in student_seen
+    )
+    for row in rows:
+        assert row.fresh is not None and row.fresh.seed == 20261220
+        if row.setting == "null":
+            assert row.student is not None
+            assert len(row.student.discovery_selected) == len(row.student.fresh_selected) == 2
+            assert all(
+                set(s) <= set(ids)
+                for s, ids in zip(row.student.fresh_selected, row.fresh.rescored, strict=True)
+            )
+        else:
+            assert row.student is None
+    assert rows == search.search_simulation(
+        rounds=2, budget=5, seed=42, fresh=True, fresh_seed=20261220, student=True
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"student": True},
+        {"fresh_seed": 1},
+        {"fresh": True, "fresh_seed": 42},
+        {"fresh": True, "fresh_seed": -1},
+        {"student": 1},
+    ],
+)
+def test_invalid_matched_control_options(kwargs):
+    with pytest.raises(ValueError):
+        search.search_simulation(rounds=1, budget=3, seed=42, **kwargs)
+
+
+def test_student_score_matches_scipy_linear_regression():
+    stats = pytest.importorskip("scipy.stats")
+    import numpy as np
+
+    x = np.array([1.0, 2.0, 4.0, 5.0, 8.0])
+    y = np.array([3.0, 1.0, 4.0, 2.0, 7.0])
+    expected = stats.linregress(x, y)
+    result = search._student_score("candidate", x, y, stats.t)
+    assert result.t_stat == pytest.approx(expected.slope / expected.stderr)
+    assert result.p_value == pytest.approx(expected.pvalue)
