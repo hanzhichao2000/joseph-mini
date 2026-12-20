@@ -154,6 +154,7 @@ tests/test_fixed_replay_integration.py
 tests/test_frozen_capture.py
 tests/test_frozen_capture_replay.py
 tests/test_futures_host.py
+tests/test_futures_host_contributions.py
 tests/test_gateway_feed.py
 tests/test_gateway_guard.py
 tests/test_gateway_obligations.py
