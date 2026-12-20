@@ -530,16 +530,16 @@ def test_null_universe_exits_existing_position(tmp_path, monkeypatch, missing):
         self.primary_instrument = primary_instrument
 
     monkeypatch.setattr(WeightStub, "__init__", init)
-    from joseph_mini.portfolio import EqualNotionalAllocation
+    from joseph_mini.portfolio import EpisodeSizing
 
     released = []
-    release = EqualNotionalAllocation.release
+    release = EpisodeSizing.release
 
     def record_release(self, instance):
         released.append(instance)
         release(self, instance)
 
-    monkeypatch.setattr(EqualNotionalAllocation, "release", record_release)
+    monkeypatch.setattr(EpisodeSizing, "release", record_release)
     result = run(tmp_path, config_path)
     fills = result.instances["strategy-1"].tables["fills"]
     positions = result.instances["strategy-1"].tables["positions"]
@@ -566,7 +566,7 @@ def test_partial_null_exit_keeps_share_locked(tmp_path, monkeypatch):
     import joseph_trading_gw
     from weight_stub import WeightStub
 
-    from joseph_mini.portfolio import EqualNotionalAllocation
+    from joseph_mini.portfolio import EpisodeSizing
 
     original = WeightStub.__init__
 
@@ -582,9 +582,7 @@ def test_partial_null_exit_keeps_share_locked(tmp_path, monkeypatch):
         lambda name, **kwargs: open_session(name, participation=0.5, **kwargs),
     )
     released = []
-    monkeypatch.setattr(
-        EqualNotionalAllocation, "release", lambda self, instance: released.append(instance)
-    )
+    monkeypatch.setattr(EpisodeSizing, "release", lambda self, instance: released.append(instance))
     from joseph_mini.trading.day_engine import TradingDayEngine
 
     replay_day = TradingDayEngine.replay_target_day

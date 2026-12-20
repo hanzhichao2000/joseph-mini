@@ -109,12 +109,7 @@ def _admitted_portfolios(config: Any, strategy: Any) -> bool:
     independent accounts may each bind a different composed portfolio.
     """
     if getattr(config, "decision_path", None) is None:
-        from joseph_mini.batch_config import allocation_name
-
-        return (
-            len(config.portfolios) == 1
-            and allocation_name(config.portfolios[0].klass) == "EqualNotional"
-        )
+        return len(config.portfolios) == 1 and config.portfolios[0].klass == "EqualNotional"
     from joseph_mini.decision_host import ComposedDecision
 
     if not isinstance(strategy, ComposedDecision):

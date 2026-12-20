@@ -1,21 +1,9 @@
-"""Account capital and fixed-share allocation policies."""
+"""Account funding and physical sizing for an open position episode."""
 
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from typing import Protocol
 
 from joseph_mini.trading.sizing import FractionalContracts, PositionSizer, SizingTarget
-
-
-@dataclass(frozen=True)
-class Account:
-    initial_capital: float
-    kind: Literal["virtual", "physical"] = "virtual"
-
-
-@dataclass(frozen=True)
-class Portfolio:
-    account: Account
-    allocation: Literal["equal_notional"]
 
 
 @dataclass(frozen=True)
@@ -97,7 +85,7 @@ class SessionFunding:
 
 
 @dataclass
-class EqualNotionalAllocation:
+class EpisodeSizing:
     account_capital: float
     sizer: PositionSizer = field(default_factory=FractionalContracts)
     _share: float | None = field(default=None, init=False)

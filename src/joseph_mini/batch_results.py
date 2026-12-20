@@ -21,7 +21,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-from joseph_mini.batch_config import valid_instance_id
+from joseph_mini.batch_config import FUTURES_PORTFOLIOS, valid_instance_id
 from joseph_mini.oms import LogicalOrderSummary, RemainderRecord
 from joseph_mini.trading.day_engine import DayResult
 from joseph_mini.trading.ledger import EntryType
@@ -953,6 +953,15 @@ def _run_document(
     strategy_record: dict[str, dict[str, Any]] = {}
     if hasattr(configuration, "accounts"):
         accounts = {a.id: a for a in configuration.accounts}
+        shared = (
+            bool(configuration.strategies)
+            and configuration.strategies[0].klass == "joseph_mini.futures_host.FuturesHost"
+        )
+        if shared:
+            # Keep the original strategy declarations in the published configuration.
+            dumped["strategies"] = [
+                source for st in configuration.strategies for source in st.params["sources"]
+            ]
         for entry in configuration.strategies:
             n = sum(st.account == entry.account for st in configuration.strategies)
             strategy_record[entry.id] = {
@@ -961,7 +970,7 @@ def _run_document(
                 "budget": accounts[entry.account].initial_capital / n,
                 "integer_lots": not accounts[entry.account].fractional_diagnostic,
                 "leverage_limit": accounts[entry.account].leverage_limit,
-                "execution_scope": "independent_subledger",
+                "execution_scope": "shared_portfolio" if shared else "independent_subledger",
             }
     return {
         "format_version": 1,
@@ -998,6 +1007,38 @@ def _run_document(
     }
 
 
+def _ledger_owners(
+    config: Mapping[str, Any], owners: dict[str, str], records: list[Any]
+) -> dict[str, str]:
+    """Check that each shared ledger includes every declared strategy exactly once."""
+    portfolios = config.get("portfolios") or []
+    if config.get("decision_path") or not any(
+        isinstance(p, dict) and p.get("klass") in FUTURES_PORTFOLIOS for p in portfolios
+    ):
+        return owners
+    grouped: dict[str, set[str]] = {p["id"]: set() for p in portfolios}
+    for source in config["strategies"]:
+        if source.get("portfolio") not in grouped:
+            raise ValueError("undeclared portfolio")
+        grouped[source["portfolio"]].add(source["id"])
+    ledgers = {}
+    for record in records:
+        portfolio = record["instance_id"]
+        ids = grouped.get(portfolio)
+        if (
+            not ids
+            or record.get("portfolio") != portfolio
+            or record.get("execution_scope") != "shared_portfolio"
+            or set(record.get("identity", {}).get("parameters", {})) != ids
+            or {owners[key] for key in ids} != {record["account"]}
+        ):
+            raise ValueError("shared portfolio sources do not match declared ownership")
+        ledgers[portfolio] = record["account"]
+    if ledgers.keys() != grouped.keys() or len(set(ledgers.values())) != len(ledgers):
+        raise ValueError("expected one shared portfolio per account")
+    return ledgers
+
+
 def _validate_account_details(run: Any, daily: Mapping[str, Sequence[str]]) -> None:
     """Check complete account rows only where the result declares account ownership."""
     if not isinstance(run, dict):
@@ -1031,6 +1072,7 @@ def _validate_account_details(run: Any, daily: Mapping[str, Sequence[str]]) -> N
         if entry["id"] in owners:
             raise ValueError("duplicate strategy ownership")
         owners[entry["id"]] = refs[0]
+    owners = _ledger_owners(config, owners, strategies)
     if set(owners) != set(daily):
         raise ValueError("account detail cannot associate declared strategies with instances")
     if any(not days or len(days) != len(set(days)) for days in daily.values()):
@@ -1076,8 +1118,11 @@ def _validate_account_details(run: Any, daily: Mapping[str, Sequence[str]]) -> N
             else all_days
         )
         allowed.update((account, day) for day in days)
-        # Static daily-security execution guarantees a settlement mark for one owner.
-        if isinstance(config.get("universe"), list) and len(members) == 1:
+        # A synchronous portfolio or single daily-security ledger settles once.
+        if len(members) == 1 and (
+            isinstance(config.get("universe"), list)
+            or any(s.get("execution_scope") == "shared_portfolio" for s in strategies)
+        ):
             required.update((account, day) for day in days)
     totals = run.get("total_daily", [])
     if not isinstance(totals, list):

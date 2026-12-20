@@ -22,7 +22,7 @@ import yaml
 
 from joseph_mini.batch_config import read_config
 from joseph_mini.batch_progress import progress_text
-from joseph_mini.batch_results import PublishedBatch
+from joseph_mini.batch_results import PublishedBatch, _ledger_owners
 from joseph_mini.batch_results import read_results as _read_results
 
 _SAFE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
@@ -426,9 +426,12 @@ def read_results(run: Run, *, calendar: str) -> PublishedBatch:
         if result.manifest.get("status") != "complete" or result.run is None:
             raise ValueError("incomplete run")
         owners = {row["id"]: row["accounts"][0] for row in settings["strategies"]}
-        if len(owners) != len(settings["strategies"]) or len(set(owners.values())) != len(owners):
+        if len(owners) != len(settings["strategies"]):
             raise ValueError("invalid ownership")
         records = result.run.get("strategies", [])
+        owners = _ledger_owners(settings, owners, records)
+        if len(set(owners.values())) != len(owners):
+            raise ValueError("invalid ownership")
         if (
             len(records) != len(owners)
             or {row["instance_id"]: row["account"] for row in records} != owners

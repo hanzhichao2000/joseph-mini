@@ -31,6 +31,7 @@ src/joseph_mini/batch_signals.py
 src/joseph_mini/cli.py
 src/joseph_mini/comparison.py
 src/joseph_mini/decision_host.py
+src/joseph_mini/futures_host.py
 src/joseph_mini/daily_futures.py
 src/joseph_mini/daily_securities.py
 src/joseph_mini/experimental/__init__.py
@@ -152,6 +153,7 @@ tests/test_fixed_composite.py
 tests/test_fixed_replay_integration.py
 tests/test_frozen_capture.py
 tests/test_frozen_capture_replay.py
+tests/test_futures_host.py
 tests/test_gateway_feed.py
 tests/test_gateway_guard.py
 tests/test_gateway_obligations.py

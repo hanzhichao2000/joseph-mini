@@ -1,6 +1,6 @@
 from datetime import UTC, date, datetime
 
-from joseph_mini.portfolio import EqualNotionalAllocation
+from joseph_mini.portfolio import EpisodeSizing
 from joseph_mini.weights import WeightReplay
 
 
@@ -8,7 +8,7 @@ def replay_and_row():
     replay = WeightReplay(
         ("IF",),
         "UTC",
-        EqualNotionalAllocation(1),
+        EpisodeSizing(1),
         1,
         "fixture",
         None,

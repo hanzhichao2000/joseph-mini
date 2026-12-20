@@ -310,10 +310,7 @@ class SignalGeneratorConfig(ComponentConfig):
     subscriptions: list[SubscriptionConfig] = Field(default_factory=list)
 
 
-def allocation_name(klass: str) -> str:
-    if klass == "joseph_mini.portfolio.EqualNotionalAllocation":
-        return "EqualNotional"
-    return klass
+FUTURES_PORTFOLIOS = {"joseph_alpha.components.EqualWeight", "joseph_alpha.exposure.FixedBudget"}
 
 
 class PortfolioConfig(ComponentConfig):
@@ -822,13 +819,30 @@ class BatchConfig(BaseModel):
         for strategy in self.strategies:
             if not valid_instance_id(strategy.id):
                 raise ConfigError("invalid strategy ID for result directory")
-        policies = {p.id: allocation_name(p.klass) for p in self.portfolios}
+        policies = {p.id: p.klass for p in self.portfolios}
         if self.decision_path is None and any(
-            policies[p.id] not in ("EqualNotional", "ActiveEqualNotional") or p.params
+            (
+                set(p.params) - {"gross", "conflict"}
+                if p.klass in FUTURES_PORTFOLIOS
+                else p.klass not in ("EqualNotional", "ActiveEqualNotional") or p.params
+            )
             for p in self.portfolios
         ):
             raise ConfigError("unknown futures allocation or unexpected portfolio parameters")
         for account in accounts:
+            if (
+                self.decision_path is None
+                and any(p.klass in FUTURES_PORTFOLIOS for p in self.portfolios)
+                and (
+                    len({s.portfolio for s in self.strategies if s.account == account}) != 1
+                    or any(
+                        p.klass not in FUTURES_PORTFOLIOS or not valid_instance_id(p.id)
+                        for p in self.portfolios
+                    )
+                    or self.factors
+                )
+            ):
+                raise ConfigError("expected one synchronous futures portfolio per account")
             if len({policies[s.portfolio] for s in self.strategies if s.account == account}) > 1:
                 raise ConfigError("an account must use a single allocation policy")
         validate_execution_config(self)

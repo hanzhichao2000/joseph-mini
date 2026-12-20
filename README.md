@@ -56,16 +56,22 @@ and account commission fields are rejected. A strategy must explicitly provide
 `account: simulation` or omitted account binding with that list; both old forms
 are rejected.
 
-For futures, `joseph_mini.portfolio.EqualNotionalAllocation` reserves a fixed
-share per instance. Its short name `EqualNotional` remains supported. Use the
-defining module and class name for a registered strategy. Mini verifies both
-against the strategy registered under the class name in the selected plugins.
-It never imports modules from `klass`.
-`ActiveEqualNotional` splits the budget among active instances. Use one
-allocation policy per account. The reference owner uses whole lots and accepts
+For synchronous futures, bind each strategy to the same portfolio ID and account.
+Use `joseph_alpha.exposure.FixedBudget` to reserve equal slices of gross for the
+declared selectors and scale each by its signed breakout strength. Flat legs
+leave their slice in cash. Use `joseph_alpha.components.EqualWeight` to divide
+gross across active instruments. Both require an Alpha build registering the
+selected class and a strategy publishing snapshots on a verified common grid.
+Each boundary produces one portfolio decision. The portfolio ID identifies
+one execution ledger. Its decisions retain strategy IDs, contributions and
+the final signed weights. Mini resolves contracts and sizes physical legs.
+The former Mini allocation class path is rejected. Historical short policies
+`EqualNotional` and `ActiveEqualNotional` retain independent ledgers for older
+inputs. Registered class paths are checked without importing arbitrary names.
+The reference owner uses whole lots and accepts
 an optional positive account `leverage_limit`. Only a virtual account can opt
 into `fractional_diagnostic: true`. These are hypothetical units.
-Each instance has a separate execution ledger, without order netting.
+Each historical instance has a separate execution ledger, without order netting.
 A physical account here is a local simulation. Map each logical ID to a distinct
 simulation route via the JSON object `JOSEPH_MINI_SIMULATED_ROUTES`. Overlapping
 or unverified futures products on a shared physical route are rejected.

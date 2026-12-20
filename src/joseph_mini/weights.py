@@ -621,10 +621,11 @@ class WeightReplay:
                     (symbol, 0.0, {symbol}, self._opportunity(day, stamp, {symbol}))
                 )
             decisions = ()
+        products_at_cutoff: dict[tuple[str, datetime], str] = {}
         for weight_decision in decisions:
             as_of, weights = weight_decision.as_of, weight_decision.weights
             stamp = self._local(as_of)
-            context = _Context(self, day, as_of, snapshot)
+            context = _Context(self, day, as_of, snapshot, products_at_cutoff)
             sources = None
             composite_targets = None
             if weight_decision.composite is not None:
@@ -1067,6 +1068,8 @@ class _Context:
     _as_of: datetime
     _snapshot: DailySnapshot | None = None
 
+    _visible_products: dict[tuple[str, datetime], str] | None = None
+
     def _require_cutoff(self, as_of: datetime) -> None:
         if (
             not isinstance(as_of, datetime)
@@ -1171,6 +1174,10 @@ class _Context:
             or receipt.cutoff != snapshot.cutoff
         ):
             raise WeightStrategyError("composite selector receipt conflicts with snapshot")
+        # Reuse only validated product evidence from the same immutable input window.
+        key = (snapshot.contract, snapshot.cutoff)
+        if self._visible_products is not None and key in self._visible_products:
+            return self._visible_products[key]
         rows = [
             visible
             for day, index in self._replay._contract_indices.get(snapshot.contract, ())
@@ -1188,6 +1195,8 @@ class _Context:
         product = next(iter(products))
         if not isinstance(product, str) or product not in self._replay.products:
             raise WeightStrategyError("invalid contract product evidence")
+        if self._visible_products is not None:
+            self._visible_products[key] = product
         return product
 
     def price(self, contract: str, as_of: datetime) -> float:

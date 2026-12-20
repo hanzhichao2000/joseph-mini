@@ -1,8 +1,8 @@
-from joseph_mini.portfolio import EqualNotionalAllocation
+from joseph_mini.portfolio import EpisodeSizing
 
 
 def test_equal_notional_sticky_sizing_and_top_up():
-    policy = EqualNotionalAllocation(9_000_000)
+    policy = EpisodeSizing(9_000_000)
     assert policy.share(3) == 3_000_000
     assert policy.target("A", "A1", 0.6, 3000, 300) == 2
     admitted = 1
@@ -17,7 +17,7 @@ def test_equal_notional_sticky_sizing_and_top_up():
 
 
 def test_opening_shares_remain_locked_until_episode_released():
-    policy = EqualNotionalAllocation(9_000_000)
+    policy = EpisodeSizing(9_000_000)
     policy.share(1)
     assert policy.target("A", "A1", 0.6, 3000, 300) == 6
     policy.share(2)
@@ -28,7 +28,7 @@ def test_opening_shares_remain_locked_until_episode_released():
 
 
 def test_zero_weight_does_not_lock_a_future_opening_share():
-    policy = EqualNotionalAllocation(9_000_000)
+    policy = EpisodeSizing(9_000_000)
     policy.share(1)
     assert policy.target("A", "A1", 0, 3000, 300) == 0
     policy.share(2)
@@ -36,7 +36,7 @@ def test_zero_weight_does_not_lock_a_future_opening_share():
 
 
 def test_same_product_instances_lock_independently():
-    policy = EqualNotionalAllocation(9_000_000)
+    policy = EpisodeSizing(9_000_000)
     policy.share(1)
     assert policy.target("IF", "IF1", 0.6, 3000, 300, instance="first") == 6
     policy.share(2)
@@ -46,13 +46,13 @@ def test_same_product_instances_lock_independently():
 
 
 def test_negative_weight():
-    policy = EqualNotionalAllocation(9_000_000)
+    policy = EpisodeSizing(9_000_000)
     policy.share(3)
     assert policy.target("A", "A1", -0.6, 3000, 300) == -2
 
 
 def test_release_clears_only_this_instances_legs():
-    policy = EqualNotionalAllocation(3000)
+    policy = EpisodeSizing(3000)
     policy.share(1)
     for instance in ("one", "two"):
         for leg in ("A1", "A2"):

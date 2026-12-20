@@ -5,7 +5,7 @@ from joseph_alpha._composite_strategy import CompositeWeightStrategy
 from joseph_dal.universe_filter import NormalNull, Receipt, Resolved
 from test_batch_weights import rows
 
-from joseph_mini.portfolio import EqualNotionalAllocation
+from joseph_mini.portfolio import EpisodeSizing
 from joseph_mini.weights import WeightDecision, WeightReplay, WeightStrategyError
 
 DAY = date(2025, 1, 2)
@@ -32,7 +32,7 @@ def prepared(mappings, calendar=(DAY,)):
     replay = WeightReplay(
         ("IF",),
         "Asia/Shanghai",
-        EqualNotionalAllocation(3_000_000),
+        EpisodeSizing(3_000_000),
         3_000_000,
         "instance",
         CompositeWeightStrategy(),
@@ -177,7 +177,7 @@ def test_roll_closes_old_and_opens_new_once_with_costs():
     r = WeightReplay(
         ("IF",),
         "Asia/Shanghai",
-        EqualNotionalAllocation(3_000_000),
+        EpisodeSizing(3_000_000),
         3_000_000,
         "instance",
         CompositeWeightStrategy(),
@@ -308,7 +308,7 @@ def replay_two_stamps(order="ab", *, cross_product=False, close_second=False, li
     replay = WeightReplay(
         ("IF", "IH") if cross_product else ("IF",),
         "Asia/Shanghai",
-        EqualNotionalAllocation(3_000_000),
+        EpisodeSizing(3_000_000),
         3_000_000,
         "instance",
         CompositeWeightStrategy(),

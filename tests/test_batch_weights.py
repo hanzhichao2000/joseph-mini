@@ -280,7 +280,7 @@ def test_post_eod_settlement_uses_explicit_cutoffs_and_real_final_bar(tmp_path, 
 
 
 def test_settlement_without_availability_is_rejected_only_in_post_eod_mode():
-    from joseph_mini.portfolio import EqualNotionalAllocation
+    from joseph_mini.portfolio import EpisodeSizing
     from joseph_mini.weights import WeightReplay, WeightStrategyError
 
     day = date(2025, 1, 2)
@@ -291,7 +291,7 @@ def test_settlement_without_availability_is_rejected_only_in_post_eod_mode():
         "known_at": shanghai("2025-01-02", "16:00"),
         "settle": 3000.0,
     }
-    replay = WeightReplay(("IF",), "UTC", EqualNotionalAllocation(1), 1, "test", None)
+    replay = WeightReplay(("IF",), "UTC", EpisodeSizing(1), 1, "test", None)
     assert replay._settlement_prices([row], {row["symbol"]}, day, cutoff) == {
         "CFFEX.IF2502": 3000.0
     }
@@ -870,11 +870,11 @@ def test_interleaved_trading_days_decide_in_trading_day_order(
 def test_weight_replay_retains_each_contract_day_row_once():
     from weight_stub import WeightStub
 
-    from joseph_mini.portfolio import EqualNotionalAllocation
+    from joseph_mini.portfolio import EpisodeSizing
     from joseph_mini.weights import WeightReplay
 
     strategy = WeightStub()
-    allocation = EqualNotionalAllocation(3_000_000)
+    allocation = EpisodeSizing(3_000_000)
     replay = WeightReplay(
         strategy.products,
         strategy.timezone,
@@ -901,11 +901,11 @@ def test_weight_replay_retains_each_contract_day_row_once():
 def test_load_bars_retains_window_rows():
     from weight_stub import WeightStub
 
-    from joseph_mini.portfolio import EqualNotionalAllocation
+    from joseph_mini.portfolio import EpisodeSizing
     from joseph_mini.weights import CONTRACT_DAY, WeightDecision, WeightReplay
 
     strategy = WeightStub()
-    allocation = EqualNotionalAllocation(3_000_000)
+    allocation = EpisodeSizing(3_000_000)
     contract_rows = [
         dict(row, open_interest=1000.0 if row["symbol"] == "CFFEX.IF2503" else 2000.0)
         for row in globals()["rows"]()[CONTRACT_DAY]
@@ -991,7 +991,7 @@ def test_load_bars_retains_window_rows():
 def test_contract_bar_price_and_arrival_are_scoped_to_explicit_day(lookback):
     from weight_stub import WeightStub
 
-    from joseph_mini.portfolio import EqualNotionalAllocation
+    from joseph_mini.portfolio import EpisodeSizing
     from joseph_mini.weights import WeightReplay, WeightStrategyError, _Context
 
     first, second = date(2025, 1, 2), date(2025, 1, 3)
@@ -1009,7 +1009,7 @@ def test_contract_bar_price_and_arrival_are_scoped_to_explicit_day(lookback):
     }
     later = dict(row, day=second.isoformat(), open=200.0, high=200.0, low=200.0, close=200.0)
     strategy = WeightStub()
-    allocation = EqualNotionalAllocation(3_000_000)
+    allocation = EpisodeSizing(3_000_000)
     replay = WeightReplay(
         strategy.products,
         strategy.timezone,
@@ -1156,11 +1156,11 @@ def test_pricing_index_work_is_bounded_by_new_sessions(tmp_path, env, monkeypatc
 def test_economic_field_reuses_resolution_for_session(monkeypatch):
     from weight_stub import WeightStub
 
-    from joseph_mini.portfolio import EqualNotionalAllocation
+    from joseph_mini.portfolio import EpisodeSizing
     from joseph_mini.weights import WeightReplay
 
     strategy = WeightStub()
-    allocation = EqualNotionalAllocation(3_000_000)
+    allocation = EpisodeSizing(3_000_000)
     replay = WeightReplay(
         strategy.products,
         strategy.timezone,
@@ -2151,6 +2151,10 @@ def test_registered_weight_paths_preserve_fixed_share_results(tmp_path, env):
     path.write_text(yaml.safe_dump(data))
     short = run(tmp_path, path, "short")
     data["portfolios"][0]["klass"] = "joseph_mini.portfolio.EqualNotionalAllocation"
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match="unknown futures allocation"):
+        run(tmp_path, path, "removed")
+    data["portfolios"][0]["klass"] = "EqualNotional"
     data["strategies"][0]["klass"] = "weight_stub.WeightStub"
     path.write_text(yaml.safe_dump(data))
     full = run(tmp_path, path, "full")

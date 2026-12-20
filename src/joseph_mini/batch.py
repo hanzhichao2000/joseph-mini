@@ -74,8 +74,9 @@ from joseph_mini.batch_results import (
 )
 from joseph_mini.daily_securities import DailySecurity, _run_direct_days, adapt_daily
 from joseph_mini.decision_host import build_decision_hosts, decision_registries, registered_factory
+from joseph_mini.futures_host import FuturesHost, bind_futures
 from joseph_mini.oms import discover_order_owners
-from joseph_mini.portfolio import EqualNotionalAllocation, SessionCapital, SessionFunding
+from joseph_mini.portfolio import EpisodeSizing, SessionCapital, SessionFunding
 from joseph_mini.runtime import RuntimeContext, bootstrap_context
 from joseph_mini.trading.day_engine import CostInputs, DayResult, TargetCallback, TradingDayEngine
 from joseph_mini.trading.gateway_feed import GatewayFeed
@@ -1267,13 +1268,14 @@ def run_batch(
     )
     composed = decision_registries(modules) if config.decision_path else None
     hosts: dict[str, Any] = {}
-    if composed is not None:
-        try:
+    try:
+        config, hosts = bind_futures(config, modules, registrations)
+        if composed is not None:
             hosts = build_decision_hosts(config, composed)
-        except ConfigError as exc:
-            raise BatchError(str(exc)) from None
-        except Exception as exc:
-            raise BatchError("invalid composed decision roles") from exc
+    except ConfigError as exc:
+        raise BatchError(str(exc)) from None
+    except Exception as exc:
+        raise BatchError("invalid composed decision roles") from exc
     owners = discover_order_owners()
     try:
         routes = config.validate_routes()
@@ -1285,15 +1287,8 @@ def run_batch(
     accounts = {routes[account.id]: account for account in config.accounts}
     bindings = [routes[entry.account] for entry in config.strategies]
     counts = Counter(bindings)
-    shares = [
-        EqualNotionalAllocation(accounts[account].initial_capital).share(counts[account])
-        for account in bindings
-    ]
-    logging.getLogger(__name__).info(
-        "Using gateway %s and allocation policies %s",
-        config.gateway,
-        sorted({p.klass for p in config.portfolios}),
-    )
+    shares = [accounts[a].initial_capital / counts[a] for a in bindings]
+    logging.getLogger(__name__).info("Using gateway %s", config.gateway)
     for entry in config.strategies:
         logging.getLogger(__name__).info(
             "Bound strategy %s to portfolio %s and account %s",
@@ -1343,8 +1338,8 @@ def run_batch(
 
     validated: list[tuple[str, Strategy, _WeightDecisionDeclaration | None, _DecisionSettings]] = []
     for entry in config.strategies:
-        factory = registered_factory(registrations, entry.klass) if composed is None else None
-        if composed is None and factory is None:
+        factory = registered_factory(registrations, entry.klass) if not hosts else None
+        if not hosts and factory is None:
             raise BatchError("unregistered strategy class")
         try:
             strategy = factory(**entry.params) if factory is not None else hosts[entry.id]
@@ -2269,6 +2264,7 @@ def _ordered_weight_days(
     clock = declaration.clock
     cells = inputs.strategy_cells[clock]
     admitted = inputs.admitted.get(clock)
+    shared = isinstance(strategy, FuturesHost)
     verified_clock = None
     history = None
     window_clock_provenance: list[dict[str, Any]] = []
@@ -2325,6 +2321,8 @@ def _ordered_weight_days(
             try:
                 for index in range(first_index, stop):
                     stamp = history.timestamps[index]
+                    if index > first_index and history.timestamps[index - 1] == stamp and shared:
+                        continue
                     view = _decision_view(history.view(clock, stamp, start, stop))
                     decision = _call_weight_decision(strategy, stamp, view)
                     if keep_views:
@@ -2352,6 +2350,8 @@ def _ordered_weight_days(
             yield first[0] if first is not None else None
             try:
                 for stamp, _ in chain((first,) if first is not None else (), day_events):
+                    if shared and decisions and decisions[-1].as_of == stamp:
+                        continue
                     decisions.append(
                         _weight_decisions(
                             strategy,
@@ -2412,7 +2412,7 @@ def _replay_weights(
     daily_close = decision_timing == "next_close"
     if (daily_open or daily_close) and account.fractional_diagnostic:
         raise BatchError(f"daily {decision_timing} requires whole lots")
-    policy = EqualNotionalAllocation(weight_capital)
+    policy = EpisodeSizing(weight_capital)
     policy.share(1)
     identity = ",".join(
         str(revision.get("revision_id"))
@@ -2885,7 +2885,7 @@ def _replay_weights(
                     *,
                     session: date = day,
                     current_plan: ReplayDay = plan,
-                    current_policy: EqualNotionalAllocation = runtime_policy,
+                    current_policy: EpisodeSizing = runtime_policy,
                     sizing_inputs: dict[
                         str, tuple[str, float, float, float]
                     ] = runtime_sizing_inputs,

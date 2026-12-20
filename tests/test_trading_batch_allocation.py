@@ -8,7 +8,7 @@ from joseph_mini.trading.models import Bar
 
 
 def test_other_product_position_keeps_instance_share_locked() -> None:
-    from joseph_mini.portfolio import EqualNotionalAllocation
+    from joseph_mini.portfolio import EpisodeSizing
 
     day = date(2025, 1, 2)
     first, second = "CFFEX.IC2503", "CFFEX.IF2503"
@@ -26,7 +26,7 @@ def test_other_product_position_keeps_instance_share_locked() -> None:
             volume=100,
         )
 
-    policy = EqualNotionalAllocation(1000)
+    policy = EpisodeSizing(1000)
     policy.share(2)
 
     def resize(index, symbol, quantity, active, pending):
