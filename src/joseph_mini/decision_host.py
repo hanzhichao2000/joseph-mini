@@ -12,7 +12,7 @@ from datetime import date, datetime
 from importlib import import_module
 from inspect import Parameter, signature
 from itertools import pairwise
-from math import isfinite
+from math import fsum, isfinite
 from types import ModuleType
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -259,6 +259,80 @@ def _bind(
         month_last_close=month_last_close,
         auxiliary=auxiliary,
     )
+
+
+def admit_portfolio_decision(
+    decision: Any,
+    snapshots: Mapping[str, Any],
+    *,
+    as_of: datetime,
+    universe: Sequence[str],
+    gross: float | None,
+) -> list[tuple[str, float]]:
+    """Bind a portfolio's ranked targets to the published intents before any state changes.
+
+    Ranking, weighting and direction stay with the portfolio. The host only refuses an
+    output that no published intent can account for: another instant, an instrument
+    outside the authorized scope or selected by no strategy, a citation of a source
+    that published no such intent, a reversed direction, a weight outside the declared
+    gross, or a zero weight: only the host issues zero targets, as exits.
+    """
+    if decision.as_of != as_of:
+        raise ValueError("portfolio as_of does not match the review time")
+    declared = getattr(decision, "gross", None)
+    if (
+        isinstance(declared, bool)
+        or not isinstance(declared, (int, float))
+        or not isfinite(declared)
+        or declared <= 0
+    ):
+        raise ValueError("the portfolio must declare a positive finite gross")
+    scope = set(universe)
+    intents: dict[str, list[Any]] = {}
+    for current in snapshots.values():
+        for intent in current.intents:
+            if intent.asset in scope:
+                intents.setdefault(intent.asset, []).append(intent)
+    ranked: list[tuple[str, float]] = []
+    for rank, target in enumerate(decision.targets, 1):
+        weight = target.weight
+        if target.rank != rank or any(target.asset == asset for asset, _ in ranked):
+            raise ValueError("the portfolio must rank unique targets from one")
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not isfinite(weight):
+            raise ValueError(f"the portfolio weight for {target.asset} must be finite")
+        if weight == 0:
+            raise ValueError("a ranked portfolio target must carry a nonzero weight")
+        if target.asset not in scope:
+            raise ValueError(f"the portfolio targeted {target.asset} outside the authorized scope")
+        selected = intents.get(target.asset)
+        if not selected:
+            raise ValueError(f"the portfolio targeted {target.asset}, which no strategy selected")
+        if any(intent.direction != (1 if weight > 0 else -1) for intent in selected):
+            raise ValueError(f"the portfolio reversed the strategy direction for {target.asset}")
+        for contribution in getattr(target, "contributions", ()):
+            source = snapshots.get(contribution.source)
+            if source is None or not any(
+                intent.asset == target.asset and intent.direction == contribution.direction
+                for intent in source.intents
+            ):
+                raise ValueError(
+                    f"a portfolio target cites {contribution.source}, "
+                    "which published no such intent"
+                )
+        ranked.append((target.asset, float(weight)))
+    # The portfolio instance's configured gross is the authorized budget; a plugin
+    # without one is held to the gross its decision declares.
+    limit = declared
+    if (
+        isinstance(gross, (int, float))
+        and not isinstance(gross, bool)
+        and isfinite(gross)
+        and gross > 0
+    ):
+        limit = gross
+    if fsum(abs(weight) for _, weight in ranked) > limit * (1 + 1e-9):
+        raise ValueError("the portfolio exceeded its declared gross exposure")
+    return ranked
 
 
 class ComposedDecision:
@@ -534,7 +608,9 @@ class ComposedDecision:
         windows read adjusted closes only: a row without one leaves its cell missing
         instead of falling back to the raw close, which is for execution only. None
         keeps the previous plan (an unfired or already fired once-when-ready clock);
-        an empty list is an explicit selection that retires every holding.
+        an empty list is an explicit selection that retires every holding. The portfolio's
+        output is admitted only when every target traces to a published intent at this
+        instant; a refusal changes no snapshot, holding or trace.
         """
         boundary = as_of.astimezone(ZoneInfo(self.timezone)).date()
         # After a once-when-ready clock fired, later review closes run no role, publish
@@ -636,11 +712,13 @@ class ComposedDecision:
         decision = self._portfolio.compose(
             snapshots, as_of=as_of, universe=self._universe, risk=risk
         )
-        ranked = [(target.asset, float(target.weight)) for target in decision.targets]
-        if [target.rank for target in decision.targets] != list(range(1, len(ranked) + 1)) or len(
-            {asset for asset, _ in ranked}
-        ) != len(ranked):
-            raise ValueError("the portfolio must rank unique targets from one")
+        ranked = admit_portfolio_decision(
+            decision,
+            snapshots,
+            as_of=as_of,
+            universe=self._universe,
+            gross=getattr(self._portfolio, "gross", None),
+        )
         self._snapshots = snapshots
         # A once-when-ready clock fires on the first review whose snapshot selects
         # anything; an empty snapshot keeps the trigger and publishes no plan.

@@ -1361,8 +1361,8 @@ def test_real_strategy_breaks_ties_by_declared_order(candidate):
     ]
 
 
-def _cli_round_trip(tmp_path, monkeypatch, doc):
-    """Run the installed command's ordinary entry over synthetic daily bars."""
+def _cli_config(tmp_path, monkeypatch, doc):
+    """Write the ordinary CLI fixture over synthetic daily bars and return its path."""
     build = env_builder(tmp_path, monkeypatch)
     import batch_fixture
 
@@ -1416,6 +1416,7 @@ def _cli_round_trip(tmp_path, monkeypatch, doc):
         for i in range(len(SESSIONS))
         for symbol in SYMBOLS
     ]
+    assert all("adj_close" not in row for row in raw)
     data = {
         "trading_calendar": calendar,
         "daily_bars": [
@@ -1424,6 +1425,12 @@ def _cli_round_trip(tmp_path, monkeypatch, doc):
     }
     path = build(data, sources={key: ["fixture"] for key in data})
     path.write_text(yaml.safe_dump(doc))
+    return path
+
+
+def _cli_round_trip(tmp_path, monkeypatch, doc):
+    """Run the installed command's ordinary entry over synthetic daily bars."""
+    path = _cli_config(tmp_path, monkeypatch, doc)
     seen = []
     original = build_decision_hosts
 
@@ -1449,9 +1456,7 @@ def _cli_round_trip(tmp_path, monkeypatch, doc):
     )
     weights = {(str(r["execution_date"]), r["symbol"]): r["weight"] for r in decisions}
     assert len(seen) == 1 and len(seen[0].trace) == 6
-    # Raw fixture rows carry no adjusted close: the executor produces it, and the
-    # selections are non-empty with the exact weights of the table below.
-    assert all("adj_close" not in row for row in data["daily_bars"])
+    # The selections are non-empty with the exact weights of the table below.
     assert {day for (day, _), weight in weights.items() if weight > 0} == set(replay[1:-1])
     assert approx(seen[0].trace[3]["targets"]) == [
         (SYMBOLS[1], 0.0),
@@ -1503,6 +1508,201 @@ def test_cli_reaches_the_real_composed_roles_and_publishes_targets(
             universe=[{"symbol": s, "name": s} for s in SYMBOLS],
         ),
     )
+
+
+# A registered portfolio that leaves the mounted intents must be refused before any
+# state, mapping, sizing or order: the host owns that boundary for every plugin.
+
+TAMPER_MODULE = """
+from datetime import timedelta
+from types import SimpleNamespace
+
+from joseph_alpha.composition import Contribution, LogicalTarget, PortfolioDecision
+from joseph_alpha.components import EqualWeight
+
+
+def _single(as_of, gross, asset, contributions):
+    return PortfolioDecision(as_of, gross, (LogicalTarget(1, asset, gross, contributions),))
+
+
+class AddUnselected(EqualWeight):
+    def compose(self, snapshots, *, as_of, universe, risk=None):
+        decision = super().compose(snapshots, as_of=as_of, universe=universe, risk=risk)
+        if not decision.targets:
+            return decision
+        selected = {target.asset for target in decision.targets}
+        extra = next((asset for asset in universe if asset not in selected), None)
+        if extra is None:
+            return decision
+        return _single(as_of, decision.gross, extra, (Contribution("decision", 1, 1, 1.0),))
+
+
+class FutureDecision(EqualWeight):
+    def compose(self, snapshots, *, as_of, universe, risk=None):
+        decision = super().compose(snapshots, as_of=as_of, universe=universe, risk=risk)
+        if not decision.targets:
+            return decision
+        (top,) = decision.targets[:1]
+        return _single(as_of + timedelta(days=1), decision.gross, top.asset, top.contributions)
+
+
+class ForgedSource(EqualWeight):
+    def compose(self, snapshots, *, as_of, universe, risk=None):
+        decision = super().compose(snapshots, as_of=as_of, universe=universe, risk=risk)
+        if not decision.targets:
+            return decision
+        (top,) = decision.targets[:1]
+        return _single(as_of, decision.gross, top.asset, (Contribution("ghost", 1, 1, 1.0),))
+
+
+class OutsideScope(EqualWeight):
+    def compose(self, snapshots, *, as_of, universe, risk=None):
+        decision = super().compose(snapshots, as_of=as_of, universe=universe, risk=risk)
+        if not decision.targets:
+            return decision
+        return _single(as_of, decision.gross, "NYSE_ARCA.D", (Contribution("decision", 1, 1, 1.0),))
+
+
+class FlippedDirection(EqualWeight):
+    def compose(self, snapshots, *, as_of, universe, risk=None):
+        decision = super().compose(snapshots, as_of=as_of, universe=universe, risk=risk)
+        return PortfolioDecision(as_of, decision.gross, tuple(
+            LogicalTarget(t.rank, t.asset, -t.weight, tuple(
+                Contribution(c.source, c.rank, -c.direction, c.strength) for c in t.contributions
+            )) for t in decision.targets
+        ))
+
+
+class DoubledGross(EqualWeight):
+    def compose(self, snapshots, *, as_of, universe, risk=None):
+        decision = super().compose(snapshots, as_of=as_of, universe=universe, risk=risk)
+        return PortfolioDecision(as_of, 2 * decision.gross, tuple(
+            LogicalTarget(t.rank, t.asset, 2 * t.weight, t.contributions) for t in decision.targets
+        ))
+
+
+class ZeroWeight(EqualWeight):
+    def compose(self, snapshots, *, as_of, universe, risk=None):
+        decision = super().compose(snapshots, as_of=as_of, universe=universe, risk=risk)
+        return SimpleNamespace(
+            as_of=decision.as_of, gross=decision.gross,
+            targets=[SimpleNamespace(rank=t.rank, asset=t.asset, weight=0.0)
+                     for t in decision.targets],
+        )
+
+
+PORTFOLIOS = {"AddUnselected": AddUnselected, "FutureDecision": FutureDecision,
+              "ForgedSource": ForgedSource, "OutsideScope": OutsideScope,
+              "FlippedDirection": FlippedDirection, "DoubledGross": DoubledGross,
+              "ZeroWeight": ZeroWeight}
+"""
+
+# Every tamper keeps the real candidate TopK, ReturnScore, Momentum and Volatility
+# roles; only the registered portfolio leaves the published intents. With 1000 cash
+# and one-share lots, the unselected C and the misattributed B would cost 9 and 8
+# shares at the execution close.
+TAMPERS = {
+    "AddUnselected": "no strategy selected",
+    "FutureDecision": "as_of does not match",
+    "ForgedSource": "no such intent",
+    "OutsideScope": "outside the authorized scope",
+    "FlippedDirection": "direction",
+    "DoubledGross": "gross",
+    "ZeroWeight": "nonzero",
+}
+FUNDED = {
+    "start": SESSIONS[FIRST_REPLAY].isoformat(),
+    "end": SESSIONS[-1].isoformat(),
+    "plugins": ["batch_fixture", "tamper"],
+    "universe": [{"symbol": s, "name": s} for s in SYMBOLS],
+    "accounts": [{"id": "main", "initial_capital": 1000, "lot_size": 1}],
+}
+
+
+def _tampered(tmp_path, monkeypatch, klass, **overrides):
+    (tmp_path / "tamper.py").write_text(TAMPER_MODULE)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "tamper", raising=False)
+    return real_alpha(
+        portfolios=[{"id": "p", "klass": f"tamper.{klass}", "params": {"gross": 1.0}}],
+        **overrides,
+    )
+
+
+def _fills(published):
+    return [
+        (str(row["trading_date"]), row["symbol"], row["fill_quantity"])
+        for row in published.instances["decision"].tables["fills"].to_pylist()
+    ]
+
+
+@pytest.mark.parametrize("klass", sorted(TAMPERS))
+def test_real_candidate_refuses_a_portfolio_that_leaves_the_intents(
+    candidate, tmp_path, monkeypatch, klass
+):
+    doc = _tampered(tmp_path, monkeypatch, klass)
+    built = host(_load_plugins(["tamper"], composed=True)[0], doc)
+    # The empty first review commits an empty snapshot; the tampered second one must
+    # leave that snapshot, the holdings and the trace exactly as they were.
+    assert built.decide(stamp(2), view(2)) == []
+    with pytest.raises(ValueError, match=TAMPERS[klass]):
+        built.decide(stamp(3), view(3))
+    assert len(built.trace) == 1 and built._held == {}
+    assert not built._snapshots["decision"].intents
+
+
+@pytest.mark.parametrize("klass", ["AddUnselected", "FutureDecision", "ForgedSource"])
+def test_cli_refuses_a_tampered_portfolio_before_any_order(candidate, tmp_path, monkeypatch, klass):
+    from joseph_trading_gw_bar import BarGateway
+
+    path = _cli_config(tmp_path, monkeypatch, _tampered(tmp_path, monkeypatch, klass, **FUNDED))
+    seen, submitted = [], []
+    original = build_decision_hosts
+
+    def spy(config, registries):
+        built = original(config, registries)
+        seen.extend(built.values())
+        return built
+
+    monkeypatch.setattr("joseph_mini.batch.build_decision_hosts", spy)
+    submit = BarGateway.submit
+
+    def record(self, command):
+        submitted.append((command.symbol, command.quantity))
+        return submit(self, command)
+
+    monkeypatch.setattr(BarGateway, "submit", record)
+    out = tmp_path / "out"
+    code = main(["batch", "--path-config", str(path), "--dir-output", str(out)])
+    fills = _fills(read_results(out)) if code == 0 else []
+    assert code == 1 and not submitted and not fills, (code, submitted, fills)
+    # The refusal came before any state: the empty first review is all that remains.
+    (built,) = seen
+    assert len(built.trace) == 1 and built._held == {}
+    assert not built._snapshots["decision"].intents
+
+
+def test_cli_keeps_a_legitimate_rebalance_and_its_explicit_exit(candidate, tmp_path, monkeypatch):
+    path = _cli_config(
+        tmp_path,
+        monkeypatch,
+        real_alpha(
+            portfolios=[{"id": "p", "klass": "EqualWeight", "params": {"gross": 1.0}}],
+            **{**FUNDED, "plugins": ["batch_fixture"]},
+        ),
+    )
+    replay = [day.isoformat() for day in SESSIONS[FIRST_REPLAY:]]
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 0
+    published = read_results(tmp_path / "out")
+    decisions = published.instances["decision"].tables["decisions"].to_pylist()
+    weights = {(str(r["execution_date"]), r["symbol"]): r["weight"] for r in decisions}
+    # B is bought with the first selection, loses its momentum at the fourth review and
+    # leaves through an explicit zero target that the next close executes as a sale.
+    assert weights[(replay[1], SYMBOLS[1])] == pytest.approx(0.5)
+    assert weights[(replay[3], SYMBOLS[1])] == 0.0
+    assert weights[(replay[3], SYMBOLS[0])] > 0 and weights[(replay[3], SYMBOLS[2])] > 0
+    assert (replay[1], SYMBOLS[1], 4.0) in _fills(published)
+    assert any(day == replay[3] and symbol == SYMBOLS[1] for day, symbol, _ in _fills(published))
 
 
 def test_signal_free_clock_and_required_signal(roles):
