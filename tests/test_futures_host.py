@@ -1,5 +1,6 @@
 """Exercise the shared portfolio through physical futures sizing."""
 
+from datetime import UTC, date
 from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -135,3 +136,235 @@ def test_shared_account_checks_both_source_ids_and_the_single_ledger():
     run["account_daily"] = []
     with pytest.raises(ValueError):
         _validate_account_details(run, daily)
+
+
+def test_listed_budget_changes_weights_and_preserves_normal_exit(monkeypatch):
+    from datetime import date, datetime, timedelta
+
+    from joseph_alpha.exposure import FixedBudget
+    from joseph_alpha.signals import StrategyIntent, StrategySnapshot
+
+    class Leg(WeightStrategy):
+        products = ("IF",)
+        clock = "index-bars-5m"
+        timezone = "UTC"
+        planning = "calendar"
+
+        def decide(self, as_of, view):
+            raise AssertionError
+
+        def __init__(self, product, start=None):
+            super().__init__()
+            self.products = (product,)
+            self.primary_instrument = f"CFFEX.{product}*1"
+            self.budget_from = start
+            self.direction = 1
+
+        def publish(self, as_of, view, *, strategy_id):
+            if self.direction is None:
+                return None
+            intents = (
+                ()
+                if self.direction == 0
+                else (
+                    StrategyIntent(
+                        strategy_id, self.primary_instrument, 1, self.direction, 1, as_of
+                    ),
+                )
+            )
+            return StrategySnapshot(strategy_id, as_of, intents)
+
+    start = date(2022, 7, 22)
+    legs = {p: Leg(p, start if p == "IM" else None) for p in ("IF", "IC", "IM")}
+    host = FuturesHost(legs, FixedBudget(gross=1.0))
+    host.plan([date(2022, 7, 21), start, date(2022, 7, 25)], [])
+    view = SimpleNamespace(verified_clock=host.clock)
+    known = datetime(2022, 7, 19, 9, tzinfo=UTC)
+    row = {
+        "product": "CFFEX.IM",
+        "symbol": "IM2208.CFE",
+        "listing_date": start,
+        "maturity_date": date(2022, 8, 19),
+        "known_at": known,
+        "field_known_at": dict.fromkeys(
+            ("product", "symbol", "listing_date", "maturity_date"), known
+        ),
+    }
+    monkeypatch.setattr(
+        "joseph_dal.universe_filter.admitted_catalog",
+        lambda catalog, cell, cutoff: ([row], ["catalog-id"]),
+    )
+
+    def bind(day, im_contract):
+        receipt = SimpleNamespace(plugin="futures", input_identities=["catalog-id"])
+        snapshots = tuple(
+            SimpleNamespace(
+                selector=legs[p].primary_instrument,
+                contract=("contract" if p != "IM" or im_contract else None),
+                day=day,
+                previous_day=day - timedelta(days=1),
+                cutoff=datetime(day.year, day.month, day.day, 1, tzinfo=UTC),
+                receipt=receipt,
+                reason="no eligible contracts",
+            )
+            for p in legs
+        )
+        cell = SimpleNamespace(
+            capability_id="contract-catalog", day=day - timedelta(days=1), symbol="CFFEX.IM"
+        )
+        host.bind_members(snapshots, {"CFFEX.IM*1": (object(), (cell,))})
+        return datetime(day.year, day.month, day.day, 1, tzinfo=UTC)
+
+    before = bind(date(2022, 7, 21), False)
+    assert [s["weight"] for s in host.decide_composite(before, view)] == pytest.approx([0.5, 0.5])
+    first = bind(start, False)
+    assert [s["weight"] for s in host.decide_composite(first, view)] == pytest.approx(
+        [1 / 3, 1 / 3]
+    )
+    after = bind(date(2022, 7, 25), True)
+    legs["IM"].direction = 0
+    assert [s["weight"] for s in host.decide_composite(after, view)] == pytest.approx(
+        [1 / 3, 1 / 3, 0]
+    )
+    legs["IM"].direction = -1
+    assert [s["weight"] for s in host.decide_composite(after, view)] == pytest.approx(
+        [1 / 3, 1 / 3, -1 / 3]
+    )
+    legs["IM"].direction = 0
+    assert [s["weight"] for s in host.decide_composite(after, view)] == pytest.approx(
+        [1 / 3, 1 / 3, 0]
+    )
+    for leg in legs.values():
+        leg.direction = None
+    assert host.decide_composite(after, view) == []
+
+
+def test_listed_budget_rejects_invalid_dates_and_missing_evidence():
+    from datetime import date
+
+    from joseph_alpha import WeightStrategy
+
+    from joseph_mini.batch_config import ConfigError
+    from joseph_mini.batch_providers import BatchError
+
+    class Leg(WeightStrategy):
+        products = ("IF",)
+        primary_instrument = "IF"
+        clock = "index-bars-5m"
+        timezone = "UTC"
+        planning = "calendar"
+
+        def decide(self, as_of, view):
+            raise AssertionError
+
+        def publish(self, *args, **kwargs):
+            return None
+
+    leg = Leg()
+    leg.budget_from = "2022-07-22"
+    with pytest.raises(ConfigError, match="budget_from requires a date"):
+        FuturesHost({"a": leg}, object())
+    leg.budget_from = date(2022, 7, 22)
+    host = FuturesHost({"a": leg}, object())
+    with pytest.raises(BatchError, match="missing composite instrument resolution"):
+        host.bind_members((SimpleNamespace(selector="IF", contract=None, day=leg.budget_from),), {})
+    with pytest.raises(BatchError, match="ranked contract conflicts"):
+        host.bind_members(
+            (SimpleNamespace(selector="IF", contract="IF2207", day=leg.budget_from),), {}
+        )
+    other = Leg()
+    other.budget_from = date(2022, 7, 23)
+    with pytest.raises(ConfigError, match="conflicting budget_from dates"):
+        FuturesHost({"a": leg, "b": other}, object())
+
+
+@pytest.mark.parametrize("listing", [None, date(2022, 7, 25)])
+def test_unranked_member_reserves_cash_without_claiming_a_listed_contract(monkeypatch, listing):
+    from datetime import datetime
+
+    from joseph_alpha.exposure import FixedBudget
+    from joseph_alpha.signals import StrategyIntent, StrategySnapshot
+    from joseph_dal.coverage import CoverageCell
+
+    class Leg(WeightStrategy):
+        products = ("IF",)
+        clock = "index-bars-5m"
+        timezone = "UTC"
+        planning = "calendar"
+
+        def __init__(self, product):
+            super().__init__()
+            self.products = (product,)
+            self.primary_instrument = f"CFFEX.{product}*1"
+            self.budget_from = date(2022, 7, 22) if product == "IM" else None
+
+        def decide(self, as_of, view):
+            raise AssertionError
+
+        def publish(self, as_of, view, *, strategy_id):
+            return StrategySnapshot(
+                strategy_id,
+                as_of,
+                (StrategyIntent(strategy_id, self.primary_instrument, 1, 1, 1, as_of),),
+            )
+
+    day, previous = date(2022, 7, 22), date(2022, 7, 21)
+    cutoff = datetime(2022, 7, 22, 1, tzinfo=UTC)
+    known = datetime(2022, 7, 21, 9, tzinfo=UTC)
+    legs = {p: Leg(p) for p in ("IF", "IC", "IM")}
+    host = FuturesHost(legs, FixedBudget(gross=1))
+    host.plan([day], [])
+    receipt = SimpleNamespace(plugin="futures", input_identities=("catalog-id",))
+    snapshots = tuple(
+        SimpleNamespace(
+            selector=leg.primary_instrument,
+            day=day,
+            previous_day=previous,
+            cutoff=cutoff,
+            contract=None if product == "IM" else product + "2208",
+            reason="no eligible contracts",
+            receipt=receipt,
+        )
+        for product, leg in legs.items()
+    )
+    catalog = []
+    if listing is not None:
+        catalog.append(
+            {
+                "product": "CFFEX.IM",
+                "symbol": "IM2208.CFE",
+                "listing_date": listing,
+                "maturity_date": date(2022, 8, 19),
+                "known_at": known,
+                "field_known_at": dict.fromkeys(
+                    ("product", "symbol", "listing_date", "maturity_date"), known
+                ),
+            }
+        )
+    monkeypatch.setattr(
+        "joseph_dal.universe_filter.admitted_catalog",
+        lambda *args: (catalog, ("catalog-id",)),
+    )
+    cell = CoverageCell("contract-catalog", previous, "CFFEX.IM")
+    host.bind_members(snapshots, {"CFFEX.IM*1": (object(), (cell,))})
+    decisions = host.decide_composite(cutoff, SimpleNamespace(verified_clock=host.clock))
+    assert [item["selector"] for item in decisions] == ["CFFEX.IF*1", "CFFEX.IC*1"]
+    assert [item["weight"] for item in decisions] == pytest.approx([1 / 3, 1 / 3])
+    assert host._budget == ("CFFEX.IF*1", "CFFEX.IC*1", "CFFEX.IM*1")
+    assert "IM" not in host.latest
+
+    if catalog:
+        catalog[0]["field_known_at"]["listing_date"] = datetime(2022, 7, 22, 9, tzinfo=UTC)
+        from joseph_mini.batch_providers import BatchError
+
+        with pytest.raises(BatchError, match="missing composite instrument resolution"):
+            host.bind_members(snapshots, {"CFFEX.IM*1": (object(), (cell,))})
+
+    def incomplete(*args):
+        raise ValueError("incomplete admitted catalog")
+
+    monkeypatch.setattr("joseph_dal.universe_filter.admitted_catalog", incomplete)
+    from joseph_mini.batch_providers import BatchError
+
+    with pytest.raises(BatchError, match="missing composite instrument resolution"):
+        host.bind_members(snapshots, {"CFFEX.IM*1": (object(), (cell,))})
