@@ -7,6 +7,55 @@ from gateway_stub import gateway_engine as TradingDayEngine
 from joseph_mini.trading.models import Bar
 
 
+def test_futures_sizer_does_not_add_held_notional_to_equity():
+    from joseph_mini.trading.sizing import WholeLots
+
+    symbol = "SHFE.rb2205"
+    host = TradingDayEngine(
+        initial_capital=1900,
+        multiplier=10,
+        margin_rate=0.2,
+        cost_inputs=Costs(multiplier=10),
+        integer_lots=True,
+    )
+
+    def day(n, sizer=None):
+        first = datetime(2025, 1, n, 9)
+        second = datetime(2025, 1, n, 10)
+
+        def mark(at):
+            return Bar(
+                timestamp=at,
+                open_time=at,
+                trading_date=at.date(),
+                symbol=symbol,
+                open=100,
+                high=100,
+                low=100,
+                close=100,
+                volume=100,
+            )
+
+        decision, execution = mark(first), mark(second)
+        return host.replay_batch_day(
+            trading_date=first.date(),
+            opportunities=[(symbol, 1, {symbol}, {symbol: decision})],
+            contract_bars=[{symbol: execution}],
+            settlement_price={symbol: 100},
+            margin_rates={symbol: 0.2},
+            settlement_timestamp=datetime(2025, 1, n, 15),
+            next_open=True,
+            sizer=sizer,
+            lot_size=1 if sizer else None,
+        )
+
+    assert day(2).positions[0].quantity == 1
+    result = day(3, WholeLots())
+    assert result.sizing[0].budget == 1900
+    assert result.positions[0].quantity == 1
+    assert result.fills == ()
+
+
 def test_other_product_position_keeps_instance_share_locked() -> None:
     from joseph_mini.portfolio import EpisodeSizing
 

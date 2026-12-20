@@ -352,6 +352,7 @@ def _funded_requests(
         owner=owner,
         costs=costs,
         trace=trace,
+        funded=True,
     )
     snapshot[0] = weights
     return sized
@@ -370,15 +371,24 @@ def _sized_requests(
     owner: Any,
     costs: Callable[[str, datetime], Any],
     trace: list[SizingRecord] | None = None,
+    funded: bool = False,
+    unrealized_pnl: float = 0.0,
 ) -> list[WeightTarget]:
     """Convert one batch of nominal weights once, at the visible marks, under one budget."""
     held = {
         row.symbol: max(0.0, float(row.current_long) - float(row.current_short)) for row in holdings
     }
-    budget = Decimal(str(ledger.balance())) + sum(
-        (Decimal(str(quantity)) * Decimal(str(marks[symbol])) for symbol, quantity in held.items()),
-        Decimal(0),
-    )
+    budget = Decimal(str(ledger.balance()))
+    if funded:
+        budget += sum(
+            (
+                Decimal(str(quantity)) * Decimal(str(marks[symbol]))
+                for symbol, quantity in held.items()
+            ),
+            Decimal(0),
+        )
+    else:
+        budget += Decimal(str(unrealized_pnl))
     estimate_fee = getattr(owner, "estimate_fee", None)
     estimate_price = getattr(owner, "estimate_price", None)
     fees: list[tuple[str, float, float]] = []
@@ -1024,6 +1034,13 @@ def replay_day(
                             owner=owner,
                             costs=context.cost,
                             trace=sizing,
+                            unrealized_pnl=sum(
+                                (marks[p.symbol] - p.avg_price)
+                                * p.quantity
+                                * multipliers[p.symbol]
+                                * (1 if p.direction == "LONG" else -1)
+                                for p in positions.get_all_positions()
+                            ),
                         )
 
                 def admit(
