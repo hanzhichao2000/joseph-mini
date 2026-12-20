@@ -72,8 +72,21 @@ class FuturesHost:
             raise ConfigError("ambiguous futures product mapping")
         self.primary_instrument = self.universe[0]
         self.additional_instruments = self.universe[1:]
+        self._budget_from: dict[str, date | None] = {}
+        for child in children.values():
+            start = getattr(child, "budget_from", None)
+            if start is not None and type(start) is not date:
+                raise ConfigError("budget_from requires a date")
+            if self._budget_from.setdefault(child.primary_instrument, start) != start:
+                raise ConfigError("conflicting budget_from dates")
+        self._tradable = self._budget = self.universe
+        self._bound_day: date | None = None
         self.decisions: list[dict[str, Any]] = []
         self.latest: dict[str, Any] = {}
+
+    @property
+    def has_listing_budget(self) -> bool:
+        return any(value is not None for value in self._budget_from.values())
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -88,8 +101,57 @@ class FuturesHost:
         self._index = 0
         self.decisions.clear()
         self.latest.clear()
+        self._bound_day = None
+        self._tradable = self._budget = self.universe
         for c in self.children.values():
             c.plan(sessions, warmup_sessions)
+
+    def bind_members(self, resolved: tuple[Any, ...], catalogs: dict[str, Any]) -> Any:
+        """Reserve a listed leg's slice even when it has no previous-day rank."""
+        from joseph_dal.universe_filter import admitted_catalog
+
+        from joseph_mini.batch_providers import BatchError
+
+        tradable = tuple(s.selector for s in resolved if s.contract is not None)
+        if (
+            not tradable
+            or tuple(s.selector for s in resolved) != self.universe
+            or any(s.day != resolved[0].day for s in resolved)
+        ):
+            raise BatchError("missing composite instrument resolution")
+        budget = []
+        for snap in resolved:
+            start = self._budget_from[snap.selector]
+            if snap.contract is not None:
+                if start is not None and snap.day <= start:
+                    raise BatchError("ranked contract conflicts with listing date")
+                budget.append(snap.selector)
+                continue
+            if (
+                snap.receipt is None
+                or snap.receipt.plugin != "futures"
+                or snap.reason != "no eligible contracts"
+                or snap.selector not in catalogs
+                or start is None
+                or snap.day > start
+            ):
+                raise BatchError("missing composite instrument resolution")
+            catalog, cells = catalogs[snap.selector]
+            try:
+                (cell,) = cells
+                rows, identities = admitted_catalog(catalog, cell, snap.cutoff)
+                if not identities or not set(identities) <= set(snap.receipt.input_identities):
+                    raise ValueError
+                if any(row["listing_date"] < start for row in rows):
+                    raise ValueError
+                if snap.day == start:
+                    budget.append(snap.selector)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise BatchError("missing composite instrument resolution") from exc
+        self._bound_day = resolved[0].day
+        self._tradable = tradable
+        self._budget = tuple(budget)
+        return next(s for s in resolved if s.contract is not None)
 
     def demands(self, start: date, end: date) -> list[Any]:
         return list(
@@ -122,6 +184,10 @@ class FuturesHost:
     def decide_composite(self, as_of: datetime, view: Any) -> list[dict[str, Any]]:
         if view.verified_clock != self.clock:
             raise ValueError("shared portfolio requires verified clock")
+        local = as_of.astimezone(ZoneInfo(self.timezone)).replace(tzinfo=None)
+        day = local.date()
+        if any(self._budget_from.values()) and self._bound_day != day:
+            raise ValueError("missing current listing evidence")
         updates = {}
         for key, c in self.children.items():
             snap = c.publish(as_of, _Subject(view, c.products[0]), strategy_id=key)
@@ -133,26 +199,28 @@ class FuturesHost:
                 or any(i.asset != c.primary_instrument for i in snap.intents)
             ):
                 raise ValueError("invalid strategy snapshot")
-            updates[key] = snap
+            # Keep each index stream warm before its first executable contract.
+            if c.primary_instrument in self._tradable:
+                updates[key] = snap
         if not updates:
             return []
         current = self.latest | updates
-        result = self.portfolio.compose(current, as_of=as_of, universe=self.universe)
+        result = self.portfolio.compose(current, as_of=as_of, universe=self._budget)
         targets = {item.asset: item for item in result.targets}
         if (
             len(targets) != len(result.targets)
-            or not targets.keys() <= set(self.universe)
+            or not targets.keys() <= set(self._tradable)
             or result.as_of != as_of
         ):
             raise ValueError("invalid portfolio output")
         self.latest = current
         rows = []
-        local = as_of.astimezone(ZoneInfo(self.timezone)).replace(tzinfo=None)
-        day = local.date()
         if getattr(self, "_day", None) != day:
             self._day = day
             self._index = 0
         for product, selector in zip(self.products, self.universe, strict=True):
+            if selector not in self._tradable:
+                continue
             target = targets.get(selector)
             sources = [k for k, c in self.children.items() if c.primary_instrument == selector]
             weight = target.weight if target else 0.0

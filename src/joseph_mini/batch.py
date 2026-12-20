@@ -2529,6 +2529,8 @@ def _replay_weights(
                 )
             return list(gathered.items())
 
+        catalogs: dict[str, Any] = {}
+
         def resolve_one(selector: str) -> DailySnapshot:
             plugin = None
             admitted_inputs: dict[str, Any] = {}
@@ -2571,6 +2573,7 @@ def _replay_weights(
                         if capability in manifests
                         else catalog
                     )
+                    catalogs[selector] = (visible_catalog, catalog_demand.items)
                     admitted_inputs["catalog"] = visible_catalog
                     admitted_inputs["calendar"] = (
                         _expiry_calendar(
@@ -2632,8 +2635,13 @@ def _replay_weights(
         provenance_checkpoint = len(provenance)
         try:
             resolved = tuple(resolve_one(selector) for selector in instruments)
-            if len(instruments) > 1 and any(item.contract is None for item in resolved):
+            if isinstance(strategy, FuturesHost) and strategy.has_listing_budget:
+                resolved_primary = cast(DailySnapshot, strategy.bind_members(resolved, catalogs))
+                replay._daily_snapshots[day] = resolved_primary
+            elif len(instruments) > 1 and any(item.contract is None for item in resolved):
                 raise BatchError("missing composite instrument resolution")
+            else:
+                resolved_primary = resolved[0]
         except Exception:
             replay._daily_snapshots.clear()
             replay._daily_snapshots.update(previous_snapshots)
@@ -2642,13 +2650,11 @@ def _replay_weights(
             del provenance[provenance_checkpoint:]
             raise
         current_snapshots[day] = resolved
-        return resolved[0]
+        return resolved_primary
 
     def execution_bars(
         day: date, contracts: set[str], stamped: list[tuple[datetime, Any]], *, market_loaded: bool
     ) -> None:
-        # DAL coverage is by product/day. Check the actual contracts in the
-        # decoded rows as well, since a sibling can cover the same cell.
         products = set(strategy.products)
         if CONTRACT_BARS in inputs.windows and contracts:
             products = {

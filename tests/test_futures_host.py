@@ -1,5 +1,6 @@
 """Exercise the shared portfolio through physical futures sizing."""
 
+from datetime import UTC
 from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -135,3 +136,128 @@ def test_shared_account_checks_both_source_ids_and_the_single_ledger():
     run["account_daily"] = []
     with pytest.raises(ValueError):
         _validate_account_details(run, daily)
+
+
+def test_listed_budget_changes_weights_and_preserves_normal_exit(monkeypatch):
+    from datetime import date, datetime
+
+    from joseph_alpha.exposure import FixedBudget
+    from joseph_alpha.signals import StrategyIntent, StrategySnapshot
+
+    class Leg(WeightStrategy):
+        products = ("IF",)
+        clock = "index-bars-5m"
+        timezone = "UTC"
+        planning = "calendar"
+
+        def decide(self, as_of, view):
+            raise AssertionError
+
+        def __init__(self, product, start=None):
+            super().__init__()
+            self.products = (product,)
+            self.primary_instrument = product
+            self.budget_from = start
+            self.direction = 1
+
+        def publish(self, as_of, view, *, strategy_id):
+            if self.direction is None:
+                return None
+            intents = (
+                ()
+                if self.direction == 0
+                else (
+                    StrategyIntent(
+                        strategy_id, self.primary_instrument, 1, self.direction, 1, as_of
+                    ),
+                )
+            )
+            return StrategySnapshot(strategy_id, as_of, intents)
+
+    start = date(2022, 7, 22)
+    legs = {p: Leg(p, start if p == "IM" else None) for p in ("IF", "IC", "IM")}
+    host = FuturesHost(legs, FixedBudget(gross=1.0))
+    host.plan([date(2022, 7, 21), start, date(2022, 7, 25)], [])
+    view = SimpleNamespace(verified_clock=host.clock)
+    monkeypatch.setattr(
+        "joseph_dal.universe_filter.admitted_catalog",
+        lambda catalog, cell, cutoff: ([{"listing_date": start}], ["catalog-id"]),
+    )
+
+    def bind(day, im_contract):
+        receipt = SimpleNamespace(plugin="futures", input_identities=["catalog-id"])
+        snapshots = tuple(
+            SimpleNamespace(
+                selector=p,
+                contract=("contract" if p != "IM" or im_contract else None),
+                day=day,
+                cutoff=None,
+                receipt=receipt,
+                reason="no eligible contracts",
+            )
+            for p in legs
+        )
+        host.bind_members(snapshots, {"IM": (object(), (object(),))})
+        return datetime(day.year, day.month, day.day, 1, tzinfo=UTC)
+
+    before = bind(date(2022, 7, 21), False)
+    assert [s["weight"] for s in host.decide_composite(before, view)] == pytest.approx([0.5, 0.5])
+    first = bind(start, False)
+    assert [s["weight"] for s in host.decide_composite(first, view)] == pytest.approx(
+        [1 / 3, 1 / 3]
+    )
+    after = bind(date(2022, 7, 25), True)
+    legs["IM"].direction = 0
+    assert [s["weight"] for s in host.decide_composite(after, view)] == pytest.approx(
+        [1 / 3, 1 / 3, 0]
+    )
+    legs["IM"].direction = -1
+    assert [s["weight"] for s in host.decide_composite(after, view)] == pytest.approx(
+        [1 / 3, 1 / 3, -1 / 3]
+    )
+    legs["IM"].direction = 0
+    assert [s["weight"] for s in host.decide_composite(after, view)] == pytest.approx(
+        [1 / 3, 1 / 3, 0]
+    )
+    for leg in legs.values():
+        leg.direction = None
+    assert host.decide_composite(after, view) == []
+
+
+def test_listed_budget_rejects_invalid_dates_and_missing_evidence():
+    from datetime import date
+
+    from joseph_alpha import WeightStrategy
+
+    from joseph_mini.batch_config import ConfigError
+    from joseph_mini.batch_providers import BatchError
+
+    class Leg(WeightStrategy):
+        products = ("IF",)
+        primary_instrument = "IF"
+        clock = "index-bars-5m"
+        timezone = "UTC"
+        planning = "calendar"
+
+        def decide(self, as_of, view):
+            raise AssertionError
+
+        def publish(self, *args, **kwargs):
+            return None
+
+    leg = Leg()
+    leg.budget_from = "2022-07-22"
+    with pytest.raises(ConfigError, match="budget_from requires a date"):
+        FuturesHost({"a": leg}, object())
+    leg.budget_from = date(2022, 7, 22)
+    host = FuturesHost({"a": leg}, object())
+    with pytest.raises(BatchError, match="missing composite instrument resolution"):
+        host.bind_members((SimpleNamespace(selector="IF", contract=None, day=leg.budget_from),), {})
+    with pytest.raises(BatchError, match="ranked contract conflicts"):
+        host.bind_members(
+            (SimpleNamespace(selector="IF", contract="IF2207", day=leg.budget_from),), {}
+        )
+    other = Leg()
+    other.budget_from = date(2022, 7, 23)
+    with pytest.raises(ConfigError, match="conflicting budget_from dates"):
+        FuturesHost({"a": leg, "b": other}, object())

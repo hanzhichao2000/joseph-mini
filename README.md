@@ -62,6 +62,11 @@ declared selectors and scale each by its signed breakout strength. Flat legs
 leave their slice in cash. Use `joseph_alpha.components.EqualWeight` to divide
 gross across active instruments. Both require an Alpha build registering the
 selected class and a strategy publishing snapshots on a verified common grid.
+Strategies may expose a `budget_from` date for a later-listed selector. Its slice
+starts on that date, including when the first contract has no previous-day rank;
+the futures catalog must supply matching listing evidence. Before that date the
+selector is excluded from the budget, while its signal stream remains warm.
+This date controls budget membership, not strategy signals or ordinary exits.
 Each boundary produces one portfolio decision. The portfolio ID identifies
 one execution ledger. Its decisions retain strategy IDs, contributions and
 the final signed weights. Mini resolves contracts and sizes physical legs.
