@@ -143,6 +143,7 @@ class FuturesHost:
             len(targets) != len(result.targets)
             or not targets.keys() <= set(self.universe)
             or result.as_of != as_of
+            or any(target.weight != 0 and not target.contributions for target in result.targets)
             or any(
                 tuple(
                     (item.source, item.rank, item.direction, item.strength)

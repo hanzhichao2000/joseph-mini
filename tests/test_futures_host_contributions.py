@@ -70,3 +70,47 @@ def test_accepts_contributions_from_current_snapshots():
     )
 
     assert [row["weight"] for row in rows] == [1 / 3, 0.0, 0.0]
+
+
+@pytest.mark.parametrize("weight", [1.0, -1.0])
+def test_rejects_unattributed_nonzero_target_without_advancing_state(weight):
+    class Unattributed:
+        def compose(self, snapshots, *, as_of, universe, risk=None):
+            return SimpleNamespace(
+                as_of=as_of, targets=(LogicalTarget(1, "CFFEX.IH*1", weight, ()),)
+            )
+
+    instance = host(FixedBudget())
+    view = SimpleNamespace(verified_clock="index-bars-5m")
+    instance.decide_composite(NOW, view)
+    latest = instance.latest.copy()
+    decisions = instance.decisions.copy()
+    instance.portfolio = Unattributed()
+
+    with pytest.raises(ValueError, match="invalid portfolio output"):
+        instance.decide_composite(NOW, view)
+
+    assert instance.latest == latest
+    assert instance.decisions == decisions
+
+
+def test_accepts_unattributed_zero_target_for_exit():
+    class Exit:
+        def compose(self, snapshots, *, as_of, universe, risk=None):
+            return SimpleNamespace(as_of=as_of, targets=(LogicalTarget(1, "CFFEX.IF*1", 0, ()),))
+
+    instance = host(FixedBudget())
+    view = SimpleNamespace(verified_clock="index-bars-5m")
+    assert instance.decide_composite(NOW, view)[0]["weight"] > 0
+    instance.children["if"].publish = lambda *args, **kwargs: StrategySnapshot("if", NOW, ())
+    instance.portfolio = Exit()
+    assert instance.decide_composite(NOW, view)[0]["weight"] == 0
+
+
+def test_accepts_multiple_sources_for_one_asset():
+    instance = FuturesHost({"z": child("z", "IF"), "a": child("a", "IF")}, FixedBudget())
+    instance.decide_composite(NOW, SimpleNamespace(verified_clock="index-bars-5m"))
+    assert [item["source"] for item in instance.decisions[0]["inputs"]["contributions"]] == [
+        "a",
+        "z",
+    ]
