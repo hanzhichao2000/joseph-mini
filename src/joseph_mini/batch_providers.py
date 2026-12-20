@@ -1,0 +1,104 @@
+"""Validate provider declarations and present safe Batch admission diagnostics."""
+
+from collections.abc import Iterable
+from types import ModuleType
+
+from joseph_api.env import Declaration
+from joseph_dal import CoverageCell
+from joseph_dal.exceptions import DalHostError
+
+from joseph_mini.batch_config import BatchConfig
+
+
+class BatchError(ValueError):
+    """An error with a diagnostic safe to show at the CLI boundary."""
+
+
+_DAL_LAYER_ROOTS = frozenset(
+    {
+        "joseph_dal",
+        "joseph_dal_tsl",
+        "joseph_dal_tiingo",
+        "joseph_dal_universe_futures",
+        "joseph_api",
+    }
+)
+# DAL reports designed, command-boundary-safe diagnostics as DalHostError or
+# ValueError (for example "cache overlap conflict ..."); anything else may
+# carry paths or provider-internal detail.
+_DESIGNED_DIAGNOSTICS = (DalHostError, ValueError)
+
+
+def _raised_in_dal_layer(exc: BaseException) -> bool:
+    trace = exc.__traceback__
+    while trace is not None and trace.tb_next is not None:
+        trace = trace.tb_next
+    module = trace.tb_frame.f_globals.get("__name__", "") if trace is not None else ""
+    return module.split(".")[0] in _DAL_LAYER_ROOTS
+
+
+def _admission_error_message(exc: Exception) -> str:
+    """Expose messages the DAL layer designs for the command boundary; type only otherwise.
+
+    First-party exception classes are shown as designed wherever they are
+    raised, and designed ValueError/DalHostError diagnostics are shown when
+    raised inside the DAL layer; such messages may name local files (the
+    user's own paths, as DAL's receipt errors do). Anything else is reduced to
+    its exception type so provider-internal detail cannot leak. These checks
+    are a presentation policy, not a security boundary against in-process
+    plugins, which can spoof module metadata.
+    """
+    if type(exc).__module__.split(".")[0] in _DAL_LAYER_ROOTS:
+        return str(exc)
+    if isinstance(exc, _DESIGNED_DIAGNOSTICS) and _raised_in_dal_layer(exc):
+        return str(exc)
+    return type(exc).__name__
+
+
+def _insufficient_coverage(capability: str, gaps: Iterable[CoverageCell]) -> BatchError:
+    """Name the cells no selected revision covers."""
+    missing = frozenset(gaps)
+    missing_days = sorted({cell.day.isoformat() for cell in missing if cell.day})
+    dates = ", ".join(missing_days[:5])
+    if len(missing_days) > 5:
+        dates += ", …"
+    return BatchError(
+        f"insufficient coverage for {capability}: {len(missing)} missing cells"
+        + (f" on {dates}" if dates else "")
+    )
+
+
+def offline_settings(
+    config: BatchConfig, modules: list[ModuleType]
+) -> tuple[list[Declaration], list[tuple[str, str]]]:
+    declarations: list[Declaration] = []
+    reservations: set[tuple[str, str]] = set()
+    selected = {provider for sources in config.dal.sources.values() for provider in sources}
+    for module in modules:
+        for provider_id, provider in getattr(module, "DAL_PROVIDERS", {}).items():
+            if provider_id not in selected:
+                continue
+            settings = getattr(provider, "offline_declarations", ())
+            if not isinstance(settings, tuple) or any(
+                not isinstance(item, Declaration)
+                or not isinstance(item.owner, str)
+                or not isinstance(item.name, str)
+                or not isinstance(item.allowed_sources, frozenset)
+                or any(not isinstance(source, str) for source in item.allowed_sources)
+                or any(
+                    type(value) is not bool
+                    for value in (
+                        item.is_shared,
+                        item.sensitive,
+                        item.controlled_allow_environment,
+                        item.controlled_allow_override,
+                        item.required,
+                    )
+                )
+                for item in settings
+            ):
+                raise ValueError("invalid offline declarations")
+            for declaration in settings:
+                declarations.append(declaration)
+                reservations.add((declaration.owner, f"JOSEPH_{declaration.owner.upper()}_"))
+    return declarations, sorted(reservations)

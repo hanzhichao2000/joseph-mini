@@ -4,7 +4,7 @@ import pytest
 from joseph_dal.universe_filter import DataError, NormalNull, Receipt, Resolved
 from test_clock_admission import clock_data  # noqa: F401
 
-from joseph_mini.portfolio import EqualNotionalAllocation
+from joseph_mini.portfolio import EpisodeSizing
 from joseph_mini.weights import WeightDecision, WeightReplay, WeightStrategyError
 
 DAY = date(2024, 1, 3)
@@ -16,7 +16,7 @@ def replay():
     return WeightReplay(
         ("CFFEX.IF",),
         "Asia/Shanghai",
-        EqualNotionalAllocation(1),
+        EpisodeSizing(1),
         1,
         "instance",
         None,

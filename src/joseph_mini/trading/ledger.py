@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 
 class EntryType(StrEnum):
+    DIVIDEND = "DIVIDEND"
     INIT = "INIT"
     TRADE_VALUE = "TRADE_VALUE"
     FILL_PNL = "FILL_PNL"

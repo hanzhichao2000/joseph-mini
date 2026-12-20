@@ -18,6 +18,8 @@ def test_no_gateway_plugin_imports():
             elif isinstance(node, ast.ImportFrom):
                 names = [node.module or ""]
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if node.value in {"joseph_trading_gw_bar", "joseph_trading_gw_bar.BarGateway"}:
+                    continue  # Verified registry identities, never import instructions.
                 names = [node.value]
             else:
                 continue
@@ -44,10 +46,12 @@ def test_unknown_gateway_fails_before_data_access(tmp_path, monkeypatch):
     assert "/private/password" not in str(exc.value)
 
 
-def test_futures_gateway_rejects_cash_universe_without_selecting_cash_route(tmp_path):
+def test_explicit_universe_requires_daily_sources(tmp_path):
     config = yaml.safe_load((ROOT / "examples/batch-fixture/config.yaml").read_text())
     config["universe"] = [{"symbol": "CFFEX.IF2502", "name": "Example"}]
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
-    with pytest.raises(ConfigError, match="universe list requires a cash gateway"):
+    with pytest.raises(
+        ConfigError, match="universe list requires daily_bars, trading_calendar and execution-costs"
+    ):
         load_config(path, start="2025-01-02", end="2025-01-03")

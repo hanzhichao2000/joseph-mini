@@ -35,6 +35,7 @@ from joseph_dal.preflight import GapError, PreflightResult
 from joseph_dal.streaming import ScopedRevision, Stream, open_stream
 from joseph_dal.verify import AdmittedRevision
 
+from joseph_mini import batch_memory
 from joseph_mini.as_of import (
     AsOfView,
     _instant,
@@ -55,19 +56,32 @@ from joseph_mini.batch_config import (
     open_configured_execution,
     validate_execution_config,
 )
+from joseph_mini.batch_pin import _provenance, read_expected_record
+from joseph_mini.batch_progress import Progress, ReplayProgress, report
+from joseph_mini.batch_providers import BatchError as BatchError  # noqa: PLC0414
+from joseph_mini.batch_providers import (
+    _admission_error_message,
+    _insufficient_coverage,
+    offline_settings,
+)
 from joseph_mini.batch_results import (
     BatchInstanceResult,
+    PublishedBatch,
     _WindowReceipt,
+    build_results,
     reserve_output,
     write_results,
 )
 from joseph_mini.daily_securities import DailySecurity, _run_direct_days, adapt_daily
+from joseph_mini.decision_host import build_decision_hosts, decision_registries, registered_factory
+from joseph_mini.futures_host import FuturesHost, bind_futures
 from joseph_mini.oms import discover_order_owners
-from joseph_mini.portfolio import EqualNotionalAllocation, SessionCapital, SessionFunding
-from joseph_mini.runtime import RuntimeContext
+from joseph_mini.portfolio import EpisodeSizing, SessionCapital, SessionFunding
+from joseph_mini.runtime import RuntimeContext, bootstrap_context
 from joseph_mini.trading.day_engine import CostInputs, DayResult, TargetCallback, TradingDayEngine
 from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.models import Bar, Position
+from joseph_mini.trading.sizing import PositionSizer
 from joseph_mini.weights import (
     CONTRACT_BARS,
     CONTRACT_DAY,
@@ -78,10 +92,6 @@ from joseph_mini.weights import (
 )
 
 CALENDAR = "trading_calendar"
-
-
-class BatchError(ValueError):
-    """An error with a diagnostic safe to show at the CLI boundary."""
 
 
 def _enter_replay_verification(
@@ -151,6 +161,8 @@ class Engine(Protocol):
         finalize: bool,
         next_open: bool,
         on_opportunity: TargetCallback | None,
+        sizer: PositionSizer | None = None,
+        lot_size: int | None = None,
     ) -> DayResult: ...
 
 
@@ -203,6 +215,10 @@ def _merged_events(
         from joseph_mini.daily_futures import daily_events
 
         yield from daily_events(result, cells)
+        return
+    if result.manifest.get("mode") == "memory":
+        # Rows stay in this process; the source's ordered events replace revision streams.
+        yield from cast(Any, result).events()
         return
     with ExitStack() as stack:
         streams = []
@@ -261,28 +277,6 @@ def _decode(
     return _payloads(_merged_events(capability, result)), _provenance(capability, provider, result)
 
 
-def _provenance(capability: str, provider: str, result: PreflightResult) -> dict[str, Any]:
-    revisions: list[dict[str, Any]] = []
-    for row in sorted(
-        result.manifest["revisions"],
-        key=lambda row: (row["record"]["revision_id"], repr(row["scope"])),
-    ):
-        record = row["record"]
-        revisions.append(
-            {
-                "source": record["source"],
-                "revision_id": record["revision_id"],
-                "content_digest": record["content_digest"],
-                "scope": row["scope"],
-            }
-        )
-    return {
-        "capability": capability,
-        "provider": provider,
-        "revisions": revisions,
-    }
-
-
 def _replay(
     config: BatchConfig,
     strategy: _DirectStrategy,
@@ -291,6 +285,7 @@ def _replay(
     cost_inputs: CostInputs,
     settings: _DecisionSettings,
     account: AccountConfig,
+    progress: ReplayProgress | None = None,
 ) -> tuple[tuple[date, DayResult], ...]:
     start, end = _window(config)
     plans = strategy.prepare(start, end, events)
@@ -321,47 +316,24 @@ def _replay(
         route=funded,
         execution=open_configured_execution(config) if funded else None,
     )
-    return _run_direct_days(engine, strategy, days, plans, multiplier, margin_rates, settings)
+    return _run_direct_days(
+        engine, strategy, days, plans, multiplier, margin_rates, settings, progress
+    )
 
 
-def _load_plugins(names: Sequence[str]) -> tuple[list[ModuleType], dict[str, type[Any]]]:
-    modules: list[ModuleType] = []
-    strategies: dict[str, type[Any]] = {}
-    factors: dict[str, Any] = {}
-    for name in names:
-        try:
-            module = import_module(name)
-        except Exception as exc:
-            raise BatchError(f"cannot import plugin {name}") from exc
-        from joseph_mini.plugin_registration import registration_conflict
+def _load_plugins(
+    names: Sequence[str], *, composed: bool = False
+) -> tuple[list[ModuleType], dict[str, type[Any]]]:
+    from joseph_mini.plugin_registration import load_plugins
 
-        if conflict := registration_conflict(modules, module):
-            raise BatchError(conflict)
-        exports = vars(module)
-        if not {"STRATEGIES", "DAL_PROVIDERS", "FACTORS"}.intersection(exports):
-            raise BatchError(f"plugin {name} declares neither strategies nor providers")
-        if "FACTORS" in exports:
-            from joseph_mini.batch_signals import register
+    return load_plugins(names, composed=composed, importer=import_module, error_type=BatchError)
 
-            try:
-                found = register({"FACTORS": factors}, name, module)
-            except ConfigError as exc:
-                raise BatchError(str(exc)) from None
-            if not found and not (exports.get("STRATEGIES") or exports.get("DAL_PROVIDERS")):
-                raise BatchError("empty FACTORS registry")
-        registrations = exports.get("STRATEGIES", {})
-        if not isinstance(registrations, Mapping):
-            raise BatchError(f"invalid strategy registrations in plugin {name}")
-        for key, strategy in registrations.items():
-            if not isinstance(key, str) or not key or not isinstance(strategy, type):
-                raise BatchError(f"invalid strategy registration in plugin {name}")
-            if key in strategies:
-                raise BatchError(f"duplicate strategy registration in plugin {name}")
-            strategies[key] = strategy
-            logging.getLogger(__name__).info("Registered strategy from %s", name)
-        logging.getLogger(__name__).info("Loaded batch plugin %s", name)
-        modules.append(module)
-    return modules, strategies
+
+def runtime_context(config: BatchConfig) -> RuntimeContext:
+    """Register the selected providers' offline declarations in one runtime context."""
+    modules, _ = _load_plugins(config.plugins, composed=config.decision_path is not None)
+    declarations, reservations = offline_settings(config, modules)
+    return bootstrap_context(declarations=declarations, reservations=reservations)
 
 
 def _record_date(value: Any) -> date:
@@ -372,41 +344,6 @@ def _window(config: BatchConfig) -> tuple[date, date]:
     if config.start is None or config.end is None:
         raise BatchError("start and end dates are required")
     return config.start, config.end
-
-
-_DAL_LAYER_ROOTS = frozenset(
-    {"joseph_dal", "joseph_dal_tsl", "joseph_dal_universe_futures", "joseph_api"}
-)
-# DAL reports designed, command-boundary-safe diagnostics as DalHostError or
-# ValueError (for example "cache overlap conflict ..."); anything else may
-# carry paths or provider-internal detail.
-_DESIGNED_DIAGNOSTICS = (DalHostError, ValueError)
-
-
-def _raised_in_dal_layer(exc: BaseException) -> bool:
-    trace = exc.__traceback__
-    while trace is not None and trace.tb_next is not None:
-        trace = trace.tb_next
-    module = trace.tb_frame.f_globals.get("__name__", "") if trace is not None else ""
-    return module.split(".")[0] in _DAL_LAYER_ROOTS
-
-
-def _admission_error_message(exc: Exception) -> str:
-    """Expose messages the DAL layer designs for the command boundary; type only otherwise.
-
-    First-party exception classes are shown as designed wherever they are
-    raised, and designed ValueError/DalHostError diagnostics are shown when
-    raised inside the DAL layer; such messages may name local files (the
-    user's own paths, as DAL's receipt errors do). Anything else is reduced to
-    its exception type so provider-internal detail cannot leak. These checks
-    are a presentation policy, not a security boundary against in-process
-    plugins, which can spoof module metadata.
-    """
-    if type(exc).__module__.split(".")[0] in _DAL_LAYER_ROOTS:
-        return str(exc)
-    if isinstance(exc, _DESIGNED_DIAGNOSTICS) and _raised_in_dal_layer(exc):
-        return str(exc)
-    return type(exc).__name__
 
 
 def _admit(
@@ -424,6 +361,8 @@ def _admit(
     """Select and preflight revisions once for a capability's combined demand."""
     if capability not in config.dal.sources:
         raise BatchError(f"configure a source for {capability}")
+    if (memory := batch_memory.registration(config, capability, providers)) is not None:
+        return batch_memory.admit(config, capability, cells, memory)
     try:
         provider_id, result = select_preflight(
             cells,
@@ -443,19 +382,6 @@ def _admit(
             f"data access failed for {capability}: {_admission_error_message(exc)}"
         ) from exc
     return provider_id, result
-
-
-def _insufficient_coverage(capability: str, gaps: Iterable[CoverageCell]) -> BatchError:
-    """Name the cells no selected revision covers."""
-    missing = frozenset(gaps)
-    missing_days = sorted({cell.day.isoformat() for cell in missing if cell.day})
-    dates = ", ".join(missing_days[:5])
-    if len(missing_days) > 5:
-        dates += ", …"
-    return BatchError(
-        f"insufficient coverage for {capability}: {len(missing)} missing cells"
-        + (f" on {dates}" if dates else "")
-    )
 
 
 def _admit_cached(
@@ -880,8 +806,10 @@ def _admit_pinned(
     expected_record = None
     if pin := config.dal.expected_records.get(capability):
         try:
-            expected_record = RevisionRecord.model_validate_json((base_dir / pin).read_text())
-        except (OSError, ValueError) as exc:
+            expected_record = read_expected_record(
+                base_dir / pin, revisions, config.dal.sources[capability], providers
+            )
+        except (OSError, ValueError, KeyError) as exc:
             raise BatchError(f"invalid expected record for {capability}") from exc
 
     def admit(requested: frozenset[CoverageCell], directory: Path) -> tuple[str, PreflightResult]:
@@ -1130,6 +1058,10 @@ def _execution_cost_inputs(
 ) -> CostInputs:
     from joseph_dal.execution_costs import ExecutionCostInputs
 
+    if isinstance(strategy, DailySecurity) and not config.dal.sources.get("execution-costs"):
+        from joseph_mini.daily_securities import DailyCommission
+
+        return DailyCommission(float(config.trading_gateway.params["commission_bp"]))
     provider, admitted = _admit_cached(
         config,
         "execution-costs",
@@ -1277,17 +1209,26 @@ def _plan(
     with closing(events):
         days = _calendar_days(events, expiry_schedule if last > end else None)
     sessions = sorted(day for day in days if start <= day <= end)
-    warmup = sorted(day for day in days if day < start)[-count:] if count else []
     if not sessions:
         raise BatchError(f"calendar has no sessions between {start} and {end}")
-    if len(warmup) < count:
-        if missing_prefix is not None:
-            raise missing_prefix
-        earliest = min(days).isoformat() if days else "none"
-        raise BatchError(
-            f"calendar supplies {len(warmup)} of {count} warm-up sessions before {start} "
-            f"(earliest admitted calendar date {earliest})"
-        )
+    select = getattr(strategy, "warmup_days", None)
+    if callable(select):
+        # A month-end host names the sessions its first review reads; the count above
+        # only sized the admission.
+        try:
+            warmup = list(select(days, start))
+        except ValueError as exc:
+            raise BatchError(str(exc)) from exc
+    else:
+        warmup = sorted(day for day in days if day < start)[-count:] if count else []
+        if len(warmup) < count:
+            if missing_prefix is not None:
+                raise missing_prefix
+            earliest = min(days).isoformat() if days else "none"
+            raise BatchError(
+                f"calendar supplies {len(warmup)} of {count} warm-up sessions before {start} "
+                f"(earliest admitted calendar date {earliest})"
+            )
     plan = getattr(strategy, "plan", None)
     if callable(plan):
         plan(sessions, warmup)
@@ -1302,12 +1243,39 @@ def run_batch(
     config: BatchConfig,
     *,
     base_dir: Path,
-    output: Path,
+    output: Path | None = None,
     date_source: str = "config",
     runtime: RuntimeContext | None = None,
-) -> None:
-    """Validate registrations, plan sessions, resolve demands, then replay and publish a batch."""
-    modules, registrations = _load_plugins(config.plugins)
+    progress: Progress | None = None,
+) -> PublishedBatch | None:
+    """Validate registrations, plan sessions, resolve demands, then replay and publish a batch.
+
+    A configuration with in-memory providers returns its complete result and writes nothing;
+    naming an output directory for it is refused before any plugin or provider is consulted.
+    Every other configuration publishes to ``output`` and returns None.
+    """
+    memory = config.dal.memory is not None
+    if memory and output is not None:
+        raise BatchError(
+            "dal.memory providers serve rows in memory only and cannot publish "
+            "to an output directory"
+        )
+    if not memory and output is None:
+        raise BatchError("output directory is required")
+    report(progress, "validation")
+    modules, registrations = _load_plugins(
+        config.plugins, composed=config.decision_path is not None
+    )
+    composed = decision_registries(modules) if config.decision_path else None
+    hosts: dict[str, Any] = {}
+    try:
+        config, hosts = bind_futures(config, modules, registrations)
+        if composed is not None:
+            hosts = build_decision_hosts(config, composed)
+    except ConfigError as exc:
+        raise BatchError(str(exc)) from None
+    except Exception as exc:
+        raise BatchError("invalid composed decision roles") from exc
     owners = discover_order_owners()
     try:
         routes = config.validate_routes()
@@ -1319,15 +1287,8 @@ def run_batch(
     accounts = {routes[account.id]: account for account in config.accounts}
     bindings = [routes[entry.account] for entry in config.strategies]
     counts = Counter(bindings)
-    shares = [
-        EqualNotionalAllocation(accounts[account].initial_capital).share(counts[account])
-        for account in bindings
-    ]
-    logging.getLogger(__name__).info(
-        "Using gateway %s and allocation policies %s",
-        config.gateway,
-        sorted({p.klass for p in config.portfolios}),
-    )
+    shares = [accounts[a].initial_capital / counts[a] for a in bindings]
+    logging.getLogger(__name__).info("Using gateway %s", config.gateway)
     for entry in config.strategies:
         logging.getLogger(__name__).info(
             "Bound strategy %s to portfolio %s and account %s",
@@ -1336,7 +1297,9 @@ def run_batch(
             entry.account,
         )
     attach = None
-    if config.factors or any("factor" in entry.params for entry in config.strategies):
+    if composed is None and (
+        config.factors or any("factor" in entry.params for entry in config.strategies)
+    ):
         from joseph_mini.batch_signals import prepare_signals
 
         attach = prepare_signals(config, base_dir)
@@ -1359,20 +1322,27 @@ def run_batch(
         if any(provider not in providers for provider in priority):
             raise BatchError("source priority references an unregistered provider")
 
+        for provider in priority:
+            if (getattr(providers[provider], "memory_batch", False) is True) != memory:
+                raise BatchError("source registration must match dal.memory for every provider")
+
     pinned = bool((config.dal.revisions.keys() - {AUTHORITY}) or config.dal.replay_manifests)
     override = base_dir / config.dal.cache_dir if config.dal.cache_dir is not None else None
-    cache = None if pinned else resolve_cache_root(override)
-    if cache is not None and (
-        cache.is_relative_to(output.resolve()) or output.resolve().is_relative_to(cache)
+    cache = None if pinned or memory else resolve_cache_root(override)
+    if (
+        output is not None
+        and cache is not None
+        and (cache.is_relative_to(output.resolve()) or output.resolve().is_relative_to(cache))
     ):
         raise BatchError("cache and output directories must be disjoint")
 
     validated: list[tuple[str, Strategy, _WeightDecisionDeclaration | None, _DecisionSettings]] = []
     for entry in config.strategies:
-        if entry.klass not in registrations:
+        factory = registered_factory(registrations, entry.klass) if not hosts else None
+        if not hosts and factory is None:
             raise BatchError("unregistered strategy class")
         try:
-            strategy = registrations[entry.klass](**entry.params)
+            strategy = factory(**entry.params) if factory is not None else hosts[entry.id]
             if attach is not None:
                 attach(strategy, entry)
             if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
@@ -1493,7 +1463,7 @@ def run_batch(
             manifests[capability] = manifest
         except (OSError, TypeError, ValueError) as exc:
             raise BatchError(f"invalid DAL replay manifest for {capability}") from exc
-    if output.exists() and (output.is_symlink() or any(output.iterdir())):
+    if output is not None and output.exists() and (output.is_symlink() or any(output.iterdir())):
         raise BatchError("output directory must be new or empty")
 
     for share, (_, strategy, declaration, _) in zip(shares, validated, strict=True):
@@ -1512,6 +1482,7 @@ def run_batch(
         detail = str(exc) if type(exc) is ValueError else _admission_error_message(exc)
         raise BatchError(f"invalid contract authority: {detail}") from exc
     admission_cache.authority = authority
+    report(progress, "planning")
     with TemporaryDirectory(prefix="joseph-batch-") as temp, ExitStack() as replay_scope:
         pinned_work = Path(temp) / "pinned"
         if config.dal.revisions.get(CALENDAR):
@@ -1634,6 +1605,7 @@ def run_batch(
                         "weight strategies sharing an account require the same trading sessions"
                     )
 
+        report(progress, "admission", 0, len(instances))
         if authority is not None:
             authority_days = {
                 day
@@ -1692,10 +1664,11 @@ def run_batch(
                 cache_dir=cache,
             )
 
-        try:
-            reserve_output(output)
-        except (FileExistsError, ValueError) as exc:
-            raise BatchError("output directory must be new or empty") from exc
+        if output is not None:
+            try:
+                reserve_output(output)
+            except (FileExistsError, ValueError) as exc:
+                raise BatchError("output directory must be new or empty") from exc
         published: list[BatchInstanceResult] = []
         pending_weights: list[tuple[int, Any, Any]] = []
         # Each instance is budgeted within its own account.
@@ -1754,6 +1727,7 @@ def run_batch(
                 base_dir=base_dir,
                 provenance=provenance,
             )
+            report(progress, "admission", index, len(instances))
             prepared.append(
                 (instance_id, instance, events, admitted_inputs, provenance, cost_inputs)
             )
@@ -1785,6 +1759,9 @@ def run_batch(
         }
         pool_sizes = Counter(pools.values())
         funding = {key: SessionFunding(shares[i] * pool_sizes[key]) for i, key in pools.items()}
+        replay = ReplayProgress(
+            progress, (len(getattr(i.strategy, "sessions", ())) for i in instances)
+        )
         for instance_id, instance, events, admitted_inputs, provenance, cost_inputs in prepared:
             index = len(published)
             share = shares[index]
@@ -1848,6 +1825,7 @@ def run_batch(
                         cost_inputs,
                         instance.settings,
                         account,
+                        replay,
                     )
             except BatchError:
                 raise
@@ -1962,9 +1940,23 @@ def run_batch(
                     for index in pool:
                         worker, strategy = workers[index]
                         advance(index, worker, strategy, (count, changes.get(index, 0.0)))
+                        replay.advance()
         finally:
             for worker, _ in workers.values():
                 worker.close()
+    report(progress, "publication")
+    runtime_config = runtime.redacted_config() if runtime is not None else None
+    if output is None:
+        return build_results(
+            start,
+            end,
+            published,
+            date_source=date_source,
+            configuration=config,
+            base_dir=base_dir,
+            runtime_config=runtime_config,
+            contract_authority=authority_provenance,
+        )
     write_results(
         output,
         start,
@@ -1973,9 +1965,10 @@ def run_batch(
         date_source=date_source,
         configuration=config,
         base_dir=base_dir,
-        runtime_config=runtime.redacted_config() if runtime is not None else None,
+        runtime_config=runtime_config,
         contract_authority=authority_provenance,
     )
+    return None
 
 
 def _instruments(strategy: Strategy) -> tuple[str, ...]:
@@ -2271,6 +2264,7 @@ def _ordered_weight_days(
     clock = declaration.clock
     cells = inputs.strategy_cells[clock]
     admitted = inputs.admitted.get(clock)
+    shared = isinstance(strategy, FuturesHost)
     verified_clock = None
     history = None
     window_clock_provenance: list[dict[str, Any]] = []
@@ -2327,6 +2321,8 @@ def _ordered_weight_days(
             try:
                 for index in range(first_index, stop):
                     stamp = history.timestamps[index]
+                    if index > first_index and history.timestamps[index - 1] == stamp and shared:
+                        continue
                     view = _decision_view(history.view(clock, stamp, start, stop))
                     decision = _call_weight_decision(strategy, stamp, view)
                     if keep_views:
@@ -2354,6 +2350,8 @@ def _ordered_weight_days(
             yield first[0] if first is not None else None
             try:
                 for stamp, _ in chain((first,) if first is not None else (), day_events):
+                    if shared and decisions and decisions[-1].as_of == stamp:
+                        continue
                     decisions.append(
                         _weight_decisions(
                             strategy,
@@ -2414,7 +2412,7 @@ def _replay_weights(
     daily_close = decision_timing == "next_close"
     if (daily_open or daily_close) and account.fractional_diagnostic:
         raise BatchError(f"daily {decision_timing} requires whole lots")
-    policy = EqualNotionalAllocation(weight_capital)
+    policy = EpisodeSizing(weight_capital)
     policy.share(1)
     identity = ",".join(
         str(revision.get("revision_id"))
@@ -2887,7 +2885,7 @@ def _replay_weights(
                     *,
                     session: date = day,
                     current_plan: ReplayDay = plan,
-                    current_policy: EqualNotionalAllocation = runtime_policy,
+                    current_policy: EpisodeSizing = runtime_policy,
                     sizing_inputs: dict[
                         str, tuple[str, float, float, float]
                     ] = runtime_sizing_inputs,

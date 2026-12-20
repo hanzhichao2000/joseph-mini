@@ -8,6 +8,7 @@ from math import isfinite
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal, Self, cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import joseph_exec
 import joseph_trading_gw
@@ -34,8 +35,27 @@ from joseph_mini.oms import (
 )
 
 DEFAULT_BAR_GATEWAY = "NaiveBarGateway"
+PUBLIC_BAR_GATEWAY = "joseph_trading_gw_bar.BarGateway"
+
+
+def _gateway_registration(name: str) -> str:
+    if name != PUBLIC_BAR_GATEWAY:
+        return name
+    factory = joseph_trading_gw.discover_gateways().get(DEFAULT_BAR_GATEWAY)
+    if (getattr(factory, "__module__", None), getattr(factory, "__name__", None)) != (
+        "joseph_trading_gw_bar",
+        "BarGateway",
+    ):
+        raise ConfigError("registered bar gateway does not match its public path")
+    return DEFAULT_BAR_GATEWAY
+
 
 Name = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", strict=True)]
+
+
+def _unset(value: Any) -> bool:
+    """Leave composed-only fields out of recorded configurations that never used them."""
+    return value is None or value == []
 
 
 ModuleName = Annotated[
@@ -207,9 +227,144 @@ class ComponentConfig(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
+class SubscriptionConfig(BaseModel):
+    """One declared input of a composed role: daily bars, the session clock or snapshots."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    event: Literal["bar", "clock", "snapshot"]
+    instruments: list[str] | None = None
+    interval: str | None = None
+    schedule: Literal["session_close", "month_last_close"] | None = None
+    every_sessions: int | None = None
+    once_when_ready: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def check_shape(self) -> Self:
+        if self.event != "clock" and self.once_when_ready:
+            raise ConfigError("once_when_ready belongs to a clock subscription")
+        if self.event == "bar":
+            if (
+                self.instruments is None
+                or self.interval != "1d"
+                or self.schedule is not None
+                or self.every_sessions is not None
+            ):
+                raise ConfigError("a bar subscription declares 1d bars for explicit instruments")
+            _check_instruments(self.instruments, None, "bar subscription")
+        elif self.event == "clock":
+            monthly = self.schedule == "month_last_close"
+            counted = type(self.every_sessions) is int and self.every_sessions >= 1
+            if (
+                self.instruments is not None
+                or self.interval is not None
+                or (self.schedule == "session_close") != counted
+                or not (monthly or counted)
+            ):
+                raise ConfigError(
+                    "a clock subscription declares session_close with every_sessions "
+                    "or month_last_close alone"
+                )
+        elif (
+            any(
+                value is not None
+                for value in (self.instruments, self.interval, self.every_sessions)
+            )
+            or self.schedule is not None
+        ):
+            raise ConfigError("a snapshot subscription declares no further fields")
+        return self
+
+
+def _check_instruments(values: list[str], universe: list[str] | None, label: str) -> None:
+    if (
+        not values
+        or any(not v or v.strip() != v for v in values)
+        or len(set(values)) != len(values)
+    ):
+        raise ConfigError(f"{label} requires unique nonempty instruments")
+    if universe is not None and not set(values) <= set(universe):
+        raise ConfigError(f"{label} names an instrument outside the universe")
+
+
+class FactorConfig(ComponentConfig):
+    inputs: list[Literal["adj_close"]] | None = Field(default=None, exclude_if=lambda v: v is None)
+    # month_end samples the exchange calendar's complete month-end closes instead
+    # of every session; the window length stays the factor's lookback.
+    sampling: Literal["month_end"] | None = Field(default=None, exclude_if=_unset)
+
+    @field_validator("inputs", mode="before")
+    @classmethod
+    def check_inputs(cls, value: Any) -> Any:
+        if value != ["adj_close"]:
+            raise ValueError("factor inputs must be [adj_close]")
+        return value
+
+    instruments: list[str] = Field(default_factory=list, exclude_if=_unset)
+    subscriptions: list[SubscriptionConfig] = Field(default_factory=list, exclude_if=_unset)
+
+
+class SignalGeneratorConfig(ComponentConfig):
+    instruments: list[str] = Field(default_factory=list, exclude_if=_unset)
+    factors: list[str] = Field(min_length=1, max_length=1)
+    subscriptions: list[SubscriptionConfig] = Field(default_factory=list)
+
+
+FUTURES_PORTFOLIOS = {"joseph_alpha.components.EqualWeight", "joseph_alpha.exposure.FixedBudget"}
+
+
+class PortfolioConfig(ComponentConfig):
+    subscriptions: list[SubscriptionConfig] = Field(default_factory=list, exclude_if=_unset)
+
+
+class StrategySchedule(BaseModel):
+    """Review cadence at session closes, expressed without transport subscriptions.
+
+    `month_last_close` reviews at each complete month-end of the admitted exchange
+    calendar; the final session of a calendar never closes a month.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    at: Literal["trading_day_close", "month_last_close"]
+    every_trading_days: int | None = Field(default=None, gt=0, strict=True)
+    once_when_ready: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def check_cadence(self) -> Self:
+        if (self.at == "month_last_close") != (self.every_trading_days is None):
+            raise ConfigError(
+                "trading_day_close requires every_trading_days; month_last_close takes none"
+            )
+        return self
+
+
 class StrategyConfig(ComponentConfig):
     portfolio: str = Field(min_length=1)
     accounts: list[str] = Field(min_length=1)
+    signals: list[str] = Field(default_factory=list, exclude_if=_unset)
+    # Read-only columns of a consumed signal, by signal ID. They widen the data
+    # demand and the snapshot handed to the strategy, never its trading scope.
+    auxiliary_signals: dict[Name, Annotated[list[Name], Field(min_length=1)]] | None = Field(
+        default=None, exclude_if=_unset
+    )
+    schedule: StrategySchedule | None = Field(default=None, exclude_if=_unset)
+    instruments: list[str] = Field(default_factory=list, exclude_if=_unset)
+    subscriptions: list[SubscriptionConfig] = Field(default_factory=list, exclude_if=_unset)
+
+    def clock_subscription(self) -> SubscriptionConfig:
+        if self.schedule is not None:
+            return SubscriptionConfig(
+                event="clock",
+                schedule=(
+                    "month_last_close"
+                    if self.schedule.at == "month_last_close"
+                    else "session_close"
+                ),
+                every_sessions=self.schedule.every_trading_days,
+                once_when_ready=self.schedule.once_when_ready,
+            )
+        return next(sub for sub in self.subscriptions if sub.event == "clock")
 
     @property
     def account(self) -> str:
@@ -253,6 +408,7 @@ class AccountConfig(BaseModel):
     initial_capital: float = Field(ge=0, strict=True)
     fractional_diagnostic: bool = Field(default=False, strict=True)
     leverage_limit: float | None = Field(default=None, gt=0, strict=True)
+    lot_size: int | None = Field(default=None, gt=0, strict=True, exclude_if=_unset)
     kind: Literal["virtual", "physical"] = "virtual"
 
     @model_validator(mode="before")
@@ -278,7 +434,9 @@ class GatewayConfig(BaseModel):
 
     def validate_pricing(self) -> None:
         try:
-            self._effective = joseph_trading_gw.validate_gateway_params(self.klass, self.params)
+            self._effective = joseph_trading_gw.validate_gateway_params(
+                _gateway_registration(self.klass), self.params
+            )
         except (joseph_trading_gw.GatewayError, ValueError, TypeError):
             raise ConfigError("invalid trading_gateway.params") from None
 
@@ -345,14 +503,86 @@ class UniverseConfig(BaseModel):
         return self
 
 
+class CorporateActionsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: Literal["daily_bars"]
+
+
+def _iso_date(value: object) -> date:
+    """Accept a date object or a YYYY-MM-DD string only."""
+    if type(value) is date:
+        return value
+    if isinstance(value, str):
+        parsed = date.fromisoformat(value)
+        if parsed.isoformat() == value:
+            return parsed
+    raise ValueError("expected a date in YYYY-MM-DD format")
+
+
+class MemoryMapping(BaseModel):
+    """A caller-verified internal symbol to vendor ticker mapping over an inclusive interval."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str = Field(min_length=1)
+    ticker: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9-]*$")
+    start: date
+    end: date
+
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def check_date_format(cls, value: object) -> date:
+        return _iso_date(value)
+
+    @model_validator(mode="after")
+    def check_interval(self) -> Self:
+        if self.end < self.start:
+            raise ValueError("mapping end precedes start")
+        return self
+
+
+class MemoryProviderConfig(BaseModel):
+    """Host settings for one in-memory provider: verified mappings and the session calendar."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mappings: list[MemoryMapping] = Field(default_factory=list, exclude_if=_unset)
+    calendar: str | None = None
+
+
+class MemoryConfig(BaseModel):
+    """Providers whose rows are admitted in memory only and are never persisted.
+
+    YAML lists each provider by its registered ID under ``providers``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    providers: dict[Name, MemoryProviderConfig] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def check_mappings(self) -> Self:
+        for name, provider in self.providers.items():
+            symbols = [item.symbol for item in provider.mappings]
+            tickers = [item.ticker.upper() for item in provider.mappings]
+            if len(set(symbols)) != len(symbols) or len(set(tickers)) != len(tickers):
+                raise ValueError(f"in-memory provider {name!r} repeats a symbol or ticker mapping")
+        return self
+
+
 class DalConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     sources: dict[Name, Annotated[list[Name], Field(min_length=1)]] = Field(min_length=1)
     cache_dir: Path | None = None
+    corporate_actions: CorporateActionsConfig | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     revisions: dict[Name, Annotated[list[Path], Field(min_length=1)]] = Field(default_factory=dict)
     replay_manifests: dict[Name, Path] = Field(default_factory=dict)
     expected_records: dict[Name, Path] = Field(default_factory=dict)
+    memory: MemoryConfig | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def check_sources(self) -> Self:
@@ -365,6 +595,15 @@ class DalConfig(BaseModel):
             for capability in self.expected_records
         ):
             raise ValueError("expected records require exactly one revision per capability")
+        if self.corporate_actions is not None and (
+            "daily_bars" not in self.sources
+            or len(self.sources["daily_bars"]) != 1
+            or len(self.revisions.get("daily_bars", [])) != 1
+            or "daily_bars" not in self.expected_records
+        ):
+            raise ValueError(
+                "corporate actions require one pinned daily_bars revision and expected record"
+            )
         pinned = self.revisions.keys() | self.replay_manifests.keys()
         if self.revisions.keys() & self.replay_manifests.keys():
             raise ValueError("revisions and replay manifests are mutually exclusive")
@@ -387,7 +626,52 @@ class DalConfig(BaseModel):
                 raise ValueError("source priorities contain a duplicate")
             if capability in pinned and len(providers) != 1:
                 raise ValueError("explicit replay requires one provider per demand")
+        if self.memory is not None:
+            self.check_memory(self.memory)
         return self
+
+    def check_memory(self, memory: MemoryConfig) -> None:
+        """In-memory providers share no batch with a cache, a pin or a separate action record.
+
+        Each backs exactly one source alone, so no second provider can silently fill a
+        gap. Their rows carry whatever actions the vendor publishes; the independent
+        corporate-action evidence path of a pinned revision stays untouched.
+        """
+        if self.cache_dir is not None:
+            raise ConfigError("in-memory providers cannot be combined with dal.cache_dir")
+        if self.revisions or self.replay_manifests or self.expected_records:
+            raise ConfigError(
+                "in-memory providers cannot be combined with revisions, replay manifests "
+                "or expected records"
+            )
+        if self.corporate_actions is not None:
+            raise ConfigError(
+                "in-memory providers carry their vendor actions; dal.corporate_actions "
+                "requires a pinned daily_bars revision"
+            )
+        for name, provider in memory.providers.items():
+            users = [capability for capability, ids in self.sources.items() if name in ids]
+            if len(users) != 1:
+                raise ConfigError(f"in-memory provider {name!r} must back exactly one source")
+            capability = users[0]
+            if len(self.sources[capability]) != 1:
+                raise ConfigError(f"in-memory provider {name!r} cannot share a source priority")
+            if capability not in ("daily_bars", "trading_calendar"):
+                raise ConfigError(
+                    "in-memory providers support daily_bars and trading_calendar only"
+                )
+            if provider.calendar is None or not provider.calendar.strip():
+                raise ConfigError(
+                    f"in-memory provider {name!r} requires the exchange calendar name"
+                )
+            if capability == "trading_calendar" and provider.mappings:
+                raise ConfigError(f"calendar provider {name!r} takes no mappings")
+            if capability == "daily_bars" and not provider.mappings:
+                raise ConfigError(f"in-memory provider {name!r} requires symbol mappings")
+        if set(self.sources) != {"daily_bars", "trading_calendar"} or len(memory.providers) != 2:
+            raise ConfigError("every source must be declared in dal.memory.providers")
+        if len({provider.calendar for provider in memory.providers.values()}) != 1:
+            raise ConfigError("memory providers must use the same exchange calendar")
 
 
 class BatchConfig(BaseModel):
@@ -396,8 +680,12 @@ class BatchConfig(BaseModel):
     plugins: list[ModuleName] = Field(default_factory=list)
     start: date | None = None
     end: date | None = None
-    portfolios: list[ComponentConfig] = Field(min_length=1)
-    factors: list[ComponentConfig] = Field(default_factory=list)
+    decision_path: Literal["composed"] | None = Field(default=None, exclude_if=_unset)
+    mode: Literal["event", "hybrid"] | None = Field(default=None, exclude_if=_unset)
+    timezone: str | None = Field(default=None, exclude_if=_unset)
+    portfolios: list[PortfolioConfig] = Field(min_length=1)
+    factors: list[FactorConfig] = Field(default_factory=list)
+    signal_generators: list[SignalGeneratorConfig] = Field(default_factory=list, exclude_if=_unset)
     accounts: list[AccountConfig] = Field(min_length=1)
     strategies: list[StrategyConfig] = Field(min_length=1)
     dal: DalConfig
@@ -411,12 +699,8 @@ class BatchConfig(BaseModel):
     session_close: dict[date, datetime] | None = None
 
     @property
-    def is_cash(self) -> bool:
-        return self.gateway in joseph_trading_gw.discover_cash_gateways()
-
-    @property
     def gateway(self) -> str:
-        return self.trading_gateway.klass
+        return _gateway_registration(self.trading_gateway.klass)
 
     @property
     def filters(self) -> UniverseConfig | None:
@@ -465,10 +749,15 @@ class BatchConfig(BaseModel):
             ("account", self.accounts),
             ("portfolio", self.portfolios),
             ("factor", self.factors),
+            ("signal generator", self.signal_generators),
         ):
             ids = [item.id for item in items]
             if len(set(ids)) != len(ids) or any(not item or item.strip() != item for item in ids):
                 raise ConfigError(f"duplicate or invalid {name} ID")
+        if self.decision_path is None:
+            self.check_legacy_extension()
+        else:
+            self.check_composed()
         accounts = {a.id for a in self.accounts}
         portfolios = {p.id for p in self.portfolios}
         for strategy in self.strategies:
@@ -488,17 +777,21 @@ class BatchConfig(BaseModel):
                 raise ConfigError(
                     "put capital in accounts[].initial_capital and fees in trading_gateway.params"
                 )
-        legacy_cash = self.is_cash
-        if legacy_cash or isinstance(self.universe, list):
-            if not legacy_cash and not all(
-                self.dal.sources.get(key)
-                for key in ("daily_bars", "execution-costs", "trading_calendar")
+        if self.gateway not in joseph_trading_gw.discover_gateways():
+            raise ConfigError("unknown gateway")
+        if isinstance(self.universe, list):
+            if not all(
+                self.dal.sources.get(key) for key in ("daily_bars", "trading_calendar")
+            ) or not (
+                self.dal.sources.get("execution-costs")
+                or (
+                    self.gateway == DEFAULT_BAR_GATEWAY
+                    and "commission_bp" in self.trading_gateway.params
+                )
             ):
                 raise ConfigError(
-                    "universe list requires a cash gateway or daily_bars, trading_calendar and execution-costs"
+                    "universe list requires daily_bars, trading_calendar and execution-costs or an explicit commission_bp"
                 )
-            if not isinstance(self.universe, list):
-                raise ConfigError("cash gateway requires a universe list")
             symbols = [item.symbol for item in self.universe]
             if (
                 not symbols
@@ -506,36 +799,58 @@ class BatchConfig(BaseModel):
                 or any(not s.strip() for s in symbols)
             ):
                 raise ConfigError("empty or duplicate universe symbol")
-            if not self.dal.sources.get("daily_bars"):
-                raise ConfigError("cash instruments require dal.sources.daily_bars")
             if any(a.fractional_diagnostic for a in self.accounts):
-                raise ConfigError("cash accounts do not support fractional_diagnostic")
+                raise ConfigError("daily securities accounts do not support fractional_diagnostic")
             if any(a.leverage_limit is not None for a in self.accounts):
-                raise ConfigError("cash accounts do not support leverage_limit")
+                raise ConfigError("daily securities accounts do not support leverage_limit")
             if any(a.initial_capital <= 0 for a in self.accounts):
-                raise ConfigError("cash accounts require positive capital")
-        if not legacy_cash:
-            for strategy in self.strategies:
-                if not valid_instance_id(strategy.id):
-                    raise ConfigError("invalid strategy ID for result directory")
-            policies = {p.id: p.klass for p in self.portfolios}
-            if any(
-                p.klass not in ("EqualNotional", "ActiveEqualNotional") or p.params
-                for p in self.portfolios
+                raise ConfigError("daily securities accounts require positive capital")
+            memory_daily = (
+                self.dal.memory.providers.get(self.dal.sources["daily_bars"][0])
+                if self.dal.memory is not None
+                else None
+            )
+            if memory_daily is not None and {item.symbol for item in memory_daily.mappings} != set(
+                symbols
             ):
-                raise ConfigError("unknown futures allocation or unexpected portfolio parameters")
-            for account in accounts:
-                if (
-                    len({policies[s.portfolio] for s in self.strategies if s.account == account})
-                    > 1
-                ):
-                    raise ConfigError("an account must use a single allocation policy")
-            validate_execution_config(self)
-            if self.order_owner != "mini-reference" and any(
-                not a.fractional_diagnostic or a.leverage_limit is not None for a in self.accounts
+                raise ConfigError(
+                    "in-memory daily_bars mappings must list exactly the universe symbols"
+                )
+        for strategy in self.strategies:
+            if not valid_instance_id(strategy.id):
+                raise ConfigError("invalid strategy ID for result directory")
+        policies = {p.id: p.klass for p in self.portfolios}
+        if self.decision_path is None and any(
+            (
+                set(p.params) - {"gross", "conflict"}
+                if p.klass in FUTURES_PORTFOLIOS
+                else p.klass not in ("EqualNotional", "ActiveEqualNotional") or p.params
+            )
+            for p in self.portfolios
+        ):
+            raise ConfigError("unknown futures allocation or unexpected portfolio parameters")
+        for account in accounts:
+            if (
+                self.decision_path is None
+                and any(p.klass in FUTURES_PORTFOLIOS for p in self.portfolios)
+                and (
+                    len({s.portfolio for s in self.strategies if s.account == account}) != 1
+                    or any(
+                        p.klass not in FUTURES_PORTFOLIOS or not valid_instance_id(p.id)
+                        for p in self.portfolios
+                    )
+                    or self.factors
+                )
             ):
-                raise ConfigError("whole-lot sizing and leverage require the reference owner")
-            self.trading_gateway.validate_pricing()
+                raise ConfigError("expected one synchronous futures portfolio per account")
+            if len({policies[s.portfolio] for s in self.strategies if s.account == account}) > 1:
+                raise ConfigError("an account must use a single allocation policy")
+        validate_execution_config(self)
+        if self.order_owner != "mini-reference" and any(
+            not a.fractional_diagnostic or a.leverage_limit is not None for a in self.accounts
+        ):
+            raise ConfigError("whole-lot sizing and leverage require the reference owner")
+        self.trading_gateway.validate_pricing()
         self.validate_routes()
         if len(self.plugins) != len(set(self.plugins)):
             raise ValueError("plugins contains a duplicate module name")
@@ -558,6 +873,122 @@ class BatchConfig(BaseModel):
         if self.start > self.end:
             raise ValueError("start must be on or before end")
         return self
+
+    def check_legacy_extension(self) -> None:
+        """Keep composed roles out of the ordinary path instead of accepting and ignoring them."""
+        if self.model_fields_set & {"decision_path", "mode", "timezone", "signal_generators"}:
+            raise ConfigError("signal generators, mode and timezone require decision_path")
+        if any("lot_size" in account.model_fields_set for account in self.accounts):
+            raise ConfigError("account lot_size requires decision_path")
+        for strategy in self.strategies:
+            if strategy.model_fields_set & {
+                "signals",
+                "instruments",
+                "subscriptions",
+                "schedule",
+                "auxiliary_signals",
+            }:
+                raise ConfigError(
+                    "strategy signals, instruments and subscriptions need decision_path"
+                )
+        for factor in self.factors:
+            if factor.model_fields_set & {"instruments", "subscriptions", "inputs", "sampling"}:
+                raise ConfigError("factor instruments and subscriptions require decision_path")
+        if any("subscriptions" in portfolio.model_fields_set for portfolio in self.portfolios):
+            raise ConfigError("portfolio subscriptions require decision_path")
+
+    def check_composed(self) -> None:
+        """Bind each composed role to declared references before any plugin or data loads."""
+        if self.mode != "event":
+            raise NotImplementedError("only the Event composed mode is implemented")
+        if not isinstance(self.universe, list):
+            raise ConfigError("composed decisions require an explicit daily universe")
+        if self.timezone is None:
+            raise ConfigError("composed decisions require a timezone")
+        try:
+            ZoneInfo(self.timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ConfigError("composed timezone is unknown") from None
+        universe = [item.symbol for item in self.universe]
+        factors = {factor.id: factor for factor in self.factors}
+        signals = {signal.id: signal for signal in self.signal_generators}
+        for components in (self.factors, self.signal_generators, self.strategies):
+            for component in components:
+                if "instruments" not in component.model_fields_set:
+                    component.instruments = list(universe)
+        for factor in self.factors:
+            _check_instruments(factor.instruments, universe, f"factor {factor.id}")
+            if any(
+                sub.event != "bar" or not set(sub.instruments or ()) <= set(factor.instruments)
+                for sub in factor.subscriptions
+            ):
+                raise ConfigError(f"factor {factor.id} subscribes outside its instruments")
+        for signal in self.signal_generators:
+            _check_instruments(signal.instruments, universe, f"signal generator {signal.id}")
+            if signal.factors[0] not in factors:
+                raise ConfigError("unknown signal generator factor reference")
+            if not set(signal.instruments) <= set(factors[signal.factors[0]].instruments):
+                raise ConfigError("signal generator instruments exceed their factor")
+            if any(
+                sub.event != "bar" or not set(sub.instruments or ()) <= set(signal.instruments)
+                for sub in signal.subscriptions
+            ):
+                raise ConfigError(
+                    f"signal generator {signal.id} subscribes outside its instruments"
+                )
+        portfolios: dict[str, str] = {}
+        owners: dict[str, str] = {}
+        accounts = {account.id: account for account in self.accounts}
+        for strategy in self.strategies:
+            if len(strategy.signals) > 1:
+                raise ConfigError("a composed strategy consumes at most one signal")
+            if strategy.signals and strategy.signals[0] not in signals:
+                raise ConfigError("unknown strategy signal reference")
+            if len(strategy.accounts) != 1:
+                raise ConfigError("a composed strategy binds exactly one account")
+            if strategy.accounts[0] not in accounts:
+                raise ConfigError("each strategy must reference a declared account")
+            if accounts[strategy.accounts[0]].lot_size is None:
+                raise ConfigError("a composed strategy requires an account lot_size")
+            _check_instruments(strategy.instruments, universe, f"strategy {strategy.id}")
+            if strategy.signals and not set(strategy.instruments) <= set(
+                signals[strategy.signals[0]].instruments
+            ):
+                raise ConfigError("the signal does not cover the strategy instruments")
+            if strategy.auxiliary_signals is not None and not strategy.auxiliary_signals:
+                raise ConfigError("auxiliary_signals must declare at least one column")
+            auxiliary: set[str] = set()
+            for signal_id, columns in (strategy.auxiliary_signals or {}).items():
+                if signal_id not in strategy.signals:
+                    raise ConfigError("auxiliary signals must name a signal the strategy consumes")
+                _check_instruments(
+                    columns, universe, f"auxiliary signals of strategy {strategy.id}"
+                )
+                if not set(columns) <= set(signals[signal_id].instruments):
+                    raise ConfigError("the signal does not cover a declared auxiliary instrument")
+                auxiliary.update(columns)
+            if auxiliary & set(strategy.instruments):
+                raise ConfigError("an auxiliary instrument cannot also be a trading target")
+            clocks = [sub for sub in strategy.subscriptions if sub.event == "clock"]
+            if strategy.schedule is not None:
+                if "subscriptions" in strategy.model_fields_set:
+                    raise ConfigError("strategy schedule conflicts with subscriptions")
+            elif len(strategy.subscriptions) != 1 or len(clocks) != 1:
+                raise ConfigError("a composed strategy declares exactly one clock")
+            if portfolios.setdefault(strategy.portfolio, strategy.id) != strategy.id:
+                raise NotImplementedError(
+                    "several strategies on one composed portfolio are not implemented"
+                )
+            if owners.setdefault(strategy.accounts[0], strategy.id) != strategy.id:
+                raise NotImplementedError(
+                    "several composed strategies on one account are not implemented"
+                )
+        if any(
+            len(portfolio.subscriptions) > 1
+            or any(sub.event != "snapshot" for sub in portfolio.subscriptions)
+            for portfolio in self.portfolios
+        ):
+            raise ConfigError("a portfolio subscribes only to snapshots")
 
     def validate_routes(self) -> dict[str, str]:
         """Bind each physical account to its own local simulator, never a broker."""

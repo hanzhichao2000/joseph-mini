@@ -8,7 +8,7 @@ from joseph_mini.trading.models import Bar
 
 
 def test_other_product_position_keeps_instance_share_locked() -> None:
-    from joseph_mini.portfolio import EqualNotionalAllocation
+    from joseph_mini.portfolio import EpisodeSizing
 
     day = date(2025, 1, 2)
     first, second = "CFFEX.IC2503", "CFFEX.IF2503"
@@ -26,7 +26,7 @@ def test_other_product_position_keeps_instance_share_locked() -> None:
             volume=100,
         )
 
-    policy = EqualNotionalAllocation(1000)
+    policy = EpisodeSizing(1000)
     policy.share(2)
 
     def resize(index, symbol, quantity, active, pending):
@@ -56,7 +56,7 @@ def test_other_product_position_keeps_instance_share_locked() -> None:
     }
 
 
-def test_same_slice_allocates_in_product_order_with_opening_fee() -> None:
+def test_same_slice_allocates_in_upstream_order_with_opening_fee() -> None:
     day = date(2025, 1, 2)
     timestamp = datetime(2025, 1, 2, 10)
     first, second = "CFFEX.IC2503", "CFFEX.IF2503"
@@ -90,9 +90,11 @@ def test_same_slice_allocates_in_product_order_with_opening_fee() -> None:
         settlement_timestamp=datetime(2025, 1, 2, 15),
         margin_rates={first: 0.1, second: 0.1},
     )
+    # The engine keeps the given order: the first listed product receives the
+    # budget first. Futures producers list a slice in product order themselves.
     quantities = {fill.symbol: fill.fill_quantity for fill in result.fills}
-    assert quantities[first] == pytest.approx(1)
-    assert quantities[second] == pytest.approx(0.4985)
+    assert quantities[second] == pytest.approx(1)
+    assert quantities[first] == pytest.approx(0.4985)
 
 
 def test_batch_does_not_spend_same_slice_close_proceeds() -> None:

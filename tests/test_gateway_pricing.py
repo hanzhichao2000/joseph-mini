@@ -1,3 +1,4 @@
+import math
 from datetime import date, datetime
 
 import pytest
@@ -6,6 +7,7 @@ from gateway_stub import gateway_engine
 from test_margin_release_points import A, B, engine_bar, engine_day
 
 from joseph_mini.trading.models import Bar, Order
+from joseph_mini.trading.sizing import WholeLots
 
 DAY = date(2025, 1, 2)
 STAMP = datetime(2025, 1, 2, 10)
@@ -282,55 +284,78 @@ def funded_engine(cash, costs=None, **settings):
     )
 
 
-def funded_day(host, day, price, target, *, volume=1000, finalize=False):
+def funded_day(host, day, price, weight, *, volume=1000, finalize=False, sizer=None, lot_size=None):
     mark = engine_bar(day, "15:00", ETF, price).model_copy(update={"volume": volume})
     return host.replay_batch_day(
         trading_date=mark.trading_date,
         settlement_timestamp=mark.timestamp,
         settlement_price={ETF: price},
         margin_rates={ETF: 0},
-        opportunities=[(ETF, target, {ETF}, {ETF: mark})],
+        opportunities=[(ETF, weight, {ETF}, {ETF: mark})],
         contract_bars=[{ETF: mark}],
         next_open=False,
         next_close=True,
         funded=True,
         finalize=finalize,
+        sizer=sizer if sizer is not None else WholeLots(),
+        lot_size=1 if lot_size is None else lot_size,
     )
 
 
-def test_funded_shares_reserve_principal_and_per_order_fee_without_margin():
+class FeeBlindLots:
+    """Floor each weight to whole lots from the full budget, ignoring fees."""
+
+    def size(self, targets, *, budget, prices, lot_sizes, multipliers, fee):
+        return tuple(
+            float(
+                math.floor(budget * t.weight / (prices[t.symbol] * multipliers[t.symbol]))
+                // lot_sizes[t.symbol]
+                * lot_sizes[t.symbol]
+            )
+            for t in targets
+        )
+
+
+def test_funded_units_reserve_principal_and_per_order_fee_without_margin():
+    # The target is sized and filled at this close: nine units at 10 with a 10 bp
+    # fee leave 9.91, and nothing stays reserved overnight.
     host = funded_engine(100, commission_bp=10)
-    order_day = funded_day(host, 2, 10, 10.2)
+    order_day = funded_day(host, 2, 10, 1.0)
+    assert order_day.allocations[0].requested_quantity == 9
     assert order_day.allocations[0].admitted_quantity == 9
-    assert order_day.fills == ()
+    assert order_day.allocations[0].reason is None
+    assert [(f.fill_quantity, f.fee) for f in order_day.fills] == [(9, 0.09)]
     assert order_day.account_margin == 0
-    assert host.order_owner.reserved_cash() == 90.09
+    assert host.order_owner.reserved_cash() == 0
     assert order_day.available_cash == pytest.approx(9.91)
     assert host.order_owner.snapshot().margins[0].margin_max == 0
-    fill_day = funded_day(host, 3, 10, 9)
-    assert [(f.fill_quantity, f.fee) for f in fill_day.fills] == [(9, 0.09)]
+    fill_day = funded_day(host, 3, 10, 1.0)
+    # The retained weight is sized again from 99.91: the fee-aware budget
+    # still fits only nine units, so the holding keeps its units.
+    assert [(o.status, o.filled_quantity) for o in order_day.orders] == [("FILLED", 9)]
+    assert not fill_day.orders and fill_day.fills == ()
+    assert fill_day.positions[0].quantity == 9
     assert fill_day.capital == pytest.approx(99.91)
     assert fill_day.available_cash == pytest.approx(9.91)
-    assert host.order_owner.reserved_cash() == 0
 
 
-def test_funded_gap_cancels_before_matching_and_releases_the_hold():
+def test_funded_price_gap_sizes_at_the_visible_close_with_nothing_pending():
     host = funded_engine(100)
-    first = funded_day(host, 2, 10, 10)
-    assert first.available_cash == 0
-    second = funded_day(host, 3, 12, 8)
-    assert second.fills == ()
-    assert [o.status for o in second.orders] == ["CANCELLED"]
-    assert second.orders[0].reason == "insufficient cash at execution"
-    assert second.actions[0].required_margin == second.actions[0].available_margin == 0
-    assert second.available_cash == 4
-    final = funded_day(host, 4, 12, 8, finalize=True)
-    assert [(f.fill_quantity, f.fill_price) for f in final.fills] == [(8, 12)]
-    assert final.available_cash == 4
-    assert final.account_margin == 0
+    first = funded_day(host, 2, 10, 1.0)
+    assert [(f.fill_quantity, f.fill_price) for f in first.fills] == [(10, 10)]
+    assert first.available_cash == 0 and host.order_owner.reserved_cash() == 0
+    # No order waits for the next close, so a gap strands nothing; the next
+    # decision is sized from the close it can see.
+    second = funded_day(host, 3, 12, 0.5)
+    assert [(f.side, f.fill_quantity, f.fill_price) for f in second.fills] == [("SELL", 5, 12)]
+    assert second.positions[0].quantity == 5
+    assert second.available_cash == 60 and second.capital == 120
+    final = funded_day(host, 4, 12, 0.5, finalize=True)
+    assert final.fills == () and final.positions[0].quantity == 5
+    assert final.available_cash == 60 and final.account_margin == 0
 
 
-def test_funded_rechecks_execution_day_fees_even_when_price_is_flat():
+def test_funded_execution_day_fees_apply_to_that_days_trade():
     class ChangingCosts(Costs):
         def cost(self, symbol, trading_day, at):
             assert at.date() == trading_day
@@ -339,43 +364,122 @@ def test_funded_rechecks_execution_day_fees_even_when_price_is_flat():
             )
 
     host = funded_engine(100, ChangingCosts())
-    funded_day(host, 2, 10, 10)
-    result = funded_day(host, 3, 10, 0, finalize=True)
-    assert not result.fills and not result.positions
-    assert result.orders[0].status == "CANCELLED"
-    assert result.available_cash == result.capital == 100
+    funded_day(host, 2, 10, 1.0)
+    result = funded_day(host, 3, 10, 0.0, finalize=True)
+    assert [(f.side, f.fill_quantity, f.fee) for f in result.fills] == [("SELL", 10, 10)]
+    assert not result.positions
+    assert result.available_cash == result.capital == 90
 
 
-def test_funded_partial_purchase_releases_residual_and_never_shorts():
+def test_funded_partial_sale_retains_confirmed_fill_and_stops_before_replanning():
+    from joseph_mini.trading.reference_owner import PartialTargetError
+
     host = funded_engine(100)
-    funded_day(host, 2, 10, 10)
-    partial = funded_day(host, 3, 10, 0, volume=4)
-    assert partial.positions[0].quantity == 4
-    assert host.order_owner.reserved_cash() == 0
-    assert partial.available_cash == 60
-    sold = funded_day(host, 4, 12, -1, finalize=True)
-    assert [(f.side, f.fill_quantity) for f in sold.fills] == [("SELL", 4)]
-    assert not sold.positions and sold.available_cash == sold.capital == 108
-    assert sold.allocations[0].admitted_quantity is None
+    funded_day(host, 2, 10, 1.0)
+    with pytest.raises(PartialTargetError) as error:
+        funded_day(host, 3, 10, 0.0, volume=4)
+    failure = error.value
+    assert [(f.side, f.fill_quantity, f.fill_price) for f in failure.fills] == [("SELL", 4, 10)]
+    assert failure.order.status == "CANCELLED"
+    assert failure.order.quantity - failure.order.filled_quantity == 6
+    assert failure.reserved_cash == 0
+    calls = host._session_counter.calls
+    with pytest.raises(ValueError, match="open a new engine"):
+        funded_day(host, 4, 12, 0.0, finalize=True)
+    assert host._session_counter.calls == calls
+
+
+def test_funded_targets_require_a_sizer_and_a_declared_unit_before_any_order():
+    host = funded_engine(100, commission_bp=10)
+    mark = engine_bar(2, "15:00", ETF, 10)
+    calls = host._session_counter.calls
+
+    def replay(**options):
+        return host.replay_batch_day(
+            trading_date=mark.trading_date,
+            settlement_timestamp=mark.timestamp,
+            settlement_price={ETF: 10},
+            margin_rates={ETF: 0},
+            opportunities=[(ETF, 1.0, {ETF}, {ETF: mark})],
+            contract_bars=[{ETF: mark}],
+            next_open=False,
+            next_close=True,
+            funded=True,
+            **options,
+        )
+
+    with pytest.raises(ValueError, match="require a position sizer"):
+        replay()
+    for lot_size in (None, 0, True, 2.0):
+        with pytest.raises(ValueError, match="trading unit"):
+            replay(sizer=WholeLots(), lot_size=lot_size)
+    with pytest.raises(ValueError, match="cannot also use"):
+        replay(sizer=WholeLots(), lot_size=1, on_opportunity=lambda context: 1.0)
+    assert host._session_counter.calls == calls
+    assert host._date is None
+
+
+def test_funded_negative_weight_is_refused_before_any_order():
+    host = funded_engine(100)
+    funded_day(host, 2, 10, 1.0)
+    funded_day(host, 3, 10, 0.6)
+    calls = host._session_counter.calls
+    with pytest.raises(ValueError, match="long targets only"):
+        funded_day(host, 4, 12, -1.0, finalize=True)
+    assert host._session_counter.calls == calls
 
 
 @pytest.mark.parametrize(
-    ("capital", "price", "quantity", "bp"), [(100.01, 100, 1, 1), (0.3, 0.1, 3, 0)]
+    ("capital", "price", "weight", "bp", "units"),
+    [(100.01, 100, 1.0, 1, 1), (0.3, 0.1, 1.0, 0, 3)],
 )
-def test_funded_exact_fee_boundary_allows_the_last_share(capital, price, quantity, bp):
+def test_funded_exact_fee_boundary_allows_the_last_unit(capital, price, weight, bp, units):
     host = funded_engine(capital, commission_bp=bp)
-    first = funded_day(host, 2, price, quantity)
+    first = funded_day(host, 2, price, weight)
     assert first.available_cash == 0
-    last = funded_day(host, 3, price, quantity, finalize=True)
+    last = funded_day(host, 3, price, weight, finalize=True)
     assert last.available_cash == 0
-    assert last.positions[0].quantity == quantity
+    assert last.positions[0].quantity == units
 
 
-@pytest.mark.parametrize("commission_bp", [None, 0])
-@pytest.mark.parametrize("at_submission", [False, True])
-def test_funded_sale_checks_multiplier_before_submission_and_before_matching(
-    commission_bp, at_submission
-):
+def test_funded_trims_the_increment_to_the_declared_unit_in_upstream_order():
+    # Rank order is the opportunity order even when the codes sort the other
+    # way. A fee-blind sizer asks for 50 lots each; the account reserves the
+    # fee-inclusive cost of the first rank before trimming the second.
+    host = funded_engine(100_000, commission_bp=5)
+    first, second = "SSE.512100", "SSE.510050"
+    marks = {
+        symbol: engine_bar(2, "15:00", symbol, 10).model_copy(update={"volume": 1_000_000})
+        for symbol in (first, second)
+    }
+    result = host.replay_batch_day(
+        trading_date=marks[first].trading_date,
+        settlement_timestamp=marks[first].timestamp,
+        settlement_price={first: 10, second: 10},
+        margin_rates={first: 0, second: 0},
+        opportunities=[
+            (first, 0.5, {first}, {first: marks[first]}),
+            (second, 0.5, {second}, {second: marks[second]}),
+        ],
+        contract_bars=[marks],
+        next_open=False,
+        next_close=True,
+        funded=True,
+        sizer=FeeBlindLots(),
+        lot_size=100,
+    )
+    assert [
+        (a.symbol, a.requested_quantity, a.admitted_quantity, a.reason) for a in result.allocations
+    ] == [
+        (first, 5000, 5000, None),
+        (second, 5000, 4900, "insufficient cash"),
+    ]
+    assert host.order_owner.reserved_cash() == 0
+    assert result.available_cash == pytest.approx(950.5)
+    assert [(f.symbol, f.fill_quantity) for f in result.fills] == [(first, 5000), (second, 4900)]
+
+
+def test_funded_sale_checks_multiplier_before_submission():
     class NewMultiplier(Costs):
         def cost(self, symbol, trading_day, at):
             assert at.date() == trading_day
@@ -383,17 +487,15 @@ def test_funded_sale_checks_multiplier_before_submission_and_before_matching(
                 symbol, trading_day, at
             )
 
-    host = funded_engine(100, NewMultiplier(), commission_bp=commission_bp)
-    funded_day(host, 2, 10, 5)
-    bought = funded_day(host, 3, 10, 5 if at_submission else 0)
-    assert bought.positions[0].quantity == 5
-    assert host._session_counter.calls == (1 if at_submission else 2)
+    host = funded_engine(100, NewMultiplier())
+    funded_day(host, 2, 10, 0.5)
+    assert funded_day(host, 3, 10, 0.5).positions[0].quantity == 5
     calls, reports = host._session_counter.calls, host._session_counter.reports_seen
     entries = host._ledger.entries()
     with pytest.raises(
         ValueError, match=r"multiplier conflict.*2025-01-04.*contract=1, execution-costs=5"
     ):
-        funded_day(host, 4, 10, 0)
+        funded_day(host, 4, 10, 0.0)
     assert (host._session_counter.calls, host._session_counter.reports_seen) == (calls, reports)
     assert host._ledger.entries() == entries
     assert host.order_owner.held_positions()[0].quantity == 5
