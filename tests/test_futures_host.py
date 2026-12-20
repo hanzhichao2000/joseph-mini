@@ -1,6 +1,6 @@
 """Exercise the shared portfolio through physical futures sizing."""
 
-from datetime import UTC, date
+from datetime import UTC, date, datetime
 from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -112,6 +112,187 @@ def test_research_host_composes_one_cross_product_snapshot():
     assert listed._budget_from == {selector: DAY for selector in listed.universe}
     with pytest.raises(ValueError, match="missing current listing evidence"):
         listed.decide_composite(STAMP, view)
+
+
+def test_research_failed_decision_preserves_all_host_state_and_retry():
+    from copy import deepcopy
+
+    from joseph_alpha.components import EqualWeight
+    from joseph_alpha.composition import LogicalTarget
+    from joseph_alpha.signals import StrategyIntent, StrategySnapshot
+
+    class Research(WeightStrategy):
+        products = ("SHFE.ag", "SHFE.au")
+        primary_instrument = "SHFE.ag%1"
+        additional_instruments = ("SHFE.au%1",)
+        timezone = "UTC"
+        clock = "research-decision-clock"
+        planning = "calendar"
+        decision_timing = "next_close"
+        include_held = False
+
+        def decide(self, as_of, view):
+            raise AssertionError("must consume published snapshots")
+
+        def publish(self, as_of, view, *, strategy_id):
+            intent = StrategyIntent(strategy_id, self.primary_instrument, 1, 1, 1, as_of)
+            return StrategySnapshot(strategy_id, as_of, (intent,))
+
+        def selection_evidence(self, as_of, view):
+            evidence = {self.primary_instrument: {"selector": self.primary_instrument}}
+            if self.include_held:
+                evidence[self.additional_instruments[0]] = {
+                    "selector": self.additional_instruments[0]
+                }
+            return evidence
+
+    first, second = date(2025, 1, 3), date(2025, 1, 10)
+    strategy = Research()
+    host = FuturesHost({"research": strategy}, EqualWeight(gross=1))
+    host.plan([first, second], [])
+
+    def view(day, valid=True):
+        return SimpleNamespace(
+            verified_clock=host.clock,
+            rows=lambda clock: [
+                {
+                    "day": day.isoformat(),
+                    "subject": None,
+                    "is_decision_day": valid,
+                    "next_trading_day": "2025-01-06" if day == first else "2025-01-13",
+                }
+            ],
+        )
+
+    host.decide_composite(datetime(2025, 1, 3, 18, tzinfo=UTC), view(first))
+    host.research_held_selectors = {strategy.additional_instruments[0]}
+    before = deepcopy((host.latest, host.research_evidence, host.decisions, host._day, host._index))
+    stamp = datetime(2025, 1, 10, 18, tzinfo=UTC)
+    with pytest.raises(ValueError, match="admitted decision session"):
+        host.decide_composite(stamp, view(second, False))
+    assert (host.latest, host.research_evidence, host.decisions, host._day, host._index) == before
+    with pytest.raises(ValueError, match="missing research evidence"):
+        host.decide_composite(stamp, view(second))
+    assert (host.latest, host.research_evidence, host.decisions, host._day, host._index) == before
+    valid_portfolio = host.portfolio
+    host.research_held_selectors = set()
+    host.portfolio = SimpleNamespace(
+        compose=lambda snapshots, *, as_of, universe: SimpleNamespace(
+            as_of=as_of, targets=(LogicalTarget(1, "SHFE.au%1", 0, ()),)
+        )
+    )
+    with pytest.raises(ValueError, match="missing research evidence"):
+        host.decide_composite(stamp, view(second))
+    assert (host.latest, host.research_evidence, host.decisions, host._day, host._index) == before
+    host.portfolio = valid_portfolio
+    host.research_held_selectors = {strategy.additional_instruments[0]}
+    strategy.include_held = True
+    targets = host.decide_composite(stamp, view(second))
+    assert [(target["selector"], target["weight"]) for target in targets] == [
+        ("SHFE.ag%1", 1.0),
+        ("SHFE.au%1", 0.0),
+    ]
+    assert [row["decision_id"] for row in host.decisions[-2:]] == [
+        "2025-01-10#0",
+        "2025-01-10#1",
+    ]
+
+
+def test_research_mixed_updates_are_rejected_before_evidence_or_composition():
+    from joseph_alpha.components import EqualWeight
+    from joseph_alpha.signals import StrategyIntent, StrategySnapshot
+
+    as_of = datetime(2025, 1, 3, 18, tzinfo=UTC)
+    evidence_calls = []
+
+    def child(product):
+        selector = f"SHFE.{product}%1"
+        item = SimpleNamespace(
+            products=(f"SHFE.{product}",),
+            primary_instrument=selector,
+            clock="research-decision-clock",
+            timezone="UTC",
+            decision_timing="next_close",
+            lookback_sessions=0,
+            warmup_sessions=0,
+            build_targets=None,
+            build_composite_targets=None,
+            planning="calendar",
+            session_admission=False,
+            target_kind="weights",
+            update=True,
+            plan=lambda *args: None,
+        )
+
+        def publish(stamp, view, *, strategy_id):
+            if not item.update:
+                return None
+            return StrategySnapshot(
+                strategy_id, stamp, (StrategyIntent(strategy_id, selector, 1, 1, 1, stamp),)
+            )
+
+        def selection_evidence(stamp, view):
+            evidence_calls.append(selector)
+            return {selector: {"selector": selector}}
+
+        item.publish = publish
+        item.selection_evidence = selection_evidence
+        return item
+
+    a, b = child("ag"), child("au")
+    portfolio = EqualWeight(gross=1)
+    portfolio.compose = Mock(wraps=portfolio.compose)
+    host = FuturesHost({"a": a, "b": b}, portfolio)
+    host.plan([as_of.date()], [])
+    view = SimpleNamespace(
+        verified_clock=host.clock,
+        rows=lambda clock: [
+            {
+                "day": "2025-01-03",
+                "subject": None,
+                "is_decision_day": True,
+                "next_trading_day": "2025-01-06",
+            }
+        ],
+    )
+    b.update = False
+    with pytest.raises(ValueError, match="synchronized updates"):
+        host.decide_composite(as_of, view)
+    assert not evidence_calls and portfolio.compose.call_count == 0
+    assert host.latest == {} and host.research_evidence == {} and host.decisions == []
+    assert host._day is None and host._index == 0
+    a.update = False
+    assert host.decide_composite(as_of, view) == []
+    assert not evidence_calls and portfolio.compose.call_count == 0
+    a.update = b.update = True
+    assert len(host.decide_composite(as_of, view)) == 2
+    assert len(evidence_calls) == 2 and portfolio.compose.call_count == 1
+    from copy import deepcopy
+    from datetime import timedelta
+
+    before = deepcopy((host.latest, host.research_evidence, host.decisions, host._day, host._index))
+    b.update = False
+    next_view = SimpleNamespace(
+        verified_clock=host.clock,
+        rows=lambda clock: [
+            {
+                "day": "2025-01-10",
+                "subject": None,
+                "is_decision_day": True,
+                "next_trading_day": "2025-01-13",
+            }
+        ],
+    )
+    with pytest.raises(ValueError, match="synchronized updates"):
+        host.decide_composite(as_of + timedelta(days=7), next_view)
+    assert (host.latest, host.research_evidence, host.decisions, host._day, host._index) == before
+    assert len(evidence_calls) == 2 and portfolio.compose.call_count == 1
+    b.update = True
+    assert len(host.decide_composite(as_of + timedelta(days=7), next_view)) == 2
+    assert [record["decision_id"] for record in host.decisions[-2:]] == [
+        "2025-01-10#0",
+        "2025-01-10#1",
+    ]
 
 
 @pytest.mark.skipif(find_spec("joseph_alpha.exposure") is None, reason="requires Alpha portfolios")

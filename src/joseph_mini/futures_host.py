@@ -248,9 +248,21 @@ class FuturesHost:
             raise ValueError("missing current listing evidence")
         updates = {}
         evidence: dict[str, Any] = {}
-        for key, c in self.children.items():
-            subject = _Subject(view, c.products)
-            snap = c.publish(as_of, subject, strategy_id=key)
+
+        def publications() -> Any:
+            for key, child in self.children.items():
+                subject = _Subject(view, child.products)
+                yield key, child, subject, child.publish(as_of, subject, strategy_id=key)
+
+        published = publications()
+        if self.clock == "research-decision-clock":
+            entries = list(published)
+            if any(item[3] is None for item in entries) and any(
+                item[3] is not None for item in entries
+            ):
+                raise ValueError("research strategies require synchronized updates")
+            published = iter(entries)
+        for key, c, subject, snap in published:
             if snap is None:
                 continue
             if (
@@ -303,9 +315,8 @@ class FuturesHost:
             )
         ):
             raise ValueError("invalid portfolio output")
-        self.latest = current
-        self.research_evidence = evidence
         rows = []
+        records = []
         execution_day = None
         if self.clock == "research-decision-clock":
             clocks = [row for row in view.rows(self.clock) if row["day"] == day.isoformat()]
@@ -317,17 +328,20 @@ class FuturesHost:
                 raise ValueError("research update requires the next trading session") from exc
             if execution_day <= day:
                 raise ValueError("research execution session must follow the decision")
-        if getattr(self, "_day", None) != day:
-            self._day = day
-            self._index = 0
+            if not self.research_held_selectors <= set(self._tradable):
+                raise ValueError("held research product is not tradable")
+            if not (set(targets) | self.research_held_selectors) <= evidence.keys():
+                raise ValueError("missing research evidence for a target or held product")
+        index = self._index if getattr(self, "_day", None) == day else 0
         for product, selector in zip(self.products, self.universe, strict=True):
             if selector not in self._tradable:
                 continue
-            if self.clock == "research-decision-clock":
-                if selector not in targets and selector not in self.research_held_selectors:
-                    continue
-                if selector not in evidence:
-                    raise ValueError("missing research evidence for a target or held product")
+            if (
+                self.clock == "research-decision-clock"
+                and selector not in targets
+                and selector not in self.research_held_selectors
+            ):
+                continue
             target = targets.get(selector)
             sources = [
                 k
@@ -335,9 +349,9 @@ class FuturesHost:
                 if selector in (c.primary_instrument, *getattr(c, "additional_instruments", ()))
             ]
             weight = target.weight if target else 0.0
-            self.decisions.append(
+            records.append(
                 {
-                    "decision_id": f"{day}#{self._index}",
+                    "decision_id": f"{day}#{index}",
                     "trading_date": day,
                     "timestamp": local,
                     **({"execution_date": execution_day} if execution_day is not None else {}),
@@ -351,7 +365,7 @@ class FuturesHost:
                     },
                 }
             )
-            self._index += 1
+            index += 1
             rows.append(
                 {
                     "signal": ",".join(sources),
@@ -360,6 +374,11 @@ class FuturesHost:
                     "weight": weight,
                 }
             )
+        self.latest = current
+        self.research_evidence = evidence
+        self.decisions.extend(records)
+        self._day = day
+        self._index = index
         return rows
 
 

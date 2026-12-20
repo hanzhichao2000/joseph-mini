@@ -608,6 +608,9 @@ return no update on a session or publish an empty snapshot to exit its holdings;
 missing evidence is an error, not an exit signal. The research path uses the
 declared Asia/Shanghai clock and requires explicit gateway participation and
 `post_close_time` in that local time zone.
+When a research portfolio has multiple child strategies, they must all publish
+an update at the same decision or all return no update. Mixed updates are
+rejected before composition; earlier selection evidence is not reused.
 
 The day engine's optional `post_settlement_decision_times` settles before these
 decisions while retaining the original observation timestamps. Orders may fill
