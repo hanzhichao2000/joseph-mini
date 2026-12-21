@@ -745,8 +745,12 @@ def plan_execution_inputs(
             raise BatchError(f"instrument {instrument} has undeclared product {product}")
         if timing == "next_close":
             required = {CoverageCell(CAPABILITY, day, instrument) for day in sessions}
-            if not required <= demands.get(CAPABILITY, set()):
-                raise BatchError("daily next_close requires a daily bar for each session")
+            missing = required - demands.get(CAPABILITY, set())
+            if missing:
+                day = min(cell.day for cell in missing)
+                raise BatchError(
+                    f"daily {timing} requires a {CAPABILITY} row for {instrument} on {day}"
+                )
         else:
             demands.setdefault(OPEN_CAPABILITY, set()).update(
                 CoverageCell(OPEN_CAPABILITY, day, instrument) for day in sessions

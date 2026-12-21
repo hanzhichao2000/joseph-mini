@@ -70,10 +70,13 @@ def test_daily_fixed_instruments_cover_every_session(timing):
         }
     else:
         missing = expected - {CoverageCell(CAPABILITY, sessions[1], instruments[1])}
-        with pytest.raises(BatchError, match="daily bar for each session"):
+        with pytest.raises(BatchError) as exc:
             plan_execution_inputs(
                 config, strategy, products, sessions, False, {CAPABILITY: missing}
             )
+        assert CAPABILITY in str(exc.value)
+        assert instruments[1] in str(exc.value)
+        assert sessions[1].isoformat() in str(exc.value)
 
 
 @pytest.mark.parametrize("timing", ["next_close", "next_open"])
@@ -108,10 +111,13 @@ def test_daily_fixed_instruments_are_matched_by_symbol(timing, mixed):
             CoverageCell(OPEN_CAPABILITY, day, symbol) for day in sessions for symbol in fixed
         }
     else:
-        with pytest.raises(BatchError, match="daily bar for each session"):
+        with pytest.raises(BatchError) as exc:
             plan_execution_inputs(
                 config, strategy, ("SHFE.ag",), sessions, mixed, {CAPABILITY: set()}
             )
+        assert CAPABILITY in str(exc.value)
+        assert instruments[0] in str(exc.value)
+        assert sessions[0].isoformat() in str(exc.value)
 
 
 @pytest.mark.parametrize("timing", ["next_close", "next_open"])
