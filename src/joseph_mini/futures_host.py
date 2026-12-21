@@ -19,20 +19,10 @@ class _Subject:
         self.verified_clock = view.verified_clock
 
     def rows(self, clock: str) -> tuple[Any, ...]:
-        return tuple(
-            r
-            for r in self.view.rows(clock)
-            if r["subject"] in self.products
-            or (clock == "research-decision-clock" and r["subject"] is None)
-        )
+        return tuple(r for r in self.view.rows(clock) if r["subject"] in self.products)
 
     def rows_after(self, clock: str, after: datetime) -> tuple[Any, ...]:
-        return tuple(
-            r
-            for r in self.view.rows_after(clock, after)
-            if r["subject"] in self.products
-            or (clock == "research-decision-clock" and r["subject"] is None)
-        )
+        return tuple(r for r in self.view.rows_after(clock, after) if r["subject"] in self.products)
 
 
 class FuturesHost:
@@ -57,7 +47,6 @@ class FuturesHost:
             if (
                 not child.products
                 or len(child.products) != len(instruments)
-                or (len(child.products) != 1 and child.clock != "research-decision-clock")
                 or hasattr(child, "initial_capital")
                 or hasattr(child, "commission_config")
                 or not callable(getattr(child, "publish", None))
@@ -76,7 +65,7 @@ class FuturesHost:
                 )
             ):
                 raise ConfigError(
-                    "shared futures strategies require one synchronous clock and one product each"
+                    "shared futures strategies require one synchronous clock and matched products"
                 )
             for product, instrument in zip(child.products, instruments, strict=True):
                 if product in pairs and pairs[product] != instrument:
@@ -320,8 +309,8 @@ class FuturesHost:
         execution_day = None
         if self.clock == "research-decision-clock":
             clocks = [row for row in view.rows(self.clock) if row["day"] == day.isoformat()]
-            if len(clocks) != 1 or clocks[0].get("is_decision_day") is not True:
-                raise ValueError("research update requires an admitted decision session")
+            if len(clocks) != 1:
+                raise ValueError("research update requires an admitted session")
             try:
                 execution_day = date.fromisoformat(clocks[0]["next_trading_day"])
             except (KeyError, TypeError, ValueError) as exc:

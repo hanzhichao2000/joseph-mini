@@ -15,6 +15,69 @@ from joseph_mini.portfolio import EpisodeSizing
 from joseph_mini.weights import WeightDecision, WeightReplay
 
 
+def test_ordinary_host_composes_one_cross_product_snapshot():
+    from joseph_alpha.components import EqualWeight
+    from joseph_alpha.signals import StrategyIntent, StrategySnapshot
+    from joseph_dal import CoverageCell
+
+    class Strategy(WeightStrategy):
+        products = ("SHFE.ag", "SHFE.au")
+        primary_instrument = "SHFE.ag%1"
+        additional_instruments = ("SHFE.au%1",)
+        timezone = "Asia/Shanghai"
+        clock = "futures_bars"
+        planning = "calendar"
+        decision_timing = "next_close"
+
+        def demands(self, start, end):
+            return [CoverageCell("futures_bars", start, product) for product in self.products]
+
+        def decide(self, as_of, view):
+            raise AssertionError
+
+        def publish(self, as_of, view, *, strategy_id):
+            return StrategySnapshot(
+                strategy_id,
+                as_of,
+                (
+                    StrategyIntent(strategy_id, self.primary_instrument, 1, 1, 1, as_of),
+                    StrategyIntent(strategy_id, self.additional_instruments[0], 2, -1, 1, as_of),
+                ),
+            )
+
+    from joseph_mini.batch_config import BatchConfig
+    from joseph_mini.futures_host import bind_futures
+
+    config = BatchConfig.model_validate(
+        {
+            "start": "2025-01-02",
+            "end": "2025-01-03",
+            "portfolios": [{"id": "p", "klass": "joseph_alpha.components.EqualWeight"}],
+            "accounts": [{"id": "main", "initial_capital": 3_000_000}],
+            "strategies": [
+                {"id": "s", "portfolio": "p", "accounts": ["main"], "klass": "Strategy"}
+            ],
+            "dal": {"cache_dir": "cache", "sources": {"futures_bars": ["fixture"]}},
+        }
+    )
+    bound, hosts = bind_futures(config, [], {"Strategy": Strategy})
+    host = hosts["p"]
+    assert bound.strategies[0].klass == "joseph_mini.futures_host.FuturesHost"
+    assert isinstance(host.portfolio, EqualWeight)
+    assert {cell.capability_id for cell in host.demands(DAY, DAY)} == {"futures_bars"}
+    host.plan([DAY], [])
+    view = SimpleNamespace(verified_clock=host.clock, rows=lambda clock: [])
+    assert [(item["selector"], item["weight"]) for item in host.decide_composite(STAMP, view)] == [
+        ("SHFE.ag%1", 0.5),
+        ("SHFE.au%1", -0.5),
+    ]
+    assert [record["inputs"]["rank"] for record in host.decisions] == [1, 2]
+    assert [record["inputs"]["contributions"][0]["source"] for record in host.decisions] == [
+        "s",
+        "s",
+    ]
+
+
 def test_research_host_composes_one_cross_product_snapshot():
     from joseph_alpha.components import EqualWeight
     from joseph_alpha.composition import Contribution, LogicalTarget, PortfolioDecision
@@ -40,7 +103,7 @@ def test_research_host_composes_one_cross_product_snapshot():
 
         def publish(self, as_of, view, *, strategy_id):
             assert {r["subject"] for r in view.rows("research-futures-day")} == set(self.products)
-            assert view.rows(self.clock)[0]["subject"] is None
+            assert view.rows(self.clock) == ()
             if getattr(self, "mode", "positions") == "no_update":
                 return None
             if getattr(self, "mode", "positions") == "exit":
@@ -168,9 +231,6 @@ def test_research_failed_decision_preserves_all_host_state_and_retry():
     host.research_held_selectors = {strategy.additional_instruments[0]}
     before = deepcopy((host.latest, host.research_evidence, host.decisions, host._day, host._index))
     stamp = datetime(2025, 1, 10, 18, tzinfo=UTC)
-    with pytest.raises(ValueError, match="admitted decision session"):
-        host.decide_composite(stamp, view(second, False))
-    assert (host.latest, host.research_evidence, host.decisions, host._day, host._index) == before
     with pytest.raises(ValueError, match="missing research evidence"):
         host.decide_composite(stamp, view(second))
     assert (host.latest, host.research_evidence, host.decisions, host._day, host._index) == before
@@ -187,7 +247,7 @@ def test_research_failed_decision_preserves_all_host_state_and_retry():
     host.portfolio = valid_portfolio
     host.research_held_selectors = {strategy.additional_instruments[0]}
     strategy.include_held = True
-    targets = host.decide_composite(stamp, view(second))
+    targets = host.decide_composite(stamp, view(second, False))
     assert [(target["selector"], target["weight"]) for target in targets] == [
         ("SHFE.ag%1", 1.0),
         ("SHFE.au%1", 0.0),
