@@ -6,6 +6,7 @@ from typing import Any
 
 from joseph_api.env import Declaration
 from joseph_dal import CoverageCell
+from joseph_dal.cache_policy import check_uncached_features, resolve_cache_policy
 from joseph_dal.exceptions import DalHostError
 from joseph_dal.streaming import ScopedRevision
 from joseph_dal.verify import AdmittedRevision
@@ -123,3 +124,36 @@ def offline_settings(
                 declarations.append(declaration)
                 reservations.add((declaration.owner, f"JOSEPH_{declaration.owner.upper()}_"))
     return declarations, sorted(reservations)
+
+
+def has_uncached_source(config: BatchConfig, providers: dict[str, Any]) -> bool:
+    dal = config.dal
+    try:
+        modes: set[bool] = set()
+        for capability, priority in dal.sources.items():
+            for name in priority:
+                policy = resolve_cache_policy(providers[name], dal.providers)
+                check_uncached_features(
+                    name,
+                    policy,
+                    expected_record=dal.expected_records.get(capability),
+                    pinned_revisions=capability in dal.revisions
+                    or capability in dal.replay_manifests,
+                    corporate_actions=capability == "daily_bars"
+                    and dal.corporate_actions is not None,
+                    contract_authority=capability == "contract-authority",
+                )
+                if policy.effective and getattr(providers[name], "memory_batch", False):
+                    raise BatchError(f"provider {name!r} serves data in memory only")
+                if not policy.effective and capability == "execution-costs":
+                    raise BatchError(
+                        f"source {name!r} requires a published execution-costs revision"
+                    )
+                modes.add(policy.effective)
+    except DalHostError as exc:
+        raise BatchError(str(exc)) from None
+    if len(modes) > 1:
+        raise BatchError("cannot mix cached and uncached sources in one batch")
+    if False in modes and dal.cache_dir is not None:
+        raise BatchError("uncached sources cannot use dal.cache_dir")
+    return False in modes

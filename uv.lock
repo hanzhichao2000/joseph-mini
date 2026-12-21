@@ -164,7 +164,7 @@ dependencies = [
 [[package]]
 name = "joseph-dal"
 version = "0.4.2"
-source = { git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=main#6965f0e766670b43e77b38d5797409412c7fc6e1" }
+source = { git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=main#e2f6424c2ee67b369af9ddcb6fc3a344380e28fe" }
 dependencies = [
     { name = "joseph-api" },
 ]

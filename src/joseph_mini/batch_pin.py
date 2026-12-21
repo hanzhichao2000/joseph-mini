@@ -48,6 +48,9 @@ def _provenance(capability: str, provider: str, result: PreflightResult) -> dict
         "provider": provider,
         "revisions": revisions,
     }
+    # Preserve published file manifests for the implicit cached default.
+    if result.manifest.get("cache", {}).get("source", "default") != "default":
+        entry["cache"] = result.manifest["cache"]
     if result.manifest.get("mode") == "memory":
         # The rows never left this process. The availability label names the assumption
         # behind each arrival instant; it is not a receipt and must not be read as one.

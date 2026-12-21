@@ -255,10 +255,14 @@ def test_run_batch_passes_frozen_values_to_provider_discovery(tmp_path, config, 
     loaded = load_config(path)
     with pytest.raises(RuntimeError, match="stop"):
         batch.run_batch(loaded, base_dir=tmp_path, output=tmp_path / "out", runtime=context)
+    from joseph_dal.schemas import default_registry
+
+    assert isinstance(seen[0].pop("schemas"), type(default_registry()))
     assert seen == [
         {
             "offline_config": {"JOSEPH_FIXTURE_WINDOW_ROOT": "/frozen"},
             "provider_ids": {"example"},
+            "provider_settings": {},
         }
     ]
 
@@ -272,7 +276,9 @@ def test_cache_root_must_be_disjoint_from_output(tmp_path, config, monkeypatch, 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
     monkeypatch.setattr(batch, "_load_plugins", lambda *_, **__: ([], {}))
     monkeypatch.setattr(
-        batch, "discover_batch_providers", lambda *args, **kw: {"example": object()}
+        batch,
+        "discover_batch_providers",
+        lambda *args, **kw: {"example": SimpleNamespace(provider_id="example", provider=object())},
     )
     if override is not None:
         config["dal"]["cache_dir"] = override
@@ -297,7 +303,11 @@ def test_invalid_batch_fails_before_data_access(tmp_path, monkeypatch, capsys, c
         return module
 
     monkeypatch.setattr(batch, "import_module", import_plugin)
-    monkeypatch.setattr(batch, "discover_batch_providers", lambda _: {"example": object()})
+    monkeypatch.setattr(
+        batch,
+        "discover_batch_providers",
+        lambda _, **kw: {"example": SimpleNamespace(provider_id="example", provider=object())},
+    )
     monkeypatch.setattr(batch, "select_preflight", _no_data)
     if invalid == "window":
         config["end"] = "2025-01-01"

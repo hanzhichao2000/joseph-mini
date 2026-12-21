@@ -113,6 +113,7 @@ class MemoryCalendarSource:
 class MemoryCalendar:
     provider_id = "memory_calendar"
     memory_batch = True
+    cache_default = False
     transports = ("live",)
     replay_policy = "idempotent_refetch"
     capabilities = (CALENDAR_DECLARATION,)
@@ -146,6 +147,7 @@ class MemoryDailySource:
 class MemoryDaily:
     provider_id = "memory_daily"
     memory_batch = True
+    cache_default = False
     transports = ("live",)
     replay_policy = "idempotent_refetch"
     capabilities = (DAILY_DECLARATION,)
@@ -156,7 +158,7 @@ class MemoryDaily:
         dal = config["dal"]
         if dal.get("cache_dir") or dal.get("revisions") or dal.get("corporate_actions"):
             return False
-        declared = dal["memory"]["providers"]["memory_daily"]["mappings"]
+        declared = dal["providers"]["memory_daily"]["mappings"]
         return {item["symbol"] for item in declared} == {
             item["symbol"] for item in config["universe"]
         }
@@ -236,11 +238,9 @@ def document(**overrides):
         "universe": [{"symbol": symbol, "name": symbol} for symbol in SYMBOLS],
         "dal": {
             "sources": {"daily_bars": ["memory_daily"], "trading_calendar": ["memory_calendar"]},
-            "memory": {
-                "providers": {
-                    "memory_daily": {"calendar": "XNYS", "mappings": mappings()},
-                    "memory_calendar": {"calendar": "XNYS"},
-                }
+            "providers": {
+                "memory_daily": {"calendar": "XNYS", "mappings": mappings()},
+                "memory_calendar": {"calendar": "XNYS"},
             },
         },
         "trading_gateway": {
@@ -284,113 +284,31 @@ def without_cell(day, symbol):
     return rows
 
 
-def test_daily_and_calendar_providers_must_agree_on_exchange():
+def test_removed_memory_config_points_to_provider_settings():
     data = document()
-    data["dal"]["memory"]["providers"]["memory_calendar"]["calendar"] = "XSHG"
-    with pytest.raises(ValueError, match="same exchange calendar"):
+    data["dal"]["memory"] = {"providers": data["dal"].pop("providers")}
+    with pytest.raises(ConfigError, match="move dal.memory.providers to dal.providers"):
         validate_batch_config(data)
 
 
-def test_memory_config_rejects_every_persistent_companion():
-    validate_batch_config(document())
-    dal = document()["dal"]
-    for change, message in (
-        ({"cache_dir": "cache"}, "cannot be combined with dal.cache_dir"),
-        # The independent action evidence guard fires first and still refuses.
-        ({"corporate_actions": {"source": "daily_bars"}}, "corporate actions require"),
-        ({"revisions": {"daily_bars": ["rev"]}}, "explicit replay requires pins"),
-        ({"replay_manifests": {"daily_bars": "m.json"}}, "explicit replay requires pins"),
-        (
-            {"expected_records": {"daily_bars": "r.json", "trading_calendar": "c.json"}},
-            "expected records require exactly one revision",
-        ),
-        (
-            {
-                "sources": {
-                    "daily_bars": ["memory_daily", "other"],
-                    "trading_calendar": ["memory_calendar"],
-                }
-            },
-            "share a source",
-        ),
-        ({"sources": {"daily_bars": ["memory_daily"]}}, "exactly one source"),
-        (
-            {"sources": {"daily_bars": ["memory_daily"], "trading_calendar": ["memory_daily"]}},
-            "exactly one source",
-        ),
-        (
-            {
-                "memory": {
-                    "providers": {
-                        "memory_daily": {"calendar": "XNYS", "mappings": mappings()},
-                        "memory_calendar": {"calendar": "XNYS", "mappings": mappings()},
-                    }
-                }
-            },
-            "takes no mappings",
-        ),
-        (
-            {
-                "memory": {
-                    "providers": {
-                        "memory_daily": {"calendar": "XNYS"},
-                        "memory_calendar": {"calendar": "XNYS"},
-                    }
-                }
-            },
-            "requires symbol mappings",
-        ),
-        (
-            {
-                "memory": {
-                    "providers": {
-                        "memory_daily": {"calendar": "", "mappings": mappings()},
-                        "memory_calendar": {"calendar": "XNYS"},
-                    }
-                }
-            },
-            "calendar name",
-        ),
-        (
-            {
-                "memory": {
-                    "providers": {
-                        "memory_daily": {
-                            "calendar": "XNYS",
-                            "mappings": mappings()
-                            + [
-                                {
-                                    "symbol": "NYSE_ARCA.X",
-                                    "ticker": "a",
-                                    "start": "2024-11-25",
-                                    "end": "2024-12-06",
-                                }
-                            ],
-                        },
-                        "memory_calendar": {"calendar": "XNYS"},
-                    }
-                }
-            },
-            "repeats a symbol or ticker",
-        ),
-    ):
-        with pytest.raises(ValueError, match=message):
-            validate_batch_config({**document(), "dal": {**dal, **change}})
-    with pytest.raises(ConfigError, match="exactly the universe symbols"):
-        validate_batch_config(
-            {
-                **document(),
-                "dal": {
-                    **dal,
-                    "memory": {
-                        "providers": {
-                            "memory_daily": {"calendar": "XNYS", "mappings": mappings(TRADED)},
-                            "memory_calendar": {"calendar": "XNYS"},
-                        }
-                    },
-                },
-            }
-        )
+def test_provider_settings_round_trip():
+    data = document()
+    assert validate_batch_config(data).dal.providers == data["dal"]["providers"]
+
+
+@pytest.mark.parametrize("invalid", ["false", 0, None])
+def test_cache_requires_a_boolean(invalid):
+    data = document()
+    data["dal"]["providers"]["memory_calendar"]["cache"] = invalid
+    with pytest.raises(ConfigError, match="memory_calendar.cache"):
+        validate_batch_config(data)
+
+
+def test_unknown_provider_settings():
+    data = document()
+    data["dal"]["providers"]["unknown"] = {}
+    with pytest.raises(ConfigError, match="unknown"):
+        validate_batch_config(data)
 
 
 def test_cli_refuses_an_output_directory_before_any_memory_data(
@@ -428,6 +346,7 @@ def test_composed_batch_runs_in_memory_without_any_file(plugin, tmp_path, monkey
         ("trading_calendar", "memory", "scheduled_calendar"),
         ("daily_bars", "memory", "assumed_session_close"),
     ]
+    assert all(entry["cache"] == {"effective": False, "source": "provider"} for entry in provenance)
     assert provenance[1]["rows"] == 4 * len(SESSIONS)
     assert all(entry["revisions"][0]["revision_id"] for entry in provenance)
     assert published.manifest["status"] == "complete" and published.manifest["run"] == "run.json"
@@ -520,20 +439,21 @@ def test_gap_is_reported_like_file_preflight(plugin, tmp_path, monkeypatch):
 def test_memory_provider_without_declared_settings_fails_before_data(plugin, tmp_path, monkeypatch):
     isolated(tmp_path, monkeypatch)
     doc = document()
-    del doc["dal"]["memory"]["providers"]["memory_calendar"]
+    del doc["dal"]["providers"]["memory_calendar"]
     write(tmp_path, doc)
-    with pytest.raises(ConfigError, match="every source"):
+    with pytest.raises(BatchError, match="trading_calendar"):
         memory_run(tmp_path, doc)
     assert MemoryDaily.sources == []
 
 
 @requires_memory
-def test_file_registration_in_memory_batch_fails_before_fetch(plugin, tmp_path, monkeypatch):
+def test_memory_provider_refuses_persistence_before_fetch(plugin, tmp_path, monkeypatch):
     isolated(tmp_path, monkeypatch)
-    monkeypatch.setattr(MemoryCalendar, "memory_batch", False)
-    write(tmp_path, document())
-    with pytest.raises(BatchError, match="registration must match"):
-        memory_run(tmp_path, document())
+    doc = document()
+    doc["dal"]["providers"]["memory_calendar"]["cache"] = True
+    write(tmp_path, doc)
+    with pytest.raises(BatchError, match="memory only"):
+        memory_run(tmp_path, doc)
     assert MemoryDaily.sources == []
 
 
@@ -569,3 +489,26 @@ def test_memory_adapter_uses_vendor_adjustment_without_rebuilding_it():
     assert ex["adj_close_basis"] == "vendor"
     assert ex["payment"] == EX_DATE.isoformat() and ex["dividend"] == 1.0
     assert ex["adj_close"] == pytest.approx(LEVELS[SYMBOLS[0]][5])
+
+
+def test_mixed_batch_refused_before_any_fetch(plugin, tmp_path, monkeypatch):
+    monkeypatch.setattr(MemoryCalendar, "memory_batch", False)
+    monkeypatch.setattr(MemoryCalendar, "cache_default", True)
+    with pytest.raises(BatchError, match="cannot mix cached and uncached"):
+        memory_run(tmp_path, document())
+    assert MemoryCalendar.constructed == 0 and not MemoryDaily.sources
+
+
+def test_uncached_costs_refused_before_activation(plugin, tmp_path):
+    doc = document()
+    doc["dal"]["sources"]["execution-costs"] = ["memory_daily"]
+    with pytest.raises(BatchError, match="memory_daily.*published execution-costs"):
+        memory_run(tmp_path, doc)
+    assert MemoryCalendar.constructed == 0 and not MemoryDaily.sources
+
+
+def test_notebook_honors_uncached_default_without_settings(plugin, tmp_path, monkeypatch):
+    doc = document()
+    del doc["dal"]["providers"]
+    monkeypatch.setattr(notebook, "_run_in_memory", lambda *_: "in process")
+    assert notebook.run(notebook.load(write(tmp_path, doc))) == "in process"
