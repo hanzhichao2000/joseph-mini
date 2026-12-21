@@ -9,6 +9,131 @@ from test_batch_weights import CAPABILITIES, env_builder, rows, shanghai
 from weight_stub import WeightStub
 
 
+def test_daily_next_close_accepts_many_selectors():
+    from types import SimpleNamespace
+
+    from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
+    from joseph_mini.daily_futures import CAPABILITY, plan_execution_inputs
+
+    products = tuple(f"SHFE.p{i}" for i in range(49))
+    instruments = tuple(f"{product}%1" for product in products)
+    strategy = SimpleNamespace(
+        primary_instrument=instruments[0],
+        additional_instruments=instruments[1:],
+        decide_composite=lambda: None,
+        decision_timing="next_close",
+    )
+    config = SimpleNamespace(
+        gateway=DEFAULT_BAR_GATEWAY,
+        trading_gateway=SimpleNamespace(params={"participation": 1.0}),
+        dal=SimpleNamespace(sources={CAPABILITY: ["fixture"]}),
+    )
+    demands = {CAPABILITY: set()}
+    plan_execution_inputs(config, strategy, products, (date(2025, 1, 2),), True, demands)
+    assert demands == {CAPABILITY: set()}
+
+
+@pytest.mark.parametrize("timing", ["next_close", "next_open"])
+def test_daily_fixed_instruments_cover_every_session(timing):
+    from types import SimpleNamespace
+
+    from joseph_mini.batch import BatchError
+    from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
+    from joseph_mini.daily_futures import CAPABILITY, OPEN_CAPABILITY, plan_execution_inputs
+
+    products = ("CFFEX.IF", "SHFE.ag")
+    instruments = ("CFFEX.IF2502", "SHFE.ag2502")
+    sessions = (date(2025, 1, 2), date(2025, 1, 3))
+    strategy = SimpleNamespace(
+        primary_instrument=instruments[0],
+        additional_instruments=instruments[1:],
+        decide_composite=lambda: None,
+        decision_timing=timing,
+    )
+    config = SimpleNamespace(
+        gateway=DEFAULT_BAR_GATEWAY,
+        trading_gateway=SimpleNamespace(params={"participation": 1.0}),
+        dal=SimpleNamespace(sources={CAPABILITY: ["fixture"], OPEN_CAPABILITY: ["fixture"]}),
+    )
+    expected = {
+        CoverageCell(CAPABILITY, date(2025, 1, 2), "CFFEX.IF2502"),
+        CoverageCell(CAPABILITY, date(2025, 1, 3), "CFFEX.IF2502"),
+        CoverageCell(CAPABILITY, date(2025, 1, 2), "SHFE.ag2502"),
+        CoverageCell(CAPABILITY, date(2025, 1, 3), "SHFE.ag2502"),
+    }
+    demands = {CAPABILITY: expected.copy()}
+    plan_execution_inputs(config, strategy, products, sessions, False, demands)
+    assert demands[CAPABILITY] == expected
+    if timing == "next_open":
+        assert demands[OPEN_CAPABILITY] == {
+            CoverageCell(OPEN_CAPABILITY, cell.day, cell.symbol) for cell in expected
+        }
+    else:
+        missing = expected - {CoverageCell(CAPABILITY, sessions[1], instruments[1])}
+        with pytest.raises(BatchError, match="daily bar for each session"):
+            plan_execution_inputs(
+                config, strategy, products, sessions, False, {CAPABILITY: missing}
+            )
+
+
+@pytest.mark.parametrize("timing", ["next_close", "next_open"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_daily_fixed_instruments_are_matched_by_symbol(timing, mixed):
+    from types import SimpleNamespace
+
+    from joseph_mini.batch import BatchError
+    from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
+    from joseph_mini.daily_futures import CAPABILITY, OPEN_CAPABILITY, plan_execution_inputs
+
+    instruments = ("SHFE.ag2502", "SHFE.ag%1" if mixed else "SHFE.ag2503")
+    sessions = (date(2025, 1, 2), date(2025, 1, 3))
+    fixed = instruments[:1] if mixed else instruments
+    strategy = SimpleNamespace(
+        primary_instrument=instruments[0],
+        additional_instruments=instruments[1:],
+        decide_composite=lambda: None,
+        decision_timing=timing,
+    )
+    config = SimpleNamespace(
+        gateway=DEFAULT_BAR_GATEWAY,
+        trading_gateway=SimpleNamespace(params={"participation": 1.0}),
+        dal=SimpleNamespace(sources={CAPABILITY: ["fixture"], OPEN_CAPABILITY: ["fixture"]}),
+    )
+    daily = {CoverageCell(CAPABILITY, day, symbol) for day in sessions for symbol in fixed}
+    demands = {CAPABILITY: daily.copy()}
+    plan_execution_inputs(config, strategy, ("SHFE.ag",), sessions, mixed, demands)
+    assert demands[CAPABILITY] == daily
+    if timing == "next_open":
+        assert demands[OPEN_CAPABILITY] == {
+            CoverageCell(OPEN_CAPABILITY, day, symbol) for day in sessions for symbol in fixed
+        }
+    else:
+        with pytest.raises(BatchError, match="daily bar for each session"):
+            plan_execution_inputs(
+                config, strategy, ("SHFE.ag",), sessions, mixed, {CAPABILITY: set()}
+            )
+
+
+@pytest.mark.parametrize("timing", ["next_close", "next_open"])
+def test_daily_fixed_instrument_requires_declared_product(timing):
+    from types import SimpleNamespace
+
+    from joseph_mini.batch import BatchError
+    from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
+    from joseph_mini.daily_futures import CAPABILITY, OPEN_CAPABILITY, plan_execution_inputs
+
+    strategy = SimpleNamespace(
+        primary_instrument="SHFE.ag2502", additional_instruments=(), decision_timing=timing
+    )
+    config = SimpleNamespace(
+        gateway=DEFAULT_BAR_GATEWAY,
+        trading_gateway=SimpleNamespace(params={"participation": 1.0}),
+        dal=SimpleNamespace(sources={CAPABILITY: ["fixture"], OPEN_CAPABILITY: ["fixture"]}),
+    )
+    with pytest.raises(BatchError, match=r"SHFE\.ag2502.*SHFE\.ag"):
+        plan_execution_inputs(config, strategy, ("CFFEX.IF",), (date(2025, 1, 2),), False, {})
+
+
 class DailyStrategy(WeightStub):
     clock = "futures_bars"
     decision_timing = "next_open"

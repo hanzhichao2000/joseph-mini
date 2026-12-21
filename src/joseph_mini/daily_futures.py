@@ -713,7 +713,9 @@ def plan_execution_inputs(
     demands: Any,
 ) -> None:
     """Validate the daily execution configuration before data admission."""
-    from joseph_mini.batch import BatchError, _instruments
+    from joseph_api.symbol_utils import extract_variety_and_date, validate_symbol_contract
+
+    from joseph_mini.batch import BatchError, _instruments, _is_selector
     from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
 
     timing = getattr(strategy, "decision_timing", "next_open")
@@ -728,24 +730,27 @@ def plan_execution_inputs(
     ):
         raise BatchError(f"daily {timing} requires gateway participation in (0, 1]")
     instruments = _instruments(strategy)
-    if len(instruments) != 1 or len(products) != 1:
-        raise BatchError(f"daily {timing} requires one instrument and product")
-    if timing == "next_close":
-        if uses_selector:
-            raise BatchError("daily next_close requires a fixed contract")
-        validate_fixed_contract(instruments[0], products[0])
-        required = {CoverageCell(CAPABILITY, day, instruments[0]) for day in sessions}
-        if not required <= demands.get(CAPABILITY, set()):
-            raise BatchError("daily next_close requires a daily bar for each session")
-        return
     if uses_selector:
-        if not config.dal.sources.get(OPEN_CAPABILITY):
-            raise BatchError("configure sources for futures_open")
-    else:
-        validate_fixed_contract(instruments[0], products[0])
-        demands.setdefault(OPEN_CAPABILITY, set()).update(
-            CoverageCell(OPEN_CAPABILITY, day, instruments[0]) for day in sessions
-        )
+        capability = CAPABILITY if timing == "next_close" else OPEN_CAPABILITY
+        if not config.dal.sources.get(capability):
+            raise BatchError(f"configure sources for {capability}")
+    for instrument in instruments:
+        if _is_selector(instrument):
+            continue
+        exchange, exchange_symbol = validate_symbol_contract(instrument)
+        variety, _ = extract_variety_and_date(exchange_symbol)
+        product = f"{exchange.value}.{variety}"
+        validate_fixed_contract(instrument, product)
+        if product not in products and variety not in products:
+            raise BatchError(f"instrument {instrument} has undeclared product {product}")
+        if timing == "next_close":
+            required = {CoverageCell(CAPABILITY, day, instrument) for day in sessions}
+            if not required <= demands.get(CAPABILITY, set()):
+                raise BatchError("daily next_close requires a daily bar for each session")
+        else:
+            demands.setdefault(OPEN_CAPABILITY, set()).update(
+                CoverageCell(OPEN_CAPABILITY, day, instrument) for day in sessions
+            )
 
 
 def validate_history_clock(cells: Any, calendar: Any) -> None:
