@@ -137,6 +137,37 @@ def test_contract_day_projection_scopes_physical_cells(monkeypatch):
     }
 
 
+@pytest.mark.parametrize(("demand_contract", "expected_close"), [(False, 11.0), (True, 22.0)])
+def test_fixed_next_close_uses_demanded_execution_stream(
+    monkeypatch, demand_contract, expected_close
+):
+    from types import SimpleNamespace
+
+    from joseph_mini.daily_futures import CAPABILITY, fixed_execution_points
+    from joseph_mini.weights import CONTRACT_DAY
+
+    day = date(2025, 1, 3)
+    symbol = "SHFE.ag2502"
+    stamp = datetime.fromisoformat("2025-01-03T07:00:00+00:00")
+    cells = {CAPABILITY: {CoverageCell(CAPABILITY, day, symbol)}}
+    if demand_contract:
+        cells[CONTRACT_DAY] = {CoverageCell(CONTRACT_DAY, day, symbol)}
+    inputs = SimpleNamespace(cells=cells, admitted={CONTRACT_DAY: object()}, windows={})
+
+    def row(close):
+        return {"symbol": symbol, "timestamp": stamp.isoformat(), "close": close, "extra": {}}
+
+    def stream(close):
+        yield stamp, row(close)
+
+    monkeypatch.setattr("joseph_mini.batch._weight_events", lambda *args: stream(11.0))
+    monkeypatch.setattr(
+        "joseph_mini.daily_futures.contract_day_execution_events", lambda *args: stream(22.0)
+    )
+    ((_, point),) = fixed_execution_points(inputs, day, symbol, daily_close=True)
+    assert point["close"] == expected_close
+
+
 def test_daily_next_close_accepts_many_selectors():
     from types import SimpleNamespace
 

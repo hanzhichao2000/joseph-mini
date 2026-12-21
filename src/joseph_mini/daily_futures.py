@@ -262,12 +262,25 @@ def validate_fixed_contract(symbol: str, product: str) -> None:
 def fixed_instrument_points(
     inputs: Any, day: Any, instruments: Any, daily_close: bool
 ) -> list[Any]:
-    selected = instruments if daily_close else instruments[:1]
+    from joseph_mini.weights import CONTRACT_DAY
+
+    selected = (
+        instruments
+        if daily_close and fixed_execution_capability(inputs, day, instruments[0]) == CONTRACT_DAY
+        else instruments[:1]
+    )
     return [
         point
         for symbol in selected
         for point in fixed_execution_points(inputs, day, symbol, daily_close)
     ]
+
+
+def fixed_execution_capability(inputs: Any, day: Any, symbol: str) -> str:
+    from joseph_mini.weights import CONTRACT_DAY
+
+    cell = CoverageCell(CONTRACT_DAY, day, symbol)
+    return CONTRACT_DAY if cell in inputs.cells.get(CONTRACT_DAY, set()) else CAPABILITY
 
 
 def fixed_execution_points(
@@ -277,7 +290,7 @@ def fixed_execution_points(
     from joseph_mini.batch import _weight_events, _window_provenance
     from joseph_mini.weights import CONTRACT_DAY
 
-    capability = CONTRACT_DAY if daily_close else CAPABILITY
+    capability = fixed_execution_capability(inputs, day, symbol) if daily_close else CAPABILITY
     cells = {CoverageCell(capability, day, symbol)}
     if capability == CONTRACT_DAY:
         window = inputs.windows.get(capability)
