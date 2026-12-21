@@ -818,11 +818,16 @@ def research_resize_callback(replay: Any, plan: Any, day: date) -> Any:
         index: int, symbol: str, quantity: float, active: bool, pending: bool, equity: float
     ) -> float:
         sizing = replay.opportunity_sizing.get((day, index))
-        target = research_target_quantity(sizing, symbol, plan.opportunities[index][0], equity)
+        from math import floor
+
+        research_target_quantity(sizing, symbol, plan.opportunities[index][0], equity)
         assert sizing is not None
-        _, weight, _, _ = sizing
-        replay.context[(day, index)].update(share=equity, notional=equity * abs(weight))
-        return target
+        _, weight, price, multiplier = sizing
+        replay.allocation.at_equity(equity)
+        share = replay.allocation.share(1)
+        quantity = replay.allocation.sized_at_equity(symbol, weight, price, multiplier)
+        replay.context[(day, index)].update(share=share, notional=share * abs(weight))
+        return float(floor(abs(quantity)) * (1 if quantity >= 0 else -1))
 
     return resize
 

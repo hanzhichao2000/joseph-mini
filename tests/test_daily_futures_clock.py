@@ -494,7 +494,10 @@ def run_daily_batch(
 
     cfg = yaml.safe_load(config.read_text())
     cfg["accounts"][0]["fractional_diagnostic"] = False
-    cfg["trading_gateway"] = {"klass": gateway, "params": {"participation": participation}}
+    cfg["trading_gateway"] = {
+        "klass": gateway,
+        "params": {"participation": participation, "post_close_time": "15:00"},
+    }
     config.write_text(yaml.safe_dump(cfg))
     from joseph_mini.batch import run_batch
     from joseph_mini.batch_config import load_config
@@ -1152,6 +1155,30 @@ def test_research_plan_requires_local_opt_in_gateway_and_bar_source():
         plan_research_inputs(config, strategy)
 
 
+def test_post_settlement_callback_uses_current_equity_and_portfolio_sizer():
+    from types import SimpleNamespace
+
+    from joseph_mini.daily_futures import research_resize_callback
+    from joseph_mini.portfolio import EpisodeSizing
+
+    day = date(2025, 1, 6)
+    symbol = "SHFE.ag2502"
+    policy = EpisodeSizing(1000)
+    policy.share(1)
+    replay = SimpleNamespace(
+        allocation=policy,
+        opportunity_sizing={(day, 0): ("SHFE.ag", 0.5, 100.0, 1.0)},
+        context={(day, 0): {}},
+    )
+    plan = SimpleNamespace(opportunities=[(symbol, 0, set(), {})])
+    resize = research_resize_callback(replay, plan, day)
+    assert resize(0, symbol, 0, False, False, 800) == 4
+    assert policy.share(1) == 800
+    assert replay.context[(day, 0)] == {"share": 800, "notional": 400}
+    assert resize(0, symbol, 0, False, False, 1200) == 6
+    assert replay.context[(day, 0)] == {"share": 1200, "notional": 600}
+
+
 def test_research_sizing_rejects_missing_or_invalid_inputs():
     from joseph_mini.batch_providers import BatchError
     from joseph_mini.daily_futures import research_target_quantity
@@ -1188,7 +1215,7 @@ def test_research_decision_prices_visible_same_day_close_without_retiming():
         EpisodeSizing(1000),
         1000,
         "fixture",
-        SimpleNamespace(clock="research-decision-clock"),
+        SimpleNamespace(clock="research-decision-clock", decision_timing="next_close"),
     )
     bar = TradingBar(
         timestamp=close,

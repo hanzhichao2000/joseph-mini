@@ -644,7 +644,7 @@ class WeightReplay:
         unfinished_contracts: Iterable[str] = (),
     ) -> "ReplayDay":
         """Build the engine's day using its prepared daily snapshot."""
-        research = getattr(self.builder, "clock", None) == "research-decision-clock"
+        research = getattr(self.builder, "decision_timing", None) == "next_close"
         if research:
             decisions = tuple(d for d in decisions if d.weights or d.composite)
         self.target_counts[day] = sum(
@@ -991,14 +991,15 @@ class WeightReplay:
         post_rates: dict[str, float] = {}
         if research and opportunity_times:
             index = self.calendar.index(day)
-            if index + 1 >= len(self.calendar):
-                raise WeightStrategyError("research decision requires the next trading session")
-            next_day = self.calendar[index + 1]
-            decision_cutoff = self._aware(min(opportunity_times))
-            post_rates = {
-                name: float(self._economic_field(next_day, name, "margin_rate", decision_cutoff))
-                for name in required
-            }
+            if index + 1 < len(self.calendar):
+                next_day = self.calendar[index + 1]
+                decision_cutoff = self._aware(min(opportunity_times))
+                post_rates = {
+                    name: float(
+                        self._economic_field(next_day, name, "margin_rate", decision_cutoff)
+                    )
+                    for name in required
+                }
         rates = {
             name: (
                 post_rates[name]
@@ -1046,7 +1047,7 @@ class WeightReplay:
     def _opportunity(self, day: date, timestamp: datetime, managed: set[str]) -> dict[str, Bar]:
         as_of = (
             self._aware(timestamp)
-            if getattr(self.builder, "clock", None) == "research-decision-clock"
+            if getattr(self.builder, "decision_timing", None) == "next_close"
             else None
         )
         return {name: self._bar(day, timestamp, name, as_of) for name in sorted(managed)}
@@ -1162,7 +1163,7 @@ class WeightReplay:
         if (
             key not in self.bars
             and as_of is not None
-            and getattr(self.builder, "clock", None) == "research-decision-clock"
+            and getattr(self.builder, "decision_timing", None) == "next_close"
         ):
             candidates = [
                 bar.timestamp

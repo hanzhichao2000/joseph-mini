@@ -126,13 +126,17 @@ class EpisodeSizing:
     account_capital: float
     sizer: PositionSizer = field(default_factory=FractionalContracts)
     _share: float | None = field(default=None, init=False)
+    _equity: float | None = field(default=None, init=False)
     sizings: dict[tuple[str, str], Sizing] = field(default_factory=dict, init=False)
     _episode_shares: dict[str, float] = field(default_factory=dict, init=False)
+
+    def at_equity(self, equity: float) -> None:
+        self._equity = equity
 
     def share(self, instance_count: int) -> float:
         if instance_count <= 0:
             raise ValueError("instance count must be positive")
-        share = self.account_capital / instance_count
+        share = (self.account_capital if self._equity is None else self._equity) / instance_count
         self._share = share
         return share
 
@@ -181,9 +185,23 @@ class EpisodeSizing:
         instance: str | None = None,
     ) -> float:
         """One conversion through the same sizer, without the sticky per-leg memory."""
+        return self._size(
+            contract, weight, price, multiplier, self.episode_share(product, instance)
+        )
+
+    def sized_at_equity(
+        self, contract: str, weight: float, price: float, multiplier: float
+    ) -> float:
+        if self._share is None:
+            raise ValueError("instance share must be configured before sizing")
+        return self._size(contract, weight, price, multiplier, self._share)
+
+    def _size(
+        self, contract: str, weight: float, price: float, multiplier: float, budget: float
+    ) -> float:
         return self.sizer.size(
             [SizingTarget(contract, weight)],
-            budget=self.episode_share(product, instance),
+            budget=budget,
             prices={contract: price},
             lot_sizes={contract: 1},
             multipliers={contract: multiplier},

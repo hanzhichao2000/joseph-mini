@@ -1378,10 +1378,7 @@ def run_batch(
             allowed: tuple[str, ...] = (
                 ("same_close", "next_open") if weights or intraday else ("same_close",)
             )
-            if isinstance(strategy, DailySecurity) or (
-                weights
-                and getattr(strategy, "clock", None) in ("futures_bars", "research-decision-clock")
-            ):
+            if isinstance(strategy, DailySecurity) or (weights and timing == "next_close"):
                 allowed += ("next_close",)
             if (not intraday and not isinstance(strategy, Strategy)) or timing not in allowed:
                 raise TypeError("invalid precomputed target strategy")
@@ -1576,28 +1573,25 @@ def run_batch(
                     products = _weight_products(strategy, config)
                     sessions = tuple(getattr(strategy, "sessions", ()))
                     history = (*getattr(strategy, "warmup_dates", ()), *sessions)
-                    daily = declaration.clock == "futures_bars" and settings.timing != "same_close"
+                    daily = declaration.clock == "futures_bars" and settings.timing == "next_open"
                     if daily:
                         from joseph_mini.daily_futures import plan_execution_inputs
 
                         plan_execution_inputs(
                             config, strategy, products, sessions, uses_selector, demands
                         )
-                    elif declaration.clock == "research-decision-clock":
+                    elif settings.timing == "next_close":
                         from joseph_mini.daily_futures import plan_research_inputs
 
                         plan_research_inputs(config, strategy)
                     for product in products:
                         for cell in _framework_cells(
-                            history, () if uses_selector or daily else sessions, product
+                            history,
+                            ()
+                            if uses_selector or daily or settings.timing == "next_close"
+                            else sessions,
+                            product,
                         ):
-                            if (
-                                declaration.clock == "research-decision-clock"
-                                and cell.capability_id == CONTRACT_DAY
-                                and CoverageCell("research-futures-day", cell.day, product)
-                                not in strategy_cells.get("research-futures-day", set())
-                            ):
-                                continue
                             demands.setdefault(cell.capability_id, set()).add(cell)
             except _WeightDeclarationError as exc:
                 raise BatchError(str(exc)) from exc
