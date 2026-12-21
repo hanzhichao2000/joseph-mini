@@ -258,10 +258,14 @@ def test_daily_adapter_admits_multiple_symbols_and_history():
         warmup_sessions = lookback_sessions = 2
 
     provider = SimpleNamespace(validate_daily_universe=lambda config: True)
-    providers = {"fixture": SimpleNamespace(provider=provider, capabilities={"daily_bars"})}
+    providers = {
+        "fixture": SimpleNamespace(
+            provider_id="fixture", provider=provider, capabilities={"daily_bars"}
+        )
+    }
     config = SimpleNamespace(
         universe=[SimpleNamespace(symbol=SYMBOL), SimpleNamespace(symbol="NYSE_ARCA.QQQ")],
-        dal=SimpleNamespace(sources={"daily_bars": ["fixture"]}),
+        dal=SimpleNamespace(sources={"daily_bars": ["fixture"]}, providers={}),
         execution="immediate",
         order_owner="mini-reference",
         strategies=[1],
@@ -1083,11 +1087,11 @@ def test_memory_mode_requires_binding_and_protects_auxiliary_across_accounts(mon
         NS(instruments=[SYMBOL], accounts=["second"], auxiliary_signals=None),
     ]
     provider = NS(validate_daily_universe=lambda _: True)
-    registration = NS(provider=provider, capabilities={"daily_bars"}, memory_batch=True)
+    registration = NS(provider=provider, provider_id="provider", capabilities={"daily_bars"})
     config = NS(
         dal=NS(
             sources={"daily_bars": ["provider"]},
-            memory=NS(providers={"provider": NS()}),
+            providers={"provider": {"cache": False}},
             corporate_actions=None,
         ),
         universe=[NS(symbol=SYMBOL), NS(symbol=hurdle)],
@@ -1106,10 +1110,7 @@ def test_memory_mode_requires_binding_and_protects_auxiliary_across_accounts(mon
     with pytest.raises(ValueError, match="read-only auxiliary"):
         daily_securities.adapt_daily(DailyETF(1), config, {"provider": registration})
     entries[1].instruments = [SYMBOL]
-    registration.memory_batch = False
-    with pytest.raises(ValueError, match="not a memory provider"):
-        daily_securities.adapt_daily(DailyETF(1), config, {"provider": registration})
-    config.dal.memory = None
+    config.dal.providers = {}
     assert not daily_securities.adapt_daily(
         DailyETF(1), config, {"provider": registration}
     ).memory_rows

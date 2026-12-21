@@ -268,8 +268,24 @@ def _display(progress: bool | None) -> Any:
 
 def run(config: Config, *, progress: bool | None = None) -> Run:
     dal = config.data.get("dal")
-    if isinstance(dal, dict) and dal.get("memory") is not None:
-        return _run_in_memory(config, progress)
+    if isinstance(dal, dict) and (
+        config.data.get("plugins") or "providers" in dal or "memory" in dal
+    ):
+        from joseph_mini.batch import BatchError, _load_plugins, batch_sources, runtime_context
+        from joseph_mini.batch_config import ConfigError, validate_batch_config
+
+        try:
+            validated = validate_batch_config(config.data)
+            modules, _ = _load_plugins(
+                validated.plugins, composed=validated.decision_path is not None
+            )
+            _, uncached = batch_sources(validated, modules, dict(runtime_context(validated).values))
+        except (BatchError, ConfigError) as exc:
+            raise NotebookRunError(f"Batch failed: {exc}") from None
+        except ValueError:
+            raise NotebookRunError("Batch failed: invalid provider configuration") from None
+        if uncached:
+            return _run_in_memory(config, progress)
     work = Path(tempfile.mkdtemp(prefix="joseph-batch-"))
     work.chmod(0o700)
     try:

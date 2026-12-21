@@ -509,68 +509,6 @@ class CorporateActionsConfig(BaseModel):
     source: Literal["daily_bars"]
 
 
-def _iso_date(value: object) -> date:
-    """Accept a date object or a YYYY-MM-DD string only."""
-    if type(value) is date:
-        return value
-    if isinstance(value, str):
-        parsed = date.fromisoformat(value)
-        if parsed.isoformat() == value:
-            return parsed
-    raise ValueError("expected a date in YYYY-MM-DD format")
-
-
-class MemoryMapping(BaseModel):
-    """A caller-verified internal symbol to vendor ticker mapping over an inclusive interval."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    symbol: str = Field(min_length=1)
-    ticker: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9-]*$")
-    start: date
-    end: date
-
-    @field_validator("start", "end", mode="before")
-    @classmethod
-    def check_date_format(cls, value: object) -> date:
-        return _iso_date(value)
-
-    @model_validator(mode="after")
-    def check_interval(self) -> Self:
-        if self.end < self.start:
-            raise ValueError("mapping end precedes start")
-        return self
-
-
-class MemoryProviderConfig(BaseModel):
-    """Host settings for one in-memory provider: verified mappings and the session calendar."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    mappings: list[MemoryMapping] = Field(default_factory=list, exclude_if=_unset)
-    calendar: str | None = None
-
-
-class MemoryConfig(BaseModel):
-    """Providers whose rows are admitted in memory only and are never persisted.
-
-    YAML lists each provider by its registered ID under ``providers``.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    providers: dict[Name, MemoryProviderConfig] = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def check_mappings(self) -> Self:
-        for name, provider in self.providers.items():
-            symbols = [item.symbol for item in provider.mappings]
-            tickers = [item.ticker.upper() for item in provider.mappings]
-            if len(set(symbols)) != len(symbols) or len(set(tickers)) != len(tickers):
-                raise ValueError(f"in-memory provider {name!r} repeats a symbol or ticker mapping")
-        return self
-
-
 class DalConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -582,7 +520,14 @@ class DalConfig(BaseModel):
     revisions: dict[Name, Annotated[list[Path], Field(min_length=1)]] = Field(default_factory=dict)
     replay_manifests: dict[Name, Path] = Field(default_factory=dict)
     expected_records: dict[Name, Path] = Field(default_factory=dict)
-    memory: MemoryConfig | None = Field(default=None, exclude_if=lambda v: v is None)
+    providers: dict[Name, dict[str, Any]] = Field(default_factory=dict, exclude_if=lambda v: not v)
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_removed_memory(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "memory" in data:
+            raise ConfigError("dal.memory was removed; move dal.memory.providers to dal.providers")
+        return data
 
     @model_validator(mode="after")
     def check_sources(self) -> Self:
@@ -626,52 +571,13 @@ class DalConfig(BaseModel):
                 raise ValueError("source priorities contain a duplicate")
             if capability in pinned and len(providers) != 1:
                 raise ValueError("explicit replay requires one provider per demand")
-        if self.memory is not None:
-            self.check_memory(self.memory)
+        selected = {name for names in self.sources.values() for name in names}
+        for name, settings in self.providers.items():
+            if name not in selected:
+                raise ConfigError(f"dal.providers.{name} is not a configured source")
+            if "cache" in settings and type(settings["cache"]) is not bool:
+                raise ConfigError(f"dal.providers.{name}.cache must be a boolean")
         return self
-
-    def check_memory(self, memory: MemoryConfig) -> None:
-        """In-memory providers share no batch with a cache, a pin or a separate action record.
-
-        Each backs exactly one source alone, so no second provider can silently fill a
-        gap. Their rows carry whatever actions the vendor publishes; the independent
-        corporate-action evidence path of a pinned revision stays untouched.
-        """
-        if self.cache_dir is not None:
-            raise ConfigError("in-memory providers cannot be combined with dal.cache_dir")
-        if self.revisions or self.replay_manifests or self.expected_records:
-            raise ConfigError(
-                "in-memory providers cannot be combined with revisions, replay manifests "
-                "or expected records"
-            )
-        if self.corporate_actions is not None:
-            raise ConfigError(
-                "in-memory providers carry their vendor actions; dal.corporate_actions "
-                "requires a pinned daily_bars revision"
-            )
-        for name, provider in memory.providers.items():
-            users = [capability for capability, ids in self.sources.items() if name in ids]
-            if len(users) != 1:
-                raise ConfigError(f"in-memory provider {name!r} must back exactly one source")
-            capability = users[0]
-            if len(self.sources[capability]) != 1:
-                raise ConfigError(f"in-memory provider {name!r} cannot share a source priority")
-            if capability not in ("daily_bars", "trading_calendar"):
-                raise ConfigError(
-                    "in-memory providers support daily_bars and trading_calendar only"
-                )
-            if provider.calendar is None or not provider.calendar.strip():
-                raise ConfigError(
-                    f"in-memory provider {name!r} requires the exchange calendar name"
-                )
-            if capability == "trading_calendar" and provider.mappings:
-                raise ConfigError(f"calendar provider {name!r} takes no mappings")
-            if capability == "daily_bars" and not provider.mappings:
-                raise ConfigError(f"in-memory provider {name!r} requires symbol mappings")
-        if set(self.sources) != {"daily_bars", "trading_calendar"} or len(memory.providers) != 2:
-            raise ConfigError("every source must be declared in dal.memory.providers")
-        if len({provider.calendar for provider in memory.providers.values()}) != 1:
-            raise ConfigError("memory providers must use the same exchange calendar")
 
 
 class BatchConfig(BaseModel):
@@ -805,17 +711,6 @@ class BatchConfig(BaseModel):
                 raise ConfigError("daily securities accounts do not support leverage_limit")
             if any(a.initial_capital <= 0 for a in self.accounts):
                 raise ConfigError("daily securities accounts require positive capital")
-            memory_daily = (
-                self.dal.memory.providers.get(self.dal.sources["daily_bars"][0])
-                if self.dal.memory is not None
-                else None
-            )
-            if memory_daily is not None and {item.symbol for item in memory_daily.mappings} != set(
-                symbols
-            ):
-                raise ConfigError(
-                    "in-memory daily_bars mappings must list exactly the universe symbols"
-                )
         for strategy in self.strategies:
             if not valid_instance_id(strategy.id):
                 raise ConfigError("invalid strategy ID for result directory")

@@ -32,10 +32,10 @@ from joseph_dal import (
 )
 from joseph_dal.exceptions import DalHostError
 from joseph_dal.preflight import GapError, PreflightResult
+from joseph_dal.schemas import default_registry
 from joseph_dal.streaming import ScopedRevision, Stream, open_stream
 from joseph_dal.verify import AdmittedRevision
 
-from joseph_mini import batch_memory
 from joseph_mini.as_of import (
     AsOfView,
     _instant,
@@ -62,6 +62,7 @@ from joseph_mini.batch_providers import BatchError as BatchError  # noqa: PLC041
 from joseph_mini.batch_providers import (
     _admission_error_message,
     _insufficient_coverage,
+    has_uncached_source,
     offline_settings,
 )
 from joseph_mini.batch_providers import (
@@ -342,6 +343,26 @@ def _load_plugins(
     return load_plugins(names, composed=composed, importer=import_module, error_type=BatchError)
 
 
+def batch_sources(
+    config: BatchConfig, modules: list[ModuleType], offline: dict[str, Any] | None
+) -> tuple[dict[str, Any], bool]:
+    dal = config.dal
+    ids = {name for priority in dal.sources.values() for name in priority}
+    try:
+        providers = discover_batch_providers(
+            modules,
+            offline_config=offline,
+            provider_ids=ids,
+            schemas=default_registry(),
+            provider_settings=dal.providers,
+        )
+        if ids - providers.keys():
+            raise BatchError("source priority references an unregistered provider")
+    except DalHostError as exc:
+        raise BatchError(str(exc)) from None
+    return providers, has_uncached_source(config, providers)
+
+
 def runtime_context(config: BatchConfig) -> RuntimeContext:
     """Register the selected providers' offline declarations in one runtime context."""
     modules, _ = _load_plugins(config.plugins, composed=config.decision_path is not None)
@@ -374,8 +395,6 @@ def _admit(
     """Select and preflight revisions once for a capability's combined demand."""
     if capability not in config.dal.sources:
         raise BatchError(f"configure a source for {capability}")
-    if (memory := batch_memory.registration(config, capability, providers)) is not None:
-        return batch_memory.admit(config, capability, cells, memory)
     try:
         provider_id, result = select_preflight(
             cells,
@@ -386,6 +405,7 @@ def _admit(
             revisions=revisions,
             manifest=manifests.get(capability),
             expected_record=expected_record,
+            provider_settings=config.dal.providers,
             persist_manifest=False,
         )
     except GapError as exc:
@@ -511,7 +531,10 @@ class _PinnedWindow:
                 rows.append(
                     {"root": row["root"], "record": row["record"], "scope": _scope_rows(scope)}
                 )
-        return self.provider, PreflightResult(tuple(revisions), [], {"revisions": rows})
+        manifest = {"revisions": rows}
+        if "cache" in self.admitted.manifest:
+            manifest["cache"] = self.admitted.manifest["cache"]
+        return self.provider, PreflightResult(tuple(revisions), [], manifest)
 
 
 def _selector_manifest_scope(
@@ -540,6 +563,7 @@ class _WindowAdmission:
         *,
         work_dir: Path,
         cache_dir: Path,
+        provider_settings: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         self.capability = capability
         self.cells = frozenset(cells)
@@ -556,6 +580,7 @@ class _WindowAdmission:
                     work_dir=work_dir / provider,
                     cache_dir=cache_dir,
                     allow_partial=True,
+                    provider_settings=provider_settings,
                     persist_manifest=False,
                 )
                 gaps = result.gaps
@@ -606,21 +631,13 @@ class _WindowAdmission:
                 "revisions": [
                     {
                         "record": dict(self._receipt(item.revision)),
-                        "scope": [
-                            {
-                                "capability_id": cell.capability_id,
-                                "day": cell.day.isoformat() if cell.day else None,
-                                "symbol": cell.symbol,
-                            }
-                            for cell in sorted(
-                                item.scope,
-                                key=lambda cell: (str(cell.day), str(cell.symbol)),
-                            )
-                        ],
+                        "scope": _scope_rows(item.scope),
                     }
                     for item in revisions
                 ]
             }
+            if "cache" in admitted.manifest:
+                manifest["cache"] = admitted.manifest["cache"]
             return provider, PreflightResult(revisions, [], manifest)
         raise BatchError(f"insufficient coverage for {self.capability}: required cells missing")
 
@@ -780,6 +797,7 @@ def _prepare_window_admissions(
             providers,
             work_dir=work_dir / capability,
             cache_dir=cache_dir,
+            provider_settings=config.dal.providers,
         )
 
     for capability, cells in sorted(demands.items()):
@@ -1261,20 +1279,7 @@ def run_batch(
     runtime: RuntimeContext | None = None,
     progress: Progress | None = None,
 ) -> PublishedBatch | None:
-    """Validate registrations, plan sessions, resolve demands, then replay and publish a batch.
-
-    A configuration with in-memory providers returns its complete result and writes nothing;
-    naming an output directory for it is refused before any plugin or provider is consulted.
-    Every other configuration publishes to ``output`` and returns None.
-    """
-    memory = config.dal.memory is not None
-    if memory and output is not None:
-        raise BatchError(
-            "dal.memory providers serve rows in memory only and cannot publish "
-            "to an output directory"
-        )
-    if not memory and output is None:
-        raise BatchError("output directory is required")
+    """Return uncached results in process or publish a cached batch to the required output."""
     report(progress, "validation")
     modules, registrations = _load_plugins(
         config.plugins, composed=config.decision_path is not None
@@ -1324,21 +1329,13 @@ def run_batch(
             universe_plugins = activate_filters(config.filters.plugins)
         except Exception as exc:
             raise BatchError("cannot activate Universe plugins") from exc
-    providers = cast(Any, discover_batch_providers)(
-        modules,
-        offline_config=dict(runtime.values) if runtime is not None else None,
-        provider_ids={
-            provider for priority in config.dal.sources.values() for provider in priority
-        },
+    providers, memory = batch_sources(
+        config, modules, dict(runtime.values) if runtime is not None else None
     )
-    for priority in config.dal.sources.values():
-        if any(provider not in providers for provider in priority):
-            raise BatchError("source priority references an unregistered provider")
-
-        for provider in priority:
-            if (getattr(providers[provider], "memory_batch", False) is True) != memory:
-                raise BatchError("source registration must match dal.memory for every provider")
-
+    if memory and output is not None:
+        raise BatchError("uncached providers cannot publish to an output directory")
+    if not memory and output is None:
+        raise BatchError("output directory is required")
     pinned = bool((config.dal.revisions.keys() - {AUTHORITY}) or config.dal.replay_manifests)
     override = base_dir / config.dal.cache_dir if config.dal.cache_dir is not None else None
     cache = None if pinned or memory else resolve_cache_root(override)

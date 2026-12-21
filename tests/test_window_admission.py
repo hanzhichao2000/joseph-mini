@@ -39,6 +39,7 @@ def test_window_selection_defers_gaps_preserves_priority_and_records_selected_re
         covered = {first} if provider == "first" else {first, second}
         revision = SimpleNamespace(record=Record(provider))
         return provider, SimpleNamespace(
+            manifest={"cache": {"effective": True, "source": "configuration"}},
             revisions=(ScopedRevision(revision, frozenset(covered), object()),),
             gaps=frozenset(set(cells) - covered),
         )
@@ -53,6 +54,7 @@ def test_window_selection_defers_gaps_preserves_priority_and_records_selected_re
         cache_dir=tmp_path / "cache",
     )
     provider, result = window.select({first})
+    assert result.manifest["cache"]["source"] == "configuration"
     assert provider == "first"
     assert result.revisions[0].scope == {first}
     assert batch._provenance("bars", provider, result)["revisions"][0]["revision_id"] == "first"
@@ -95,7 +97,9 @@ def test_window_select_caches_record_dump_without_sharing_manifest_row_dict(tmp_
 
     revision = SimpleNamespace(record=CountingRecord("first"))
     admitted = SimpleNamespace(
-        revisions=(ScopedRevision(revision, frozenset({first}), object()),), gaps=frozenset()
+        manifest={},
+        revisions=(ScopedRevision(revision, frozenset({first}), object()),),
+        gaps=frozenset(),
     )
     monkeypatch.setattr(batch, "select_preflight", lambda *args, **kwargs: ("first", admitted))
     window = batch._WindowAdmission(
@@ -264,6 +268,7 @@ def test_weight_reads_resolve_each_session_when_requested(tmp_path, monkeypatch)
         covered = {first} if priority[0] == "first" else {second}
         revision = SimpleNamespace(record=Record(priority[0]))
         return priority[0], SimpleNamespace(
+            manifest={},
             revisions=(ScopedRevision(revision, frozenset(covered), object()),),
             gaps=frozenset(set(cells) - covered),
         )
@@ -303,6 +308,7 @@ def test_optional_weight_gap_is_deferred_until_the_cell_is_required(tmp_path, mo
     def select(cells, priority, providers, **kwargs):
         revision = SimpleNamespace(record=Record("first"))
         return "first", SimpleNamespace(
+            manifest={},
             revisions=(ScopedRevision(revision, frozenset({first}), object()),),
             gaps=frozenset({missing}),
         )

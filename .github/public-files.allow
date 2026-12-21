@@ -22,7 +22,6 @@ src/joseph_mini/batch.py
 src/joseph_mini/batch_authority.py
 src/joseph_mini/batch_cli.py
 src/joseph_mini/batch_config.py
-src/joseph_mini/batch_memory.py
 src/joseph_mini/batch_pin.py
 src/joseph_mini/batch_progress.py
 src/joseph_mini/batch_providers.py

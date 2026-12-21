@@ -747,12 +747,16 @@ Python environment.
 
 Use trusted configuration and plugins only. For in-process runs, declare both
 `daily_bars` and `trading_calendar` under `dal.sources` and configure both
-registrations under `dal.memory.providers` with the same exchange calendar.
+registrations under `dal.providers` with the same exchange calendar.
+Move the old `dal.memory.providers` mapping directly to `dal.providers`.
+Each provider receives its own settings. DAL resolves `cache` from the provider
+entry, then the provider’s `cache_default`, then true. An uncached source cannot
+use pinned revisions, expected records, corporate-action verification or
+contract authority. Tiingo and its exchange calendar default to uncached.
 Daily bars require an explicit symbol mapping. The installed DAL must support
 memory admission. With the Tiingo memory extra, supply `JOSEPH_TIINGO_TOKEN`
 privately. Use `notebook.run(config)` and pass its return value directly to
-`notebook.read_results`. Output directories, cache settings, revisions and
-mixed file sources are rejected. Keep notebook outputs private and unsaved.
+`notebook.read_results`. An uncached batch cannot use a cache directory, mix with cached sources or publish to an output directory. Execution costs require a published revision. Keep notebook outputs private and unsaved.
 
 Bind momentum to `adj_close` for the vendor's adjusted series. Fills use
 raw prices. The Tiingo adapter assumes session-close visibility and credits

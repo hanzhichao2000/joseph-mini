@@ -179,13 +179,12 @@ def adapt_daily(strategy: Any, config: Any, providers: Any) -> Any:
             sources,
             providers,
         )
-    memory = getattr(config.dal, "memory", None)
-    memory_bound = memory is not None and sources[0] in memory.providers
+    from joseph_dal.cache_policy import resolve_cache_policy
+
+    memory_bound = not resolve_cache_policy(providers[sources[0]], config.dal.providers).effective
     terms = ({}, {}) if memory_bound else _daily_terms(provider, config, expected)
     auxiliary: set[str] = set()
     if memory_bound:
-        if getattr(providers[sources[0]], "memory_batch", False) is not True:
-            raise ValueError("bound daily memory source is not a memory provider")
         auxiliary = {
             symbol
             for entry in config.strategies

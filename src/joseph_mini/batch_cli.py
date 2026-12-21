@@ -55,8 +55,6 @@ def _run(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        if config.dal.memory is not None:
-            raise BatchError("dal.memory providers cannot publish to an output directory")
         context = runtime_context(config)
     except (BatchError, ConfigError) as exc:
         print(f"joseph batch: {exc}", file=sys.stderr)

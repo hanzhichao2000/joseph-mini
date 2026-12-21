@@ -101,7 +101,9 @@ def test_window_catalog_contains_all_selector_demands(monkeypatch, tmp_path):
 
     monkeypatch.setattr(batch, "_WindowAdmission", Window)
     instance = SimpleNamespace(strategy=Strategy(), uses_selector=True, demands={})
-    dal = SimpleNamespace(sources={"contract-catalog": ["local"], "contract-bars-5m": ["local"]})
+    dal = SimpleNamespace(
+        providers={}, sources={"contract-catalog": ["local"], "contract-bars-5m": ["local"]}
+    )
     config = SimpleNamespace(filters=None, dal=dal)
     authority = SimpleNamespace(revision=object(), provenance=lambda: {"kind": "fixture"})
     cache = SimpleNamespace(authority=authority, windows={}, window_mode=False)
