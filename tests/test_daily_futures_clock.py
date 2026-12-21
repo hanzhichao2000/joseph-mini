@@ -9,11 +9,140 @@ from test_batch_weights import CAPABILITIES, env_builder, rows, shanghai
 from weight_stub import WeightStub
 
 
+def test_contract_day_execution_adapter_preserves_session_bar():
+    from joseph_mini.daily_futures import contract_day_bar
+
+    row = {
+        "symbol": "SHFE.ag2502",
+        "day": "2025-01-03",
+        "open": 10.0,
+        "high": 13.0,
+        "low": 9.0,
+        "close": 12.0,
+        "volume": 100.0,
+        "open_interest": 250.0,
+        "known_at": "2025-01-03T07:00:00+00:00",
+    }
+    bar = contract_day_bar(row)
+    assert bar.symbol == "SHFE.ag2502"
+    assert bar.exchange.value == "SHFE"
+    assert (bar.open, bar.high, bar.low, bar.close, bar.volume, bar.open_interest) == (
+        10.0,
+        13.0,
+        9.0,
+        12.0,
+        100.0,
+        250.0,
+    )
+    assert bar.freq == "1d"
+    assert bar.start.isoformat() == "2025-01-03T01:00:00+00:00"
+    assert bar.end.isoformat() == "2025-01-03T07:00:00+00:00"
+
+
+def test_contract_day_execution_adapter_rejects_missing_close():
+    from joseph_mini.batch import BatchError
+    from joseph_mini.daily_futures import contract_day_bar
+
+    with pytest.raises(BatchError, match=r"SHFE\.ag2502.*2025-01-03"):
+        contract_day_bar(
+            {
+                "symbol": "SHFE.ag2502",
+                "day": "2025-01-03",
+                "open": 10,
+                "high": 13,
+                "low": 9,
+                "volume": 100,
+                "open_interest": 250,
+                "known_at": "2025-01-03T07:00:00+00:00",
+            }
+        )
+
+
+def test_contract_day_projection_rejects_product_cell():
+    from types import SimpleNamespace
+
+    from joseph_mini.batch import BatchError
+    from joseph_mini.daily_futures import contract_day_execution_events
+    from joseph_mini.weights import CONTRACT_DAY
+
+    cell = CoverageCell(CONTRACT_DAY, date(2025, 1, 3), "SHFE.ag")
+    with pytest.raises(BatchError, match=r"SHFE\.ag"):
+        list(contract_day_execution_events(SimpleNamespace(revisions=[]), {cell}))
+
+
+def test_contract_day_projection_scopes_physical_cells(monkeypatch):
+    from types import SimpleNamespace
+
+    from joseph_mini.daily_futures import contract_day_execution_events
+    from joseph_mini.weights import CONTRACT_DAY
+
+    day = date(2025, 1, 3)
+    wanted = CoverageCell(CONTRACT_DAY, day, "SHFE.ag2502")
+    other = CoverageCell(CONTRACT_DAY, day, "SHFE.ag2503")
+    row = {
+        "day": day.isoformat(),
+        "symbol": wanted.symbol,
+        "open": 10,
+        "high": 13,
+        "low": 9,
+        "close": 12,
+        "volume": 100,
+        "open_interest": 250,
+        "known_at": "2025-01-03T01:00:00+00:00",
+    }
+    opened = []
+
+    class Stream:
+        consumed = False
+
+        def peek(self):
+            return None if self.consumed else datetime.fromisoformat(row["known_at"])
+
+        def next(self):
+            self.consumed = True
+            return row
+
+        def close(self):
+            pass
+
+    def open_scoped(revisions, capability):
+        opened.append((revisions[0].scope, capability))
+        return Stream()
+
+    monkeypatch.setattr("joseph_mini.daily_futures.open_stream", open_scoped)
+    scoped = SimpleNamespace(
+        scope={wanted, other},
+        revision=SimpleNamespace(record=SimpleNamespace(revision_id="1")),
+        provider=None,
+    )
+    ((stamp, result),) = contract_day_execution_events(
+        SimpleNamespace(revisions=[scoped]), {wanted}
+    )
+    assert opened == [(frozenset({wanted}), CONTRACT_DAY)]
+    assert stamp.isoformat() == "2025-01-03T07:00:00+00:00"
+    assert result == {
+        "day": "2025-01-03",
+        "subject": wanted.symbol,
+        "symbol": wanted.symbol,
+        "timestamp": stamp.isoformat(),
+        "known_at": stamp.isoformat(),
+        "start": "2025-01-03T01:00:00+00:00",
+        "open": 10,
+        "high": 13,
+        "low": 9,
+        "close": 12,
+        "volume": 100,
+        "open_interest": 250,
+        "extra": {},
+    }
+
+
 def test_daily_next_close_accepts_many_selectors():
     from types import SimpleNamespace
 
     from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
-    from joseph_mini.daily_futures import CAPABILITY, plan_execution_inputs
+    from joseph_mini.daily_futures import plan_execution_inputs
+    from joseph_mini.weights import CONTRACT_DAY
 
     products = tuple(f"SHFE.p{i}" for i in range(49))
     instruments = tuple(f"{product}%1" for product in products)
@@ -26,11 +155,11 @@ def test_daily_next_close_accepts_many_selectors():
     config = SimpleNamespace(
         gateway=DEFAULT_BAR_GATEWAY,
         trading_gateway=SimpleNamespace(params={"participation": 1.0}),
-        dal=SimpleNamespace(sources={CAPABILITY: ["fixture"]}),
+        dal=SimpleNamespace(sources={CONTRACT_DAY: ["fixture"]}),
     )
-    demands = {CAPABILITY: set()}
+    demands = {CONTRACT_DAY: set()}
     plan_execution_inputs(config, strategy, products, (date(2025, 1, 2),), True, demands)
-    assert demands == {CAPABILITY: set()}
+    assert demands == {CONTRACT_DAY: set()}
 
 
 @pytest.mark.parametrize("timing", ["next_close", "next_open"])
@@ -40,7 +169,9 @@ def test_daily_fixed_instruments_cover_every_session(timing):
     from joseph_mini.batch import BatchError
     from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
     from joseph_mini.daily_futures import CAPABILITY, OPEN_CAPABILITY, plan_execution_inputs
+    from joseph_mini.weights import CONTRACT_DAY
 
+    capability = CONTRACT_DAY if timing == "next_close" else CAPABILITY
     products = ("CFFEX.IF", "SHFE.ag")
     instruments = ("CFFEX.IF2502", "SHFE.ag2502")
     sessions = (date(2025, 1, 2), date(2025, 1, 3))
@@ -56,25 +187,22 @@ def test_daily_fixed_instruments_cover_every_session(timing):
         dal=SimpleNamespace(sources={CAPABILITY: ["fixture"], OPEN_CAPABILITY: ["fixture"]}),
     )
     expected = {
-        CoverageCell(CAPABILITY, date(2025, 1, 2), "CFFEX.IF2502"),
-        CoverageCell(CAPABILITY, date(2025, 1, 3), "CFFEX.IF2502"),
-        CoverageCell(CAPABILITY, date(2025, 1, 2), "SHFE.ag2502"),
-        CoverageCell(CAPABILITY, date(2025, 1, 3), "SHFE.ag2502"),
+        CoverageCell(capability, day, instrument) for day in sessions for instrument in instruments
     }
-    demands = {CAPABILITY: expected.copy()}
+    demands = {capability: expected.copy()}
     plan_execution_inputs(config, strategy, products, sessions, False, demands)
-    assert demands[CAPABILITY] == expected
+    assert demands[capability] == expected
     if timing == "next_open":
         assert demands[OPEN_CAPABILITY] == {
             CoverageCell(OPEN_CAPABILITY, cell.day, cell.symbol) for cell in expected
         }
     else:
-        missing = expected - {CoverageCell(CAPABILITY, sessions[1], instruments[1])}
+        missing = expected - {CoverageCell(capability, sessions[1], instruments[1])}
         with pytest.raises(BatchError) as exc:
             plan_execution_inputs(
-                config, strategy, products, sessions, False, {CAPABILITY: missing}
+                config, strategy, products, sessions, False, {capability: missing}
             )
-        assert CAPABILITY in str(exc.value)
+        assert capability in str(exc.value)
         assert instruments[1] in str(exc.value)
         assert sessions[1].isoformat() in str(exc.value)
 
@@ -87,7 +215,9 @@ def test_daily_fixed_instruments_are_matched_by_symbol(timing, mixed):
     from joseph_mini.batch import BatchError
     from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
     from joseph_mini.daily_futures import CAPABILITY, OPEN_CAPABILITY, plan_execution_inputs
+    from joseph_mini.weights import CONTRACT_DAY
 
+    capability = CONTRACT_DAY if timing == "next_close" else CAPABILITY
     instruments = ("SHFE.ag2502", "SHFE.ag%1" if mixed else "SHFE.ag2503")
     sessions = (date(2025, 1, 2), date(2025, 1, 3))
     fixed = instruments[:1] if mixed else instruments
@@ -100,12 +230,12 @@ def test_daily_fixed_instruments_are_matched_by_symbol(timing, mixed):
     config = SimpleNamespace(
         gateway=DEFAULT_BAR_GATEWAY,
         trading_gateway=SimpleNamespace(params={"participation": 1.0}),
-        dal=SimpleNamespace(sources={CAPABILITY: ["fixture"], OPEN_CAPABILITY: ["fixture"]}),
+        dal=SimpleNamespace(sources={capability: ["fixture"], OPEN_CAPABILITY: ["fixture"]}),
     )
-    daily = {CoverageCell(CAPABILITY, day, symbol) for day in sessions for symbol in fixed}
-    demands = {CAPABILITY: daily.copy()}
+    daily = {CoverageCell(capability, day, symbol) for day in sessions for symbol in fixed}
+    demands = {capability: daily.copy()}
     plan_execution_inputs(config, strategy, ("SHFE.ag",), sessions, mixed, demands)
-    assert demands[CAPABILITY] == daily
+    assert demands[capability] == daily
     if timing == "next_open":
         assert demands[OPEN_CAPABILITY] == {
             CoverageCell(OPEN_CAPABILITY, day, symbol) for day in sessions for symbol in fixed
@@ -113,9 +243,9 @@ def test_daily_fixed_instruments_are_matched_by_symbol(timing, mixed):
     else:
         with pytest.raises(BatchError) as exc:
             plan_execution_inputs(
-                config, strategy, ("SHFE.ag",), sessions, mixed, {CAPABILITY: set()}
+                config, strategy, ("SHFE.ag",), sessions, mixed, {capability: set()}
             )
-        assert CAPABILITY in str(exc.value)
+        assert capability in str(exc.value)
         assert instruments[0] in str(exc.value)
         assert sessions[0].isoformat() in str(exc.value)
 
@@ -145,7 +275,12 @@ class DailyStrategy(WeightStub):
     decision_timing = "next_open"
 
     def demands(self, start, end):
-        return [CoverageCell(self.clock, day, self.primary_instrument) for day in self.sessions]
+        cells = [CoverageCell(self.clock, day, self.primary_instrument) for day in self.sessions]
+        if self.decision_timing == "next_close":
+            cells.extend(
+                CoverageCell("contract-day", day, self.primary_instrument) for day in self.sessions
+            )
+        return cells
 
     def decide(self, as_of, view):
         records = view.rows(self.clock)
@@ -278,6 +413,25 @@ def run_daily_batch(
     )
     extra["availability"] = {key: shanghai("2025-01-06", "09:00") for key in extra["availability"]}
     data["contract-day"].append(extra)
+    if timing == "next_close":
+        for bar in data["futures_bars"]:
+            source = next(
+                row
+                for row in data["contract-day"]
+                if row["day"] == bar["day"] and row["symbol"] == bar["subject"]
+            )
+            physical = deepcopy(source)
+            physical.pop("availability")
+            physical["extra"] = bar.get("extra", {})
+            physical.update(
+                subject=bar["subject"],
+                open=3000,
+                high=bar.get("high", 3010),
+                low=2990,
+                close=bar.get("close", 3000),
+                volume=bar.get("volume", 100),
+            )
+            data["contract-day"].append(physical)
     data["trading_calendar"].extend(
         [
             {

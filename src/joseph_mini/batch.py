@@ -2765,10 +2765,9 @@ def _replay_weights(
                 ):
                     stamped = list(stream)
             if (daily_open or daily_close) and not uses_selector:
-                from joseph_mini.daily_futures import fixed_execution_points
+                from joseph_mini.daily_futures import fixed_instrument_points
 
-                symbol = _instruments(strategy)[0]
-                stamped = fixed_execution_points(inputs, day, symbol, daily_close)
+                stamped = fixed_instrument_points(inputs, day, _instruments(strategy), daily_close)
             unfinished = engine.unfinished_contracts
             carried = {position.symbol for position in positions} | set(unfinished)
             if (daily_open or daily_close) and cutoff is None:
@@ -2828,7 +2827,7 @@ def _replay_weights(
                     if item.contract is not None
                 }
                 if required:
-                    if daily_open or research:
+                    if daily_open or daily_close or research:
                         from joseph_mini.daily_futures import dynamic_execution_points
 
                         stamped.extend(
@@ -2843,7 +2842,8 @@ def _replay_weights(
                                 manifests,
                                 base_dir,
                                 provenance,
-                                daily_close=research,
+                                daily_close=research or daily_close,
+                                contract_day=daily_close and not research,
                             )
                         )
                     else:

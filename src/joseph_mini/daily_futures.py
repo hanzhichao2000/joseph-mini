@@ -2,7 +2,7 @@
 
 from collections.abc import Generator, Mapping
 from contextlib import ExitStack, closing
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from heapq import merge
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -16,6 +16,34 @@ from joseph_dal.verify import AdmittedRevision
 CAPABILITY = "futures_bars"
 _MARKET_ZONE = ZoneInfo("Asia/Shanghai")
 _FUTURES_VENUES = {"CFFEX", "SHFE", "DCE", "CZCE", "INE", "GFEX"}
+
+
+def contract_day_bar(row: Mapping[str, Any]) -> Bar:
+    from joseph_api import Exchange
+
+    from joseph_mini.batch_providers import BatchError
+
+    symbol, day = row.get("symbol"), row.get("day")
+    try:
+        session = date.fromisoformat(day) if isinstance(day, str) else day
+        if not isinstance(session, date) or not isinstance(symbol, str):
+            raise TypeError("invalid identity")
+        values = {
+            field: row[field]
+            for field in ("open", "high", "low", "close", "volume", "open_interest", "known_at")
+        }
+        if any(value is None for value in values.values()):
+            raise ValueError("missing field")
+        return Bar(
+            symbol=symbol,
+            exchange=Exchange(symbol.split(".")[0]),
+            start=datetime.combine(session, time(9), _MARKET_ZONE).astimezone(UTC),
+            end=datetime.combine(session, time(15), _MARKET_ZONE).astimezone(UTC),
+            extra=row.get("extra", {}),
+            **{key: value for key, value in values.items() if key != "known_at"},
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise BatchError(f"missing or invalid daily row for {symbol} on {day}") from exc
 
 
 def _cell_events(scoped: Any, cell: CoverageCell) -> Generator[tuple[datetime, Any], None, None]:
@@ -79,6 +107,71 @@ def daily_events(
                 stack.enter_context(closing(_cell_events(scoped, cell)))
                 for cell in sorted(selected, key=str)
             )
+        yield from merge(*streams, key=lambda item: item[0])
+
+
+def contract_day_execution_events(
+    result: PreflightResult, cells: set[CoverageCell]
+) -> Generator[tuple[datetime, Any], None, None]:
+    from joseph_mini.batch_providers import BatchError
+    from joseph_mini.weights import CONTRACT_DAY
+
+    for cell in cells:
+        try:
+            if cell.day is None or not cell.symbol:
+                raise ValueError("missing identity")
+            validate_fixed_contract(cell.symbol, cell.symbol.split(".")[1].rstrip("0123456789"))
+        except (ValueError, IndexError) as exc:
+            raise BatchError(f"invalid physical execution cell {cell}") from exc
+
+    def events(scoped: Any, cell: CoverageCell) -> Generator[tuple[datetime, Any], None, None]:
+        assert cell.day is not None
+        revision = ScopedRevision(scoped.revision, frozenset({cell}), scoped.provider)
+        stream: Stream[AdmittedRevision, Any] = open_stream((revision,), CONTRACT_DAY)
+        with closing(stream):
+            if stream.peek() is None:
+                raise BatchError(f"missing {CONTRACT_DAY} for {cell.symbol} on {cell.day}")
+            row = stream.next()
+            if (
+                not isinstance(row, Mapping)
+                or row.get("symbol") != cell.symbol
+                or str(row.get("day")) != str(cell.day)
+            ):
+                raise BatchError(f"invalid {CONTRACT_DAY} for {cell.symbol} on {cell.day}")
+            bar = contract_day_bar(row)
+            if stream.peek() is not None:
+                raise BatchError(f"duplicate {CONTRACT_DAY} for {cell.symbol} on {cell.day}")
+            yield (
+                bar.end,
+                {
+                    "day": cell.day.isoformat(),
+                    "subject": cell.symbol,
+                    "symbol": bar.symbol,
+                    "timestamp": bar.end.isoformat(),
+                    "known_at": bar.end.isoformat(),
+                    "start": bar.start.isoformat(),
+                    "open": bar.open,
+                    "high": bar.high,
+                    "low": bar.low,
+                    "close": bar.close,
+                    "volume": bar.volume,
+                    "open_interest": bar.open_interest,
+                    "extra": dict(bar.extra),
+                },
+            )
+
+    covered = set().union(*(scoped.scope for scoped in result.revisions))
+    if missing := cells - covered:
+        cell = min(missing, key=str)
+        raise BatchError(f"missing {CONTRACT_DAY} for {cell.symbol} on {cell.day}")
+    with ExitStack() as stack:
+        streams = [
+            stack.enter_context(closing(events(scoped, cell)))
+            for scoped in sorted(
+                result.revisions, key=lambda item: item.revision.record.revision_id
+            )
+            for cell in sorted(scoped.scope & cells, key=str)
+        ]
         yield from merge(*streams, key=lambda item: item[0])
 
 
@@ -166,15 +259,37 @@ def validate_fixed_contract(symbol: str, product: str) -> None:
         raise ValueError("daily next_open requires a physical contract of the declared product")
 
 
+def fixed_instrument_points(
+    inputs: Any, day: Any, instruments: Any, daily_close: bool
+) -> list[Any]:
+    selected = instruments if daily_close else instruments[:1]
+    return [
+        point
+        for symbol in selected
+        for point in fixed_execution_points(inputs, day, symbol, daily_close)
+    ]
+
+
 def fixed_execution_points(
     inputs: Any, day: Any, symbol: str, daily_close: bool = False
 ) -> list[tuple[datetime, Any]]:
     """Read the preplanned physical execution observations for a fixed instrument."""
-    from joseph_mini.batch import _weight_events
+    from joseph_mini.batch import _weight_events, _window_provenance
+    from joseph_mini.weights import CONTRACT_DAY
 
-    with closing(
-        stream := _weight_events(inputs, CAPABILITY, {CoverageCell(CAPABILITY, day, symbol)})
-    ):
+    capability = CONTRACT_DAY if daily_close else CAPABILITY
+    cells = {CoverageCell(capability, day, symbol)}
+    if capability == CONTRACT_DAY:
+        window = inputs.windows.get(capability)
+        if window is None:
+            result = inputs.admitted[capability]
+        else:
+            provider, result = window.select(cells)
+            inputs.provenance.append(_window_provenance(capability, provider, result, window))
+        stream = contract_day_execution_events(result, cells)
+    else:
+        stream = _weight_events(inputs, capability, cells)
+    with closing(stream):
         daily = [row for _, row in stream]
     if daily_close:
         return [close_execution_point(daily, symbol)]
@@ -232,14 +347,17 @@ def dynamic_execution_points(
     provenance: Any,
     *,
     daily_close: bool = False,
+    contract_day: bool = False,
 ) -> list[tuple[datetime, Any]]:
     """Admit each selected, held or pending physical contract independently."""
     from joseph_mini.batch import _admit_cached, _merged_events, _read_provenance
+    from joseph_mini.weights import CONTRACT_DAY
 
     stamped: list[tuple[datetime, Any]] = []
     for symbol in sorted(contracts):
         rows: dict[str, list[Any]] = {}
-        capabilities = (CAPABILITY,) if daily_close else (CAPABILITY, OPEN_CAPABILITY)
+        daily_capability = CONTRACT_DAY if contract_day else CAPABILITY
+        capabilities = (daily_capability,) if daily_close else (CAPABILITY, OPEN_CAPABILITY)
         for capability in capabilities:
             cells = {CoverageCell(capability, day, symbol)}
             provider, admitted = _admit_cached(
@@ -255,9 +373,14 @@ def dynamic_execution_points(
                 allow_manifest_subset=True,
             )
             provenance.append(_read_provenance(capability, provider, admitted, admission_cache))
-            with closing(stream := _merged_events(capability, admitted, cells)):
+            stream = (
+                contract_day_execution_events(admitted, cells)
+                if capability == CONTRACT_DAY
+                else _merged_events(capability, admitted, cells)
+            )
+            with closing(stream):
                 rows[capability] = list(stream)
-        daily = [row for _, row in rows[CAPABILITY]]
+        daily = [row for _, row in rows[daily_capability]]
         if daily_close:
             at, point = close_execution_point(daily, symbol)
             visible = point["extra"].get("visibility_assumption")
@@ -717,6 +840,7 @@ def plan_execution_inputs(
 
     from joseph_mini.batch import BatchError, _instruments, _is_selector
     from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
+    from joseph_mini.weights import CONTRACT_DAY
 
     timing = getattr(strategy, "decision_timing", "next_open")
     if config.gateway != DEFAULT_BAR_GATEWAY:
@@ -731,7 +855,7 @@ def plan_execution_inputs(
         raise BatchError(f"daily {timing} requires gateway participation in (0, 1]")
     instruments = _instruments(strategy)
     if uses_selector:
-        capability = CAPABILITY if timing == "next_close" else OPEN_CAPABILITY
+        capability = CONTRACT_DAY if timing == "next_close" else OPEN_CAPABILITY
         if not config.dal.sources.get(capability):
             raise BatchError(f"configure sources for {capability}")
     for instrument in instruments:
@@ -744,12 +868,12 @@ def plan_execution_inputs(
         if product not in products and variety not in products:
             raise BatchError(f"instrument {instrument} has undeclared product {product}")
         if timing == "next_close":
-            required = {CoverageCell(CAPABILITY, day, instrument) for day in sessions}
-            missing = required - demands.get(CAPABILITY, set())
+            required = {CoverageCell(CONTRACT_DAY, day, instrument) for day in sessions}
+            missing = required - demands.get(CONTRACT_DAY, set())
             if missing:
                 day = min(cell.day for cell in missing)
                 raise BatchError(
-                    f"daily {timing} requires a {CAPABILITY} row for {instrument} on {day}"
+                    f"daily {timing} requires a {CONTRACT_DAY} row for {instrument} on {day}"
                 )
         else:
             demands.setdefault(OPEN_CAPABILITY, set()).update(
