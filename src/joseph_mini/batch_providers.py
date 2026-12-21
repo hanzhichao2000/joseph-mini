@@ -84,9 +84,14 @@ def _insufficient_coverage(capability: str, gaps: Iterable[CoverageCell]) -> Bat
     dates = ", ".join(missing_days[:5])
     if len(missing_days) > 5:
         dates += ", …"
+    cells = sorted((str(cell.symbol), str(cell.day)) for cell in missing)
+    detail = ", ".join(f"{symbol} on {day}" for symbol, day in cells[:5])
+    if len(cells) > 5:
+        detail += ", …"
     return BatchError(
         f"insufficient coverage for {capability}: {len(missing)} missing cells"
         + (f" on {dates}" if dates else "")
+        + (f" ({detail})" if detail else "")
     )
 
 

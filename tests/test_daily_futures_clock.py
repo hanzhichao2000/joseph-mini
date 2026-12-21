@@ -318,6 +318,7 @@ def run_daily_batch(
     capacity=1,
     timing="next_open",
     bar_changes=None,
+    missing_close=False,
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     build = env_builder(tmp_path, monkeypatch)
@@ -431,7 +432,8 @@ def run_daily_batch(
                 close=bar.get("close", 3000),
                 volume=bar.get("volume", 100),
             )
-            data["contract-day"].append(physical)
+            if not (missing_close and bar["day"] == "2025-01-03"):
+                data["contract-day"].append(physical)
     data["trading_calendar"].extend(
         [
             {
@@ -735,6 +737,20 @@ def test_daily_stream_rejects_invalid_admitted_payload(monkeypatch, bad):
     monkeypatch.setattr("joseph_mini.daily_futures.open_stream", lambda *_: Stream())
     with pytest.raises(ValueError):
         list(_cell_events(SimpleNamespace(revision=None, provider=None), cell))
+
+
+def test_daily_next_close_missing_execution_row_names_cell_and_publishes_no_result(
+    tmp_path, monkeypatch
+):
+    from joseph_mini.batch import BatchError
+    from joseph_mini.weights import CONTRACT_DAY
+
+    with pytest.raises(BatchError) as exc:
+        run_daily_batch(tmp_path, monkeypatch, timing="next_close", missing_close=True)
+    assert CONTRACT_DAY in str(exc.value)
+    assert "CFFEX.IF2502" in str(exc.value)
+    assert "2025-01-03" in str(exc.value)
+    assert not (tmp_path / "out" / "manifest.json").exists()
 
 
 def test_daily_next_close_fills_and_settles_independently(tmp_path, monkeypatch):
