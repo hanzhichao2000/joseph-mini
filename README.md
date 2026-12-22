@@ -505,6 +505,11 @@ there and command `timing` `same_close`, so it matches that execution bar rather
 bar. The result metadata remains `decision_timing` `next_close` with `look_ahead_sensitive`
 false. Direct `DailySecurity` strategies with `next_close` are unsupported and rejected
 before replay. The owner reserves cash including estimated fees.
+Admission trims each target to affordable whole units. If an execution-day recheck finds a
+submitted buy order unaffordable at the latest execution price and fees, the owner cancels that
+whole order with reason `insufficient cash at execution`; it does not re-trim the order or cancel
+other affordable orders. Suspended or non-tradable members still skip the whole basket, separately
+from that cash cancellation; see the suspended-basket result note below.
 A gap that makes the outstanding purchase unaffordable cancels it before
 matching. A fresh decision uses actual holdings. Suspended sessions have no
 capacity. Fills debit or credit trade value and debit the reported fee once.
