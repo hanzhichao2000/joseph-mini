@@ -62,3 +62,11 @@ def test_reject_inconsistent_provenance(problem):
         sources.clear()
     with pytest.raises(ValueError, match="baseline"):
         require_pinned_authorities(result, batch())
+
+
+def test_canonical_marker_accepts_unchanged_historical_receipt():
+    result = batch()
+    result.run["contract_authority"]["capability"] = "future-contract-authority"
+    result.manifest["instances"][0]["provenance"][0]["capability"] = "future-contract-authority"
+    require_pinned_authorities(result, result)
+    assert result.run["contract_authority"]["receipt"]["capability_id"] == "contract-authority"

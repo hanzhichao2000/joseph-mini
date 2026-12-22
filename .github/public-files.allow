@@ -122,6 +122,8 @@ tests/test_composite_candidate.py
 tests/test_composite_multiselector.py
 tests/test_cross_day_external_fills.py
 tests/test_daily_futures_clock.py
+tests/test_daily_identity_guard.py
+tests/test_daily_native_cutover.py
 tests/test_daily_securities.py
 tests/test_daily_dynamic_roll.py
 tests/test_direct_execution_bypass.py

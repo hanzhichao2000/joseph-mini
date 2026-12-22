@@ -41,6 +41,7 @@ def exercise_day_transitions(monkeypatch, days):
     from joseph_mini.as_of import _WeightDecisionDeclaration
 
     events = fixture_events()
+    events["future-bar"] = events.pop("contract-day")
     events["signal"].append(
         (
             CUTS[0],
@@ -73,7 +74,7 @@ def exercise_day_transitions(monkeypatch, days):
         expected = ReferenceView(
             grouped_window(events, window, cutoff),
             capabilities=events.keys(),
-            dated_capabilities={"contract-day"},
+            dated_capabilities={"future-bar"},
             as_of=cutoff,
             day=day,
             calendar=CALENDAR,
@@ -97,7 +98,7 @@ def test_interleaved_trading_days_rebuild(monkeypatch):
 
 def test_non_next_session_rebuild(monkeypatch):
     views = exercise_day_transitions(monkeypatch, (CALENDAR[1], CALENDAR[0], CALENDAR[2]))
-    assert views[0].rows("contract-day")[0] is not views[1].rows("contract-day")[0]
+    assert views[0].rows("future-bar")[0] is not views[1].rows("future-bar")[0]
 
 
 def test_incremental_cutoff_visits_only_changed_rows(monkeypatch):

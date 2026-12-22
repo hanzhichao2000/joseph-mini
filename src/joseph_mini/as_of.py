@@ -313,7 +313,7 @@ def decision_view(view: AsOfView, validate: object) -> AsOfView:
             availability = row.get("availability")
             known = availability if isinstance(availability, Mapping) else {}
             identity = {"day", "timestamp", "known_at", "availability", "subject"}
-            if capability == "contract-day":
+            if capability == "future-bar":
                 validate(capability, (row,))
                 identity.update(("symbol", "product"))
             filtered.append(
@@ -332,7 +332,7 @@ def decision_view(view: AsOfView, validate: object) -> AsOfView:
 
 
 def validate_decision_rows(capability: str, rows: Iterable[Mapping[str, object]]) -> None:
-    if capability != "contract-day":
+    if capability != "future-bar":
         return
     from joseph_api.symbol_utils import extract_variety_and_date, validate_symbol_contract
 

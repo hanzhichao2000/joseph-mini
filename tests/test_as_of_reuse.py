@@ -34,7 +34,7 @@ def windows():
         for capability, rows in weight_rows().items()
     }
     calendar = tuple(
-        sorted({datetime.fromisoformat(row["day"]).date() for _, row in events["contract-day"]})
+        sorted({datetime.fromisoformat(row["day"]).date() for _, row in events["future-bar"]})
     )
     cutoffs = tuple(stamp for stamp, _ in events["example-bars"])
     for day in calendar:

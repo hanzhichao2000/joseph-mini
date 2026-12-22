@@ -144,9 +144,9 @@ def has_uncached_source(config: BatchConfig, providers: dict[str, Any]) -> bool:
                     expected_record=dal.expected_records.get(capability),
                     pinned_revisions=capability in dal.revisions
                     or capability in dal.replay_manifests,
-                    corporate_actions=capability == "daily_bars"
+                    corporate_actions=capability == "spot-bar"
                     and dal.corporate_actions is not None,
-                    contract_authority=capability == "contract-authority",
+                    contract_authority=capability == "future-contract-authority",
                 )
                 if policy.effective and getattr(providers[name], "memory_batch", False):
                     raise BatchError(f"provider {name!r} serves data in memory only")

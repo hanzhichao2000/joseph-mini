@@ -17,7 +17,7 @@ def test_catalog_and_observations_expose_only_current_scope(tmp_path, monkeypatc
     admitted = []
 
     def track_admit(config, capability, *args, **kwargs):
-        if capability in ("contract-catalog", "contract-observation"):
+        if capability in ("future-contract-catalog", "contract-observation"):
             admitted.append(capability)
         return original_admit(config, capability, *args, **kwargs)
 
@@ -60,12 +60,12 @@ def test_catalog_and_observations_expose_only_current_scope(tmp_path, monkeypatc
         for day in (date(2025, 1, 2), date(2025, 1, 3))
         for selector in ("CFFEX.IF%1", "CFFEX.IF%2")
     }
-    assert admitted.count("contract-catalog") == 1
+    assert admitted.count("future-contract-catalog") == 1
     assert admitted.count("contract-observation") == 1
     records = [
         p
         for p in output.manifest["instances"][0]["provenance"]
-        if p.get("capability") == "contract-catalog"
+        if p.get("capability") == "future-contract-catalog"
     ]
     assert records
     days = {

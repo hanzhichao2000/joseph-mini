@@ -241,10 +241,10 @@ def _trace_instance(instance):
         instance,
         days=((first_day, replace(first, orders=(*first.orders, rejected))), *instance.days[1:]),
         provenance=[
-            {"capability": "trading_calendar", "provider": "fixture", "revisions": []},
+            {"capability": "trading-calendar", "provider": "fixture", "revisions": []},
             *instance.provenance,
         ],
-        planning=[{"capability": "trading_calendar", "provider": "fixture", "revisions": []}],
+        planning=[{"capability": "trading-calendar", "provider": "fixture", "revisions": []}],
         sessions=(START,),
         identity={"name": "Example"},
         decisions=[
@@ -466,7 +466,7 @@ def test_v3_publishes_trace_and_run_metadata(tmp_path, instance):
     assert result.manifest["date_source"] == "cli" and result.manifest["run"] == "run.json"
     entry = result.manifest["instances"][0]
     assert entry["decisions_recorded"] is True
-    assert entry["provenance"][0]["capability"] == "trading_calendar"
+    assert entry["provenance"][0]["capability"] == "trading-calendar"
     tables = result.instances["strategy-1"].tables
     orders = tables["orders"].to_pylist()
     rejected = next(row for row in orders if row["status"] == "REJECTED")

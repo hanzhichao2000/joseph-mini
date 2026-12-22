@@ -262,17 +262,39 @@ def test_notebook_errors_hide_traceback_and_leave_unexpected_errors_visible(tmp_
         batch.load(source)
 
 
-def test_display_declared_inputs_and_price_policy(capsys, tmp_path):
+def test_display_universe_symbols_without_daily_price_policy(capsys, tmp_path):
     data = settings()
     data["decision_path"] = "composed"
-    data["dal"]["corporate_actions"] = {"source": "daily_bars"}
+    data["dal"]["corporate_actions"] = {"source": "spot-bar"}
+    data["universe"] = {
+        "symbols": [{"symbol": "SHFE.rb@1"}, {"symbol": "SHFE.cu*1"}],
+        "filters": {"futures": {"private": "hidden"}},
+    }
+    batch.show_config(batch.Config(data, tmp_path / "config.yaml"))
+    out = capsys.readouterr().out
+    assert "SHFE.rb@1, SHFE.cu*1" in out
+    assert "hidden" not in out
+    assert "raw close" not in out
+
+
+@pytest.mark.parametrize(
+    ("bars", "calendar"), [("spot-bar", "trading-calendar"), ("daily_bars", "trading_calendar")]
+)
+def test_display_declared_inputs_and_price_policy(capsys, tmp_path, bars, calendar):
+    data = settings()
+    data["decision_path"] = "composed"
+    data["universe"] = [{"symbol": "SSE.510300"}]
+    data["dal"]["sources"] = {bars: ["provider"], calendar: ["provider"]}
+    data["dal"]["corporate_actions"] = {"source": bars}
     data["strategies"][0]["schedule"] = {"at": "trading_day_close", "every_trading_days": 5}
     data["factors"] = [{"id": "f", "klass": "Momentum", "inputs": ["adj_close"]}]
     batch.show_config(batch.Config(data, tmp_path / "config.yaml"))
     out = capsys.readouterr().out
+    assert "SSE.510300" in out
+    assert f"Corporate actions: {bars}" in out
     assert "inputs=adj_close" in out
     assert "Execution and valuation: raw close" in out
-    data["dal"] = {"sources": {"futures_bars": ["provider"]}}
+    data["dal"] = {"sources": {"futures_open": ["provider"]}}
     data["execution"] = "next_open"
     batch.show_config(batch.Config(data, tmp_path / "config.yaml"))
     assert "raw close" not in capsys.readouterr().out

@@ -125,3 +125,77 @@ def test_reject_invalid_filter_threshold(tmp_path, config):
     config["universe"] = {"plugins": ["futures"], "filters": {"futures": {"min_volume": -1}}}
     with pytest.raises((ValidationError, ConfigError)):
         load(tmp_path, config)
+
+
+def test_universe_symbols_accept_candidates_selectors_fixed_and_optional_names(tmp_path, config):
+    config["strategies"][0]["params"] = {}
+    config["universe"] = {
+        "symbols": [
+            {"symbol": "SHFE.rb@1"},
+            {"symbol": "SHFE.cu*1", "name": "铜"},
+            {"symbol": "SHFE.ag2505"},
+        ],
+        "filters": {"futures": {"min_volume": 0, "min_sessions_before_expiry": 2}},
+    }
+    loaded = load(tmp_path, config)
+    assert [item.symbol for item in loaded.universe.symbols] == [
+        "SHFE.rb@1",
+        "SHFE.cu*1",
+        "SHFE.ag2505",
+    ]
+    assert loaded.universe.symbols[0].name is None
+    assert loaded.universe.symbols[1].name == "铜"
+    assert loaded.universe.filters == {
+        "futures": {"min_volume": 0, "min_sessions_before_expiry": 2}
+    }
+    assert loaded.filters is loaded.universe
+
+
+def test_universe_symbols_keep_external_plugins_explicit(tmp_path, config):
+    config["strategies"][0]["params"] = {}
+    config["universe"] = {
+        "symbols": [{"symbol": "SHFE.rb@1"}],
+        "filters": {"custom": {}},
+    }
+    with pytest.raises((ValidationError, ConfigError), match="(?i)filters require"):
+        load(tmp_path, config)
+    config["universe"]["plugins"] = ["custom"]
+    loaded = load(tmp_path, config)
+    assert loaded.universe.plugins == ["custom"]
+
+
+def test_universe_symbols_reject_nonempty_spot_filters(tmp_path, config):
+    config["strategies"][0]["params"] = {}
+    config["universe"] = {
+        "symbols": [{"symbol": "SHFE.rb@1"}],
+        "filters": {"spot": {"bad": 123}},
+    }
+    with pytest.raises((ValidationError, ConfigError), match="(?i)spot.*not implemented"):
+        load(tmp_path, config)
+    config["universe"]["filters"] = {"spot": {}}
+    assert load(tmp_path, config).universe.filters == {"spot": {}}
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("primary_instrument", "SHFE.rb*1"),
+        ("additional_instruments", ["SHFE.rb*1"]),
+        ("products", ["SHFE.rb"]),
+    ],
+)
+def test_universe_symbols_reject_repeated_strategy_instrument_fields(tmp_path, config, key, value):
+    config["universe"] = {"symbols": [{"symbol": "SHFE.rb@1"}]}
+    config["strategies"][0]["params"] = {key: value}
+    with pytest.raises((ValidationError, ConfigError), match=key):
+        load(tmp_path, config)
+
+
+def test_duplicate_products_never_allow_duplicate_symbols(tmp_path, config):
+    config["strategies"][0]["params"] = {}
+    config["universe"] = {
+        "allow_duplicate_products": True,
+        "symbols": [{"symbol": "SHFE.ag%1"}, {"symbol": "SHFE.ag%1"}],
+    }
+    with pytest.raises((ValidationError, ConfigError), match="duplicate Universe symbol"):
+        load(tmp_path, config)

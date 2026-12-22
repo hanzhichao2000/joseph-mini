@@ -58,7 +58,7 @@ def test_pinned_capabilities_use_independent_trusted_records_through_stream(tmp_
     from joseph_dal.coverage import Coverage
 
     day = date(2025, 1, 2)
-    capabilities = ("etf_daily_inputs", "trading_calendar")
+    capabilities = ("etf_daily_inputs", "trading-calendar")
     module = ModuleType("pinned_fixture")
     module.DAL_PROVIDERS = {}
     records = {}
@@ -146,9 +146,9 @@ def test_pinned_capabilities_use_independent_trusted_records_through_stream(tmp_
 
     for capability in capabilities:
         assert read(capability) == [{"capability": capability}]
-    (tmp_path / "trading_calendar.pin.json").write_text(records["etf_daily_inputs"].to_json())
+    (tmp_path / "trading-calendar.pin.json").write_text(records["etf_daily_inputs"].to_json())
     with pytest.raises(batch.BatchError):
-        read("trading_calendar")
+        read("trading-calendar")
     (tmp_path / "etf_daily_inputs.pin.json").unlink()
     with pytest.raises(batch.BatchError):
         read("etf_daily_inputs")

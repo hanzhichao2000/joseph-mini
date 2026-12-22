@@ -30,13 +30,13 @@ STRATEGIES = (
 )
 FIXED = (("CFFEX.IF2502", 0.6, "WeightStub"),)
 PINNED = (
-    "contract-bars-5m",
-    "contract-catalog",
-    "contract-day",
     "contract-observation",
     "example-bars",
     "execution-costs",
-    "trading_calendar",
+    "future-bar",
+    "future-bar-minute",
+    "future-contract-catalog",
+    "trading-calendar",
 )
 
 
@@ -46,7 +46,13 @@ def _cell(day):
 
 def _cells(capability, day, *symbols):
     return [
-        {"capability_id": capability, "day": day, "symbol": symbol} for symbol in sorted(symbols)
+        {
+            "capability_id": capability,
+            "day": day,
+            "symbol": symbol,
+            **({"interval": 5} if capability == "future-bar-minute" else {}),
+        }
+        for symbol in sorted(symbols)
     ]
 
 
@@ -269,23 +275,31 @@ def _rows(calendar_first="2024-12-10", expired=False):
                 }
             )
     return {
-        "trading_calendar": calendar,
+        "trading-calendar": calendar,
         "example-bars": example,
-        "contract-bars-5m": bars,
-        "contract-day": contract_day,
+        "future-bar-minute": bars,
+        "future-bar": contract_day,
         "execution-costs": costs,
-        "contract-catalog": catalog,
+        "future-contract-catalog": catalog,
         "contract-observation": observation,
     }
 
 
 def _config(build, data, name, revisions=None, strategies=STRATEGIES, selectors=True):
-    path = build(data, universe=None)
+    sources = {
+        key: ["fixture"]
+        for key in data
+        if selectors or key not in {"future-contract-catalog", "contract-observation"}
+    }
+    path = build(data, sources=sources, universe=None)
     config = yaml.safe_load(path.read_text())
     if selectors:
         config["universe"] = {"plugins": ["futures"], "filters": {}}
         config["dal"]["sources"].update(
-            {capability: ["fixture"] for capability in ("contract-catalog", "contract-observation")}
+            {
+                capability: ["fixture"]
+                for capability in ("future-contract-catalog", "contract-observation")
+            }
         )
     config["strategies"] = [
         {
@@ -428,18 +442,18 @@ def test_pinned_run_admits_each_capability_once_and_publishes_the_previous_bytes
     _run(tmp_path, _config(build, data, "previous", revisions), "previous")
     # The selectors ask for the same cells, so even the previous path shares their key.
     assert Counter(capability for kind, capability in previous.log if kind == "preflight") == {
-        "trading_calendar": len(STRATEGIES),
-        "contract-day": 1,
+        "trading-calendar": len(STRATEGIES),
+        "future-bar": 1,
         "example-bars": 1,
         "execution-costs": 1,
-        "contract-bars-5m": len(SESSIONS),
-        "contract-catalog": len(SESSIONS),
+        "future-bar-minute": len(SESSIONS),
+        "future-contract-catalog": len(SESSIONS),
         "contract-observation": len(SESSIONS),
     }
     retained = Counter(capability for capability, _ in previous.caches[0])
     # One retained result per strategy demand and per selector session, as before the change.
-    assert retained["contract-catalog"] == retained["contract-observation"] == len(SESSIONS)
-    assert retained["contract-bars-5m"] == len(SESSIONS)
+    assert retained["future-contract-catalog"] == retained["contract-observation"] == len(SESSIONS)
+    assert retained["future-bar-minute"] == len(SESSIONS)
 
     current = _record(monkeypatch)
     result = _run(tmp_path, _config(build, data, "window", revisions), "window")
@@ -482,10 +496,10 @@ def test_pinned_run_admits_each_capability_once_and_publishes_the_previous_bytes
                     == receipts[(entry["capability"], revision["revision_id"])]
                 )
     for index in range(len(STRATEGIES)):
-        catalog = _entries(result, index, "contract-catalog")
+        catalog = _entries(result, index, "future-contract-catalog")
         assert [len(item["revisions"]) for item in catalog] == [1] * len(SESSIONS)
         assert [item["revisions"][0]["scope"] for item in catalog] == [
-            _cells("contract-catalog", day, "CFFEX.IF") for day in HISTORY[:-1]
+            _cells("future-contract-catalog", day, "CFFEX.IF") for day in HISTORY[:-1]
         ]
         observation = _entries(result, index, "contract-observation")
         assert [len(item["revisions"]) for item in observation] == [1] * len(SESSIONS)
@@ -493,22 +507,22 @@ def test_pinned_run_admits_each_capability_once_and_publishes_the_previous_bytes
             _cells("contract-observation", day, "CFFEX.IF2502", "CFFEX.IF2503")
             for day in HISTORY[:-1]
         ]
-        bars = _entries(result, index, "contract-bars-5m")
+        bars = _entries(result, index, "future-bar-minute")
         assert sorted(item["revisions"][0]["scope"][0]["day"] for item in bars) == list(SESSIONS)
         assert all(
-            item["revisions"][0]["scope"] == _cells("contract-bars-5m", day, "IF")
+            item["revisions"][0]["scope"] == _cells("future-bar-minute", day, "IF")
             for item, day in zip(bars, SESSIONS, strict=True)
         )
-    calendar = _entries(result, 0, "trading_calendar")
+    calendar = _entries(result, 0, "trading-calendar")
     assert min(scope["day"] for scope in calendar[0]["revisions"][0]["scope"]) == "2024-12-12"
 
     # The single-pass projection equals the per-cell one the automatic path uses.
-    catalog = cache.pinned["contract-catalog"]
+    catalog = cache.pinned["future-contract-catalog"]
     assert batch._pinned_observation_superset(
         catalog.admitted
     ) == batch._catalog_observation_superset(
         SimpleNamespace(
-            capability="contract-catalog",
+            capability="future-contract-catalog",
             candidates=[(catalog.provider, catalog.admitted, catalog.gaps)],
         )
     )
@@ -588,15 +602,15 @@ def test_pinned_cells_no_strategy_declares_wait_for_the_session_that_needs_them(
 
     # Each uncovered demand is admitted once more without the cells it cannot cover.
     expected = Counter({capability: 1 for capability in PINNED})
-    expected["trading_calendar"] += 1
+    expected["trading-calendar"] += 1
     expected["contract-observation"] += 1
     assert (
         Counter(capability for kind, capability in current.log if kind == "preflight") == expected
     )
     _admitted_before_the_first_decision(current, len(PINNED) + 2)
     pinned = current.caches[0].pinned
-    assert pinned["trading_calendar"].gaps == {
-        CoverageCell("trading_calendar", date(2024, 12, day), None)
+    assert pinned["trading-calendar"].gaps == {
+        CoverageCell("trading-calendar", date(2024, 12, day), None)
         for day in (12, 13, 14, 15, 16, 17)
     }
     assert pinned["contract-observation"].gaps == {
@@ -606,9 +620,11 @@ def test_pinned_cells_no_strategy_declares_wait_for_the_session_that_needs_them(
     assert all(
         not window.gaps
         for capability, window in pinned.items()
-        if capability not in ("trading_calendar", "contract-observation")
+        if capability not in ("trading-calendar", "contract-observation")
     )
-    assert Counter(current.reads)["contract-catalog"] == len(revisions["contract-catalog"])
+    assert Counter(current.reads)["future-contract-catalog"] == len(
+        revisions["future-contract-catalog"]
+    )
 
 
 def test_pinned_calendar_covers_the_widest_planning_range_once(tmp_path, monkeypatch):
@@ -636,13 +652,13 @@ def test_pinned_calendar_covers_the_widest_planning_range_once(tmp_path, monkeyp
         return Counter(capability for kind, capability in seen.log if kind == "preflight")
 
     # Only the wide strategy's range reaches past the calendar in the previous path.
-    assert preflights(previous)["trading_calendar"] == len(STRATEGIES) + 1
+    assert preflights(previous)["trading-calendar"] == len(STRATEGIES) + 1
     # The calendar starts one day inside the widest estimated prefix: the strict attempt
     # reports that day, and the covered range is admitted once for every strategy.
-    assert preflights(current)["trading_calendar"] == 2
-    assert preflights(current)["contract-catalog"] == 1
-    assert current.caches[0].pinned["trading_calendar"].gaps == {
-        CoverageCell("trading_calendar", date(2024, 12, 9), None)
+    assert preflights(current)["trading-calendar"] == 2
+    assert preflights(current)["future-contract-catalog"] == 1
+    assert current.caches[0].pinned["trading-calendar"].gaps == {
+        CoverageCell("trading-calendar", date(2024, 12, 9), None)
     }
     _admitted_before_the_first_decision(current, len(PINNED) + 1)
 
@@ -665,6 +681,7 @@ def test_replay_manifests_keep_their_exact_demand_validation(tmp_path, monkeypat
                 "capability_id": capability,
                 "day": row["day"],
                 "symbol": row["subject"],
+                **({"interval": 5} if capability == "future-bar-minute" else {}),
             }
             for row in rows
         }
@@ -695,7 +712,7 @@ def test_replay_manifests_keep_their_exact_demand_validation(tmp_path, monkeypat
         if "-catalog" not in capability and "-observation" not in capability
     ]
 
-    path = build(_rows(), universe=None)
+    path = _config(build, _rows(), "manifest-config", strategies=FIXED, selectors=False)
     config = yaml.safe_load(path.read_text())
     config["dal"].pop("cache_dir")
     config["dal"]["replay_manifests"] = {}
@@ -710,7 +727,7 @@ def test_replay_manifests_keep_their_exact_demand_validation(tmp_path, monkeypat
     # A manifest is validated against each read's exact demand; no pinned window replaces it.
     assert seen.caches == []
     assert seen.manifested and all(seen.manifested)
-    assert seen.log[0][1] == "trading_calendar"
+    assert seen.log[0][1] == "trading-calendar"
     for name, table in baseline.instances["strategy-1"].tables.items():
         assert result.instances["strategy-1"].tables[name].equals(table), name
     for table in (tmp_path / "automatic" / "strategy-1").glob("*.parquet"):
@@ -749,5 +766,5 @@ def test_pinned_calendar_later_unadmitted_algorithm_stops_before_market_admissio
         _run(tmp_path, path, "pinned")
     assert len(created) == 2
     assert seen.log
-    assert all(capability == "trading_calendar" for _, capability in seen.log)
-    assert set(seen.reads) <= {"trading_calendar"}
+    assert all(capability == "trading-calendar" for _, capability in seen.log)
+    assert set(seen.reads) <= {"trading-calendar"}

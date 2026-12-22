@@ -85,8 +85,8 @@ def test_contract_day_identity_validation(symbol, product, subject, valid):
         "availability": {},
     }
     source = AsOfView(
-        {"contract-day": [row]},
-        capabilities={"contract-day"},
+        {"future-bar": [row]},
+        capabilities={"future-bar"},
         dated_capabilities=set(),
         as_of=EARLY,
         day=DAY,
@@ -94,7 +94,7 @@ def test_contract_day_identity_validation(symbol, product, subject, valid):
         lookback_sessions=0,
     )
     if valid:
-        result = _decision_view(source).rows("contract-day")[0]
+        result = _decision_view(source).rows("future-bar")[0]
         assert (result["symbol"], result["product"]) == (symbol, product)
     else:
         with pytest.raises(ValueError, match="invalid contract-day identity"):
@@ -151,9 +151,9 @@ def test_inconsistent_original_contract_subject_rejected_before_visibility(parse
     }
     with pytest.raises(ValueError, match="invalid contract-day identity"):
         if parsed:
-            _ParsedWindow({"contract-day": [(EARLY, row)]}, (DAY,))
+            _ParsedWindow({"future-bar": [(EARLY, row)]}, (DAY,))
         else:
-            _validate_decision_rows("contract-day", [row])
+            _validate_decision_rows("future-bar", [row])
 
 
 @pytest.mark.parametrize("subject_clock", [None, LATE])

@@ -201,7 +201,7 @@ def test_roll_closes_old_and_opens_new_once_with_costs():
         settlement_timestamp=first.settlement_timestamp,
         margin_rates=first.margin_rates,
     )
-    bars = r.load_bars(rows()["contract-bars-5m"])
+    bars = r.load_bars(rows()["future-bar-minute"])
     r.retain_bar_window(next_day, 0, [DAY, next_day], bars)
     for selector in (s1, s2):
         r.prepare_snapshot(
@@ -269,7 +269,7 @@ def test_next_open_exits_contract_filled_after_overnight_plan(replacement):
     first = run(DAY, STAMP.replace(hour=7, minute=0), ())
     assert not first.positions and not first.fills
     assert engine.unfinished_contracts == {old}
-    bars = replay.load_bars(rows()["contract-bars-5m"])
+    bars = replay.load_bars(rows()["future-bar-minute"])
     replay.retain_bar_window(next_day, 0, calendar, bars)
     plugin = Plugin(dict.fromkeys(selectors, replacement))
     for selector in selectors:
@@ -295,15 +295,15 @@ def test_fixed_contract_without_catalog_authority_fails_closed():
 def replay_two_stamps(order="ab", *, cross_product=False, close_second=False, listed=False):
     events = rows()
     later = STAMP.replace(hour=7, minute=0)
-    for row in events["contract-bars-5m"]:
+    for row in events["future-bar-minute"]:
         if datetime.fromisoformat(row["timestamp"]) == later:
             row.update(open=3300.0, high=3300.0, low=3300.0, close=3300.0)
     if cross_product:
-        for capability in ("contract-bars-5m", "contract-day"):
+        for capability in ("future-bar-minute", "future-bar"):
             for row in events[capability]:
                 if row["symbol"] == "CFFEX.IF2503":
                     row.update(symbol="CFFEX.IH2503", subject="IH")
-                    if capability == "contract-day":
+                    if capability == "future-bar":
                         row["product"] = "IH"
     replay = WeightReplay(
         ("IF", "IH") if cross_product else ("IF",),

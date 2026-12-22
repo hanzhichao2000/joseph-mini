@@ -8,7 +8,7 @@ from test_batch_universe_wiring import (
 from test_batch_weights import env_builder, run
 
 
-def install_composite(monkeypatch):
+def install_composite(monkeypatch, first="CFFEX.IF%1", second="CFFEX.IF%2"):
     import weight_stub
 
     def decide_composite(self, stamp, view):
@@ -23,8 +23,8 @@ def install_composite(monkeypatch):
         )
         self.decisions.append(row)
         return [
-            {"signal": "first", "as_of": stamp, "selector": "CFFEX.IF%1", "weight": 0.3},
-            {"signal": "second", "as_of": stamp, "selector": "CFFEX.IF%2", "weight": 0.2},
+            {"signal": "first", "as_of": stamp, "selector": first, "weight": 0.3},
+            {"signal": "second", "as_of": stamp, "selector": second, "weight": 0.2},
         ]
 
     monkeypatch.setattr(weight_stub.WeightStub, "decide_composite", decide_composite, raising=False)
@@ -85,3 +85,47 @@ def test_snapshot_set_is_rolled_back_if_second_resolution_fails(tmp_path, monkey
     with pytest.raises(Exception, match="synthetic second selector failure"):
         run(tmp_path, path)
     assert saved and not saved[0]._daily_snapshots and not saved[0]._selector_snapshots
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "same_contract"),
+    [
+        ("SHFE.rb%1", "SHFE.rb*1", True),
+        ("SHFE.rb@1", "SHFE.rb*1", False),
+        ("SHFE.rb2503", "SHFE.rb*1", True),
+        ("SHFE.rb2502", "SHFE.rb2503", False),
+    ],
+)
+def test_explicit_duplicate_products_resolve_and_net(
+    tmp_path, monkeypatch, first, second, same_contract
+):
+    import yaml
+    from test_batch_universe_wiring import _shfe_selector_data
+
+    build = env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    install_composite(monkeypatch, first, second)
+    data = _shfe_selector_data()
+    path = _selector_config(build, data)
+    config = yaml.safe_load(path.read_text())
+    config["strategies"][0]["params"] = {}
+    config["accounts"][0]["fractional_diagnostic"] = False
+    config["accounts"][0]["initial_capital"] = 9_000_000
+    config["universe"] = {
+        "allow_duplicate_products": True,
+        "symbols": [{"symbol": first}, {"symbol": second}],
+    }
+    path.write_text(yaml.safe_dump(config))
+    result = run(tmp_path, path)
+    entries = result.run["strategies"][0]["universe"]
+    assert {r["selector"] for e in entries for r in e["receipts"]} == {first, second}
+    fills = result.instances["strategy-1"].tables["fills"].to_pylist()
+    opened = [f for f in fills if f["offset"] == "OPEN"]
+    expected = {"SHFE.rb2503"} if same_contract else {"SHFE.rb2502", "SHFE.rb2503"}
+    assert {f["symbol"] for f in opened} == expected
+    assert len(opened) == len(expected)
+    expected_quantities = (
+        {"SHFE.rb2503": 5} if same_contract else {"SHFE.rb2502": 3, "SHFE.rb2503": 2}
+    )
+    assert {f["symbol"]: f["fill_quantity"] for f in opened} == expected_quantities
+    assert sum(f["fee"] for f in opened) == pytest.approx(450)

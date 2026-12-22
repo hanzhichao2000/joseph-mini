@@ -99,6 +99,14 @@ def _public_name(value: Any) -> str:
     return value
 
 
+def _public_symbol(value: Any) -> str:
+    if isinstance(value, str) and re.fullmatch(
+        r"[A-Za-z0-9_]+[.][A-Za-z0-9_]+[@*%$][1-9][0-9]*", value
+    ):
+        return value
+    return _public_name(value)
+
+
 def show_config(config: Config) -> None:
     """Show grouped declarations without paths or unapproved parameters."""
     from datetime import date
@@ -114,21 +122,24 @@ def show_config(config: Config) -> None:
     mode = _public_name(data.get("mode", "event"))
     groups["Run"] = [f"{dates[0]} to {dates[1]} · {mode}"]
     universe = data.get("universe", [])
-    if isinstance(universe, list) and universe:
-        groups["Universe"] = [", ".join(_public_name(item["symbol"]) for item in universe)]
+    symbols = universe.get("symbols") if isinstance(universe, dict) else universe
+    if isinstance(symbols, list) and symbols:
+        groups["Universe"] = [", ".join(_public_symbol(item["symbol"]) for item in symbols)]
     dal = data.get("dal", {})
+    actions = dal.get("corporate_actions") if isinstance(dal, dict) else None
+    daily_actions = actions in ({"source": "spot-bar"}, {"source": "daily_bars"})
     if isinstance(dal, dict) and isinstance(dal.get("sources"), dict):
         groups["Data sources"] = [
             f"{_public_name(name)}: {', '.join(_public_name(item) for item in providers)}"
             for name, providers in dal["sources"].items()
         ]
-        if dal.get("corporate_actions") == {"source": "daily_bars"}:
-            groups["Data sources"].append("Corporate actions: daily_bars")
+        if daily_actions and isinstance(actions, dict):
+            groups["Data sources"].append(f"Corporate actions: {actions['source']}")
     if (
         data.get("decision_path") == "composed"
         and isinstance(universe, list)
         and isinstance(dal, dict)
-        and dal.get("corporate_actions") == {"source": "daily_bars"}
+        and daily_actions
         and data.get("execution", "immediate") == "immediate"
         and all(
             item.get("schedule", {}).get("at") == "trading_day_close"

@@ -25,7 +25,7 @@ def _window_replay_fixture(tmp_path, monkeypatch):
     config_path = env_builder(tmp_path, monkeypatch)(rows())
     baseline = run(tmp_path, config_path, "baseline")
     config = yaml.safe_load(config_path.read_text())
-    config["dal"]["sources"]["contract-authority"] = ["fixture"]
+    config["dal"]["sources"]["future-contract-authority"] = ["fixture"]
     config_path.write_text(yaml.safe_dump(config))
     revisions = []
 
@@ -53,7 +53,7 @@ def _window_replay_fixture(tmp_path, monkeypatch):
             cache.windows[capability] = window
             revisions.extend(scoped.revision for scoped in result.revisions)
         cache.window_mode = True
-        return {"capability": "contract-authority", "pinned": False, "receipt": {}}
+        return {"capability": "future-contract-authority", "pinned": False, "receipt": {}}
 
     monkeypatch.setattr(batch, "resolve_authority", lambda *args: None)
     monkeypatch.setattr(batch, "_prepare_window_admissions", prepare)
@@ -105,7 +105,7 @@ def test_window_replay_enters_replay_verification_and_reduces_receipt_walks(tmp_
         json.loads(path.read_text())["capability_id"]: path
         for path in (tmp_path / "window-work" / "cache").rglob("receipt.json")
     }
-    assert receipts["execution-costs"].parent.parent == receipts["contract-bars-5m"].parent.parent
+    assert receipts["execution-costs"].parent.parent == receipts["future-bar-minute"].parent.parent
     assert all(
         table.equals(actual.instances["strategy-1"].tables[name])
         for name, table in baseline.instances["strategy-1"].tables.items()
@@ -178,7 +178,7 @@ def test_weight_window_path_matches_legacy_tables_through_batch(tmp_path, monkey
     run(tmp_path, pinned_path, "pinned")
     for path in (tmp_path / "baseline" / "strategy-1").glob("*.parquet"):
         assert path.read_bytes() == (tmp_path / "pinned" / "strategy-1" / path.name).read_bytes()
-    config["dal"]["sources"]["contract-authority"] = ["fixture"]
+    config["dal"]["sources"]["future-contract-authority"] = ["fixture"]
     config_path.write_text(yaml.safe_dump(config))
 
     def prepare(
@@ -206,7 +206,7 @@ def test_weight_window_path_matches_legacy_tables_through_batch(tmp_path, monkey
             window.candidates = [(provider, result, frozenset())]
             admission_cache.windows[capability] = window
         admission_cache.window_mode = True
-        return {"capability": "contract-authority", "pinned": False, "receipt": {}}
+        return {"capability": "future-contract-authority", "pinned": False, "receipt": {}}
 
     monkeypatch.setattr(batch, "resolve_authority", lambda *args: None)
     monkeypatch.setattr(batch, "_prepare_window_admissions", prepare)
@@ -219,13 +219,14 @@ def test_weight_window_path_matches_legacy_tables_through_batch(tmp_path, monkey
 
     provenance = resolve_manifest_receipts(actual.manifest)["instances"][0]["provenance"]
     assert any(
-        item["capability"] == "contract-authority" and not item["pinned"] for item in provenance
+        item["capability"] == "future-contract-authority" and not item["pinned"]
+        for item in provenance
     )
     assert any(row.get("receipt") for item in provenance for row in item.get("revisions", []))
 
     def prepare_gap(*args, **kwargs):
         result = prepare(*args, **kwargs)
-        window = args[4].windows["contract-bars-5m"]
+        window = args[4].windows["future-bar-minute"]
         provider, admitted, _ = window.candidates[0]
         missing = frozenset(cell for cell in window.cells if cell.day == date(2025, 1, 3))
         remaining = tuple(
@@ -268,7 +269,7 @@ def test_selector_fresh_shared_cache_replays_without_new_admissions(tmp_path, mo
     monkeypatch.setattr(WeightStub, "__init__", init)
     run(tmp_path, config_path, "selector-baseline")
     config = yaml.safe_load(config_path.read_text())
-    config["dal"]["sources"]["contract-authority"] = ["fixture"]
+    config["dal"]["sources"]["future-contract-authority"] = ["fixture"]
     config_path.write_text(yaml.safe_dump(config))
     revisions = {}
     dynamic = []
@@ -289,11 +290,11 @@ def test_selector_fresh_shared_cache_replays_without_new_admissions(tmp_path, mo
         demands = {
             cap: set(cells) for cap, cells in instance.demands.items() if cap in batch._GOVERNED
         }
-        demands["contract-catalog"] = set(
+        demands["future-contract-catalog"] = set(
             plugin.expand([strategy.primary_instrument], previous, {}).items
         )
-        demands["contract-bars-5m"] = {
-            batch.CoverageCell("contract-bars-5m", day, product)
+        demands["future-bar-minute"] = {
+            batch.CoverageCell("future-bar-minute", day, product, 5)
             for day in strategy.sessions
             for product in strategy.products
         }
@@ -320,10 +321,10 @@ def test_selector_fresh_shared_cache_replays_without_new_admissions(tmp_path, mo
             add(capability, cells)
         add(
             "contract-observation",
-            batch._catalog_observation_superset(cache.windows["contract-catalog"]),
+            batch._catalog_observation_superset(cache.windows["future-contract-catalog"]),
         )
         cache.window_mode = True
-        return {"capability": "contract-authority", "pinned": False, "receipt": {}}
+        return {"capability": "future-contract-authority", "pinned": False, "receipt": {}}
 
     def active():
         items = [revision for group in revisions.values() for revision in group]
@@ -354,19 +355,21 @@ def test_selector_fresh_shared_cache_replays_without_new_admissions(tmp_path, mo
     monkeypatch.setattr(batch, "_admit_cached", cached)
     monkeypatch.setattr(WeightStub, "decide", decide)
     run(tmp_path, config_path, "selector-window")
-    assert all(revisions[capability] for capability in ("contract-catalog", "contract-observation"))
+    assert all(
+        revisions[capability] for capability in ("future-contract-catalog", "contract-observation")
+    )
     assert coverage and all(coverage)
-    assert {"contract-catalog", "contract-observation"} <= set(dynamic)
+    assert {"future-contract-catalog", "contract-observation"} <= set(dynamic)
     assert not admissions
     receipts = {
         json.loads(path.read_text())["capability_id"]: path
         for path in (tmp_path / "selector-window-work" / "cache").rglob("receipt.json")
     }
     capabilities = (
-        "contract-catalog",
+        "future-contract-catalog",
         "contract-observation",
-        "contract-bars-5m",
-        "contract-day",
+        "future-bar-minute",
+        "future-bar",
         "execution-costs",
     )
     assert len({receipts[capability].parent.parent for capability in capabilities}) == 1
@@ -397,13 +400,13 @@ def test_no_pick_does_not_require_a_missing_session_bar_through_batch(tmp_path, 
 
     monkeypatch.setattr(WeightStub, "__init__", init)
     baseline = run(tmp_path, config_path, "null-baseline")
-    data["contract-bars-5m"] = [
-        row for row in data["contract-bars-5m"] if row["day"] != "2025-01-03"
+    data["future-bar-minute"] = [
+        row for row in data["future-bar-minute"] if row["day"] != "2025-01-03"
     ]
     config_path = _selector_config(build, data)
     config = yaml.safe_load(config_path.read_text())
     config["strategies"][0]["params"]["weight"] = 0.0
-    config["dal"]["sources"]["contract-authority"] = ["fixture"]
+    config["dal"]["sources"]["future-contract-authority"] = ["fixture"]
     config_path.write_text(yaml.safe_dump(config))
 
     def prepare(config, instances, providers, universe_plugins, cache, *, work_dir, cache_dir):
@@ -415,11 +418,11 @@ def test_no_pick_does_not_require_a_missing_session_bar_through_batch(tmp_path, 
         demands = {
             cap: set(cells) for cap, cells in instance.demands.items() if cap in batch._GOVERNED
         }
-        demands["contract-catalog"] = set(
+        demands["future-contract-catalog"] = set(
             plugin.expand([strategy.primary_instrument], previous, {}).items
         )
-        demands["contract-bars-5m"] = {
-            batch.CoverageCell("contract-bars-5m", day, product)
+        demands["future-bar-minute"] = {
+            batch.CoverageCell("future-bar-minute", day, product, 5)
             for day in strategy.sessions
             for product in strategy.products
         }
@@ -452,15 +455,15 @@ def test_no_pick_does_not_require_a_missing_session_bar_through_batch(tmp_path, 
             missing = frozenset(
                 cell
                 for cell in cells
-                if capability == "contract-bars-5m" and cell.day == date(2025, 1, 3)
+                if capability == "future-bar-minute" and cell.day == date(2025, 1, 3)
             )
             add(capability, cells, missing)
         add(
             "contract-observation",
-            batch._catalog_observation_superset(cache.windows["contract-catalog"]),
+            batch._catalog_observation_superset(cache.windows["future-contract-catalog"]),
         )
         cache.window_mode = True
-        return {"capability": "contract-authority", "pinned": False, "receipt": {}}
+        return {"capability": "future-contract-authority", "pinned": False, "receipt": {}}
 
     monkeypatch.setattr(batch, "resolve_authority", lambda *args: None)
     monkeypatch.setattr(batch, "_prepare_window_admissions", prepare)
@@ -476,11 +479,11 @@ def test_no_pick_does_not_require_a_missing_session_bar_through_batch(tmp_path, 
 
     # Keep the same missing bar, but make its session resolve a contract.
     required = _selector_data_with_null_on(None)
-    required["contract-bars-5m"] = data["contract-bars-5m"]
+    required["future-bar-minute"] = data["future-bar-minute"]
     config_path = _selector_config(build, required)
     config = yaml.safe_load(config_path.read_text())
     config["strategies"][0]["params"]["weight"] = 0.0
-    config["dal"]["sources"]["contract-authority"] = ["fixture"]
+    config["dal"]["sources"]["future-contract-authority"] = ["fixture"]
     config_path.write_text(yaml.safe_dump(config))
     decisions = []
     original_decide = WeightStub.decide
@@ -537,7 +540,7 @@ def test_window_incremental_clock_matches_non_history_tables_and_keeps_clock_pro
         revisions.setdefault(capability, []).append(str(receipt.parent))
     pinned = yaml.safe_load(config_path.read_text())
     pinned["dal"].pop("cache_dir")
-    pinned["dal"]["sources"].pop("contract-authority")
+    pinned["dal"]["sources"].pop("future-contract-authority")
     pinned["dal"]["revisions"] = revisions
     pinned_path = tmp_path / "pinned.yaml"
     pinned_path.write_text(yaml.safe_dump(pinned))

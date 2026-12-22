@@ -179,7 +179,7 @@ def test_window_does_not_admit_shadowed_provider(tmp_path, monkeypatch):
 
 
 def test_catalog_projection_reads_each_revision_once_and_uses_the_coverage_cell(tmp_path):
-    capability = "contract-catalog"
+    capability = "future-contract-catalog"
     first = CoverageCell(capability, date(2025, 1, 2), "CFFEX.IF")
     second = CoverageCell(capability, date(2025, 1, 3), "CFFEX.IF")
     empty = CoverageCell(capability, second.day, "CFFEX.IM")
@@ -358,7 +358,9 @@ def test_authority_checks_selected_fragment_records_and_records_receipt(tmp_path
 
     first = revision("first", "bars", b"first")
     second = revision("second", "bars", b"second")
-    authority = revision("authority", "contract-authority", authority_lineage([first.record]))
+    authority = revision(
+        "authority", "future-contract-authority", authority_lineage([first.record])
+    )
     cell = CoverageCell("bars", date(2025, 1, 2), "IF")
 
     def selected(*revisions):

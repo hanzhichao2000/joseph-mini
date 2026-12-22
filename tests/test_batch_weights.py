@@ -12,10 +12,10 @@ from joseph_mini.batch_results import read_results
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "examples" / "batch-fixture"
 CAPABILITIES = (
-    "trading_calendar",
+    "trading-calendar",
     "example-bars",
-    "contract-bars-5m",
-    "contract-day",
+    "future-bar-minute",
+    "future-bar",
     "execution-costs",
 )
 RULE = {"name": "oi", "version": "1", "metric": "open_interest"}
@@ -122,7 +122,7 @@ def rows(prior=True):
         for symbol in ("CFFEX.IF2502", "CFFEX.IF2503", "CFFEX.IH2502")
     ]
     return {
-        "trading_calendar": calendar,
+        "trading-calendar": calendar,
         "example-bars": [
             {
                 "day": day,
@@ -134,8 +134,8 @@ def rows(prior=True):
             for day in ("2025-01-02", "2025-01-03")
             for clock in ("09:35", "15:00")
         ],
-        "contract-bars-5m": bars,
-        "contract-day": contract_day,
+        "future-bar-minute": bars,
+        "future-bar": contract_day,
         "execution-costs": execution_costs,
     }
 
@@ -216,7 +216,7 @@ def run(tmp_path, config, output="out"):
 
 def test_post_eod_requires_authoritative_session_close(tmp_path, env):
     data = rows()
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["day"] >= "2025-01-02":
             row["availability"]["settle"] = shanghai(row["day"], "16:00")
     path = env(data)
@@ -231,7 +231,7 @@ def test_post_eod_requires_authoritative_session_close(tmp_path, env):
 
 def test_post_eod_settlement_uses_explicit_cutoffs_and_real_final_bar(tmp_path, env):
     data = rows()
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["day"] >= "2025-01-02":
             row["availability"]["settle"] = shanghai(row["day"], "16:00")
     path = env(data)
@@ -303,7 +303,7 @@ def test_settlement_without_availability_is_rejected_only_in_post_eod_mode():
 @pytest.mark.parametrize("clock", [None, "17:01"])
 def test_post_eod_rejects_missing_or_late_row_known_at(tmp_path, env, clock):
     data = rows()
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["day"] >= "2025-01-02":
             row["availability"]["settle"] = shanghai(row["day"], "16:00")
         if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2502":
@@ -336,7 +336,7 @@ def test_post_eod_cutoff_must_follow_all_bars(tmp_path, env, clock):
 @pytest.mark.parametrize("clock", [None, "17:01"])
 def test_post_eod_rejects_missing_or_late_settlement_clock(tmp_path, env, clock):
     data = rows()
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2502":
             row["availability"]["settle"] = shanghai(row["day"], clock) if clock else None
     path = env(data)
@@ -366,9 +366,9 @@ def test_post_eod_rejects_settlement_clock_before_observation(tmp_path, env):
 @pytest.mark.parametrize("empty", [False, True])
 def test_post_eod_rejects_incomplete_or_empty_session(tmp_path, env, empty):
     data = rows()
-    data["contract-bars-5m"] = [
+    data["future-bar-minute"] = [
         row
-        for row in data["contract-bars-5m"]
+        for row in data["future-bar-minute"]
         if row["day"] != "2025-01-02"
         or (not empty and row["timestamp"] != shanghai("2025-01-02", "15:00"))
     ]
@@ -402,7 +402,7 @@ def test_post_eod_rejects_late_final_bar_arrival(tmp_path, env, monkeypatch):
 
     monkeypatch.setattr(WeightReplay, "load_bars", late_final)
     data = rows()
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["day"] >= "2025-01-02":
             row["availability"]["settle"] = shanghai(row["day"], "16:00")
     path = env(data)
@@ -419,18 +419,18 @@ def test_post_eod_rejects_late_final_bar_arrival(tmp_path, env, monkeypatch):
 
 def test_post_eod_rejects_stale_bar_for_held_symbol(tmp_path, env):
     data = rows()
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["day"] >= "2025-01-02":
             row["availability"]["settle"] = shanghai(row["day"], "16:00")
     extra = next(
         row.copy()
-        for row in data["contract-bars-5m"]
+        for row in data["future-bar-minute"]
         if row["day"] == "2025-01-03"
         and row["symbol"] == "CFFEX.IF2503"
         and row["timestamp"] == shanghai("2025-01-03", "15:00")
     )
     extra["timestamp"] = shanghai("2025-01-03", "15:05")
-    data["contract-bars-5m"].append(extra)
+    data["future-bar-minute"].append(extra)
     path = env(data)
     config = yaml.safe_load(path.read_text())
     config["settlement_cutoffs"] = {
@@ -445,12 +445,12 @@ def test_post_eod_rejects_stale_bar_for_held_symbol(tmp_path, env):
 
 def test_post_eod_rejects_next_session_bar_before_prior_settlement(tmp_path, env):
     data = rows()
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["day"] >= "2025-01-02":
             row["availability"]["settle"] = shanghai(row["day"], "16:00")
-    bar = next(row.copy() for row in data["contract-bars-5m"] if row["day"] == "2025-01-03")
+    bar = next(row.copy() for row in data["future-bar-minute"] if row["day"] == "2025-01-03")
     bar["timestamp"] = shanghai("2025-01-02", "16:30")
-    data["contract-bars-5m"].append(bar)
+    data["future-bar-minute"].append(bar)
     path = env(data)
     config = yaml.safe_load(path.read_text())
     config["settlement_cutoffs"] = {
@@ -517,12 +517,12 @@ def test_invalid_weight_declaration_fails_before_provider_access(
 def test_framework_demand_cannot_serve_as_the_strategy_clock(tmp_path, env, monkeypatch):
     from weight_stub import WeightStub
 
-    monkeypatch.setattr(WeightStub, "clock", "contract-bars-5m", raising=False)
+    monkeypatch.setattr(WeightStub, "clock", "future-bar-minute", raising=False)
     monkeypatch.setattr(WeightStub, "lookback_sessions", 0, raising=False)
     monkeypatch.setattr(WeightStub, "decide", lambda *_: (), raising=False)
     calls = tmp_path / "provider-calls"
     monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_CALLS", str(calls))
-    with pytest.raises(BatchError, match=r"clock 'contract-bars-5m'.*strategy demand"):
+    with pytest.raises(BatchError, match=r"clock 'future-bar-minute'.*strategy demand"):
         run(tmp_path, env(rows()))
     assert calls.read_text().splitlines() == ["construct", "authenticate", "source"]
     assert not (tmp_path / "out").exists()
@@ -610,8 +610,8 @@ def test_weight_decide_uses_admitted_clock_and_bounded_strategy_rows(tmp_path, e
 
         def decide(self, as_of, view):
             assert as_of == view.as_of and as_of.utcoffset() is not None
-            with pytest.raises(ValueError, match="contract-bars-5m"):
-                view.rows("contract-bars-5m")
+            with pytest.raises(ValueError, match="future-bar-minute"):
+                view.rows("future-bar-minute")
             visible = view.rows(self.clock)
             with pytest.raises(TypeError):
                 visible[0]["close"] = -1.0
@@ -637,11 +637,11 @@ def test_strategy_decision_ignores_unknown_contract_day_field(tmp_path, env, mon
     def demands(self, start, end):
         return [
             *original_demands(self, start, end),
-            *(CoverageCell("contract-day", day, "IF") for day in self.sessions),
+            *(CoverageCell("future-bar", day, "IF") for day in self.sessions),
         ]
 
     def decide(self, as_of, view):
-        values = [row.get("signal", 0) for row in view.rows("contract-day")]
+        values = [row.get("signal", 0) for row in view.rows("future-bar")]
         weight = 0.6 if max(values, default=0) > 100 else 0.0
         observed.append(weight)
         self.weight = weight
@@ -650,7 +650,7 @@ def test_strategy_decision_ignores_unknown_contract_day_field(tmp_path, env, mon
     monkeypatch.setattr(WeightStub, "demands", demands)
     monkeypatch.setattr(WeightStub, "decide", decide)
     data = rows()
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         row["signal"] = 999
         if clock != "missing":
             row["availability"]["signal"] = row["known_at"] if clock == "known" else None
@@ -693,7 +693,7 @@ def test_shared_clock_uses_dal_stamp_and_only_strategy_owned_cells(tmp_path, env
         return iter(sorted(events, key=lambda event: event[1]))
 
     def demands(self, start, end):
-        return [CoverageCell(self.clock, day, "IF") for day in (warmup, first)]
+        return [CoverageCell(self.clock, day, "IF", 5) for day in (warmup, first)]
 
     calls = []
 
@@ -746,7 +746,7 @@ def test_weight_inputs_decode_one_replay_day_at_a_time(tmp_path, env, monkeypatc
 
     def merged_events(capability, result, cells=None):
         for stamp, row in original_merge(capability, result, cells):
-            if capability in ("example-bars", "contract-bars-5m"):
+            if capability in ("example-bars", "future-bar-minute"):
                 reads.append(row["day"])
             yield stamp, row
 
@@ -789,16 +789,16 @@ def test_interleaved_trading_days_decide_in_trading_day_order(
         if day == first or civil_day == second or overlapping_execution:
             for symbol in ("CFFEX.IF2502", "CFFEX.IF2503"):
                 bars.append(
-                    dict(data["contract-bars-5m"][0], day=day, symbol=symbol, timestamp=stamp)
+                    dict(data["future-bar-minute"][0], day=day, symbol=symbol, timestamp=stamp)
                 )
     bars.extend(
         row
-        for row in data["contract-bars-5m"]
+        for row in data["future-bar-minute"]
         if row["day"] == second and row["timestamp"] == shanghai(second, "15:00")
     )
     data["example-bars"] = signals
-    data["contract-bars-5m"] = bars
-    for row in data["contract-day"]:
+    data["future-bar-minute"] = bars
+    for row in data["future-bar"]:
         if row["day"] == first:
             row.update(timestamp=shanghai(first, "22:10"), known_at=shanghai(first, "22:10"))
 
@@ -895,7 +895,7 @@ def test_weight_replay_retains_each_contract_day_row_once():
             return sum(row_references(item) for item in value)
         return 0
 
-    assert row_references(vars(replay)) == len(data["contract-day"])
+    assert row_references(vars(replay)) == len(data["future-bar"])
 
 
 def test_load_bars_retains_window_rows():
@@ -1064,13 +1064,13 @@ def test_weight_replay_retains_bar_window_by_trading_session(tmp_path, env, monk
     original_demands = WeightStub.demands
 
     def demands(self, start, end):
-        return [*original_demands(self, start, end), CoverageCell(CONTRACT_BARS, warmup, "IF")]
+        return [*original_demands(self, start, end), CoverageCell(CONTRACT_BARS, warmup, "IF", 5)]
 
     monkeypatch.setattr(WeightStub, "demands", demands)
     monkeypatch.setattr(WeightStub, "lookback_sessions", lookback, raising=False)
     data = rows()
     for day in ("2025-01-04", "2025-01-05", "2025-01-06"):
-        data["trading_calendar"].append(
+        data["trading-calendar"].append(
             {
                 "day": day,
                 "subject": None,
@@ -1078,7 +1078,7 @@ def test_weight_replay_retains_bar_window_by_trading_session(tmp_path, env, monk
                 "is_trading": day.endswith("06"),
             }
         )
-    for capability in (CONTRACT_BARS, "example-bars", "contract-day"):
+    for capability in (CONTRACT_BARS, "example-bars", "future-bar"):
         for row in list(data[capability]):
             if row["day"] == friday.isoformat():
                 monday_row = dict(row, day=monday.isoformat())
@@ -1089,7 +1089,7 @@ def test_weight_replay_retains_bar_window_by_trading_session(tmp_path, env, monk
                         ).isoformat()
                 data[capability].append(monday_row)
     late_close = shanghai(first.isoformat(), "21:10")
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["day"] == first.isoformat():
             row.update(timestamp=late_close, known_at=late_close)
     morning = data[CONTRACT_BARS][0]
@@ -1170,7 +1170,7 @@ def test_economic_field_reuses_resolution_for_session(monkeypatch):
         strategy,
     )
     calendar = tuple(date.fromisoformat(day) for day in trading_days())
-    replay.load({"contract-day": rows()["contract-day"]}, calendar)
+    replay.load({"future-bar": rows()["future-bar"]}, calendar)
     count = 0
     original = replay._field_clock
 
@@ -1348,7 +1348,7 @@ def test_fixed_contract_does_not_require_legacy_initial_state(tmp_path, env):
 
 def test_framework_demands_need_sources(tmp_path, env):
     data = rows()
-    sources = {c: ["fixture"] for c in CAPABILITIES if c != "contract-day"}
+    sources = {c: ["fixture"] for c in CAPABILITIES if c != "future-bar"}
     with pytest.raises(BatchError, match="configure sources for each demand"):
         run(tmp_path, env(data, sources=sources))
 
@@ -1356,10 +1356,10 @@ def test_framework_demands_need_sources(tmp_path, env):
 def _after_cut_rows():
     """The 15:00 bars and the end-of-day open interest of 2025-01-02 favour IF2503."""
     data = rows()
-    for row in data["contract-bars-5m"]:
+    for row in data["future-bar-minute"]:
         if row["day"] == "2025-01-02" and row["timestamp"].endswith("07:00:00+00:00"):
             row.update(open=3100.0, high=3100.0, low=3100.0, close=3100.0)
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2503":
             row["open_interest"] = 9000.0
             row["availability"]["open_interest"] = shanghai("2025-01-02", "15:00")
@@ -1478,7 +1478,7 @@ def test_target_context_uses_only_economics_published_by_the_decision(tmp_path, 
     monkeypatch.setattr(WeightStub, "decide", decide)
     early = rows()
     late = rows()
-    for row in late["contract-day"]:
+    for row in late["future-bar"]:
         if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2502":
             row["multiplier"] = 600.0
             row["availability"]["multiplier"] = shanghai("2025-01-02", "15:00")
@@ -1518,11 +1518,11 @@ def test_late_multiplier_does_not_change_morning_admission(tmp_path, env, monkey
     early = rows()
     late = rows()
     for data in (early, late):
-        for capability in ("example-bars", "contract-bars-5m"):
+        for capability in ("example-bars", "future-bar-minute"):
             for row in data[capability]:
                 if row["timestamp"].endswith("07:00:00+00:00"):
                     row["timestamp"] = row["timestamp"].replace("07:00:00", "06:55:00")
-    for row in late["contract-day"]:
+    for row in late["future-bar"]:
         if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2502":
             row["multiplier"] = 600.0
             row["availability"]["multiplier"] = shanghai("2025-01-02", "15:00")
@@ -1544,12 +1544,12 @@ def test_late_multiplier_does_not_change_morning_admission(tmp_path, env, monkey
 
 def test_unrelated_new_contract_needs_no_early_multiplier(tmp_path, env):
     data = rows()
-    data["contract-day"] = [
+    data["future-bar"] = [
         row
-        for row in data["contract-day"]
+        for row in data["future-bar"]
         if row["symbol"] != "CFFEX.IF2503" or row["day"] >= "2025-01-02"
     ]
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2503":
             row["availability"]["multiplier"] = shanghai("2025-01-02", "15:00")
     result = run(tmp_path, env(data))
@@ -1562,7 +1562,7 @@ def test_unrelated_new_contract_needs_no_early_multiplier(tmp_path, env):
 )
 def test_required_settlement_reports_gap_at_close(tmp_path, env, price, known_at):
     data = rows()
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2502":
             row["settle"] = price
             row["availability"]["settle"] = shanghai(row["day"], known_at) if known_at else None
@@ -1572,7 +1572,7 @@ def test_required_settlement_reports_gap_at_close(tmp_path, env, price, known_at
 
 def test_irrelevant_contract_with_unknown_settlement_is_not_required(tmp_path, env):
     data = rows()
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["symbol"] == "CFFEX.IF2503":
             row["settle"] = None
             row["availability"]["settle"] = None
@@ -1582,7 +1582,7 @@ def test_irrelevant_contract_with_unknown_settlement_is_not_required(tmp_path, e
 
 def test_required_margin_must_be_known_at_settlement(tmp_path, env):
     data = rows()
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["symbol"] == "CFFEX.IF2502":
             row.setdefault("availability", {})["margin_rate"] = (
                 shanghai(row["day"], "18:00") if row["day"] == "2025-01-02" else None
@@ -1590,14 +1590,14 @@ def test_required_margin_must_be_known_at_settlement(tmp_path, env):
     with pytest.raises(BatchError, match="missing margin_rate for CFFEX.IF2502.*15:00"):
         run(tmp_path, env(data))
 
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["day"] == "2025-01-02":
             row["timestamp"] = shanghai(row["day"], "18:00")
             row.setdefault("availability", {})["settle"] = row["timestamp"]
     with pytest.raises(BatchError, match="missing margin_rate for CFFEX.IF2502.*09:35"):
         run(tmp_path, env(data), output="without-intraday-rate")
 
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["day"] < "2025-01-02" and row["symbol"] == "CFFEX.IF2502":
             row["availability"]["margin_rate"] = row["timestamp"]
     result = run(tmp_path, env(data), output="after-observation")
@@ -1606,7 +1606,7 @@ def test_required_margin_must_be_known_at_settlement(tmp_path, env):
 
 def test_target_context_rejects_a_bar_not_known_at_the_decision(tmp_path, env):
     data = rows()
-    for row in data["contract-bars-5m"]:
+    for row in data["future-bar-minute"]:
         if (
             row["day"] == "2025-01-02"
             and row["symbol"] == "CFFEX.IF2502"
@@ -1658,7 +1658,7 @@ def test_fixed_snapshot_ignores_later_contract_fields(tmp_path, env):
     data = _after_cut_rows()
     # IF2503's open interest is known at 14:40 and its settlement only at 14:55; the
     # decision at 14:55 would pull that later field into a bundle shared by the day.
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2503":
             row["known_at"] = shanghai("2025-01-02", "14:40")
             row["availability"] = {"settle": shanghai("2025-01-02", "14:55")}
@@ -1669,7 +1669,7 @@ def test_fixed_snapshot_ignores_later_contract_fields(tmp_path, env):
                 {"day": day, "subject": "IF", "symbol": "IF", "timestamp": stamp, "close": 3000.0}
             )
             for symbol in ("CFFEX.IF2502", "CFFEX.IF2503"):
-                data["contract-bars-5m"].append(
+                data["future-bar-minute"].append(
                     {
                         "day": day,
                         "subject": "IF",
@@ -1694,11 +1694,11 @@ def test_fixed_snapshot_ignores_later_contract_fields(tmp_path, env):
 
 def test_fixed_snapshot_ignores_partial_later_observation(tmp_path, env):
     data = rows()
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["day"] == "2024-12-31" and row["symbol"] == "CFFEX.IF2502":
             row["known_at"] = shanghai("2025-01-02", "10:00")
             row["availability"]["open_interest"] = shanghai("2025-01-02", "09:20")
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["day"] == "2025-01-02":
             row["availability"]["open_interest"] = shanghai("2025-01-02", "15:00")
     result = run(tmp_path, env(data))
@@ -1721,7 +1721,7 @@ def test_allocation_rows_link_to_the_weight_decision_they_come_from(tmp_path, en
     data = rows()
     ih = "CFFEX.IH2502"
     for day in trading_days():
-        data["contract-day"].append(
+        data["future-bar"].append(
             {
                 "day": day,
                 "subject": "IH",
@@ -1744,7 +1744,7 @@ def test_allocation_rows_link_to_the_weight_decision_they_come_from(tmp_path, en
             data["example-bars"].append(
                 {"day": day, "subject": "IH", "symbol": "IH", "timestamp": stamp, "close": 3000.0}
             )
-            data["contract-bars-5m"].append(
+            data["future-bar-minute"].append(
                 {
                     "day": day,
                     "subject": "IH",
@@ -1793,7 +1793,7 @@ def test_a_night_bar_keeps_the_trading_day_of_its_row(tmp_path, env):
         {"day": "2025-01-03", "subject": "IF", "symbol": "IF", "timestamp": stamp, "close": 3000.0}
     )
     for symbol in ("CFFEX.IF2502", "CFFEX.IF2503"):
-        data["contract-bars-5m"].append(
+        data["future-bar-minute"].append(
             {
                 "day": "2025-01-03",
                 "subject": "IF",
@@ -2050,7 +2050,7 @@ def test_incremental_clock_rejects_claimed_but_missing_middle_session_before_dec
     data = rows()
     last = "2025-01-06"
     for day in ("2025-01-04", "2025-01-05", last):
-        data["trading_calendar"].append(
+        data["trading-calendar"].append(
             {
                 "day": day,
                 "subject": None,
@@ -2058,7 +2058,7 @@ def test_incremental_clock_rejects_claimed_but_missing_middle_session_before_dec
                 "is_trading": day == last,
             }
         )
-    for capability in ("example-bars", "contract-bars-5m", "contract-day"):
+    for capability in ("example-bars", "future-bar-minute", "future-bar"):
         for row in list(data[capability]):
             if row["day"] == "2025-01-03":
                 data[capability].append(

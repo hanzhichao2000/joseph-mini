@@ -59,3 +59,24 @@ def test_realized_notional_self_consistency():
     )
     assert gross == sum(abs(notional) for notional in notionals)
     assert any(lot > 0 for lot in lots) and any(lot < 0 for lot in lots)
+
+
+def test_next_close_uses_per_target_float_floor_at_lot_boundary():
+    from datetime import date
+    from types import SimpleNamespace
+
+    from joseph_mini.daily_futures import post_close_resize_callback
+
+    day = date(2025, 1, 2)
+    symbol = "SHFE.rb2503"
+    policy = EpisodeSizing(3000.0)
+    policy.share(1)
+    replay = SimpleNamespace(
+        allocation=policy,
+        opportunity_sizing={(day, 0): ("SHFE.rb", 0.29, 1.0, 10.0)},
+        context={(day, 0): {}},
+    )
+    plan = SimpleNamespace(opportunities=[(symbol, 0, set(), {})])
+    assert policy.sized_at_equity(symbol, 0.29, 1.0, 10.0) == 87
+    resize = post_close_resize_callback(replay, plan, day)
+    assert resize(0, symbol, 0, False, False, 3000.0) == 86

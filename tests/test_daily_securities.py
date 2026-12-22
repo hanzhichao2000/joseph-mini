@@ -19,7 +19,7 @@ DAYS = ("2024-12-30", "2024-12-31", "2025-01-02", "2025-01-03")
 
 class DailyETF:
     target_kind = "weights"
-    clock = "daily_bars"
+    clock = "spot-bar"
     decision_timing = "next_close"
     planning = "calendar"
     session_admission = False
@@ -55,7 +55,7 @@ def batch(tmp_path, monkeypatch):
         (
             *provider.capabilities,
             CapabilityDeclaration(
-                capability_id="daily_bars",
+                capability_id="spot-bar",
                 schema_version="1",
                 source="fixture",
                 history_mode="by_date",
@@ -72,13 +72,13 @@ def batch(tmp_path, monkeypatch):
     monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_CALLS", str(tmp_path / "calls"))
     sample = rows()
     data = {
-        "trading_calendar": sample["trading_calendar"],
+        "trading-calendar": sample["trading-calendar"],
         "execution-costs": [
             {**r, "symbol": SYMBOL, "rate": 0.0, "multiplier": 1.0}
             for r in sample["execution-costs"]
             if r["symbol"] == "CFFEX.IF2502"
         ],
-        "daily_bars": [
+        "spot-bar": [
             {
                 "day": day,
                 "subject": SYMBOL,
@@ -96,16 +96,43 @@ def batch(tmp_path, monkeypatch):
         ],
     }
 
-    def run(weight=1.0, *, symbol=SYMBOL, change=None, price=None, cost_time=None, **overrides):
+    def run(
+        weight=1.0,
+        *,
+        symbol=SYMBOL,
+        change=None,
+        price=None,
+        cost_time=None,
+        clock_capability="spot-bar",
+        **overrides,
+    ):
         if cost_time:
             for row in data["execution-costs"]:
                 row["timestamp"] = row["known_at"] = local(row["day"], cost_time)
         if price is not None:
-            for row in data["daily_bars"]:
+            for row in data["spot-bar"]:
                 row["close"] = price
         if change:
-            data["daily_bars"][1].update(change)
-        path = build(data, sources={key: ["fixture"] for key in data})
+            data["spot-bar"][1].update(change)
+        if clock_capability != "spot-bar":
+            monkeypatch.setattr(DailyETF, "clock", clock_capability)
+            monkeypatch.setattr(
+                provider,
+                "capabilities",
+                (
+                    *provider.capabilities,
+                    CapabilityDeclaration(
+                        capability_id=clock_capability,
+                        schema_version="1",
+                        source="fixture",
+                        history_mode="by_date",
+                    ),
+                ),
+            )
+        inputs = dict(data)
+        if clock_capability != "spot-bar":
+            inputs[clock_capability] = data["spot-bar"]
+        path = build(inputs, sources={key: ["fixture"] for key in inputs})
         config = yaml.safe_load(path.read_text())
         config.update(
             start=DAYS[0],
@@ -130,8 +157,27 @@ def batch(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(("weight", "target"), [(1.0, 100), (0.99, 99)])
-def test_daily_funded_targets(batch, tmp_path, weight, target):
+def test_daily_funded_targets(batch, tmp_path, monkeypatch, weight, target):
+    from joseph_mini.daily_securities import DailySecurity
+
+    adapted = []
+    original = joseph_batch.adapt_daily
+
+    def capture(strategy, config, providers):
+        result = original(strategy, config, providers)
+        adapted.append((strategy, result))
+        return result
+
+    monkeypatch.setattr(joseph_batch, "adapt_daily", capture)
+
+    def reject_direct_replay(*args, **kwargs):
+        raise AssertionError("ETF weights must use the unified execution chain")
+
+    monkeypatch.setattr(joseph_batch, "_run_direct_days", reject_direct_replay)
     assert batch(weight) == 0
+    assert len(adapted) == 1
+    assert isinstance(adapted[0][0], DailyETF)
+    assert not isinstance(adapted[0][1], DailySecurity)
     result = read_results(tmp_path / "out")
     tables = result.instances["strategy-1"].tables
     assert result.manifest["instances"][0]["decision_timing"] == "next_close"
@@ -252,7 +298,7 @@ def test_future_fields_cannot_price_or_match_orders(batch, tmp_path, field):
 def test_daily_adapter_admits_multiple_symbols_and_history():
     from types import SimpleNamespace
 
-    from joseph_mini.daily_securities import DailySecurity, adapt_daily
+    from joseph_mini.daily_securities import adapt_daily, admit_daily
 
     class CrossSection(DailyETF):
         warmup_sessions = lookback_sessions = 2
@@ -260,22 +306,24 @@ def test_daily_adapter_admits_multiple_symbols_and_history():
     provider = SimpleNamespace(validate_daily_universe=lambda config: True)
     providers = {
         "fixture": SimpleNamespace(
-            provider_id="fixture", provider=provider, capabilities={"daily_bars"}
+            provider_id="fixture", provider=provider, capabilities={"spot-bar"}
         )
     }
     config = SimpleNamespace(
         universe=[SimpleNamespace(symbol=SYMBOL), SimpleNamespace(symbol="NYSE_ARCA.QQQ")],
-        dal=SimpleNamespace(sources={"daily_bars": ["fixture"]}, providers={}),
+        dal=SimpleNamespace(sources={"spot-bar": ["fixture"]}, providers={}),
         execution="immediate",
         order_owner="mini-reference",
-        strategies=[1],
+        strategies=[SimpleNamespace(instruments=[SYMBOL], auxiliary_signals=None)],
         portfolios=[SimpleNamespace(klass="EqualNotional")],
         session_close=None,
         settlement_cutoffs=None,
         trading_gateway=SimpleNamespace(params={"participation": 1.0}),
         model_dump=dict,
     )
-    assert isinstance(adapt_daily(CrossSection(1), config, providers), DailySecurity)
+    strategy = CrossSection(1)
+    assert adapt_daily(strategy, config, providers) is strategy
+    assert admit_daily(strategy, config, providers)[0] == (SYMBOL, "NYSE_ARCA.QQQ")
 
 
 def test_late_delivery_cannot_match_at_an_earlier_close(batch, tmp_path, monkeypatch):
@@ -288,7 +336,7 @@ def test_late_delivery_cannot_match_at_an_earlier_close(batch, tmp_path, monkeyp
 
     def delayed(revision, capability):
         for cell, stamp, row in original(revision, capability):
-            if capability == "daily_bars":
+            if capability == "spot-bar":
                 stamp += timedelta(seconds=1)
             yield cell, stamp, row
 
@@ -316,7 +364,7 @@ def test_multi_daily_funded_rotation(tmp_path, monkeypatch, hold):
         (
             *provider.capabilities,
             CapabilityDeclaration(
-                capability_id="daily_bars",
+                capability_id="spot-bar",
                 schema_version="1",
                 source="fixture",
                 history_mode="by_date",
@@ -365,14 +413,14 @@ def test_multi_daily_funded_rotation(tmp_path, monkeypatch, hold):
     monkeypatch.setitem(batch_fixture.STRATEGIES, "Rotation", Rotation)
     sample = rows()
     data = {
-        "trading_calendar": sample["trading_calendar"],
+        "trading-calendar": sample["trading-calendar"],
         "execution-costs": [
             {**r, "symbol": symbol, "rate": 0.01, "multiplier": 1.0}
             for r in sample["execution-costs"]
             if r["symbol"] == "CFFEX.IF2502"
             for symbol in symbols
         ],
-        "daily_bars": [
+        "spot-bar": [
             {
                 "day": day,
                 "subject": symbol,
@@ -486,7 +534,7 @@ def basket(tmp_path, monkeypatch):
         (
             *provider.capabilities,
             CapabilityDeclaration(
-                capability_id="daily_bars",
+                capability_id="spot-bar",
                 schema_version="1",
                 source="fixture",
                 history_mode="by_date",
@@ -503,13 +551,16 @@ def basket(tmp_path, monkeypatch):
     sample = rows()
     captured: list = []
     counter = iter(range(100))
-    original = joseph_batch._run_direct_days
+    from joseph_mini.trading.day_engine import TradingDayEngine
 
-    def capture(*args, **kwargs):
-        captured.extend(original(*args, **kwargs))
-        return captured
+    original = TradingDayEngine.replay_batch_day
 
-    monkeypatch.setattr(joseph_batch, "_run_direct_days", capture)
+    def capture(engine, **kwargs):
+        result = original(engine, **kwargs)
+        captured.append((kwargs["trading_date"], result))
+        return result
+
+    monkeypatch.setattr(TradingDayEngine, "replay_batch_day", capture)
 
     def run(
         decisions,
@@ -519,6 +570,7 @@ def basket(tmp_path, monkeypatch):
         bp=5,
         events=None,
         terms=None,
+        raw_events=None,
         warmup=0,
         review_days=None,
         days=DAYS,
@@ -533,8 +585,8 @@ def basket(tmp_path, monkeypatch):
         else:
             monkeypatch.delattr(provider, "daily_terms", raising=False)
         data = {
-            "trading_calendar": sample["trading_calendar"],
-            "daily_bars": [
+            "trading-calendar": sample["trading-calendar"],
+            "spot-bar": [
                 {
                     "day": day,
                     "subject": symbol,
@@ -547,6 +599,7 @@ def basket(tmp_path, monkeypatch):
                     "tradable": True,
                     "split": 1,
                     "dividend": 0,
+                    **(raw_events or {}).get((day, symbol), {}),
                 }
                 for day in (*WARM[:warmup], *days)
                 for symbol in BASKET
@@ -770,6 +823,18 @@ def test_provider_daily_terms_are_consumed_before_data(basket):
     ] == [DAYS[1], DAYS[1]]
 
 
+@pytest.mark.parametrize(
+    "event", [{"dividend": 0.5, "payment": DAYS[3]}, {"split": 1.5, "round_up": True}]
+)
+def test_unverified_bar_cannot_supply_cash_actions(basket, event):
+    listings = {symbol: date.fromisoformat(WARM[0]) for symbol in BASKET}
+    rc, result, captured = basket(
+        EQUAL, {}, terms=(listings, {}), raw_events={(DAYS[2], BASKET[0]): event}
+    )
+    assert rc == 1 and result is None
+    assert not captured
+
+
 def test_suspension_after_a_corporate_action_does_not_repeat_it(basket):
     decisions = dict(EQUAL)
     decisions[DAYS[0]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
@@ -923,19 +988,19 @@ def test_explicit_daily_terms_binding_requires_pinned_evidence():
     from joseph_mini.batch_config import DalConfig
 
     base = {
-        "sources": {"daily_bars": ["fixture"]},
-        "corporate_actions": {"source": "daily_bars"},
+        "sources": {"spot-bar": ["fixture"]},
+        "corporate_actions": {"source": "spot-bar"},
     }
     with pytest.raises(ValidationError):
         DalConfig.model_validate(base)
     configured = DalConfig.model_validate(
         {
             **base,
-            "revisions": {"daily_bars": ["/revision"]},
-            "expected_records": {"daily_bars": "/independent-record.json"},
+            "revisions": {"spot-bar": ["/revision"]},
+            "expected_records": {"spot-bar": "/independent-record.json"},
         }
     )
-    assert configured.corporate_actions.source == "daily_bars"
+    assert configured.corporate_actions.source == "spot-bar"
     with pytest.raises(ValidationError):
         DalConfig.model_validate({**base, "corporate_actions": {"source": "other"}})
 
@@ -946,7 +1011,7 @@ def test_verified_daily_terms_reject_missing_scope_and_wrong_revision():
     from joseph_mini.daily_securities import _daily_terms
 
     day = date(2025, 1, 2)
-    pin = SimpleNamespace(capability_id="daily_bars", window=SimpleNamespace(start=day, end=day))
+    pin = SimpleNamespace(capability_id="spot-bar", window=SimpleNamespace(start=day, end=day))
     config = SimpleNamespace(universe=[SimpleNamespace(symbol=SYMBOL)], model_dump=dict)
     provider = SimpleNamespace(daily_terms=lambda _: ({SYMBOL: day}, {}))
     with pytest.raises(ValueError, match="cannot verify"):
@@ -965,13 +1030,15 @@ def test_verified_daily_terms_reject_missing_scope_and_wrong_revision():
 
 
 def test_memory_daily_preserves_vendor_levels_and_isolates_auxiliary():
-    from joseph_mini.daily_securities import DailySecurity
+    from zoneinfo import ZoneInfo
+
+    from joseph_mini.daily_securities import index_daily_rows, normalize_daily_rows, publish_daily
+    from joseph_mini.portfolio import EpisodeSizing
+    from joseph_mini.weights import WeightReplay
 
     hurdle = "TEST.HURDLE"
     day = date.fromisoformat(DAYS[0])
     stamp = local(DAYS[0], "21:00")
-    security = DailySecurity(DailyETF(1), (SYMBOL, hurdle), memory_rows=True, auxiliary={hurdle})
-    security.calendar = (day,)
     base = {
         "day": DAYS[0],
         "timestamp": stamp,
@@ -987,16 +1054,31 @@ def test_memory_daily_preserves_vendor_levels_and_isolates_auxiliary():
     }
     traded = {**base, "symbol": SYMBOL, "subject": SYMBOL, "dividend": 0.25, "payment": DAYS[0]}
     auxiliary = {**base, "symbol": hurdle, "subject": hurdle, "split": 2.0, "adj_close": 8.0}
-    admitted = list(security._security_rows([traded, auxiliary]))
+    admitted = list(
+        normalize_daily_rows(
+            [traded, auxiliary], (day,), (SYMBOL, hurdle), {}, {}, True, frozenset({hurdle})
+        )
+    )
     assert [row["adj_close"] for row in admitted] == [7.0, 8.0]
     assert admitted[0]["dividend"] == 0.25 and admitted[0]["payment"] == DAYS[0]
-    security.rows[day] = {row["symbol"]: row for row in admitted}
-    bars, _, _ = security._session_bars(day)
-    assert set(bars) == {SYMBOL}
-    security.calendar = (day,)
-    security.source.decide = lambda *_: [(hurdle, 1.0)]
+    indexed = index_daily_rows(
+        admitted,
+        (day,),
+        (SYMBOL, hurdle),
+        {},
+        True,
+        frozenset({hurdle}),
+        ZoneInfo("America/New_York"),
+    )
+    replay = WeightReplay((SYMBOL,), "America/New_York", EpisodeSizing(1), 1, "test", None)
+    plan = replay.plan_cash_day(
+        day, indexed[day].values(), None, (), lot_size=1, auxiliary={hurdle}
+    )
+    assert set(plan.day.bars[0]) == {SYMBOL}
+    source = DailyETF(1)
+    source.decide = lambda *_: [(hurdle, 1.0)]
     with pytest.raises(ValueError, match="invalid funded target"):
-        security._publish(day)
+        publish_daily(source, day, (day,), indexed, 0, True, frozenset({hurdle}))
 
 
 @pytest.mark.parametrize(
@@ -1011,12 +1093,10 @@ def test_memory_daily_preserves_vendor_levels_and_isolates_auxiliary():
     ],
 )
 def test_memory_daily_rejects_missing_values_and_traded_splits(field, value):
-    from joseph_mini.daily_securities import DailySecurity
+    from joseph_mini.daily_securities import normalize_daily_rows
 
     day = date.fromisoformat(DAYS[0])
     stamp = local(DAYS[0], "21:00")
-    security = DailySecurity(DailyETF(1), (SYMBOL,), memory_rows=True)
-    security.calendar = (day,)
     row = {
         "day": DAYS[0],
         "symbol": SYMBOL,
@@ -1037,43 +1117,34 @@ def test_memory_daily_rejects_missing_values_and_traded_splits(field, value):
     else:
         row[field] = value
     with pytest.raises(ValueError):
-        list(security._security_rows([row]))
+        list(normalize_daily_rows([row], (day,), (SYMBOL,), {}, {}, True, frozenset()))
 
 
 def test_memory_actions_exclude_auxiliary_from_engine():
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
-    from joseph_mini.daily_securities import DailySecurity, _run_direct_days
+    from joseph_mini.portfolio import EpisodeSizing
+    from joseph_mini.weights import WeightReplay
 
     day = date.fromisoformat(DAYS[0])
     hurdle = "TEST.HURDLE"
-    security = DailySecurity(DailyETF(1), (SYMBOL, hurdle), memory_rows=True, auxiliary={hurdle})
-    security.rows[day] = {
-        SYMBOL: {"dividend": 0.25, "split": 1, "payment": DAYS[0]},
-        hurdle: {"dividend": 0.1, "split": 2},
+    stamp = local(DAYS[0], "21:00")
+    base = {
+        "day": DAYS[0],
+        "timestamp": stamp,
+        "known_at": stamp,
+        "close": 10.0,
+        "asset_type": "ETF",
+        "volume": 1000,
+        "tradable": True,
+        "round_up": False,
     }
-    result = SimpleNamespace(positions=(), allocations=(), fills=())
-    engine = SimpleNamespace(replay_batch_day=Mock(return_value=result))
-    plan = SimpleNamespace(
-        multiplier={},
-        margin_rates={},
-        opportunities=(),
-        bars=[],
-        settlement_price={},
-        settlement_timestamp=None,
-    )
-    _run_direct_days(
-        engine,
-        security,
-        [day],
-        {day: lambda _: plan},
-        {},
-        {},
-        SimpleNamespace(timing="immediate", callback=None),
-    )
-    actions = engine.replay_batch_day.call_args.kwargs["security_actions"]
-    assert set(actions) == {SYMBOL} and actions[SYMBOL]["payment"] == DAYS[0]
+    rows = [
+        dict(base, symbol=SYMBOL, dividend=0.25, split=1, payment=DAYS[0]),
+        dict(base, symbol=hurdle, dividend=0.1, split=2, payment=DAYS[0]),
+    ]
+    replay = WeightReplay((SYMBOL,), "America/New_York", EpisodeSizing(1), 1, "test", None)
+    plan = replay.plan_cash_day(day, rows, None, (), lot_size=1, auxiliary={hurdle})
+    assert set(plan.security_actions) == {SYMBOL}
+    assert plan.security_actions[SYMBOL]["payment"] == DAYS[0]
 
 
 def test_memory_mode_requires_binding_and_protects_auxiliary_across_accounts(monkeypatch):
@@ -1087,10 +1158,10 @@ def test_memory_mode_requires_binding_and_protects_auxiliary_across_accounts(mon
         NS(instruments=[SYMBOL], accounts=["second"], auxiliary_signals=None),
     ]
     provider = NS(validate_daily_universe=lambda _: True)
-    registration = NS(provider=provider, provider_id="provider", capabilities={"daily_bars"})
+    registration = NS(provider=provider, provider_id="provider", capabilities={"spot-bar"})
     config = NS(
         dal=NS(
-            sources={"daily_bars": ["provider"]},
+            sources={"spot-bar": ["provider"]},
             providers={"provider": {"cache": False}},
             corporate_actions=None,
         ),
@@ -1104,23 +1175,20 @@ def test_memory_mode_requires_binding_and_protects_auxiliary_across_accounts(mon
         model_dump=dict,
     )
     monkeypatch.setattr(daily_securities, "_admitted_portfolios", lambda *_: True)
-    adapted = daily_securities.adapt_daily(DailyETF(1), config, {"provider": registration})
-    assert adapted.memory_rows and adapted.auxiliary == {hurdle} and not adapted.listings
+    admitted = daily_securities.admit_daily(DailyETF(1), config, {"provider": registration})
+    assert admitted[2] and admitted[3] == {hurdle} and not admitted[1][0]
     entries[1].instruments = [hurdle]
     with pytest.raises(ValueError, match="read-only auxiliary"):
-        daily_securities.adapt_daily(DailyETF(1), config, {"provider": registration})
+        daily_securities.admit_daily(DailyETF(1), config, {"provider": registration})
     entries[1].instruments = [SYMBOL]
     config.dal.providers = {}
-    assert not daily_securities.adapt_daily(
-        DailyETF(1), config, {"provider": registration}
-    ).memory_rows
+    assert not daily_securities.admit_daily(DailyETF(1), config, {"provider": registration})[2]
 
 
 def test_memory_adjusted_closes_are_not_rebased_or_recalculated():
-    from joseph_mini.daily_securities import DailySecurity
+    from joseph_mini.daily_securities import normalize_daily_rows
 
-    security = DailySecurity(DailyETF(1), (SYMBOL,), memory_rows=True)
-    security.calendar = tuple(date.fromisoformat(day) for day in DAYS[:2])
+    calendar = tuple(date.fromisoformat(day) for day in DAYS[:2])
     rows = []
     for day, adjusted in zip(DAYS[:2], (7.0, 11.0), strict=True):
         stamp = local(day, "21:00")
@@ -1141,4 +1209,209 @@ def test_memory_adjusted_closes_are_not_rebased_or_recalculated():
                 "adj_close": adjusted,
             }
         )
-    assert [row["adj_close"] for row in security._security_rows(rows)] == [7.0, 11.0]
+    assert [
+        row["adj_close"]
+        for row in normalize_daily_rows(rows, calendar, (SYMBOL,), {}, {}, True, frozenset())
+    ] == [7.0, 11.0]
+
+
+def test_direct_daily_security_next_close_rejected_before_replay(tmp_path, monkeypatch):
+    from joseph_mini.batch import BatchError, run_batch
+    from joseph_mini.batch_config import load_config
+    from joseph_mini.daily_securities import DailySecurity
+
+    build = env_builder(tmp_path, monkeypatch)
+    import weight_stub
+
+    class DirectDailySecurity(DailySecurity):
+        def __init__(self, **kwargs):
+            super().__init__(DailyETF(1), (SYMBOL,))
+
+        def prepare(self, *args):
+            pytest.fail("replay must not start")
+
+    monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", DirectDailySecurity)
+    path = build(rows())
+    calls = tmp_path / "provider-calls"
+    monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_CALLS", str(calls))
+    with pytest.raises(BatchError, match="unsupported timing.*next_close"):
+        run_batch(
+            load_config(path, start="2025-01-02", end="2025-01-03"),
+            base_dir=tmp_path / "work",
+            output=tmp_path / "out",
+            date_source="cli",
+        )
+    assert not calls.exists() or set(calls.read_text().splitlines()) <= {
+        "construct",
+        "authenticate",
+        "source",
+    }
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("timing", ["same_close", "next_open"])
+def test_direct_daily_security_other_timing_is_not_rejected_by_adaptation(timing):
+    from types import SimpleNamespace
+
+    from joseph_mini.daily_securities import DailySecurity, adapt_daily
+
+    direct = DailySecurity(DailyETF(1), (SYMBOL,))
+    direct.decision_timing = timing
+    assert adapt_daily(direct, SimpleNamespace(universe=None), {}) is direct
+
+
+def test_futures_open_passes_daily_adaptation_unchanged():
+    from types import SimpleNamespace
+
+    from joseph_mini.daily_securities import adapt_daily
+
+    strategy = SimpleNamespace(clock="futures_open", decision_timing="next_close")
+    assert adapt_daily(strategy, SimpleNamespace(universe=None), {}) is strategy
+
+
+def test_reusable_daily_preparation_matches_existing_security():
+    from zoneinfo import ZoneInfo
+
+    from joseph_dal import CoverageCell
+
+    from joseph_mini.daily_securities import (
+        daily_demands,
+        daily_review_days,
+        index_daily_rows,
+        normalize_daily_rows,
+        plan_daily_source,
+        publish_daily,
+    )
+
+    source = DailyETF(0.75)
+    sessions = tuple(date.fromisoformat(day) for day in DAYS[:3])
+    events = {(sessions[1], SYMBOL): {"tradable": False, "dividend": 0.5, "payment": DAYS[2]}}
+    assert plan_daily_source(source, sessions, (), {}, events, None) == 0
+    assert daily_demands(source, sessions, (SYMBOL,), {}, events, sessions[0], sessions[-1]) == {
+        CoverageCell("spot-bar", sessions[0], SYMBOL),
+        CoverageCell("spot-bar", sessions[2], SYMBOL),
+    }
+    raw = [
+        {
+            "day": day,
+            "subject": SYMBOL,
+            "symbol": SYMBOL,
+            "timestamp": local(day, "21:00"),
+            "known_at": local(day, "21:00"),
+            "close": 10.0,
+            "asset_type": "ETF",
+            "volume": 100.0,
+        }
+        for day in (DAYS[0], DAYS[2])
+    ]
+    normalized = list(
+        normalize_daily_rows(raw, sessions, (SYMBOL,), {}, events, False, frozenset())
+    )
+    indexed = index_daily_rows(
+        normalized, sessions, (SYMBOL,), {}, False, frozenset(), ZoneInfo("America/New_York")
+    )
+    assert indexed[sessions[1]][SYMBOL]["tradable"] is False
+    assert indexed[sessions[1]][SYMBOL]["dividend"] == 0.5
+    assert daily_review_days(source, sessions, (), sessions) == sessions
+    weights, trace = publish_daily(source, sessions[0], sessions, indexed, 0, False, frozenset())
+    assert weights == {SYMBOL: 0.5}
+    assert trace == {}
+
+
+def test_daily_review_mapping_and_skipped_decision_records():
+    from datetime import datetime
+
+    from joseph_mini.daily_securities import daily_decision_records, daily_execution_reviews
+
+    days = tuple(date.fromisoformat(day) for day in DAYS[:3])
+    assert daily_execution_reviews(days[1:], days[:2]) == {days[1]: days[0], days[2]: days[1]}
+    stamp = datetime.fromisoformat(local(DAYS[0], "21:00"))
+    records = daily_decision_records(
+        days[1], days[0], stamp, [(SYMBOL, 0.75)], {"signal": 1}, (SYMBOL,)
+    )
+    assert records == [
+        {
+            "decision_id": f"{days[1]}#0",
+            "trading_date": days[0],
+            "timestamp": stamp,
+            "execution_date": days[1],
+            "symbol": SYMBOL,
+            "weight": 0.75,
+            "target_quantity": None,
+            "inputs": {"signal": 1, "skipped_suspended": [SYMBOL]},
+        }
+    ]
+
+
+def test_etf_uses_shared_funding_cash_plans_and_engine(batch, monkeypatch):
+    from joseph_mini.portfolio import SessionFunding
+    from joseph_mini.trading.day_engine import TradingDayEngine
+    from joseph_mini.trading.sizing import WholeLots
+    from joseph_mini.weights import WeightReplay
+
+    calls = {"funding": 0, "plans": 0, "engine": []}
+    allocate = SessionFunding.allocate
+    plan_cash = WeightReplay.plan_cash_day
+    replay_day = TradingDayEngine.replay_batch_day
+
+    def capture_funding(self, states):
+        calls["funding"] += 1
+        return allocate(self, states)
+
+    def capture_plan(self, *args, **kwargs):
+        calls["plans"] += 1
+        return plan_cash(self, *args, **kwargs)
+
+    def capture_engine(self, **kwargs):
+        calls["engine"].append(kwargs)
+        return replay_day(self, **kwargs)
+
+    monkeypatch.setattr(SessionFunding, "allocate", capture_funding)
+    monkeypatch.setattr(WeightReplay, "plan_cash_day", capture_plan)
+    monkeypatch.setattr(TradingDayEngine, "replay_batch_day", capture_engine)
+    assert batch() == 0
+    assert calls["funding"] == calls["plans"] == len(calls["engine"]) == len(DAYS)
+    assert all(call["funded"] and isinstance(call["sizer"], WholeLots) for call in calls["engine"])
+    assert calls["engine"][0]["portfolio_transfer"] == 1000
+    assert all("security_actions" in call and call["lot_size"] == 1 for call in calls["engine"])
+
+
+def test_cash_admission_uses_declared_tick_name():
+    from types import SimpleNamespace as NS
+
+    from joseph_mini.daily_securities import admit_daily, daily_demands
+
+    class RenamedETF(DailyETF):
+        clock = "renamed_daily"
+
+    strategy = RenamedETF(1)
+    day = date.fromisoformat(DAYS[0])
+    strategy.plan([day], [])
+    provider = NS(validate_daily_universe=lambda config: True)
+    providers = {
+        "fixture": NS(provider=provider, provider_id="fixture", capabilities={strategy.clock})
+    }
+    config = NS(
+        universe=[NS(symbol=SYMBOL)],
+        dal=NS(sources={strategy.clock: ["fixture"]}, providers={}, corporate_actions=None),
+        execution="immediate",
+        order_owner="mini-reference",
+        strategies=[NS(instruments=[SYMBOL], auxiliary_signals=None)],
+        portfolios=[NS(klass="EqualNotional")],
+        session_close=None,
+        settlement_cutoffs=None,
+        trading_gateway=NS(params={"participation": 1.0}),
+        model_dump=dict,
+    )
+    assert admit_daily(strategy, config, providers)[0] == (SYMBOL,)
+    assert daily_demands(strategy, (day,), (SYMBOL,), {}, {}, day, day) == {
+        CoverageCell(strategy.clock, day, SYMBOL)
+    }
+
+
+def test_renamed_cash_clock_keeps_funded_economics(batch, tmp_path):
+    assert batch(clock_capability="renamed_daily") == 0
+    result = read_results(tmp_path / "out")
+    tables = result.instances["strategy-1"].tables
+    assert [row["fill_quantity"] for row in tables["fills"].to_pylist()] == [50, 50]
+    assert [row["equity"] for row in tables["daily"].to_pylist()] == [1000, 1000, 1000, 2000]

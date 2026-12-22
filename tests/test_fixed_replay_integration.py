@@ -39,7 +39,7 @@ def test_fixed_catalog_replays_full_manifest_for_two_days(tmp_path, monkeypatch,
 def test_fixed_catalog_replay_requires_complete_unmodified_manifest(tmp_path, monkeypatch, damage):
     path = fixed_manifest(tmp_path, monkeypatch, True)
     config = yaml.safe_load(path.read_text())
-    location = Path(config["dal"]["replay_manifests"]["contract-catalog"])
+    location = Path(config["dal"]["replay_manifests"]["future-contract-catalog"])
     manifest = json.loads(location.read_text())
     if damage == "wrong-source":
         manifest["source"] = "incorrect-source"
@@ -51,7 +51,7 @@ def test_fixed_catalog_replay_requires_complete_unmodified_manifest(tmp_path, mo
             revision["scope"] = [r for r in revision["scope"] if r["day"] != "2025-01-02"]
         manifest["revisions"] = [r for r in manifest["revisions"] if r["scope"]]
     location.write_text(json.dumps(manifest))
-    with pytest.raises(BatchError, match="contract-catalog"):
+    with pytest.raises(BatchError, match="future-contract-catalog"):
         run(tmp_path, path, "invalid-fixed-manifest")
     assert not (tmp_path / "invalid-fixed-manifest" / "manifest.json").exists()
 
@@ -71,7 +71,7 @@ def test_fixed_catalog_receipt_reads_only_requested_day_but_run_keeps_full_prove
         for cell, result in catalogs:
             assert {d["day"] for d in result.manifest["demand"]} == {previous.isoformat()}
             assert all(part.day == previous for scoped in result.revisions for part in scoped.scope)
-            stream = open_stream(result.revisions, "contract-catalog")
+            stream = open_stream(result.revisions, "future-contract-catalog")
             try:
                 rows = []
                 while stream.peek() is not None:
@@ -88,7 +88,7 @@ def test_fixed_catalog_receipt_reads_only_requested_day_but_run_keeps_full_prove
     records = [
         p
         for p in result.manifest["instances"][0]["provenance"]
-        if p.get("capability") == "contract-catalog"
+        if p.get("capability") == "future-contract-catalog"
     ]
     assert {"2024-12-31", "2025-01-02"} <= {
         cell["day"] for record in records for rev in record["revisions"] for cell in rev["scope"]

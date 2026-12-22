@@ -102,7 +102,7 @@ def test_same_contract_aliases_merge_once(tmp_path, monkeypatch):
 
 def test_missing_rank_does_not_reuse_first(tmp_path, monkeypatch):
     data = _selector_data_with_null_on(None)
-    for cap in ("contract-catalog", "contract-observation"):
+    for cap in ("future-contract-catalog", "contract-observation"):
         data[cap] = [r for r in data[cap] if r["symbol"] != "CFFEX.IF2503"]
     cfg, calls = configured(tmp_path, monkeypatch, "CFFEX.IF%2", data)
     with pytest.raises(ValueError):
@@ -121,8 +121,8 @@ def test_late_or_conflicting_selector_data_is_rejected(tmp_path, monkeypatch, ki
     if kind == "late":
         data["contract-observation"][0]["open_interest"]["known_at"] = "2025-01-02T15:00:00+00:00"
     else:
-        original = data["contract-catalog"][0]
-        data["contract-catalog"].append(dict(original, maturity_date="2025-03-21"))
+        original = data["future-contract-catalog"][0]
+        data["future-contract-catalog"].append(dict(original, maturity_date="2025-03-21"))
     cfg, calls = configured(tmp_path, monkeypatch, "CFFEX.IF%2", data)
     with pytest.raises(ValueError) as error:
         run(tmp_path, cfg)
@@ -157,7 +157,7 @@ def test_selector_roll_charges_each_executed_leg_once(tmp_path, monkeypatch):
 
 def test_first_decision_retains_both_contract_sizes_after_price_change(tmp_path, monkeypatch):
     data = _selector_data_with_null_on(None)
-    for row in data["contract-bars-5m"]:
+    for row in data["future-bar-minute"]:
         if row["day"] == "2025-01-02" and "T07:00" in row["timestamp"]:
             row.update(open=3300.0, high=3300.0, low=3300.0, close=3300.0)
     cfg, _ = configured(tmp_path, monkeypatch, "CFFEX.IF%2", data)

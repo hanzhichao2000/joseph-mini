@@ -223,7 +223,7 @@ def document(**overrides):
             {"id": "score", "klass": "monthly_roles.Passthrough", "factors": ["trend"]}
         ],
         "universe": [{"symbol": s, "name": s} for s in POOL],
-        "dal": {"sources": {"daily_bars": ["fixture"], "trading_calendar": ["fixture"]}},
+        "dal": {"sources": {"spot-bar": ["fixture"], "trading-calendar": ["fixture"]}},
         "trading_gateway": {
             "klass": "NaiveBarGateway",
             "params": {"participation": 1.0, "commission_bp": 0},
@@ -249,9 +249,9 @@ def host(roles, doc=None, *, start=START, end=END, days=CALENDAR):
 
 def view(built, day, rows):
     return AsOfView(
-        {"daily_bars": rows},
-        capabilities={"daily_bars"},
-        dated_capabilities={"daily_bars"},
+        {"spot-bar": rows},
+        capabilities={"spot-bar"},
+        dated_capabilities={"spot-bar"},
         as_of=stamp(day),
         day=day,
         calendar=CALENDAR,
@@ -562,7 +562,7 @@ def test_cli_month_end_warmup_reviews_and_keeps_the_hurdle_out_of_trading(
         (
             *provider.capabilities,
             CapabilityDeclaration(
-                capability_id="daily_bars",
+                capability_id="spot-bar",
                 schema_version="1",
                 source="fixture",
                 history_mode="by_date",
@@ -590,8 +590,8 @@ def test_cli_month_end_warmup_reviews_and_keeps_the_hurdle_out_of_trading(
         for symbol in POOL
     ]
     data = {
-        "trading_calendar": calendar,
-        "daily_bars": [
+        "trading-calendar": calendar,
+        "spot-bar": [
             {**row, "asset_type": "ETF", "tradable": True, "split": 1, "dividend": 0} for row in raw
         ],
     }

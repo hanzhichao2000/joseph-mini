@@ -1,9 +1,14 @@
 """Decode admitted native futures daily bars for the Batch decision clock."""
 
-from collections.abc import Generator, Mapping
+from __future__ import annotations
+
+from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import ExitStack, closing
 from datetime import UTC, date, datetime, time, timedelta
 from heapq import merge
+from math import isclose
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -13,9 +18,187 @@ from joseph_dal.preflight import PreflightResult
 from joseph_dal.streaming import ScopedRevision, Stream, open_stream
 from joseph_dal.verify import AdmittedRevision
 
-CAPABILITY = "futures_bars"
+from joseph_mini.as_of import _instant, _visible_row
+from joseph_mini.weights import CONTRACT_DAY
+
 _MARKET_ZONE = ZoneInfo("Asia/Shanghai")
 _FUTURES_VENUES = {"CFFEX", "SHFE", "DCE", "CZCE", "INE", "GFEX"}
+
+
+def _first_admitted_event(
+    result: PreflightResult, capability: str, cells: set[CoverageCell] | None = None
+) -> Any:
+    for scoped in result.revisions:
+        scope = scoped.scope if cells is None else scoped.scope & cells
+        if not scope:
+            continue
+        revision = ScopedRevision(scoped.revision, frozenset(scope), scoped.provider)
+        stream: Stream[AdmittedRevision, Any] = open_stream((revision,), capability)
+        with closing(stream):
+            if stream.peek() is not None:
+                return stream.next()
+    return None
+
+
+def _is_daily_clock_stream(result: PreflightResult, capability: str) -> bool:
+    from joseph_api import Bar as NativeBar
+
+    row = _first_admitted_event(result, capability)
+    return (isinstance(row, NativeBar) and row.freq == "1d") or (
+        isinstance(row, Mapping)
+        and {
+            "day",
+            "symbol",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "open_interest",
+            "settle",
+            "maturity_date",
+        }
+        <= row.keys()
+    )
+
+
+def _prepare_pinned_admissions(
+    config: Any,
+    instances: Sequence[Any],
+    providers: Mapping[str, Any],
+    universe_plugins: Mapping[str, Any],
+    admission_cache: Any,
+    *,
+    work_dir: Path,
+    base_dir: Path,
+) -> None:
+    """Admit each remaining exact-pinned capability once, before the first replay session."""
+    from joseph_dal.universe_filter import require_filter
+
+    from joseph_mini.batch import (
+        _GOVERNED,
+        _admit_pinned,
+        _execution_cost_cells,
+        _fixed_catalog_products,
+        _has_selector_evidence,
+        _instruments,
+        _is_selector,
+        _pinned_observation_superset,
+        _PinnedWindow,
+        _validate_window_authority,
+        _window,
+    )
+    from joseph_mini.batch_providers import BatchError
+    from joseph_mini.weights import CONTRACT_BARS, CONTRACT_DAY
+
+    start, end = _window(config)
+    declared: dict[str, set[CoverageCell]] = {}
+    sessions: dict[str, set[CoverageCell]] = {}
+    for instance in instances:
+        for capability, cells in instance.demands.items():
+            if capability in config.dal.revisions:
+                declared.setdefault(capability, set()).update(cells)
+        if instance.uses_selector and not _has_selector_evidence(instance.strategy):
+            strategy = instance.strategy
+            days = tuple(getattr(strategy, "sessions", ()))
+            history = (*getattr(strategy, "warmup_dates", ()), *days)
+            previous = [history[history.index(day) - 1] for day in days if history.index(day) > 0]
+            if "future-contract-catalog" in config.dal.revisions:
+                sessions.setdefault("future-contract-catalog", set()).update(
+                    CoverageCell("future-contract-catalog", day, product)
+                    for day in previous
+                    for product in _fixed_catalog_products(strategy)
+                )
+            for selector in filter(_is_selector, _instruments(strategy)):
+                try:
+                    plugin = require_filter(dict(universe_plugins), selector)
+                except ValueError:
+                    continue
+                name = next(key for key, value in universe_plugins.items() if value is plugin)
+                options = config.filters.filters.get(name, {}) if config.filters else {}
+                if "future-contract-catalog" in config.dal.revisions:
+                    sessions.setdefault("future-contract-catalog", set()).update(
+                        plugin.expand([selector], previous, options).items
+                    )
+            if CONTRACT_BARS in config.dal.revisions:
+                sessions.setdefault(CONTRACT_BARS, set()).update(
+                    CoverageCell(CONTRACT_BARS, day, product, 5)
+                    for day in days
+                    for product in strategy.products
+                )
+    if "execution-costs" in config.dal.revisions:
+        for instance in instances:
+            declared.setdefault("execution-costs", set()).update(
+                _execution_cost_cells(instance.strategy, start, end)
+            )
+
+    def admit(capability: str, cells: set[CoverageCell]) -> _PinnedWindow | None:
+        if not cells:
+            return None
+        window = _admit_pinned(
+            config,
+            capability,
+            cells,
+            required=declared.get(capability, ()),
+            providers=providers,
+            work_dir=work_dir / capability,
+            base_dir=base_dir,
+        )
+        if admission_cache.authority and capability in _GOVERNED and window.admitted.revisions:
+            _validate_window_authority(
+                admission_cache.authority.revision,
+                [window.admitted],
+                lineage_path="lineage.json",
+                expected_record=getattr(admission_cache.authority, "expected_record", None),
+            )
+        return window
+
+    # Observation cells are read from the admitted catalog, so they follow that admission.
+    for capability in sorted(
+        (declared.keys() | sessions.keys()) - {"contract-observation"},
+        key=lambda value: (value != "future-contract-catalog", value),
+    ):
+        cells = declared.get(capability, set()) | sessions.get(capability, set())
+        if capability == CONTRACT_DAY and (
+            catalog := admission_cache.pinned.get("future-contract-catalog")
+        ):
+            native_sessions = {
+                day
+                for instance in instances
+                if instance.uses_selector and _has_selector_evidence(instance.strategy)
+                for day in getattr(instance.strategy, "sessions", ())
+            }
+            if native_sessions:
+                cells = cells | {
+                    CoverageCell(CONTRACT_DAY, cell.day, cell.symbol)
+                    for cell in _pinned_observation_superset(catalog.admitted)
+                    if cell.day in native_sessions
+                }
+        if window := admit(capability, cells):
+            if capability == "spot-bar-minute":
+                from joseph_mini.batch_authority import _check_selected_spot_authority
+
+                _check_selected_spot_authority(
+                    config,
+                    providers,
+                    window.provider,
+                    window.admitted,
+                    admission_cache.authority,
+                    base_dir,
+                )
+            admission_cache.pinned[capability] = window
+    catalog = admission_cache.pinned.get("future-contract-catalog")
+    if catalog is None or "contract-observation" not in config.dal.revisions:
+        return
+    try:
+        observations = _pinned_observation_superset(catalog.admitted)
+    except BatchError:
+        # A row the projection cannot bind is left to the session that reads it.
+        return
+    if window := admit(
+        "contract-observation", observations | declared.get("contract-observation", set())
+    ):
+        admission_cache.pinned["contract-observation"] = window
 
 
 def contract_day_bar(row: Mapping[str, Any]) -> Bar:
@@ -46,68 +229,60 @@ def contract_day_bar(row: Mapping[str, Any]) -> Bar:
         raise BatchError(f"missing or invalid daily row for {symbol} on {day}") from exc
 
 
-def _cell_events(scoped: Any, cell: CoverageCell) -> Generator[tuple[datetime, Any], None, None]:
-    """Retain the DAL cell identity, which is not included in Stream.next()."""
-    if cell.day is None or not cell.symbol:
-        raise ValueError("daily futures require a dated physical contract cell")
-    revision = ScopedRevision(scoped.revision, frozenset({cell}), scoped.provider)
-    stream: Stream[AdmittedRevision, Any] = open_stream((revision,), CAPABILITY)
-    with closing(stream):
-        stamp = stream.peek()
-        if stamp is None:
-            raise ValueError("missing admitted daily futures bar")
-        bar = stream.next()
-        if (
-            not isinstance(bar, Bar)
-            or bar.symbol != cell.symbol
-            or bar.exchange not in _FUTURES_VENUES
-            or not bar.symbol.startswith(f"{bar.exchange.value}.")
-            or bar.freq != "1d"
-            or bar.start.utcoffset() != timedelta(0)
-            or bar.end.utcoffset() != timedelta(0)
-            or bar.start >= bar.end
-            or stamp != bar.end
-            # The close defines the local trading date. A commodity night
-            # session can begin on an earlier date, even before a weekend.
-            or bar.end.astimezone(_MARKET_ZONE).date() != cell.day
-            or (bar.exchange == "CFFEX" and bar.start.astimezone(_MARKET_ZONE).date() != cell.day)
-        ):
-            raise ValueError("invalid daily futures identity or clock")
-        if stream.peek() is not None:
-            raise ValueError("duplicate daily futures bar")
-    yield (
-        stamp,
-        {
-            "day": cell.day.isoformat(),
-            "subject": cell.symbol,
-            "symbol": bar.symbol,
-            "timestamp": stamp.isoformat(),
-            "known_at": stamp.isoformat(),
-            "start": bar.start.isoformat(),
-            "open": bar.open,
-            "high": bar.high,
-            "low": bar.low,
-            "close": bar.close,
-            "volume": bar.volume,
-            "open_interest": bar.open_interest,
-            "extra": dict(bar.extra),
-        },
-    )
+def _daily_bar_row(bar: Any, stamp: datetime, cell: CoverageCell) -> dict[str, Any]:
+    if (
+        cell.day is None
+        or not cell.symbol
+        or not isinstance(bar, Bar)
+        or bar.symbol != cell.symbol
+        or bar.exchange not in _FUTURES_VENUES
+        or not bar.symbol.startswith(f"{bar.exchange.value}.")
+        or bar.freq != "1d"
+        or bar.start.utcoffset() != timedelta(0)
+        or bar.end.utcoffset() != timedelta(0)
+        or bar.start >= bar.end
+        or stamp != bar.end
+        or bar.end.astimezone(_MARKET_ZONE).date() != cell.day
+        or (bar.exchange == "CFFEX" and bar.start.astimezone(_MARKET_ZONE).date() != cell.day)
+    ):
+        raise ValueError("invalid daily futures identity or clock")
+    row = {
+        "day": cell.day.isoformat(),
+        "subject": cell.symbol,
+        "symbol": bar.symbol,
+        "timestamp": stamp.isoformat(),
+        "start": bar.start.isoformat(),
+        "open": bar.open,
+        "high": bar.high,
+        "low": bar.low,
+        "close": bar.close,
+        "volume": bar.volume,
+        "open_interest": bar.open_interest,
+        "extra": dict(bar.extra),
+    }
+    for key in ("known_at", "availability"):
+        if key in bar.extra:
+            row[key] = bar.extra[key]
+    return row
 
 
-def daily_events(
-    result: PreflightResult, cells: set[CoverageCell] | None
+def _stamped_events(
+    stream: Stream[AdmittedRevision, Any], scope: frozenset[CoverageCell], capability: str
 ) -> Generator[tuple[datetime, Any], None, None]:
-    """Stream native bars only at their supplied end time and within admitted scopes."""
-    with ExitStack() as stack:
-        streams: list[Generator[tuple[datetime, Any], None, None]] = []
-        for scoped in sorted(result.revisions, key=lambda item: item.revision.record.revision_id):
-            selected = scoped.scope if cells is None else scoped.scope & cells
-            streams.extend(
-                stack.enter_context(closing(_cell_events(scoped, cell)))
-                for cell in sorted(selected, key=str)
-            )
-        yield from merge(*streams, key=lambda item: item[0])
+    seen: set[CoverageCell] = set()
+    daily = False
+    while (stamp := stream.peek()) is not None:
+        row = stream.next()
+        if isinstance(row, Bar) and row.freq == "1d":
+            daily = True
+            cell = CoverageCell(capability, row.end.astimezone(_MARKET_ZONE).date(), row.symbol)
+            if cell not in scope or cell in seen:
+                raise ValueError("unexpected or duplicate daily futures bar")
+            seen.add(cell)
+            row = _daily_bar_row(row, stamp, cell)
+        yield stamp, row
+    if daily and seen != scope:
+        raise ValueError("missing admitted daily futures bar")
 
 
 def contract_day_execution_events(
@@ -148,7 +323,7 @@ def contract_day_execution_events(
                     "subject": cell.symbol,
                     "symbol": bar.symbol,
                     "timestamp": bar.end.isoformat(),
-                    "known_at": bar.end.isoformat(),
+                    "known_at": row["known_at"],
                     "start": bar.start.isoformat(),
                     "open": bar.open,
                     "high": bar.high,
@@ -157,6 +332,11 @@ def contract_day_execution_events(
                     "volume": bar.volume,
                     "open_interest": bar.open_interest,
                     "extra": dict(bar.extra),
+                    **(
+                        {"availability": dict(row["availability"])}
+                        if isinstance(row.get("availability"), Mapping)
+                        else {}
+                    ),
                 },
             )
 
@@ -259,39 +439,232 @@ def validate_fixed_contract(symbol: str, product: str) -> None:
         raise ValueError("daily next_open requires a physical contract of the declared product")
 
 
-def fixed_instrument_points(
-    inputs: Any, day: Any, instruments: Any, daily_close: bool
-) -> list[Any]:
-    from joseph_mini.weights import CONTRACT_DAY
+def validate_selector_mappings(
+    selectors: Mapping[str, str], evidence: Mapping[str, Any]
+) -> dict[str, str]:
+    """Validate strategy-supplied physical identities without selecting contracts."""
+    import re
 
-    selected = (
-        instruments
-        if daily_close and fixed_execution_capability(inputs, day, instruments[0]) == CONTRACT_DAY
-        else instruments[:1]
+    resolved = {}
+    for selector, product in selectors.items():
+        claim = evidence.get(selector)
+        try:
+            if re.fullmatch(re.escape(product) + r"[%@$*][1-9][0-9]*", selector) is None:
+                validate_fixed_contract(selector, product)
+                if claim is not None and (
+                    not isinstance(claim, Mapping)
+                    or claim.get("selector") != selector
+                    or claim.get("product") != product
+                    or claim.get("physical_symbol") != selector
+                ):
+                    raise ValueError("inconsistent mapping")
+                resolved[selector] = selector
+                continue
+            if (
+                not isinstance(claim, Mapping)
+                or claim.get("selector") != selector
+                or claim.get("product") != product
+                or not isinstance(claim.get("physical_symbol"), str)
+            ):
+                raise ValueError("inconsistent mapping")
+            contract = claim["physical_symbol"]
+            validate_fixed_contract(contract, product)
+            resolved[selector] = contract
+        except (ValueError, TypeError, KeyError) as exc:
+            raise ValueError(f"invalid or missing mapping for selector {selector}") from exc
+    return resolved
+
+
+def prepare_selector_mappings(
+    replay: Any,
+    day: date,
+    previous_day: date,
+    cutoff: datetime,
+    selectors: Mapping[str, str],
+    evidence: Mapping[str, Any],
+) -> tuple[Any, ...]:
+    """Validate all mappings before recording any selector snapshots."""
+    from joseph_mini.weights import DailySnapshot
+
+    resolved = validate_selector_mappings(selectors, evidence)
+    snapshots = tuple(
+        DailySnapshot(
+            day, previous_day, selector, cutoff, contract, declared_product=selectors[selector]
+        )
+        for selector, contract in resolved.items()
     )
+    for snapshot in snapshots:
+        replay._selector_snapshots[(day, snapshot.selector)] = snapshot
+    if snapshots:
+        replay._daily_snapshots[day] = snapshots[0]
+    return snapshots
+
+
+def selection_day_decisions(
+    day: date,
+    calendar: tuple[date, ...],
+    cutoff: datetime,
+    strategy: Any,
+    replay: Any,
+    value: Any,
+    carried: set[str],
+    snapshots: dict[date, Any],
+    evidence: Mapping[str, Any] | None = None,
+) -> Any:
+    """Resolve target and carried selector identities from the published evidence."""
+    from joseph_mini.batch import _instruments
+
+    decisions, _ = value
+    universe = getattr(strategy, "universe", None) or _instruments(strategy)
+    products = dict(zip(universe, strategy.products, strict=True))
+    by_product: dict[str, list[str]] = {}
+    for selector, product in products.items():
+        by_product.setdefault(product, []).append(selector)
+    targets = {item["selector"] for decision in decisions for item in (decision.composite or ())}
+    for decision in decisions:
+        for product, _ in decision.weights:
+            if product not in by_product:
+                raise ValueError(f"invalid selector for product {product}")
+            if len(by_product[product]) != 1:
+                raise ValueError(f"ambiguous product {product} requires explicit selectors")
+            targets.add(by_product[product][0])
+    if not targets and not carried:
+        return None
+    held = getattr(strategy, "held_selectors", None)
+    previous = [
+        snapshot
+        for (snapshot_day, snapshot_selector), snapshot in replay._selector_snapshots.items()
+        if snapshot_day < day
+        and snapshot.contract in carried
+        and (held is None or snapshot_selector in held)
+    ]
+    unknown = carried - {item.contract for item in previous}
+    if unknown:
+        contract = min(unknown)
+        candidates = []
+        for selector, product in products.items():
+            try:
+                validate_fixed_contract(contract, product)
+            except (TypeError, ValueError):
+                continue
+            candidates.append(selector)
+        names = ", ".join(sorted(candidates or products))
+        raise ValueError(f"held contract {contract} has no mapping for selector {names}")
+    required = targets | {item.selector for item in previous}
+    for selector in required:
+        if selector not in products:
+            raise ValueError(f"invalid selector {selector}")
+    claims = evidence if evidence is not None else strategy.selector_evidence
+    if not isinstance(claims, Mapping):
+        raise ValueError(f"missing mapping for selector {min(required)}")  # noqa: TRY004
+    for selector in claims:
+        if selector not in products:
+            raise ValueError(f"invalid selector {selector}")
+    validate_selector_mappings({selector: products[selector] for selector in claims}, claims)
+    index = calendar.index(day)
+    if index == 0:
+        raise ValueError("selector mapping requires a previous session")
+    resolved = prepare_selector_mappings(
+        replay,
+        day,
+        calendar[index - 1],
+        cutoff,
+        {selector: products[selector] for selector in sorted(required)},
+        claims,
+    )
+    snapshots[day] = resolved
+    return resolved[0]
+
+
+def reconcile_held_selectors(
+    strategy: Any,
+    decisions: Sequence[Any],
+    positions: Sequence[Any],
+    unfinished: AbstractSet[str],
+    opportunities: Sequence[tuple[Any, ...]],
+    *,
+    snapshot_history: Mapping[tuple[date, str], Any],
+    day: date,
+) -> None:
+    """Retain contribution evidence for contracts whose execution is not reconciled."""
+    if not hasattr(strategy, "held_selectors"):
+        return
+    final_weights = {
+        item["selector"]: item.get("weight")
+        for decision in decisions
+        for item in (decision.composite or ())
+    }
+    active = {selector for selector, weight in final_weights.items() if weight != 0}
+    targets = {item[0]: item[1] for item in opportunities}
+    actual: dict[str, dict[str, float]] = {}
+    for position in positions:
+        if position.quantity:
+            directions = actual.setdefault(position.symbol, {"LONG": 0.0, "SHORT": 0.0})
+            directions[position.direction] += position.quantity
+    unresolved = set(unfinished)
+    for contract in targets.keys() | actual.keys():
+        target = targets.get(contract, 0.0)
+        held_long = actual.get(contract, {}).get("LONG", 0.0)
+        held_short = actual.get(contract, {}).get("SHORT", 0.0)
+        matched = (
+            isclose(held_long, target, rel_tol=1e-12, abs_tol=1e-12)
+            and isclose(held_short, 0.0, abs_tol=1e-12)
+            if target >= 0
+            else isclose(held_short, -target, rel_tol=1e-12, abs_tol=1e-12)
+            and isclose(held_long, 0.0, abs_tol=1e-12)
+        )
+        if not matched:
+            unresolved.add(contract)
+    retained = set()
+    for selector in strategy.held_selectors:
+        contracts = {
+            snapshot.contract
+            for (snapshot_day, snapshot_selector), snapshot in snapshot_history.items()
+            if snapshot_selector == selector
+            and snapshot_day <= day
+            and snapshot.contract is not None
+        }
+        if not contracts or contracts & unresolved:
+            retained.add(selector)
+    strategy.held_selectors = active | retained
+
+
+def fixed_instrument_points(
+    inputs: Any, day: Any, instruments: Any, daily_close: bool, clock: str = CONTRACT_DAY
+) -> list[Any]:
     return [
         point
-        for symbol in selected
-        for point in fixed_execution_points(inputs, day, symbol, daily_close)
+        for symbol in instruments
+        for point in fixed_execution_points(inputs, day, symbol, daily_close, clock)
     ]
 
 
-def fixed_execution_capability(inputs: Any, day: Any, symbol: str) -> str:
-    from joseph_mini.weights import CONTRACT_DAY
-
-    cell = CoverageCell(CONTRACT_DAY, day, symbol)
-    return CONTRACT_DAY if cell in inputs.cells.get(CONTRACT_DAY, set()) else CAPABILITY
+def _native_daily_points(rows: list[Any]) -> list[Any]:
+    """Adapt native contract-day rows to the existing daily-bar shape."""
+    adapted = []
+    for row in rows:
+        if isinstance(row, Mapping) and {"settle", "maturity_date"} <= row.keys():
+            bar = contract_day_bar(row)
+            value = dict(row)
+            value["timestamp"] = bar.end.isoformat()
+            value["start"] = row.get("start", bar.start.isoformat())
+            value["extra"] = dict(row.get("extra", {}))
+            adapted.append(value)
+        else:
+            adapted.append(row)
+    return adapted
 
 
 def fixed_execution_points(
-    inputs: Any, day: Any, symbol: str, daily_close: bool = False
+    inputs: Any, day: Any, symbol: str, daily_close: bool = False, clock: str = CONTRACT_DAY
 ) -> list[tuple[datetime, Any]]:
     """Read the preplanned physical execution observations for a fixed instrument."""
-    from joseph_mini.batch import _weight_events, _window_provenance
-    from joseph_mini.weights import CONTRACT_DAY
+    from joseph_mini.batch import BatchError, _weight_events, _window_provenance
 
-    capability = fixed_execution_capability(inputs, day, symbol) if daily_close else CAPABILITY
+    capability = CONTRACT_DAY if daily_close else clock
     cells = {CoverageCell(capability, day, symbol)}
+    if daily_close and not cells <= inputs.cells.get(CONTRACT_DAY, set()):
+        raise BatchError(f"missing {CONTRACT_DAY} for {symbol} on {day}")
     if capability == CONTRACT_DAY:
         window = inputs.windows.get(capability)
         if window is None:
@@ -306,6 +679,7 @@ def fixed_execution_points(
         daily = [row for _, row in stream]
     if daily_close:
         return [close_execution_point(daily, symbol)]
+    daily = _native_daily_points(daily)
     with closing(
         stream := _weight_events(
             inputs, OPEN_CAPABILITY, {CoverageCell(OPEN_CAPABILITY, day, symbol)}
@@ -361,30 +735,34 @@ def dynamic_execution_points(
     *,
     daily_close: bool = False,
     contract_day: bool = False,
+    clock: str = CONTRACT_DAY,
 ) -> list[tuple[datetime, Any]]:
     """Admit each selected, held or pending physical contract independently."""
-    from joseph_mini.batch import _admit_cached, _merged_events, _read_provenance
+    from joseph_mini.batch import BatchError, _admit_cached, _merged_events, _read_provenance
     from joseph_mini.weights import CONTRACT_DAY
 
     stamped: list[tuple[datetime, Any]] = []
     for symbol in sorted(contracts):
         rows: dict[str, list[Any]] = {}
-        daily_capability = CONTRACT_DAY if contract_day else CAPABILITY
-        capabilities = (daily_capability,) if daily_close else (CAPABILITY, OPEN_CAPABILITY)
+        daily_capability = CONTRACT_DAY if contract_day else clock
+        capabilities = (daily_capability,) if daily_close else (clock, OPEN_CAPABILITY)
         for capability in capabilities:
             cells = {CoverageCell(capability, day, symbol)}
-            provider, admitted = _admit_cached(
-                config,
-                capability,
-                cells,
-                providers,
-                admission_cache,
-                work_dir=work_dir / day.isoformat() / capability,
-                cache_dir=cache,
-                manifests=manifests,
-                revisions=tuple(base_dir / p for p in config.dal.revisions.get(capability, ())),
-                allow_manifest_subset=True,
-            )
+            try:
+                provider, admitted = _admit_cached(
+                    config,
+                    capability,
+                    cells,
+                    providers,
+                    admission_cache,
+                    work_dir=work_dir / day.isoformat() / capability,
+                    cache_dir=cache,
+                    manifests=manifests,
+                    revisions=tuple(base_dir / p for p in config.dal.revisions.get(capability, ())),
+                    allow_manifest_subset=True,
+                )
+            except BatchError as exc:
+                raise BatchError(f"{exc} for {symbol} on {day}") from exc
             provenance.append(_read_provenance(capability, provider, admitted, admission_cache))
             stream = (
                 contract_day_execution_events(admitted, cells)
@@ -407,432 +785,52 @@ def dynamic_execution_points(
                 point["known_at"] = known.isoformat()
             stamped.append((at, point))
         else:
-            points = execution_points(day, symbol, daily, rows[OPEN_CAPABILITY])
+            points = execution_points(
+                day, symbol, _native_daily_points(daily), rows[OPEN_CAPABILITY]
+            )
             stamped.extend((datetime.fromisoformat(row["timestamp"]), row) for row in points)
     return stamped
 
 
-def research_window(
-    *,
-    product: str,
-    sessions: Any,
-    as_of: datetime,
-    rows: Any,
-    rank: int,
-    rule: Any,
-    open_interest_min_days: int | None = None,
-) -> Any:
-    """Recompute a ranked window from visible research rows, not a strategy's claim.
-
-    The caller must supply the admitted rows and a complete calendar window.
-    """
-    from joseph_dal.ranked_futures import (
-        Contract,
-        ContractBar,
-        ContractMapping,
-        MarketDay,
-        point_in_time_window,
-    )
-
-    if not sessions or as_of.utcoffset() is None or sessions[-1] != as_of.date():
-        raise ValueError("invalid research window or decision time")
-    markets = {}
-    mappings = {}
-    for row in rows:
-        if row.get("subject") != product:
-            continue
-        day = date.fromisoformat(row["day"])
-        if day not in sessions or day in markets:
-            raise ValueError("duplicate or unexpected research day")
-        raw = row["market_day"]
-        cutoff = datetime.fromisoformat(raw["cutoff"])
-        observed = datetime.fromisoformat(row["timestamp"])
-        known = datetime.fromisoformat(row["known_at"])
-        if (
-            raw["product"] != product
-            or date.fromisoformat(raw["day"]) != day
-            or cutoff.utcoffset() is None
-            or observed.utcoffset() is None
-            or known.utcoffset() is None
-            or cutoff != observed
-            or known < observed
-            or known > as_of
-            or cutoff > as_of
-        ):
-            raise ValueError("invalid or unavailable research observation")
-        roster = tuple(
-            Contract(
-                item["symbol"],
-                date.fromisoformat(item["listed"]),
-                date.fromisoformat(item["expiry"]),
-            )
-            for item in raw["roster"]
-        )
-        bars = []
-        for item in raw["bars"]:
-            data = dict(item)
-            data["day"] = date.fromisoformat(data["day"])
-            data["known_at"] = (
-                datetime.fromisoformat(data["known_at"]) if data["known_at"] else None
-            )
-            bars.append(ContractBar(**data))
-        mapping = raw["mapping"]
-        markets[day] = MarketDay(
-            product,
-            day,
-            cutoff,
-            roster,
-            datetime.fromisoformat(raw["roster_known_at"]),
-            raw["roster_digest"],
-            tuple(bars),
-        )
-        mappings[day] = ContractMapping(
-            dict(mapping["products"]),
-            datetime.fromisoformat(mapping["known_at"]) if mapping["known_at"] else None,
-            mapping["source_digest"],
-        )
-    return point_in_time_window(
-        sessions,
-        markets,
-        rank,
-        rule=rule,
-        contract_products=mappings,
-        open_interest_min_days=open_interest_min_days,
-    )
-
-
-def verify_research_evidence(
-    *,
-    evidence: Any,
-    calendar: Any,
-    as_of: datetime,
-    rows: Any,
-    symbol_maps: Any,
-) -> str:
-    """Bind a claimed research selector to a canonical contract using admitted inputs.
-
-    Rows, calendar and symbol maps must already have passed their source admission.
-    """
-    fields = {
-        "selector",
-        "product",
-        "rank",
-        "rule",
-        "open_interest_min_days",
-        "sessions",
-        "raw_symbol",
-        "physical_symbol",
-        "available_after",
-        "listing_source_sha256",
-        "sources",
-    }
-    if not isinstance(evidence, Mapping) or set(evidence) != fields:
-        raise ValueError("invalid research selection evidence fields")
-    product, rank = evidence["product"], evidence["rank"]
-    if (
-        not isinstance(product, str)
-        or type(rank) is not int
-        or evidence["selector"] != f"{product}%{rank}"
-        or not isinstance(evidence["sessions"], (tuple, list))
-    ):
-        raise ValueError("invalid research selector")
-    sessions = tuple(date.fromisoformat(day) for day in evidence["sessions"])
-    if (
-        not sessions
-        or sessions[0] not in calendar
-        or sessions[-1] not in calendar
-        or tuple(calendar[calendar.index(sessions[0]) : calendar.index(sessions[-1]) + 1])
-        != sessions
-    ):
-        raise ValueError("research sessions do not match admitted calendar")
-    rows = tuple(rows)
-    result = research_window(
-        product=product,
-        sessions=sessions,
-        as_of=as_of,
-        rows=rows,
-        rank=rank,
-        rule=evidence["rule"],
-        open_interest_min_days=evidence["open_interest_min_days"],
-    )
-    sources = {
-        day.isoformat(): {
-            "roster": row["market_day"]["roster_digest"],
-            "mapping": row["market_day"]["mapping"]["source_digest"],
-            "bars": {bar["symbol"]: bar["source_digest"] for bar in row["market_day"]["bars"]},
-        }
-        for day in sessions
-        for row in rows
-        if row.get("subject") == product and row.get("day") == day.isoformat()
-    }
-    raw = result.physical_bar.symbol
-    canonical = symbol_maps["raw_to_canonical"].get(raw)
-    if not isinstance(canonical, str):
-        raise ValueError("research contract has no canonical mapping")  # noqa: TRY004
-    available = datetime.fromisoformat(evidence["available_after"])
-    if (
-        evidence["sources"] != sources
-        or evidence["raw_symbol"] != raw
-        or evidence["physical_symbol"] != canonical
-        or symbol_maps["canonical_to_raw"].get(canonical) != raw
-        or symbol_maps["evidence"][raw]["listing_source_sha256"]
-        != evidence["listing_source_sha256"]
-        or available.utcoffset() is None
-        or available != result.available_after
-        or available > as_of
-    ):
-        raise ValueError("research selection evidence does not match admitted inputs")
-    validate_fixed_contract(canonical, product)
-    return canonical
-
-
-def bind_research_inputs(
-    config: Any, strategy: Any, providers: Any, modules: Any, base_dir: Any
-) -> None:
-    """Inject only registered decoders and receipt-verified, pinned research inputs."""
-    from joseph_dal.verify import admit_receipt_file
-
-    from joseph_mini.batch_providers import BatchError
-
-    def pinned(capability: str) -> tuple[Any, Any, Any]:
-        sources = config.dal.sources.get(capability, ())
-        revisions = config.dal.revisions.get(capability, ())
-        if len(sources) != 1 or len(revisions) != 1:
-            raise BatchError(f"research inputs require one pinned {capability} provider")
-        name = sources[0]
-        registration = providers[name]
-        provider = registration.provider
-        matching = [
-            module
-            for module in modules
-            if getattr(module, "DAL_PROVIDERS", {}).get(name) is provider
-        ]
-        if len(matching) != 1:
-            raise BatchError(f"research inputs require a registered {capability} provider")
-        revision = admit_receipt_file(
-            base_dir / revisions[0], getattr(provider, "receipt_name", "receipt.json")
-        )
-        if not provider.compatible(revision):
-            raise BatchError(f"incompatible pinned {capability} revision")
-        return matching[0], provider, revision
-
-    day_module, day_provider, day_revision = pinned("research-futures-day")
-    map_module, _, map_revision = pinned("contract-day")
-    decoder = getattr(day_module, "decode_market_day", None)
-    read_maps = getattr(map_module, "read_symbol_maps", None)
-    if not callable(decoder) or not callable(read_maps):
-        raise BatchError("research provider lacks its registered decoder or symbol mapping")
-    coverage = frozenset(
-        (cell.day, cell.symbol) for cell in day_provider.coverage(day_revision).cells
-    )
-    maps = read_maps(map_revision)
-    children = getattr(strategy, "children", {"strategy": strategy})
-    for child in children.values():
-        bind = getattr(child, "bind_research_inputs", None)
-        if not callable(bind):
-            raise BatchError("research strategy lacks its input binding method")
-        bind(
-            coverage=frozenset(
-                (day, product) for day, product in coverage if product in child.products
-            ),
-            decoder=decoder,
-            symbol_maps=maps,
-        )
-
-
-def validate_research_clock(day: date, calendar: Any, stamp: datetime, row: Any) -> bool | None:
-    """Check a research clock event against its dated, admitted session calendar."""
-    if not isinstance(row, Mapping):
-        raise TypeError("invalid research clock row")
-    observed = datetime.fromisoformat(row["timestamp"])
-    known = datetime.fromisoformat(row["known_at"])
-    if (
-        stamp.utcoffset() is None
-        or observed.utcoffset() is None
-        or known.utcoffset() is None
-        or stamp != observed
-        or known > stamp
-        or observed.astimezone(_MARKET_ZONE).date() != day
-        or row.get("day") != day.isoformat()
-        or row.get("subject") is not None
-        or day not in calendar
-    ):
-        raise ValueError("invalid research clock identity or time")
-    flag, following = row.get("is_decision_day"), row.get("next_trading_day")
-    if following is None:
-        if flag is not None:
-            raise ValueError("research decision day has no next session")
-        return None
-    next_day = date.fromisoformat(following)
-    index = calendar.index(day)
-    if (
-        type(flag) is not bool
-        or next_day <= day
-        or (index + 1 < len(calendar) and calendar[index + 1] != next_day)
-    ):
-        raise ValueError("research clock conflicts with the session calendar")
-    return flag
-
-
-def plan_research_inputs(config: Any, strategy: Any) -> None:
-    """Require an explicitly configured daily gateway and physical bar source."""
-    from math import isfinite
-
-    from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
-    from joseph_mini.batch_providers import BatchError
-
-    participation = config.trading_gateway.params.get("participation")
-    close_time = config.trading_gateway.params.get("post_close_time")
-    if (
-        config.gateway != DEFAULT_BAR_GATEWAY
-        or getattr(strategy, "timezone", None) != "Asia/Shanghai"
-        or isinstance(participation, bool)
-        or not isinstance(participation, (int, float))
-        or not isfinite(participation)
-        or not 0 < participation <= 1
-        or not isinstance(close_time, str)
-        or not config.dal.sources.get(CAPABILITY)
-    ):
-        raise BatchError("research next_close requires a configured local daily gateway and bars")
-
-
-def research_target_quantity(
+def post_close_target_quantity(
     sizing: Any, symbol: str, expected_symbol: str, equity: float
 ) -> float:
-    """Size a research target from one settled equity snapshot and visible price."""
+    """Size a post-close target from one settled equity snapshot and visible price."""
     from math import floor, isfinite
 
     from joseph_mini.batch_providers import BatchError
 
     if sizing is None or symbol != expected_symbol or not isfinite(equity) or equity < 0:
-        raise BatchError("research decision lacks valid sizing evidence")
+        raise BatchError("post-close decision lacks valid sizing evidence")
     _, weight, price, multiplier = sizing
     if not all(isfinite(value) for value in (weight, price, multiplier)) or (
         price <= 0 or multiplier <= 0
     ):
-        raise BatchError("research decision has invalid sizing inputs")
+        raise BatchError("post-close decision has invalid sizing inputs")
     lots = floor(equity * abs(weight) / (price * multiplier))
     return float(lots if weight >= 0 else -lots)
 
 
-def research_day_decisions(
-    day: date,
-    calendar: Any,
-    cutoff: datetime | None,
-    strategy: Any,
-    replay: Any,
-    ordered: Any,
-    carried: set[str],
-    snapshots: Any,
-) -> tuple[Any, Any]:
-    """Bind this decision's selected contracts after the strategy publishes evidence."""
-    from joseph_mini.batch_providers import BatchError
-    from joseph_mini.futures_host import FuturesHost
-
-    if cutoff is None or not isinstance(strategy, FuturesHost):
-        raise BatchError("research replay requires a verified shared clock")
-    previous = [
-        item
-        for (snapshot_day, _), item in replay._selector_snapshots.items()
-        if snapshot_day < day and item.contract in carried
-    ]
-    strategy.research_held_selectors = {item.selector for item in previous}
-    if carried - {item.contract for item in previous}:
-        raise BatchError("research holdings have no verified selector binding")
-    value = next(ordered)
-    assert isinstance(value, tuple)
-    decisions, day_views = value
-    selectors = {item["selector"] for decision in decisions for item in (decision.composite or ())}
-    evidence = strategy.research_evidence
-    if not selectors <= evidence.keys():
-        raise BatchError("research decision lacks selection evidence")
-    if not selectors:
-        return None, value
-    child = next(iter(strategy.children.values()))
-    view = day_views.get(cutoff)
-    if view is None:
-        raise BatchError("research decision lacks an admitted view")
-    index = calendar.index(day)
-    if index == 0:
-        raise BatchError("research decision requires a previous trading session")
-    try:
-        resolved = replay.prepare_research_snapshots(
-            day=day,
-            previous_day=calendar[index - 1],
-            cutoff=cutoff,
-            calendar=calendar,
-            rows=view.rows("research-futures-day"),
-            evidence={selector: evidence[selector] for selector in selectors},
-            symbol_maps=child.symbol_maps,
-        )
-    except (ValueError, TypeError, KeyError) as exc:
-        raise BatchError("research selection evidence rejected") from exc
-    snapshots[day] = resolved
-    return resolved[0], value
-
-
-def research_clock_decisions(
-    stream: Any,
-    strategy: Any,
-    declaration: Any,
-    inputs: Any,
-    day: date,
-    calendar: Any,
-    cache: Any,
-    keep_views: bool,
-    selection_history: Any,
-) -> Generator[Any, None, None]:
-    """Validate the single admitted clock event before exposing it to a strategy."""
-    from joseph_mini.batch import _weight_decisions
-    from joseph_mini.batch_providers import BatchError
-
-    events = list(stream)
-    if len(events) != 1:
-        raise BatchError(f"expected one research decision clock on {day}")
-    stamp, row = events[0]
-    try:
-        validate_research_clock(day, calendar, stamp, row)
-    except (KeyError, TypeError, ValueError) as exc:
-        raise BatchError(f"invalid research decision clock on {day}") from exc
-    yield stamp
-    views: dict[datetime, Any] = {}
-    decision = _weight_decisions(
-        strategy,
-        declaration,
-        inputs,
-        day,
-        calendar,
-        stamp,
-        cache,
-        "research-decision-clock",
-        views if keep_views else None,
-        selection_history,
-    )
-    yield [decision], views
-
-
-def research_resize_callback(replay: Any, plan: Any, day: date) -> Any:
+def post_close_resize_callback(replay: Any, plan: Any, day: date) -> Any:
     """Build an engine callback using the shared post-settlement equity."""
 
     def resize(
         index: int, symbol: str, quantity: float, active: bool, pending: bool, equity: float
     ) -> float:
         sizing = replay.opportunity_sizing.get((day, index))
-        from math import floor
-
-        research_target_quantity(sizing, symbol, plan.opportunities[index][0], equity)
+        post_close_target_quantity(sizing, symbol, plan.opportunities[index][0], equity)
         assert sizing is not None
-        _, weight, price, multiplier = sizing
+        _, weight, _, _ = sizing
         replay.allocation.at_equity(equity)
         share = replay.allocation.share(1)
-        quantity = replay.allocation.sized_at_equity(symbol, weight, price, multiplier)
+        quantity = post_close_target_quantity(sizing, symbol, plan.opportunities[index][0], share)
         replay.context[(day, index)].update(share=share, notional=share * abs(weight))
-        return float(floor(abs(quantity)) * (1 if quantity >= 0 else -1))
+        return quantity
 
     return resize
 
 
-def research_engine_options(replay: Any, plan: Any, day: date) -> dict[str, Any]:
+def post_close_engine_options(replay: Any, plan: Any, day: date) -> dict[str, Any]:
     """Supply the engine's explicit post-settlement timing and sizing contract."""
     return {
         "funding_timestamp": min(
@@ -841,7 +839,7 @@ def research_engine_options(replay: Any, plan: Any, day: date) -> dict[str, Any]
         ),
         "post_settlement_decision_times": plan.decision_times,
         "post_settlement_margin_rates": plan.post_settlement_margin_rates,
-        "post_settlement_resize_target": research_resize_callback(replay, plan, day),
+        "post_settlement_resize_target": post_close_resize_callback(replay, plan, day),
     }
 
 
@@ -925,6 +923,8 @@ def selection_history(
     manifests: Any,
     base_dir: Any,
     provenance: Any,
+    *,
+    clock: str,
 ) -> list[Any]:
     """Resolve each requested segment at its own admitted daily decision clock."""
     from math import isfinite
@@ -947,8 +947,8 @@ def selection_history(
         if current in records:
             continue
         if current not in snapshots:
-            cells = {cell for cell in inputs.strategy_cells[CAPABILITY] if cell.day == current}
-            with closing(stream := _weight_events(inputs, CAPABILITY, cells)):
+            cells = {cell for cell in inputs.strategy_cells[clock] if cell.day == current}
+            with closing(stream := _weight_events(inputs, clock, cells)):
                 clocks = {stamp for stamp, _ in stream}
             if len(clocks) != 1:
                 raise BatchError(f"missing or ambiguous daily history clock on {current}")
@@ -968,11 +968,11 @@ def selection_history(
             }
             if snapshot.contract is not None:
                 for bar_day, field in ((previous, "previous_close"), (current, "close")):
-                    cells = {CoverageCell(CAPABILITY, bar_day, snapshot.contract)}
+                    cells = {CoverageCell(clock, bar_day, snapshot.contract)}
                     try:
                         provider, admitted = _admit_cached(
                             config,
-                            CAPABILITY,
+                            clock,
                             cells,
                             providers,
                             admission_cache,
@@ -980,7 +980,7 @@ def selection_history(
                             cache_dir=cache,
                             manifests=manifests,
                             revisions=tuple(
-                                base_dir / p for p in config.dal.revisions.get(CAPABILITY, ())
+                                base_dir / p for p in config.dal.revisions.get(clock, ())
                             ),
                             allow_manifest_subset=True,
                         )
@@ -989,15 +989,25 @@ def selection_history(
                             raise
                         item["reason"] = "missing daily close"
                         break
-                    provenance.append(
-                        _read_provenance(CAPABILITY, provider, admitted, admission_cache)
-                    )
-                    with closing(stream := _merged_events(CAPABILITY, admitted, cells)):
+                    provenance.append(_read_provenance(clock, provider, admitted, admission_cache))
+                    with closing(stream := _merged_events(clock, admitted, cells)):
                         rows = list(stream)
-                    if len(rows) != 1 or rows[0][0] > snapshot.cutoff:
+                    visible = (
+                        _visible_row(rows[0][1], snapshot.cutoff, True)
+                        if len(rows) == 1 and rows[0][0] <= snapshot.cutoff
+                        else None
+                    )
+                    if visible is None or "close" not in visible:
                         item["reason"] = "daily close unavailable at cutoff"
                         break
-                    close = rows[0][1].get("close")
+                    known_at = _instant(visible.get("known_at"))
+                    availability = visible.get("availability")
+                    if isinstance(availability, Mapping) and "close" in availability:
+                        known_at = _instant(availability["close"])
+                    if known_at is None or known_at > snapshot.cutoff:
+                        item["reason"] = "daily close unavailable at cutoff"
+                        break
+                    close = visible["close"]
                     if (
                         isinstance(close, bool)
                         or not isinstance(close, (int, float))
@@ -1007,6 +1017,6 @@ def selection_history(
                         item["reason"] = "invalid daily close"
                         break
                     item[field] = close
-                    item[field + "_known_at"] = rows[0][0]
+                    item[field + "_known_at"] = known_at
             records.setdefault(current, []).append(MappingProxyType(item))
     return [item for position in range(start, index + 1) for item in records[calendar[position]]]

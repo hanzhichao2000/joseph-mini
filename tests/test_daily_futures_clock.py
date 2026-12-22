@@ -125,7 +125,7 @@ def test_contract_day_projection_scopes_physical_cells(monkeypatch):
         "subject": wanted.symbol,
         "symbol": wanted.symbol,
         "timestamp": stamp.isoformat(),
-        "known_at": stamp.isoformat(),
+        "known_at": row["known_at"],
         "start": "2025-01-03T01:00:00+00:00",
         "open": 10,
         "high": 13,
@@ -137,35 +137,32 @@ def test_contract_day_projection_scopes_physical_cells(monkeypatch):
     }
 
 
-@pytest.mark.parametrize(("demand_contract", "expected_close"), [(False, 11.0), (True, 22.0)])
-def test_fixed_next_close_uses_demanded_execution_stream(
-    monkeypatch, demand_contract, expected_close
-):
+def test_fixed_next_close_requires_declared_native_execution_row(monkeypatch):
     from types import SimpleNamespace
 
-    from joseph_mini.daily_futures import CAPABILITY, fixed_execution_points
+    from joseph_mini.batch import BatchError
+    from joseph_mini.daily_futures import fixed_execution_points
     from joseph_mini.weights import CONTRACT_DAY
 
     day = date(2025, 1, 3)
     symbol = "SHFE.ag2502"
     stamp = datetime.fromisoformat("2025-01-03T07:00:00+00:00")
-    cells = {CAPABILITY: {CoverageCell(CAPABILITY, day, symbol)}}
-    if demand_contract:
-        cells[CONTRACT_DAY] = {CoverageCell(CONTRACT_DAY, day, symbol)}
-    inputs = SimpleNamespace(cells=cells, admitted={CONTRACT_DAY: object()}, windows={})
-
-    def row(close):
-        return {"symbol": symbol, "timestamp": stamp.isoformat(), "close": close, "extra": {}}
-
-    def stream(close):
-        yield stamp, row(close)
-
-    monkeypatch.setattr("joseph_mini.batch._weight_events", lambda *args: stream(11.0))
+    cell = CoverageCell(CONTRACT_DAY, day, symbol)
+    inputs = SimpleNamespace(
+        cells={CONTRACT_DAY: set()}, admitted={CONTRACT_DAY: object()}, windows={}
+    )
+    with pytest.raises(BatchError, match=r"SHFE\.ag2502.*2025-01-03"):
+        fixed_execution_points(inputs, day, symbol, daily_close=True)
+    inputs.cells[CONTRACT_DAY].add(cell)
     monkeypatch.setattr(
-        "joseph_mini.daily_futures.contract_day_execution_events", lambda *args: stream(22.0)
+        "joseph_mini.daily_futures.contract_day_execution_events",
+        lambda *args: (
+            (stamp, {"symbol": symbol, "timestamp": stamp.isoformat(), "close": 22.0, "extra": {}})
+            for _ in range(1)
+        ),
     )
     ((_, point),) = fixed_execution_points(inputs, day, symbol, daily_close=True)
-    assert point["close"] == expected_close
+    assert point["close"] == 22.0
 
 
 def test_daily_next_close_accepts_many_selectors():
@@ -199,10 +196,10 @@ def test_daily_fixed_instruments_cover_every_session(timing):
 
     from joseph_mini.batch import BatchError
     from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
-    from joseph_mini.daily_futures import CAPABILITY, OPEN_CAPABILITY, plan_execution_inputs
+    from joseph_mini.daily_futures import OPEN_CAPABILITY, plan_execution_inputs
     from joseph_mini.weights import CONTRACT_DAY
 
-    capability = CONTRACT_DAY if timing == "next_close" else CAPABILITY
+    capability = CONTRACT_DAY
     products = ("CFFEX.IF", "SHFE.ag")
     instruments = ("CFFEX.IF2502", "SHFE.ag2502")
     sessions = (date(2025, 1, 2), date(2025, 1, 3))
@@ -215,7 +212,7 @@ def test_daily_fixed_instruments_cover_every_session(timing):
     config = SimpleNamespace(
         gateway=DEFAULT_BAR_GATEWAY,
         trading_gateway=SimpleNamespace(params={"participation": 1.0}),
-        dal=SimpleNamespace(sources={CAPABILITY: ["fixture"], OPEN_CAPABILITY: ["fixture"]}),
+        dal=SimpleNamespace(sources={CONTRACT_DAY: ["fixture"], OPEN_CAPABILITY: ["fixture"]}),
     )
     expected = {
         CoverageCell(capability, day, instrument) for day in sessions for instrument in instruments
@@ -245,10 +242,10 @@ def test_daily_fixed_instruments_are_matched_by_symbol(timing, mixed):
 
     from joseph_mini.batch import BatchError
     from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
-    from joseph_mini.daily_futures import CAPABILITY, OPEN_CAPABILITY, plan_execution_inputs
+    from joseph_mini.daily_futures import OPEN_CAPABILITY, plan_execution_inputs
     from joseph_mini.weights import CONTRACT_DAY
 
-    capability = CONTRACT_DAY if timing == "next_close" else CAPABILITY
+    capability = CONTRACT_DAY
     instruments = ("SHFE.ag2502", "SHFE.ag%1" if mixed else "SHFE.ag2503")
     sessions = (date(2025, 1, 2), date(2025, 1, 3))
     fixed = instruments[:1] if mixed else instruments
@@ -287,7 +284,8 @@ def test_daily_fixed_instrument_requires_declared_product(timing):
 
     from joseph_mini.batch import BatchError
     from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
-    from joseph_mini.daily_futures import CAPABILITY, OPEN_CAPABILITY, plan_execution_inputs
+    from joseph_mini.daily_futures import OPEN_CAPABILITY, plan_execution_inputs
+    from joseph_mini.weights import CONTRACT_DAY
 
     strategy = SimpleNamespace(
         primary_instrument="SHFE.ag2502", additional_instruments=(), decision_timing=timing
@@ -295,21 +293,21 @@ def test_daily_fixed_instrument_requires_declared_product(timing):
     config = SimpleNamespace(
         gateway=DEFAULT_BAR_GATEWAY,
         trading_gateway=SimpleNamespace(params={"participation": 1.0}),
-        dal=SimpleNamespace(sources={CAPABILITY: ["fixture"], OPEN_CAPABILITY: ["fixture"]}),
+        dal=SimpleNamespace(sources={CONTRACT_DAY: ["fixture"], OPEN_CAPABILITY: ["fixture"]}),
     )
     with pytest.raises(BatchError, match=r"SHFE\.ag2502.*SHFE\.ag"):
         plan_execution_inputs(config, strategy, ("CFFEX.IF",), (date(2025, 1, 2),), False, {})
 
 
 class DailyStrategy(WeightStub):
-    clock = "futures_bars"
+    clock = "daily_ticks"
     decision_timing = "next_open"
 
     def demands(self, start, end):
         cells = [CoverageCell(self.clock, day, self.primary_instrument) for day in self.sessions]
         if self.decision_timing == "next_close":
             cells.extend(
-                CoverageCell("contract-day", day, self.primary_instrument) for day in self.sessions
+                CoverageCell("future-bar", day, self.primary_instrument) for day in self.sessions
             )
         return cells
 
@@ -350,6 +348,10 @@ def run_daily_batch(
     timing="next_open",
     bar_changes=None,
     missing_close=False,
+    settle_changes=None,
+    decision_weights=None,
+    clock_capability="daily_ticks",
+    native_row=False,
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     build = env_builder(tmp_path, monkeypatch)
@@ -360,7 +362,7 @@ def run_daily_batch(
 
     def events(revision, capability):
         for cell, stamp, row in original(revision, capability):
-            if capability == "futures_bars":
+            if capability == clock_capability and not native_row:
                 row = Bar(
                     symbol=cell.symbol,
                     exchange="CFFEX",
@@ -371,7 +373,7 @@ def run_daily_batch(
                     low=2990,
                     close=row.get("close", 3000),
                     volume=row.get("volume", 100),
-                    extra=row.get("extra", {}),
+                    extra={"known_at": stamp.isoformat(), **row.get("extra", {})},
                 )
             if late and capability == "futures_open":
                 stamp += timedelta(minutes=1)
@@ -379,7 +381,7 @@ def run_daily_batch(
 
     monkeypatch.setattr(batch_fixture.FixtureProvider, "iter_events", staticmethod(events))
     declaration = CapabilityDeclaration(
-        capability_id="futures_bars", schema_version="1", source="fixture", history_mode="by_date"
+        capability_id=clock_capability, schema_version="1", source="fixture", history_mode="by_date"
     )
     monkeypatch.setattr(
         batch_fixture.FixtureProvider,
@@ -396,9 +398,13 @@ def run_daily_batch(
         ),
     )
     monkeypatch.setattr(DailyStrategy, "decision_timing", timing)
+    monkeypatch.setattr(DailyStrategy, "clock", clock_capability)
     monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", DailyStrategy)
     data = rows()
-    data["futures_bars"] = [
+    for row in data["future-bar"]:
+        if settle_changes and row["day"] in settle_changes:
+            row["settle"] = settle_changes[row["day"]]
+    data[clock_capability] = [
         {
             "day": day,
             "subject": "CFFEX.IF2502",
@@ -407,11 +413,26 @@ def run_daily_batch(
         }
         for day in ("2025-01-02", "2025-01-03", "2025-01-06")
     ]
+    if native_row:
+        for row in data[clock_capability]:
+            row.update(
+                symbol=row["subject"],
+                product="CFFEX.IF",
+                known_at=row["timestamp"],
+                open=3000.0,
+                high=3010.0,
+                low=2990.0,
+                close=3000.0,
+                volume=100.0,
+                open_interest=100.0,
+                settle=3000.0,
+                maturity_date="2025-02-21",
+            )
     if alter:
-        data["futures_bars"][1].update(high=3200, close=3100, volume=99999)
+        data[clock_capability][1].update(high=3200, close=3100, volume=99999)
     if bar_changes:
-        data["futures_bars"][1].update(bar_changes)
-    data.pop("contract-bars-5m")
+        data[clock_capability][1].update(bar_changes)
+    data.pop("future-bar-minute")
     data["futures_open"] = [
         {
             "day": day,
@@ -433,9 +454,7 @@ def run_daily_batch(
     from copy import deepcopy
 
     previous = next(
-        r
-        for r in data["contract-day"]
-        if r["day"] == "2025-01-03" and r["symbol"] == "CFFEX.IF2502"
+        r for r in data["future-bar"] if r["day"] == "2025-01-03" and r["symbol"] == "CFFEX.IF2502"
     )
     extra = deepcopy(previous)
     extra.update(
@@ -444,12 +463,12 @@ def run_daily_batch(
         known_at=shanghai("2025-01-06", "09:00"),
     )
     extra["availability"] = {key: shanghai("2025-01-06", "09:00") for key in extra["availability"]}
-    data["contract-day"].append(extra)
+    data["future-bar"].append(extra)
     if timing == "next_close":
-        for bar in data["futures_bars"]:
+        for bar in data[clock_capability]:
             source = next(
                 row
-                for row in data["contract-day"]
+                for row in data["future-bar"]
                 if row["day"] == bar["day"] and row["symbol"] == bar["subject"]
             )
             physical = deepcopy(source)
@@ -464,8 +483,8 @@ def run_daily_batch(
                 volume=bar.get("volume", 100),
             )
             if not (missing_close and bar["day"] == "2025-01-03"):
-                data["contract-day"].append(physical)
-    data["trading_calendar"].extend(
+                data["future-bar"].append(physical)
+    data["trading-calendar"].extend(
         [
             {
                 "day": day,
@@ -478,8 +497,8 @@ def run_daily_batch(
     )
     sources = {
         cap: ["fixture"]
-        for cap in (*CAPABILITIES, "futures_bars", "futures_open")
-        if cap != "contract-bars-5m"
+        for cap in (*CAPABILITIES, clock_capability, "futures_open")
+        if cap != "future-bar-minute"
     }
     if timing == "next_close":
         data.pop("futures_open")
@@ -488,7 +507,8 @@ def run_daily_batch(
         data,
         sources=sources,
         weight=weight,
-        weights_by_day={"2025-01-03": 0.0 if exit else weight, "2025-01-06": 0.0},
+        weights_by_day=decision_weights
+        or {"2025-01-03": 0.0 if exit else weight, "2025-01-06": 0.0},
     )
     import yaml
 
@@ -663,21 +683,19 @@ def test_final_position_without_closing_liquidity_is_rejected(tmp_path, monkeypa
         ("SHFE.ag2502", "SHFE", "2025-01-03T13:00:00+00:00"),
     ],
 )
-def test_daily_row_is_not_visible_before_its_end(monkeypatch, symbol, exchange, start):
+def test_daily_bar_is_not_visible_before_its_end(symbol, exchange, start):
     from datetime import UTC, timedelta
-    from types import SimpleNamespace
 
     from joseph_mini.as_of import _visible_row
-    from joseph_mini.daily_futures import _cell_events
+    from joseph_mini.daily_futures import _daily_bar_row
 
     day = date(2025, 1, 6)
-    start = datetime.fromisoformat(start)
     end = datetime(2025, 1, 6, 7, tzinfo=UTC)
-    cell = CoverageCell("futures_bars", day, symbol)
-    native = Bar(
-        symbol=cell.symbol,
+    cell = CoverageCell("daily_ticks", day, symbol)
+    bar = Bar(
+        symbol=symbol,
         exchange=exchange,
-        start=start,
+        start=datetime.fromisoformat(start),
         end=end,
         open=100,
         high=110,
@@ -685,47 +703,20 @@ def test_daily_row_is_not_visible_before_its_end(monkeypatch, symbol, exchange, 
         close=105,
         volume=500,
     )
-
-    class Stream:
-        consumed = False
-
-        def peek(self):
-            return None if self.consumed else end
-
-        def next(self):
-            self.consumed = True
-            return native
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr("joseph_mini.daily_futures.open_stream", lambda *_: Stream())
-    _, row = next(_cell_events(SimpleNamespace(revision=None, provider=None), cell))
+    row = _daily_bar_row(bar, end, cell)
     assert _visible_row(row, end - timedelta(microseconds=1), False) is None
     assert _visible_row(row, end, False)["volume"] == 500
 
 
 @pytest.mark.parametrize(
-    "bad",
-    [
-        "symbol",
-        "venue",
-        "frequency",
-        "clock",
-        "missing",
-        "duplicate",
-        "wrong_day",
-        "wrong_start",
-        "local_midnight",
-    ],
+    "bad", ["symbol", "venue", "frequency", "clock", "wrong_day", "wrong_start", "local_midnight"]
 )
-def test_daily_stream_rejects_invalid_admitted_payload(monkeypatch, bad):
+def test_daily_bar_rejects_invalid_admitted_payload(bad):
     from datetime import UTC
-    from types import SimpleNamespace
 
-    from joseph_mini.daily_futures import _cell_events
+    from joseph_mini.daily_futures import _daily_bar_row
 
-    cell = CoverageCell("futures_bars", date(2025, 1, 2), "CFFEX.IF2502")
+    cell = CoverageCell("daily_ticks", date(2025, 1, 2), "CFFEX.IF2502")
     start = datetime(2025, 1, 2, 1, tzinfo=UTC)
     end = datetime(2025, 1, 2, 7, tzinfo=UTC)
     if bad == "wrong_day":
@@ -752,25 +743,42 @@ def test_daily_stream_rejects_invalid_admitted_payload(monkeypatch, bad):
         bar = Bar(**{**bar.model_dump(), "exchange": "DCE"})
     if bad == "frequency":
         bar = bar.model_copy(update={"freq": "5m"})
+    with pytest.raises(ValueError):
+        _daily_bar_row(bar, start if bad == "clock" else end, cell)
+
+
+def test_daily_stream_rejects_duplicate_bar():
+    from datetime import UTC
+
+    from joseph_mini.daily_futures import _stamped_events
+
+    cell = CoverageCell("daily_ticks", date(2025, 1, 2), "CFFEX.IF2502")
+    start = datetime(2025, 1, 2, 1, tzinfo=UTC)
+    end = datetime(2025, 1, 2, 7, tzinfo=UTC)
+    bar = Bar(
+        symbol=cell.symbol,
+        exchange="CFFEX",
+        start=start,
+        end=end,
+        open=100,
+        high=110,
+        low=90,
+        close=105,
+        volume=500,
+    )
 
     class Stream:
         count = 0
 
         def peek(self):
-            if bad == "missing" or (self.count and bad != "duplicate"):
-                return None
-            return start if bad == "clock" else end
+            return end if self.count < 2 else None
 
         def next(self):
             self.count += 1
             return bar
 
-        def close(self):
-            pass
-
-    monkeypatch.setattr("joseph_mini.daily_futures.open_stream", lambda *_: Stream())
-    with pytest.raises(ValueError):
-        list(_cell_events(SimpleNamespace(revision=None, provider=None), cell))
+    with pytest.raises(ValueError, match="duplicate"):
+        list(_stamped_events(Stream(), frozenset({cell}), cell.capability_id))
 
 
 def test_daily_next_close_missing_execution_row_names_cell_and_publishes_no_result(
@@ -858,7 +866,7 @@ def test_daily_next_close_partial_then_exit_actual_holdings(tmp_path, monkeypatc
 
 
 def test_daily_next_close_end_preserves_position_and_cancels_pending_exit(tmp_path, monkeypatch):
-    tables = run_daily_batch(tmp_path, monkeypatch, timing="next_close", exit=False)
+    tables = run_daily_batch(tmp_path, monkeypatch, timing="next_close", exit=False, weight=0.31)
     entry, exit_order = tables["orders"].to_pylist()
     assert entry["status"] == "FILLED"
     assert (exit_order["kind"], exit_order["status"]) == ("decision", "CANCELLED")
@@ -883,7 +891,7 @@ def test_dynamic_close_admits_each_physical_contract_without_open(monkeypatch, t
         admitted.append((capability, cell.symbol))
         return "fixture", cell
 
-    def events(capability, cell, cells):
+    def events(cell, cells):
         yield (
             stamp,
             {
@@ -895,13 +903,13 @@ def test_dynamic_close_admits_each_physical_contract_without_open(monkeypatch, t
         )
 
     monkeypatch.setattr(batch, "_admit_cached", admit)
-    monkeypatch.setattr(batch, "_merged_events", events)
+    monkeypatch.setattr("joseph_mini.daily_futures.contract_day_execution_events", events)
     monkeypatch.setattr(batch, "_read_provenance", lambda *args: {})
     config = SimpleNamespace(dal=SimpleNamespace(revisions={}))
     points = dynamic_execution_points(
         day, symbols, config, {}, {}, tmp_path, None, {}, tmp_path, [], daily_close=True
     )
-    assert admitted == [("futures_bars", symbol) for symbol in sorted(symbols)]
+    assert admitted == [("future-bar", symbol) for symbol in sorted(symbols)]
     assert [(row["symbol"], row["volume"]) for _, row in points] == [
         ("SHFE.ag2502", 0),
         ("SHFE.ag2503", 42),
@@ -919,246 +927,52 @@ def test_close_observation_rejects_missing_or_wrong_contract():
         close_execution_point([{"symbol": "SHFE.ag2503"}], "SHFE.ag2502")
 
 
-def test_research_window_recomputes_visible_physical_selection():
-    from copy import deepcopy
-    from datetime import UTC
+def test_strategy_input_binding_hooks_are_absent():
+    """Strategy input binding hooks are absent from admission and replay."""
+    import ast
+    from pathlib import Path
 
-    from joseph_mini.daily_futures import research_window, verify_research_evidence
+    import joseph_mini
 
-    day = date(2025, 1, 6)
-    stamp = "2025-01-06T09:00:00+00:00"
-    bars = [
-        {
-            "symbol": symbol,
-            "day": day.isoformat(),
-            "open": 100,
-            "high": 101,
-            "low": 99,
-            "close": 100,
-            "volume": 10,
-            "amount": 100,
-            "open_interest": interest,
-            "known_at": stamp,
-            "source_digest": "b" * 64,
+    forbidden = {
+        "bind_research_inputs",
+        "bind_daily_inputs",
+        "research_window",
+        "prepare_research_snapshots",
+        "decode_market_day",
+        "read_symbol_maps",
+    }
+    for path in Path(joseph_mini.__file__).parent.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        names = {
+            node.name
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            else node.id
+            if isinstance(node, ast.Name)
+            else node.attr
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Name, ast.Attribute))
         }
-        for symbol, interest in (("SHFE.ag2502", 10), ("SHFE.ag2503", 20))
-    ]
-    raw = {
-        "product": "SHFE.ag",
-        "day": day.isoformat(),
-        "cutoff": stamp,
-        "roster": [
-            {"symbol": item["symbol"], "listed": "2024-01-01", "expiry": "2025-03-31"}
-            for item in bars
-        ],
-        "roster_known_at": stamp,
-        "roster_digest": "a" * 64,
-        "bars": bars,
-        "mapping": {
-            "products": {item["symbol"]: "SHFE.ag" for item in bars},
-            "known_at": stamp,
-            "source_digest": "c" * 64,
-        },
-    }
-    row = {
-        "day": day.isoformat(),
-        "subject": "SHFE.ag",
-        "timestamp": stamp,
-        "known_at": stamp,
-        "market_day": raw,
-    }
-    args = {
-        "product": "SHFE.ag",
-        "sessions": (day,),
-        "as_of": datetime(2025, 1, 6, 10, tzinfo=UTC),
-        "rows": [row],
-        "rank": 1,
-        "rule": "ratio",
-        "open_interest_min_days": 15,
-    }
-    assert research_window(**args).physical_bar.symbol == "SHFE.ag2503"
-    with pytest.raises(ValueError, match="duplicate"):
-        research_window(**{**args, "rows": [row, row]})
-    late = deepcopy(row)
-    late["market_day"]["bars"][1]["known_at"] = "2025-01-06T11:00:00+00:00"
-    with pytest.raises(ValueError, match="late"):
-        research_window(**{**args, "rows": [late]})
-    with pytest.raises(ValueError, match="missing_session"):
-        research_window(**{**args, "rows": []})
-    evidence = {
-        "selector": "SHFE.ag%1",
-        "product": "SHFE.ag",
-        "rank": 1,
-        "rule": "ratio",
-        "open_interest_min_days": 15,
-        "sessions": [day.isoformat()],
-        "raw_symbol": "SHFE.ag2503",
-        "physical_symbol": "SHFE.ag2503",
-        "available_after": stamp,
-        "listing_source_sha256": "d" * 64,
-        "sources": {
-            day.isoformat(): {
-                "roster": "a" * 64,
-                "mapping": "c" * 64,
-                "bars": {item["symbol"]: "b" * 64 for item in bars},
-            }
-        },
-    }
-    maps = {
-        "raw_to_canonical": {"SHFE.ag2503": "SHFE.ag2503"},
-        "canonical_to_raw": {"SHFE.ag2503": "SHFE.ag2503"},
-        "evidence": {"SHFE.ag2503": {"listing_source_sha256": "d" * 64}},
-    }
-    kwargs = {
-        "evidence": evidence,
-        "calendar": (day,),
-        "as_of": args["as_of"],
-        "rows": [row],
-        "symbol_maps": maps,
-    }
-    assert verify_research_evidence(**kwargs) == "SHFE.ag2503"
-    wrong = deepcopy(evidence)
-    wrong["physical_symbol"] = "SHFE.ag2502"
-    with pytest.raises(ValueError, match="does not match"):
-        verify_research_evidence(**{**kwargs, "evidence": wrong})
-    wrong = deepcopy(evidence)
-    wrong["sources"][day.isoformat()]["bars"]["SHFE.ag2503"] = "e" * 64
-    with pytest.raises(ValueError, match="does not match"):
-        verify_research_evidence(**{**kwargs, "evidence": wrong})
-    from types import SimpleNamespace
-
-    from joseph_mini.portfolio import EpisodeSizing
-    from joseph_mini.weights import WeightReplay, WeightStrategyError
-
-    replay = WeightReplay(
-        ("SHFE.ag",), "Asia/Shanghai", EpisodeSizing(1000), 1000, "fixture", SimpleNamespace()
-    )
-    binding = {
-        "day": day,
-        "previous_day": date(2025, 1, 3),
-        "cutoff": args["as_of"],
-        "calendar": (day,),
-        "rows": [row],
-        "evidence": {"SHFE.ag%1": wrong},
-        "symbol_maps": maps,
-    }
-    with pytest.raises(WeightStrategyError, match="invalid research selection evidence"):
-        replay.prepare_research_snapshots(**binding)
-    assert replay._selector_snapshots == {}
-    binding["evidence"] = {"SHFE.ag%1": evidence}
-    (snapshot,) = replay.prepare_research_snapshots(**binding)
-    assert snapshot.contract == "SHFE.ag2503"
-    assert replay._selector_snapshots[(day, "SHFE.ag%1")] == snapshot
-    replay.builder.lookback_sessions = 1
-    binding["calendar"] = (date(2025, 1, 3), day)
-    with pytest.raises(WeightStrategyError, match="invalid research snapshot identity"):
-        replay.prepare_research_snapshots(**binding)
-
-
-def test_research_binding_uses_registered_provider_and_pinned_receipts(monkeypatch, tmp_path):
-    from types import SimpleNamespace
-
-    from joseph_dal import verify
-
-    from joseph_mini.daily_futures import bind_research_inputs
-
-    day = date(2025, 1, 6)
-    cell = CoverageCell("research-futures-day", day, "SHFE.ag")
-    other = CoverageCell("research-futures-day", day, "SHFE.au")
-
-    class Provider:
-        @staticmethod
-        def compatible(revision):
-            return revision is not None
-
-        @staticmethod
-        def coverage(revision):
-            return SimpleNamespace(cells={cell, other})
-
-    class Strategy:
-        products = ("SHFE.ag",)
-        bound = None
-
-        def bind_research_inputs(self, **kwargs):
-            self.bound = kwargs
-
-    decoder = lambda raw: raw
-    maps = {"raw_to_canonical": {}}
-    module = SimpleNamespace(
-        DAL_PROVIDERS={"day": Provider, "contract": Provider},
-        decode_market_day=decoder,
-        read_symbol_maps=lambda revision: maps,
-    )
-    config = SimpleNamespace(
-        dal=SimpleNamespace(
-            sources={"research-futures-day": ["day"], "contract-day": ["contract"]},
-            revisions={"research-futures-day": ["day"], "contract-day": ["contract"]},
+        names.update(
+            name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.alias)
+            for name in (node.name, node.asname)
+            if name is not None
         )
-    )
-    monkeypatch.setattr(verify, "admit_receipt_file", lambda path, name: object())
-    providers = {name: SimpleNamespace(provider=Provider) for name in ("day", "contract")}
-    strategy = Strategy()
-    bind_research_inputs(config, strategy, providers, [module], tmp_path)
-    assert strategy.bound == {
-        "coverage": frozenset({(day, "SHFE.ag")}),
-        "decoder": decoder,
-        "symbol_maps": maps,
-    }
-    config.dal.revisions["research-futures-day"] = []
-    from joseph_mini.batch_providers import BatchError
-
-    with pytest.raises(BatchError, match="one pinned"):
-        bind_research_inputs(config, strategy, providers, [module], tmp_path)
-
-
-def test_research_clock_checks_observation_and_next_session():
-    from datetime import UTC
-
-    from joseph_mini.daily_futures import validate_research_clock
-
-    friday, monday = date(2022, 3, 4), date(2022, 3, 7)
-    stamp = datetime(2022, 3, 4, 10, tzinfo=UTC)
-    row = {
-        "day": friday.isoformat(),
-        "subject": None,
-        "timestamp": stamp.isoformat(),
-        "known_at": stamp.isoformat(),
-        "next_trading_day": monday.isoformat(),
-        "is_decision_day": True,
-    }
-    assert validate_research_clock(friday, (friday, monday), stamp, row) is True
-    with pytest.raises(ValueError, match="session calendar"):
-        validate_research_clock(friday, (friday, date(2022, 3, 8)), stamp, row)
-    unknown = {**row, "next_trading_day": None, "is_decision_day": None}
-    assert validate_research_clock(friday, (friday,), stamp, unknown) is None
-    with pytest.raises(ValueError, match="no next session"):
-        validate_research_clock(friday, (friday,), stamp, {**unknown, "is_decision_day": True})
-
-
-def test_research_plan_requires_local_opt_in_gateway_and_bar_source():
-    from types import SimpleNamespace
-
-    from joseph_mini.batch_providers import BatchError
-    from joseph_mini.daily_futures import plan_research_inputs
-
-    gateway = SimpleNamespace(params={"participation": 1, "post_close_time": "15:00"})
-    config = SimpleNamespace(
-        gateway="NaiveBarGateway", trading_gateway=gateway, dal=SimpleNamespace(sources={})
-    )
-    strategy = SimpleNamespace(timezone="Asia/Shanghai")
-    with pytest.raises(BatchError, match="gateway and bars"):
-        plan_research_inputs(config, strategy)
-    config.dal.sources["futures_bars"] = ["fixture"]
-    plan_research_inputs(config, strategy)
-    strategy.timezone = "UTC"
-    with pytest.raises(BatchError, match="gateway and bars"):
-        plan_research_inputs(config, strategy)
+        assert not names & forbidden, path
+        literals = {
+            node.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+        assert not literals & forbidden, path
 
 
 def test_post_settlement_callback_uses_current_equity_and_portfolio_sizer():
     from types import SimpleNamespace
 
-    from joseph_mini.daily_futures import research_resize_callback
+    from joseph_mini.daily_futures import post_close_resize_callback
     from joseph_mini.portfolio import EpisodeSizing
 
     day = date(2025, 1, 6)
@@ -1171,7 +985,7 @@ def test_post_settlement_callback_uses_current_equity_and_portfolio_sizer():
         context={(day, 0): {}},
     )
     plan = SimpleNamespace(opportunities=[(symbol, 0, set(), {})])
-    resize = research_resize_callback(replay, plan, day)
+    resize = post_close_resize_callback(replay, plan, day)
     assert resize(0, symbol, 0, False, False, 800) == 4
     assert policy.share(1) == 800
     assert replay.context[(day, 0)] == {"share": 800, "notional": 400}
@@ -1179,13 +993,13 @@ def test_post_settlement_callback_uses_current_equity_and_portfolio_sizer():
     assert replay.context[(day, 0)] == {"share": 1200, "notional": 600}
 
 
-def test_research_sizing_rejects_missing_or_invalid_inputs():
+def test_post_close_sizing_rejects_missing_or_invalid_inputs():
     from joseph_mini.batch_providers import BatchError
-    from joseph_mini.daily_futures import research_target_quantity
+    from joseph_mini.daily_futures import post_close_target_quantity
 
     valid = ("SHFE.ag", 0.1, 100.0, 10.0)
-    assert research_target_quantity(valid, "SHFE.ag2502", "SHFE.ag2502", 1900) == 0
-    assert research_target_quantity(valid, "SHFE.ag2502", "SHFE.ag2502", 10000) == 1
+    assert post_close_target_quantity(valid, "SHFE.ag2502", "SHFE.ag2502", 1900) == 0
+    assert post_close_target_quantity(valid, "SHFE.ag2502", "SHFE.ag2502", 10000) == 1
     for bad, symbol, equity in (
         (None, "SHFE.ag2502", 10000),
         (valid, "SHFE.ag2503", 10000),
@@ -1193,11 +1007,11 @@ def test_research_sizing_rejects_missing_or_invalid_inputs():
         (("SHFE.ag", float("nan"), 100, 10), "SHFE.ag2502", 10000),
         (valid, "SHFE.ag2502", float("nan")),
     ):
-        with pytest.raises(BatchError, match="research decision"):
-            research_target_quantity(bad, symbol, "SHFE.ag2502", equity)
+        with pytest.raises(BatchError, match="post-close decision"):
+            post_close_target_quantity(bad, symbol, "SHFE.ag2502", equity)
 
 
-def test_research_decision_prices_visible_same_day_close_without_retiming():
+def test_native_decision_prices_visible_same_day_close_without_retiming():
     from datetime import UTC
     from types import SimpleNamespace
 
@@ -1215,7 +1029,7 @@ def test_research_decision_prices_visible_same_day_close_without_retiming():
         EpisodeSizing(1000),
         1000,
         "fixture",
-        SimpleNamespace(clock="research-decision-clock", decision_timing="next_close"),
+        SimpleNamespace(clock="future-bar", decision_timing="next_close"),
     )
     bar = TradingBar(
         timestamp=close,
@@ -1243,3 +1057,1416 @@ def test_research_decision_prices_visible_same_day_close_without_retiming():
     assert replay._opportunity(day, cutoff, {symbol})[symbol].timestamp == close
     with pytest.raises(WeightStrategyError, match="missing contract bar"):
         replay._bar(day, cutoff, symbol, datetime(2025, 1, 6, 8, tzinfo=UTC))
+
+
+@pytest.mark.parametrize(
+    ("selector", "claim"),
+    [
+        ("SHFE.ag%1", None),
+        (
+            "SHFE.ag%1",
+            {"selector": "SHFE.au%1", "product": "SHFE.ag", "physical_symbol": "SHFE.ag2502"},
+        ),
+        (
+            "SHFE.ag%1",
+            {"selector": "SHFE.ag%1", "product": "SHFE.au", "physical_symbol": "SHFE.au2502"},
+        ),
+        (
+            "SHFE.ag%1",
+            {"selector": "SHFE.ag%1", "product": "SHFE.ag", "physical_symbol": "SHFE.au2502"},
+        ),
+    ],
+)
+def test_native_selector_mapping_rejects_invalid_claim_by_selector(selector, claim):
+    from joseph_mini.daily_futures import validate_selector_mappings
+
+    evidence = {} if claim is None else {selector: claim}
+    with pytest.raises(ValueError, match=r"SHFE\.ag%1"):
+        validate_selector_mappings({selector: "SHFE.ag"}, evidence)
+
+
+def test_native_selector_mapping_accepts_canonical_contract():
+    from joseph_mini.daily_futures import validate_selector_mappings
+
+    selector = "SHFE.ag%1"
+    assert validate_selector_mappings(
+        {selector: "SHFE.ag"},
+        {selector: {"selector": selector, "product": "SHFE.ag", "physical_symbol": "SHFE.ag2502"}},
+    ) == {selector: "SHFE.ag2502"}
+
+
+def test_selector_snapshot_mapping_covers_target_and_held_without_mutation():
+    from types import SimpleNamespace
+
+    from joseph_mini.daily_futures import prepare_selector_mappings
+    from joseph_mini.weights import DailySnapshot
+
+    day, previous = date(2025, 1, 3), date(2025, 1, 2)
+    cutoff = datetime.fromisoformat("2025-01-03T07:00:00+00:00")
+    old = DailySnapshot(previous, date(2024, 12, 31), "SHFE.au%1", cutoff, "SHFE.au2502")
+    replay = SimpleNamespace(
+        _selector_snapshots={(previous, old.selector): old}, _daily_snapshots={}
+    )
+    selectors = {"SHFE.ag%1": "SHFE.ag", "SHFE.au%1": "SHFE.au"}
+    evidence = {
+        "SHFE.ag%1": {
+            "selector": "SHFE.ag%1",
+            "product": "SHFE.ag",
+            "physical_symbol": "SHFE.ag2502",
+        },
+    }
+    with pytest.raises(ValueError, match=r"SHFE\.au%1"):
+        prepare_selector_mappings(replay, day, previous, cutoff, selectors, evidence)
+    assert replay._selector_snapshots == {(previous, old.selector): old}
+    assert replay._daily_snapshots == {}
+    evidence["SHFE.au%1"] = {
+        "selector": "SHFE.au%1",
+        "product": "SHFE.au",
+        "physical_symbol": "SHFE.au2502",
+    }
+    result = prepare_selector_mappings(replay, day, previous, cutoff, selectors, evidence)
+    assert [item.contract for item in result] == ["SHFE.ag2502", "SHFE.au2502"]
+    assert replay._selector_snapshots[(previous, old.selector)] is old
+
+
+def test_native_decision_mapping_rejects_missing_held_selector_before_recording():
+    from types import SimpleNamespace
+
+    from joseph_mini.daily_futures import selection_day_decisions
+    from joseph_mini.weights import DailySnapshot, WeightDecision
+
+    previous, day = date(2025, 1, 2), date(2025, 1, 3)
+    cutoff = datetime.fromisoformat("2025-01-03T07:00:00+00:00")
+    old = DailySnapshot(previous, date(2024, 12, 31), "SHFE.au%1", cutoff, "SHFE.au2502")
+    replay = SimpleNamespace(
+        _selector_snapshots={(previous, old.selector): old}, _daily_snapshots={}
+    )
+    strategy = SimpleNamespace(
+        products=("SHFE.ag", "SHFE.au"),
+        universe=("SHFE.ag%1", "SHFE.au%1"),
+        selector_evidence={
+            "SHFE.ag%1": {
+                "selector": "SHFE.ag%1",
+                "product": "SHFE.ag",
+                "physical_symbol": "SHFE.ag2502",
+            }
+        },
+    )
+    decision = WeightDecision(cutoff, (), ({"selector": "SHFE.ag%1"},))
+    snapshots = {}
+    with pytest.raises(ValueError, match=r"SHFE\.au%1"):
+        selection_day_decisions(
+            day,
+            (previous, day),
+            cutoff,
+            strategy,
+            replay,
+            ([decision], {}),
+            {"SHFE.au2502"},
+            snapshots,
+        )
+    assert snapshots == {} and replay._daily_snapshots == {}
+
+
+def test_research_data_plane_entry_points_are_retired():
+    from joseph_mini import daily_futures
+    from joseph_mini.weights import WeightReplay
+
+    for name in (
+        "research_window",
+        "verify_research_evidence",
+        "research_day_decisions",
+        "research_clock_decisions",
+        "plan_research_inputs",
+        "validate_research_clock",
+    ):
+        assert not hasattr(daily_futures, name), name
+    assert not hasattr(WeightReplay, "prepare_research_snapshots")
+
+
+def test_native_selector_window_admission_uses_only_declared_demands(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch
+
+    day = date(2025, 1, 3)
+    cells = {CoverageCell("future-bar", day, "SHFE.ag")}
+    child = SimpleNamespace(selection_evidence=lambda as_of, view: {})
+    strategy = SimpleNamespace(
+        sessions=(day,),
+        warmup_dates=(date(2025, 1, 2),),
+        children={"child": child},
+        primary_instrument="SHFE.ag%1",
+        additional_instruments=(),
+        products=("SHFE.ag",),
+    )
+    instance = SimpleNamespace(strategy=strategy, uses_selector=True, demands={"future-bar": cells})
+    provider = SimpleNamespace(transports=("file",))
+    config = SimpleNamespace(
+        dal=SimpleNamespace(sources={"future-bar": ["fixture"]}, providers={}), filters=None
+    )
+    authority = SimpleNamespace(revision=object(), provenance=dict)
+    cache = SimpleNamespace(authority=authority, windows={}, window_mode=False)
+    observed = {}
+
+    class Window:
+        def __init__(self, capability, requested, *args, **kwargs):
+            observed[capability] = set(requested)
+            self.candidates = []
+
+    monkeypatch.setattr(batch, "_WindowAdmission", Window)
+    monkeypatch.setattr(batch, "_validate_window_authority", lambda *args, **kwargs: None)
+    batch._prepare_window_admissions(
+        config, [instance], {"fixture": provider}, {}, cache, work_dir=tmp_path, cache_dir=tmp_path
+    )
+    assert observed == {"future-bar": cells}
+
+
+def test_native_mapping_does_not_recompute_contract_ranking(monkeypatch):
+    from types import SimpleNamespace
+
+    from joseph_dal import ranked_futures
+
+    from joseph_mini.daily_futures import prepare_selector_mappings
+
+    def reject(*args, **kwargs):
+        raise AssertionError("ranking must remain with the strategy")
+
+    monkeypatch.setattr(ranked_futures, "point_in_time_window", reject)
+    day, previous = date(2025, 1, 3), date(2025, 1, 2)
+    cutoff = datetime.fromisoformat("2025-01-03T07:00:00+00:00")
+    replay = SimpleNamespace(_selector_snapshots={}, _daily_snapshots={})
+    selector = "SHFE.ag%1"
+    result = prepare_selector_mappings(
+        replay,
+        day,
+        previous,
+        cutoff,
+        {selector: "SHFE.ag"},
+        {selector: {"selector": selector, "product": "SHFE.ag", "physical_symbol": "SHFE.ag2502"}},
+    )
+    assert result[0].contract == "SHFE.ag2502"
+
+
+def test_bare_weight_selector_mapping_uses_same_decision_evidence():
+    from types import SimpleNamespace
+
+    from joseph_mini.daily_futures import selection_day_decisions
+    from joseph_mini.weights import WeightDecision
+
+    day, previous = date(2025, 1, 3), date(2025, 1, 2)
+    cutoff = datetime.fromisoformat("2025-01-03T07:00:00+00:00")
+    strategy = SimpleNamespace(
+        products=("SHFE.ag",), primary_instrument="SHFE.ag%1", additional_instruments=()
+    )
+    replay = SimpleNamespace(_selector_snapshots={}, _daily_snapshots={})
+    evidence = {
+        "SHFE.ag%1": {
+            "selector": "SHFE.ag%1",
+            "product": "SHFE.ag",
+            "physical_symbol": "SHFE.ag2502",
+        }
+    }
+    decision = WeightDecision(cutoff, (("SHFE.ag", 0.3),))
+    snapshot = selection_day_decisions(
+        day, (previous, day), cutoff, strategy, replay, ([decision], {}), set(), {}, evidence
+    )
+    assert snapshot.contract == "SHFE.ag2502"
+
+
+@pytest.mark.parametrize("entry", ["snapshot", "snapshot2", "bare", "missing"])
+def test_native_strategy_entries_replay_without_research_sources(tmp_path, monkeypatch, entry):
+    from copy import deepcopy
+
+    import yaml
+    from joseph_alpha import WeightStrategy
+    from joseph_alpha.signals import StrategyIntent, StrategySnapshot
+    from test_batch_weights import trading_days
+
+    from joseph_mini.batch import run_batch
+    from joseph_mini.batch_config import load_config
+    from joseph_mini.batch_results import read_results
+
+    class Native(WeightStrategy):
+        products = ("CFFEX.IF",)
+        primary_instrument = "CFFEX.IF%1"
+        timezone = "Asia/Shanghai"
+        clock = "future-bar"
+        planning = "calendar"
+        decision_timing = "next_close"
+        warmup_sessions = 1
+
+        def demands(self, start, end):
+            days = (*self.warmup_dates, *self.sessions)
+            return [
+                CoverageCell(capability, day, self.products[0])
+                for day in days
+                for capability in ("future-bar", "future-contract-catalog")
+            ]
+
+        def decide(self, as_of, view):
+            if entry != "bare":
+                raise AssertionError("snapshot strategy")
+            self._view = view
+            self._stamp = as_of
+            if as_of.date().isoformat() != "2025-01-02":
+                return []
+            self.decisions.append(
+                {
+                    "decision_id": "2025-01-02#0",
+                    "trading_date": date(2025, 1, 2),
+                    "timestamp": datetime(2025, 1, 2, 17),
+                    "symbol": self.products[0],
+                    "weight": 1.0,
+                    "inputs": {},
+                }
+            )
+            return [(self.products[0], 1.0)]
+
+        def publish(self, as_of, view, *, strategy_id):
+            assert view.rows("future-bar") and view.rows("future-contract-catalog")
+            self._view = view
+            self._stamp = as_of
+            if as_of.date().isoformat() != "2025-01-02":
+                return None
+            return StrategySnapshot(
+                strategy_id,
+                as_of,
+                (StrategyIntent(strategy_id, self.primary_instrument, 1, 1, 1, as_of),),
+            )
+
+        def selection_evidence(self, as_of, view):
+            assert view is self._view and as_of == self._stamp
+            return {
+                self.primary_instrument: {
+                    "selector": self.primary_instrument,
+                    "product": self.products[0],
+                    "physical_symbol": "CFFEX.IF2502",
+                }
+            }
+
+    if entry == "missing":
+        monkeypatch.setattr(Native, "selection_evidence", None)
+    build = env_builder(tmp_path, monkeypatch)
+    import batch_fixture
+    import weight_stub
+
+    monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", Native)
+    declaration = CapabilityDeclaration(
+        capability_id="future-contract-catalog",
+        schema_version="1",
+        source="fixture",
+        history_mode="by_date",
+    )
+    monkeypatch.setattr(
+        batch_fixture.FixtureProvider,
+        "capabilities",
+        (*batch_fixture.FixtureProvider.capabilities, declaration),
+    )
+    data = rows()
+    data.pop("future-bar-minute")
+    product_rows = []
+    physical_rows = []
+    for row in data["future-bar"]:
+        row.update(
+            subject="CFFEX.IF",
+            product="CFFEX.IF",
+            timestamp=shanghai(row["day"], "17:00"),
+            known_at=shanghai(row["day"], "17:00"),
+        )
+        row.pop("availability", None)
+        product_rows.append(row)
+        if row["day"] in ("2025-01-02", "2025-01-03") and row["symbol"] == "CFFEX.IF2502":
+            physical = deepcopy(row)
+            physical.update(
+                subject=row["symbol"],
+                open=3000.0,
+                high=3010.0,
+                low=2990.0,
+                close=3000.0,
+                volume=100.0,
+            )
+            physical_rows.append(physical)
+    data["future-bar"] = product_rows + physical_rows
+    data["future-contract-catalog"] = [
+        {
+            "day": day,
+            "subject": "CFFEX.IF",
+            "product": "CFFEX.IF",
+            "symbol": "CFFEX.IF2502",
+            "listing_date": "2024-06-01",
+            "maturity_date": "2025-02-21",
+            "timestamp": shanghai(day, "17:00"),
+            "known_at": shanghai(day, "17:00"),
+        }
+        for day in trading_days()
+    ]
+    sources = {
+        cap: ["fixture"]
+        for cap in ("trading-calendar", "future-bar", "future-contract-catalog", "execution-costs")
+    }
+    config_path = build(data, sources=sources, products=("CFFEX.IF",))
+    config = yaml.safe_load(config_path.read_text())
+    config["portfolios"] = [
+        {
+            "id": "equal",
+            "klass": "ActiveEqualNotional"
+            if entry == "bare"
+            else "joseph_alpha.components.EqualWeight",
+        }
+    ]
+    config["strategies"][0]["params"] = {}
+    if entry == "snapshot2":
+        second = deepcopy(config["strategies"][0])
+        second["id"] = "strategy-2"
+        config["strategies"].append(second)
+    config["accounts"][0]["fractional_diagnostic"] = False
+    config["trading_gateway"] = {
+        "klass": "NaiveBarGateway",
+        "params": {"participation": 1.0, "post_close_time": "15:00"},
+    }
+    config_path.write_text(yaml.safe_dump(config))
+    if entry == "missing":
+        from joseph_mini.batch import BatchError
+
+        with pytest.raises(BatchError, match=r"missing.*CFFEX\.IF%1"):
+            run_batch(
+                load_config(config_path, start="2025-01-02", end="2025-01-03"),
+                base_dir=tmp_path / "work",
+                output=tmp_path / "out",
+                date_source="cli",
+            )
+        assert not (tmp_path / "out").exists()
+        return
+    run_batch(
+        load_config(config_path, start="2025-01-02", end="2025-01-03"),
+        base_dir=tmp_path / "work",
+        output=tmp_path / "out",
+        date_source="cli",
+    )
+    result = read_results(tmp_path / "out")
+    key = "equal" if entry in {"snapshot", "snapshot2"} else "strategy-1"
+    assert result.instances[key].tables["fills"].num_rows > 0
+    if entry == "bare":
+        import json
+
+        decision = result.instances[key].tables["decisions"].to_pylist()[0]
+        evidence = json.loads(decision["payload"])["selection_evidence"]
+        assert evidence["CFFEX.IF%1"]["physical_symbol"] == "CFFEX.IF2502"
+        assert decision["weight"] == 1.0
+    if entry == "snapshot2":
+        import json
+
+        decision = result.instances[key].tables["decisions"].to_pylist()[0]
+        contributions = json.loads(decision["payload"])["contributions"]
+        assert [(item["source"], item["rank"]) for item in contributions] == [
+            ("strategy-1", 1),
+            ("strategy-2", 1),
+        ]
+
+
+@pytest.mark.parametrize("declared", ["CFFEX.IH", "SHFE.ag"])
+def test_native_snapshot_product_rejects_mismatch_or_undeclared(declared):
+    from dataclasses import replace
+
+    from test_composite_multiselector import DAY, STAMP, prepared
+
+    from joseph_mini.weights import WeightStrategyError, _Context
+
+    selector = "CFFEX.IF*1"
+    replay = prepared({selector: "CFFEX.IF2502"})
+    snapshot = replace(
+        replay._selector_snapshots[(DAY, selector)], receipt=None, declared_product=declared
+    )
+    with pytest.raises(WeightStrategyError, match="product"):
+        _Context(replay, DAY, STAMP)._snapshot_product(snapshot, STAMP)
+
+
+def test_legacy_selector_without_receipt_still_fails_closed():
+    from dataclasses import replace
+
+    from test_composite_multiselector import DAY, STAMP, prepared
+
+    from joseph_mini.weights import WeightStrategyError, _Context
+
+    selector = "CFFEX.IF*1"
+    replay = prepared({selector: "CFFEX.IF2502"})
+    snapshot = replace(replay._selector_snapshots[(DAY, selector)], receipt=None)
+    with pytest.raises(WeightStrategyError, match="lacks authority receipt"):
+        _Context(replay, DAY, STAMP)._snapshot_product(snapshot, STAMP)
+
+
+def test_selected_contract_missing_execution_row_names_instrument_and_session(
+    monkeypatch, tmp_path
+):
+    from types import SimpleNamespace
+
+    from joseph_mini.batch import BatchError
+    from joseph_mini.daily_futures import dynamic_execution_points
+
+    day = date(2025, 1, 3)
+    symbol = "SHFE.ag2502"
+
+    def missing(*args, **kwargs):
+        raise BatchError("missing admitted coverage")
+
+    monkeypatch.setattr("joseph_mini.batch._admit_cached", missing)
+    with pytest.raises(BatchError, match=r"SHFE\.ag2502.*2025-01-03"):
+        dynamic_execution_points(
+            day,
+            {symbol},
+            SimpleNamespace(dal=SimpleNamespace(revisions={})),
+            {},
+            {},
+            tmp_path,
+            None,
+            {},
+            tmp_path,
+            [],
+            daily_close=True,
+            contract_day=True,
+        )
+
+
+def test_49_selector_native_contract_rows_preflight_and_read(tmp_path, monkeypatch):
+    """Existing-behavior characterization for 49 distinct selector products."""
+    import string
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from joseph_dal import Window, publish_revision
+    from joseph_dal.preflight import SourceSpec, preflight
+
+    from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
+    from joseph_mini.daily_futures import contract_day_execution_events, plan_execution_inputs
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples/batch-fixture"))
+    from batch_fixture import FixtureProvider, _Rows
+
+    codes = [a + b for a in string.ascii_lowercase[:2] for b in string.ascii_lowercase][:49]
+    products = tuple(f"SHFE.{code}" for code in codes)
+    selectors = tuple(f"{product}%1" for product in products)
+    contracts = tuple(f"{product}2503" for product in products)
+    sessions = (date(2025, 1, 2), date(2025, 1, 3))
+    cells = {
+        CoverageCell("future-bar", day, contract) for day in sessions for contract in contracts
+    }
+    strategy = SimpleNamespace(
+        primary_instrument=selectors[0],
+        additional_instruments=selectors[1:],
+        decision_timing="next_close",
+        decide_composite=lambda: None,
+    )
+    config = SimpleNamespace(
+        gateway=DEFAULT_BAR_GATEWAY,
+        trading_gateway=SimpleNamespace(params={"participation": 1.0}),
+        dal=SimpleNamespace(sources={"future-bar": ["fixture"]}),
+    )
+    demands = {"future-bar": set(cells)}
+    plan_execution_inputs(config, strategy, products, sessions, True, demands)
+    assert demands == {"future-bar": cells}
+    rows = [
+        {
+            "day": str(cell.day),
+            "subject": cell.symbol,
+            "symbol": cell.symbol,
+            "timestamp": shanghai(str(cell.day), "15:00"),
+            "known_at": shanghai(str(cell.day), "17:00"),
+            "open": 10.0,
+            "high": 100.0,
+            "low": 9.0,
+            "close": 10.5 + contracts.index(cell.symbol),
+            "volume": 100.0,
+            "open_interest": 1.0,
+        }
+        for cell in sorted(cells, key=str)
+    ]
+    revision = tmp_path / "native-revision"
+    publish_revision(
+        _Rows(rows),
+        "future-bar",
+        Window(start=sessions[0], end=sessions[-1]),
+        revision,
+        receipt_name="receipt.json",
+    )
+    admitted = preflight(
+        cells, SourceSpec(FixtureProvider, revisions=(revision,)), persist_manifest=False
+    )
+    events = list(contract_day_execution_events(admitted, cells))
+    assert len(events) == 98
+    assert {(date.fromisoformat(row["day"]), row["symbol"]) for _, row in events} == {
+        (day, symbol) for day in sessions for symbol in contracts
+    }
+
+    from cost_stub import Costs
+    from gateway_stub import gateway_engine
+    from test_margin_release_points import engine_bar
+
+    engine = gateway_engine(
+        initial_capital=100000,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=Costs(multiplier=1),
+        integer_lots=True,
+        gateway_inputs={"bar_class": "daily", "participation": 1, "post_close_time": "15:00"},
+    )
+    first = {symbol: engine_bar(2, "15:00", symbol, 10.5) for symbol in contracts}
+    result = engine.replay_batch_day(
+        trading_date=sessions[0],
+        opportunities=[(symbol, 1, {symbol}, {symbol: first[symbol]}) for symbol in contracts],
+        contract_bars=[first],
+        settlement_price=dict.fromkeys(contracts, 10.5),
+        margin_rates=dict.fromkeys(contracts, 0.1),
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        next_open=False,
+        next_close=True,
+        decision_bars_to_feed=False,
+    )
+    assert not result.fills
+    second = {
+        row["symbol"]: engine_bar(3, "15:00", row["symbol"], row["close"])
+        for _, row in events
+        if row["day"] == str(sessions[1])
+    }
+    result = engine.replay_batch_day(
+        trading_date=sessions[1],
+        opportunities=[],
+        contract_bars=[second],
+        settlement_price={symbol: bar.close for symbol, bar in second.items()},
+        margin_rates=dict.fromkeys(contracts, 0.1),
+        settlement_timestamp=datetime(2025, 1, 3, 15),
+        next_open=False,
+        next_close=True,
+        decision_bars_to_feed=False,
+    )
+    assert {fill.symbol: fill.fill_price for fill in result.fills} == {
+        symbol: 10.5 + index for index, symbol in enumerate(contracts)
+    }
+
+
+def test_next_close_two_contracts_fill_from_each_next_session_row():
+    """Existing-behavior characterization of independent next-session fills."""
+    from cost_stub import Costs
+    from gateway_stub import gateway_engine
+    from test_margin_release_points import A, B, engine_bar
+
+    engine = gateway_engine(
+        initial_capital=10000,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=Costs(multiplier=1),
+        integer_lots=True,
+        gateway_inputs={"bar_class": "daily", "participation": 1, "post_close_time": "15:00"},
+    )
+    first = {A: engine_bar(2, "15:00", A, 100), B: engine_bar(2, "15:00", B, 200)}
+    initial = engine.replay_batch_day(
+        trading_date=date(2025, 1, 2),
+        opportunities=[(A, 1, {A}, {A: first[A]}), (B, 1, {B}, {B: first[B]})],
+        contract_bars=[first],
+        settlement_price={A: 100, B: 200},
+        margin_rates={A: 0.1, B: 0.1},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        next_open=False,
+        next_close=True,
+        decision_bars_to_feed=False,
+    )
+    assert initial.fills == ()
+    next_rows = {A: engine_bar(3, "15:00", A, 110), B: engine_bar(3, "15:00", B, 220)}
+    filled = engine.replay_batch_day(
+        trading_date=date(2025, 1, 3),
+        opportunities=[],
+        contract_bars=[next_rows],
+        settlement_price={A: 110, B: 220},
+        margin_rates={A: 0.1, B: 0.1},
+        settlement_timestamp=datetime(2025, 1, 3, 15),
+        next_open=False,
+        next_close=True,
+        decision_bars_to_feed=False,
+    )
+    assert {fill.symbol: fill.fill_price for fill in filled.fills} == {A: 110, B: 220}
+
+
+@pytest.mark.parametrize(
+    ("timing", "uses_float_floor"), [("next_open", False), ("next_close", True)]
+)
+def test_daily_timing_routes_float_floor_only_for_next_close(
+    tmp_path, monkeypatch, timing, uses_float_floor
+):
+    from joseph_mini import daily_futures
+
+    calls = []
+    original = daily_futures.post_close_engine_options
+
+    def spy(*args):
+        calls.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(daily_futures, "post_close_engine_options", spy)
+    run_daily_batch(tmp_path, monkeypatch, timing=timing)
+    assert bool(calls) is uses_float_floor
+
+
+def test_native_selector_pinned_admission_covers_catalog_physical_cells(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch
+
+    day = date(2025, 1, 3)
+    product_cell = CoverageCell("future-bar", day, "SHFE.ag")
+    catalog_cell = CoverageCell("future-contract-catalog", day, "SHFE.ag")
+    physical = CoverageCell("future-bar", day, "SHFE.ag2502")
+    strategy = SimpleNamespace(
+        sessions=(day,),
+        warmup_dates=(),
+        children={"s": SimpleNamespace(selection_evidence=lambda *args: {})},
+    )
+    instance = SimpleNamespace(
+        strategy=strategy,
+        uses_selector=True,
+        demands={"future-bar": {product_cell}, "future-contract-catalog": {catalog_cell}},
+    )
+    config = SimpleNamespace(
+        start=day,
+        end=day,
+        filters=None,
+        dal=SimpleNamespace(
+            revisions={"future-bar": ["day"], "future-contract-catalog": ["catalog"]}
+        ),
+    )
+    cache = SimpleNamespace(authority=None, pinned={})
+    admitted = SimpleNamespace(revisions=())
+    calls = {}
+
+    def fake_admit(config, capability, cells, **kwargs):
+        calls[capability] = set(cells)
+        return SimpleNamespace(admitted=admitted)
+
+    monkeypatch.setattr(batch, "_admit_pinned", fake_admit)
+    monkeypatch.setattr(
+        batch,
+        "_pinned_observation_superset",
+        lambda catalog: {CoverageCell("contract-observation", day, physical.symbol)},
+    )
+    batch._prepare_pinned_admissions(
+        config, [instance], {}, {}, cache, work_dir=tmp_path, base_dir=tmp_path
+    )
+    assert calls["future-bar"] == {product_cell, physical}
+
+
+def test_native_selector_window_admission_covers_catalog_physical_cells(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch
+
+    day = date(2025, 1, 3)
+    product_cell = CoverageCell("future-bar", day, "SHFE.ag")
+    catalog_cell = CoverageCell("future-contract-catalog", day, "SHFE.ag")
+    physical = CoverageCell("future-bar", day, "SHFE.ag2502")
+    strategy = SimpleNamespace(
+        sessions=(day,),
+        warmup_dates=(),
+        children={"s": SimpleNamespace(selection_evidence=lambda *args: {})},
+    )
+    instance = SimpleNamespace(
+        strategy=strategy,
+        uses_selector=True,
+        demands={"future-bar": {product_cell}, "future-contract-catalog": {catalog_cell}},
+    )
+    config = SimpleNamespace(
+        filters=None,
+        dal=SimpleNamespace(
+            sources={"future-bar": ["fixture"], "future-contract-catalog": ["fixture"]},
+            providers={},
+        ),
+    )
+    provider = SimpleNamespace(transports=("file",))
+    authority = SimpleNamespace(revision=object(), provenance=dict)
+    cache = SimpleNamespace(authority=authority, windows={}, window_mode=False)
+    calls = {}
+
+    class Window:
+        def __init__(self, capability, cells, *args, **kwargs):
+            calls[capability] = set(cells)
+            self.candidates = []
+
+    monkeypatch.setattr(batch, "_WindowAdmission", Window)
+    monkeypatch.setattr(
+        batch,
+        "_catalog_observation_superset",
+        lambda catalog: {CoverageCell("contract-observation", day, physical.symbol)},
+    )
+    monkeypatch.setattr(batch, "_validate_window_authority", lambda *args, **kwargs: None)
+    batch._prepare_window_admissions(
+        config, [instance], {"fixture": provider}, {}, cache, work_dir=tmp_path, cache_dir=tmp_path
+    )
+    assert calls["future-bar"] == {product_cell, physical}
+    assert set(calls) == {"future-bar", "future-contract-catalog"}
+
+
+def test_next_close_futures_decision_uses_settled_equity_after_loss(tmp_path, monkeypatch):
+    tables = run_daily_batch(
+        tmp_path,
+        monkeypatch,
+        timing="next_close",
+        weight=0.3,
+        settle_changes={"2025-01-03": 2900.0},
+        decision_weights={"2025-01-03": 0.6, "2025-01-06": 0.0},
+    )
+    daily = {str(row["trading_date"]): row for row in tables["daily"].to_pylist()}
+    allocations = tables["allocations"].to_pylist()
+    decision = next(row for row in allocations if str(row["trading_date"]) == "2025-01-03")
+    assert daily["2025-01-03"]["settlement_pnl"] < 0
+    assert decision["share"] == daily["2025-01-03"]["equity"]
+
+
+def test_routing_rejects_capability_and_source_literal_comparisons():
+    import ast
+    from pathlib import Path
+
+    fields = {"clock", "capability", "capability_id", "source", "source_id"}
+    effects = {
+        "route",
+        "timing",
+        "sizing",
+        "sizer",
+        "size",
+        "fill",
+        "funded",
+        "cash",
+        "replay",
+        "order",
+        "target",
+        "engine",
+        "execution",
+        "execute",
+        "submit",
+        "dispatch",
+        "trade",
+        "policy",
+        "mode",
+    }
+
+    def field(node, aliases=frozenset()):
+        if isinstance(node, ast.Name):
+            return node.id in fields or node.id in aliases
+        if isinstance(node, ast.Attribute):
+            return node.attr in fields
+        if isinstance(node, ast.Subscript):
+            return isinstance(node.slice, ast.Constant) and node.slice.value in fields
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) > 1
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value in fields
+        )
+
+    def literal(node, constants):
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, str)
+        if isinstance(node, ast.Name):
+            return node.id in constants
+        return isinstance(node, (ast.Tuple, ast.List, ast.Set)) and any(
+            literal(item, constants) for item in node.elts
+        )
+
+    def routes(statements, void=False):
+        for statement in statements:
+            for node in ast.walk(statement):
+                if (
+                    not void
+                    and isinstance(node, ast.Return)
+                    and (
+                        node.value is None
+                        or isinstance(node.value, ast.Constant)
+                        and (node.value.value is None or isinstance(node.value.value, (str, bool)))
+                    )
+                ):
+                    return True
+                if isinstance(node, ast.Call):
+                    name = ast.unparse(node.func).lower()
+                    if name.endswith("_events") and not any(
+                        effect in name for effect in effects - {"execution"}
+                    ):
+                        continue
+                    if any(effect in name for effect in effects):
+                        return True
+                elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    name = " ".join(ast.unparse(target).lower() for target in targets)
+                    if any(effect in name for effect in effects):
+                        return True
+        return False
+
+    def violations(source, constants=frozenset()):
+        tree = ast.parse(source)
+        parents = {
+            child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)
+        }
+        found = []
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.If, ast.IfExp)):
+                continue
+            branches = (
+                [node.body, node.orelse]
+                if isinstance(node, ast.IfExp)
+                else [*node.body, *node.orelse]
+            )
+            enclosing = node
+            while enclosing in parents and not isinstance(
+                enclosing, (ast.FunctionDef, ast.AsyncFunctionDef)
+            ):
+                enclosing = parents[enclosing]
+            void = isinstance(enclosing, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+                isinstance(enclosing.returns, ast.Constant) and enclosing.returns.value is None
+            )
+            aliases = set()
+            for statement in ast.walk(enclosing):
+                if isinstance(statement, ast.Assign) and field(statement.value, aliases):
+                    aliases.update(
+                        target.id for target in statement.targets if isinstance(target, ast.Name)
+                    )
+            affected = {
+                target.id
+                for branch in branches
+                for statement in ast.walk(branch)
+                if isinstance(statement, ast.Assign)
+                for target in statement.targets
+                if isinstance(target, ast.Name)
+            }
+            callback_candidates = {
+                target.id
+                for branch in branches
+                for statement in ast.walk(branch)
+                if isinstance(statement, ast.Assign)
+                and isinstance(statement.value, (ast.Name, ast.Attribute, ast.Lambda))
+                for target in statement.targets
+                if isinstance(target, ast.Name)
+            }
+            call_result_candidates = {
+                target.id
+                for branch in branches
+                for statement in ast.walk(branch)
+                if isinstance(statement, ast.Assign)
+                and isinstance(statement.value, ast.Call)
+                and not ast.unparse(statement.value.func).endswith("_events")
+                for target in statement.targets
+                if isinstance(target, ast.Name) and target.id not in fields
+            }
+            feeds_route = any(
+                isinstance(statement.func, ast.Name)
+                and statement.func.id in affected
+                or any(
+                    isinstance(argument, ast.Name) and argument.id in callback_candidates
+                    for argument in (
+                        *statement.args,
+                        *(keyword.value for keyword in statement.keywords),
+                    )
+                )
+                or statement.lineno > node.end_lineno
+                and any(
+                    isinstance(argument, ast.Name) and argument.id in call_result_candidates
+                    for argument in (
+                        *statement.args,
+                        *(keyword.value for keyword in statement.keywords),
+                    )
+                )
+                or routes([statement], void)
+                and any(
+                    isinstance(item, ast.Name) and item.id in affected
+                    for item in ast.walk(statement)
+                )
+                for statement in ast.walk(enclosing)
+                if isinstance(statement, ast.Call)
+            )
+            scalar_choice = isinstance(node, ast.IfExp) and any(
+                isinstance(branch, ast.Constant) for branch in branches
+            )
+            if not routes(branches, void) and not feeds_route and not scalar_choice:
+                continue
+            for compare in (n for n in ast.walk(node.test) if isinstance(n, ast.Compare)):
+                operands = [compare.left, *compare.comparators]
+                if any(field(value, aliases) for value in operands) and any(
+                    literal(value, constants) for value in operands
+                ):
+                    found.append(compare.lineno)
+        return found
+
+    assert violations('if clock == "planted":\n    route()\n')
+    assert violations('if clock == "planted":\n    route_events()\n')
+    assert violations('if capability == "planted":\n    sizing = 1\n')
+    assert violations('if clock == "planted":\n    size = 1\n')
+    assert violations('def choose(clock):\n    if clock == "planted":\n        return True\n')
+    assert violations('mode = "close" if clock == "planted" else "open"\n')
+    assert violations('if source == "planted":\n    return_value = replay()\n')
+    assert violations('if getattr(strategy, "clock") == "planted":\n    return None\n')
+    assert violations("if capability == NATIVE:\n    route()\n", {"NATIVE"})
+    assert violations(
+        'tick = strategy.clock\nif tick == "planted":\n    chosen = True\nreplay(chosen)\n'
+    )
+    assert violations(
+        'if clock == "planted":\n    chosen = fast\nelse:\n    chosen = slow\nchosen()\n'
+    )
+    assert violations(
+        'if clock == "planted":\n    chosen = fast\nelse:\n    chosen = slow\nhelper(chosen)\n'
+    )
+    assert violations(
+        'if clock == "contract-day":\n    callback = make_next_close_sizer()\n'
+        "else:\n    callback = make_next_open_sizer()\nhelper(callback)\n"
+    )
+    assert violations(
+        'if clock == "contract-day":\n    callback = factory_a()\n'
+        "else:\n    callback = factory_b()\nhelper(callback)\n"
+    )
+    assert violations(
+        'callback = default\nif clock == "contract-day":\n'
+        "    callback = factory_a()\nhelper(callback=callback)\n"
+    )
+    assert not violations('mode: Literal["daily_bars"]\n')
+    assert not violations('if capability == "catalog":\n    raise ValueError()\n')
+    assert not violations('if capability == "catalog":\n    admit_rows()\n')
+
+    root = Path(__file__).resolve().parents[1] / "src" / "joseph_mini"
+    paths = sorted(root.rglob("*.py"))
+    constants = set()
+    for path in paths:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if (
+                isinstance(node, ast.Assign)
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            ):
+                constants.update(
+                    target.id for target in node.targets if isinstance(target, ast.Name)
+                )
+    found = {
+        str(path.relative_to(root)): lines
+        for path in paths
+        if (lines := violations(path.read_text(encoding="utf-8"), constants))
+    }
+    assert not found, found
+    for path in paths:
+        source = path.read_text(encoding="utf-8")
+        planted = source + '\nif clock == "planted":\n    route()\n'
+        assert violations(planted, constants), path
+
+
+def test_renamed_daily_clock_keeps_next_open_execution(tmp_path, monkeypatch):
+    tables = run_daily_batch(tmp_path, monkeypatch, clock_capability="renamed_daily")
+    fills = tables["fills"].to_pylist()
+    assert [(r["timestamp"], r["fill_price"]) for r in fills] == [
+        ("2025-01-03T09:30:00", 3000.0),
+        ("2025-01-06T09:30:00", 3000.0),
+    ]
+
+
+def test_renamed_intraday_clock_keeps_next_open_execution(tmp_path, monkeypatch):
+    """Existing-behavior characterization for a renamed intraday clock."""
+    from test_batch_weights import _decision_rows, run
+
+    class RenamedIntraday(WeightStub):
+        clock = "intraday_ticks"
+        decision_timing = "next_open"
+
+        def demands(self, start, end):
+            return [
+                CoverageCell(self.clock, day, product)
+                for day in self.sessions
+                for product in self.products
+            ]
+
+    build = env_builder(tmp_path, monkeypatch)
+    import batch_fixture
+    import weight_stub
+
+    monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", RenamedIntraday)
+    declaration = CapabilityDeclaration(
+        capability_id="intraday_ticks", schema_version="1", source="fixture", history_mode="by_date"
+    )
+    monkeypatch.setattr(
+        batch_fixture.FixtureProvider,
+        "capabilities",
+        (*batch_fixture.FixtureProvider.capabilities, declaration),
+    )
+    data = rows()
+    data["intraday_ticks"] = data.pop("example-bars")
+    sources = {
+        cap: ["fixture"] for cap in (*CAPABILITIES, "intraday_ticks") if cap != "example-bars"
+    }
+    result = run(tmp_path, build(data, sources=sources))
+    assert _decision_rows(result, "2025-01-02#0")[3][0]["timestamp"].endswith("15:00:00")
+
+
+def test_renamed_native_daily_row_clock_keeps_next_open_execution(tmp_path, monkeypatch):
+    tables = run_daily_batch(
+        tmp_path, monkeypatch, clock_capability="native_daily", native_row=True
+    )
+    assert [(row["timestamp"], row["fill_price"]) for row in tables["fills"].to_pylist()] == [
+        ("2025-01-03T09:30:00", 3000.0),
+        ("2025-01-06T09:30:00", 3000.0),
+    ]
+
+
+@pytest.mark.parametrize(
+    "clock", ["futures_bars", "research-decision-clock", "research-futures-day"]
+)
+def test_retired_clock_fails_before_market_admission(tmp_path, monkeypatch, clock):
+    from joseph_mini.batch import BatchError
+
+    with pytest.raises(BatchError, match=f"retired.*{clock}"):
+        run_daily_batch(tmp_path, monkeypatch, clock_capability=clock)
+    assert not (tmp_path / "out").exists()
+
+
+def test_retired_futures_bars_demand_fails_before_market_admission(tmp_path, monkeypatch):
+    from joseph_mini.batch import BatchError
+
+    original = DailyStrategy.demands
+
+    def demands(self, start, end):
+        return [
+            *original(self, start, end),
+            CoverageCell("futures_bars", self.sessions[0], self.primary_instrument),
+        ]
+
+    monkeypatch.setattr(DailyStrategy, "demands", demands)
+    with pytest.raises(BatchError, match=r"retired.*futures_bars"):
+        run_daily_batch(tmp_path, monkeypatch, clock_capability="daily_ticks")
+    assert not (tmp_path / "out").exists()
+
+
+def test_native_mapping_rejects_undeclared_extra_selector_before_recording():
+    from types import SimpleNamespace
+
+    from joseph_mini.daily_futures import selection_day_decisions
+    from joseph_mini.weights import WeightDecision
+
+    previous, day = date(2025, 1, 2), date(2025, 1, 3)
+    cutoff = datetime.fromisoformat("2025-01-03T07:00:00+00:00")
+    replay = SimpleNamespace(_selector_snapshots={}, _daily_snapshots={})
+    strategy = SimpleNamespace(
+        products=("SHFE.ag",),
+        universe=("SHFE.ag%1",),
+        selector_evidence={
+            "SHFE.ag%1": {
+                "selector": "SHFE.ag%1",
+                "product": "SHFE.ag",
+                "physical_symbol": "SHFE.ag2502",
+            },
+            "SHFE.au%1": {
+                "selector": "SHFE.au%1",
+                "product": "SHFE.au",
+                "physical_symbol": "SHFE.au2502",
+            },
+        },
+    )
+    decision = WeightDecision(cutoff, (), ({"selector": "SHFE.ag%1"},))
+    snapshots = {}
+    with pytest.raises(ValueError, match=r"SHFE\.au%1"):
+        selection_day_decisions(
+            day, (previous, day), cutoff, strategy, replay, ([decision], {}), set(), snapshots
+        )
+    assert not snapshots and not replay._daily_snapshots
+
+
+def test_unknown_held_contract_fails_with_declared_selector_name():
+    from types import SimpleNamespace
+
+    from joseph_mini.daily_futures import selection_day_decisions
+    from joseph_mini.weights import WeightDecision
+
+    previous, day = date(2025, 1, 2), date(2025, 1, 3)
+    cutoff = datetime.fromisoformat("2025-01-03T07:00:00+00:00")
+    selector = "SHFE.ag%1"
+    strategy = SimpleNamespace(
+        products=("SHFE.ag",),
+        universe=(selector,),
+        selector_evidence={
+            selector: {"selector": selector, "product": "SHFE.ag", "physical_symbol": "SHFE.ag2503"}
+        },
+    )
+    replay = SimpleNamespace(_selector_snapshots={}, _daily_snapshots={})
+    decision = WeightDecision(cutoff, (), ({"selector": selector},))
+    with pytest.raises(ValueError, match=r"SHFE\.ag%1"):
+        selection_day_decisions(
+            day, (previous, day), cutoff, strategy, replay, ([decision], {}), {"SHFE.ag2502"}, {}
+        )
+
+
+def test_retired_capability_literals_only_remain_in_rejection_sets():
+    import ast
+    from pathlib import Path
+
+    retired = {"futures_bars", "research-decision-clock", "research-futures-day"}
+    root = Path(__file__).resolve().parents[1] / "src" / "joseph_mini"
+    found = []
+    for path in sorted(root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        parents = {
+            child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)
+        }
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Constant) or node.value not in retired:
+                continue
+            parent = parents.get(node)
+            assignment = parents.get(parent)
+            assert isinstance(parent, ast.Set), (path, node.lineno)
+            if isinstance(assignment, ast.BinOp):
+                assignment = parents.get(assignment)
+            assert isinstance(assignment, ast.Assign), (path, node.lineno)
+            assert any(
+                isinstance(target, ast.Name) and target.id in {"retired", "retired_demands"}
+                for target in assignment.targets
+            ), (path, node.lineno)
+            found.append(node.value)
+    assert set(found) == retired
+
+
+@pytest.mark.parametrize("kind", ["fixed", "dynamic"])
+def test_execution_capability_changes_only_decoder_not_open_points(monkeypatch, tmp_path, kind):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch, daily_futures
+    from joseph_mini.weights import CONTRACT_DAY
+
+    day = date(2025, 1, 6)
+    symbol = "SHFE.ag2502"
+    timestamp = datetime.fromisoformat("2025-01-06T01:30:00+00:00")
+    daily = {
+        "day": day.isoformat(),
+        "symbol": symbol,
+        "timestamp": timestamp.isoformat(),
+        "close": 100.0,
+        "volume": 50.0,
+        "extra": {},
+    }
+    opening = {
+        "day": day.isoformat(),
+        "symbol": symbol,
+        "timestamp": timestamp.isoformat(),
+        "open": 101.0,
+        "volume": 30.0,
+    }
+    decoded = []
+    seen = []
+
+    def contract_events(admitted, cells):
+        decoded.append("contract")
+        yield timestamp, dict(daily)
+
+    def weight_events(inputs, capability, cells):
+        decoded.append(capability)
+        yield timestamp, dict(opening if capability == daily_futures.OPEN_CAPABILITY else daily)
+
+    def admitted_events(capability, admitted, cells):
+        decoded.append(admitted)
+        yield timestamp, dict(opening if admitted == daily_futures.OPEN_CAPABILITY else daily)
+
+    def points(session, instrument, rows, opens):
+        seen.append((session, instrument, rows, opens))
+        return [
+            {"symbol": instrument, "timestamp": timestamp.isoformat(), "open": opens[0][1]["open"]}
+        ]
+
+    monkeypatch.setattr(daily_futures, "contract_day_execution_events", contract_events)
+    monkeypatch.setattr(daily_futures, "execution_points", points)
+    monkeypatch.setattr(batch, "_weight_events", weight_events)
+    monkeypatch.setattr(batch, "_merged_events", admitted_events)
+    monkeypatch.setattr(
+        batch, "_admit_cached", lambda config, capability, *args, **kwargs: ("fixture", capability)
+    )
+    monkeypatch.setattr(batch, "_read_provenance", lambda *args: {})
+    outputs = []
+    for clock in (CONTRACT_DAY, "renamed_daily"):
+        if kind == "fixed":
+            inputs = SimpleNamespace(cells={}, windows={}, admitted={CONTRACT_DAY: CONTRACT_DAY})
+            outputs.append(daily_futures.fixed_execution_points(inputs, day, symbol, False, clock))
+        else:
+            config = SimpleNamespace(dal=SimpleNamespace(revisions={}))
+            outputs.append(
+                daily_futures.dynamic_execution_points(
+                    day,
+                    {symbol},
+                    config,
+                    {},
+                    {},
+                    tmp_path,
+                    None,
+                    {},
+                    tmp_path,
+                    [],
+                    daily_close=False,
+                    contract_day=False,
+                    clock=clock,
+                )
+            )
+    assert (
+        outputs[0]
+        == outputs[1]
+        == [(timestamp, {"symbol": symbol, "timestamp": timestamp.isoformat(), "open": 101.0})]
+    )
+    assert seen[0] == seen[1]
+    assert "contract" in decoded and "renamed_daily" in decoded
+
+
+@pytest.mark.parametrize("kind", ["fixed", "dynamic"])
+def test_declared_next_close_keeps_contract_day_decoding_for_any_clock(monkeypatch, tmp_path, kind):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch, daily_futures
+    from joseph_mini.weights import CONTRACT_DAY
+
+    day = date(2025, 1, 6)
+    symbol = "SHFE.ag2502"
+    stamp = datetime.fromisoformat("2025-01-06T07:00:00+00:00")
+    row = {
+        "symbol": symbol,
+        "timestamp": stamp.isoformat(),
+        "close": 100.0,
+        "volume": 50.0,
+        "extra": {},
+    }
+    calls = []
+
+    def contract_events(admitted, cells):
+        calls.append("contract")
+        yield stamp, dict(row)
+
+    def reject_open(*args, **kwargs):
+        pytest.fail("next-close must not select the next-open decoder")
+
+    monkeypatch.setattr(daily_futures, "contract_day_execution_events", contract_events)
+    monkeypatch.setattr(daily_futures, "execution_points", reject_open)
+    monkeypatch.setattr(
+        batch, "_admit_cached", lambda config, capability, *args, **kwargs: ("fixture", capability)
+    )
+    monkeypatch.setattr(batch, "_read_provenance", lambda *args: {})
+    cell = CoverageCell(CONTRACT_DAY, day, symbol)
+    outputs = []
+    for clock in (CONTRACT_DAY, "renamed_daily"):
+        if kind == "fixed":
+            inputs = SimpleNamespace(
+                cells={CONTRACT_DAY: {cell}}, windows={}, admitted={CONTRACT_DAY: CONTRACT_DAY}
+            )
+            outputs.append(daily_futures.fixed_execution_points(inputs, day, symbol, True, clock))
+        else:
+            config = SimpleNamespace(dal=SimpleNamespace(revisions={}))
+            outputs.append(
+                daily_futures.dynamic_execution_points(
+                    day,
+                    {symbol},
+                    config,
+                    {},
+                    {},
+                    tmp_path,
+                    None,
+                    {},
+                    tmp_path,
+                    [],
+                    daily_close=True,
+                    contract_day=True,
+                    clock=clock,
+                )
+            )
+    assert outputs[0] == outputs[1]
+    assert outputs[0][0][0] == stamp and outputs[0][0][1]["close"] == 100.0
+    assert outputs[0][0][1]["_point_observation"] is True
+    assert calls == ["contract", "contract"]
+
+
+def read_history_row(monkeypatch, tmp_path, row):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch
+    from joseph_mini.daily_futures import selection_history
+
+    previous, current = date(2025, 1, 2), date(2025, 1, 3)
+    cutoff = datetime.fromisoformat("2025-01-03T07:00:00+00:00")
+    snapshot = SimpleNamespace(
+        selector="CFFEX.IF%1", contract="CFFEX.IF2503", cutoff=cutoff, reason=None
+    )
+    inputs = SimpleNamespace(strategy_cells={})
+    config = SimpleNamespace(dal=SimpleNamespace(revisions={}))
+
+    def events(*args):
+        yield datetime.fromisoformat(row["timestamp"]), row
+
+    monkeypatch.setattr(batch, "_admit_cached", lambda *args, **kwargs: ("fixture", object()))
+    monkeypatch.setattr(batch, "_merged_events", events)
+    monkeypatch.setattr(batch, "_read_provenance", lambda *args: {})
+    return selection_history(
+        current,
+        (previous, current),
+        1,
+        inputs,
+        lambda *args: None,
+        {current: (snapshot,)},
+        {},
+        config,
+        {},
+        {},
+        tmp_path,
+        tmp_path,
+        {},
+        tmp_path,
+        [],
+        clock="daily-signal",
+    )[-1]
+
+
+@pytest.mark.parametrize("late_field", ["row", "close", "missing"])
+def test_selection_history_requires_visible_row_and_close(monkeypatch, tmp_path, late_field):
+    row = {
+        "day": "2025-01-03",
+        "subject": "CFFEX.IF2503",
+        "timestamp": "2025-01-03T07:00:00+00:00",
+        "known_at": "2025-01-03T07:00:00+00:00",
+        "close": 2990.0,
+    }
+    if late_field == "row":
+        row["known_at"] = "2025-01-03T07:01:00+00:00"
+    elif late_field == "close":
+        row["availability"] = {"close": "2025-01-03T07:01:00+00:00"}
+    else:
+        del row["known_at"]
+    result = read_history_row(monkeypatch, tmp_path, row)
+    assert result["reason"] == "daily close unavailable at cutoff"
+    assert result["close"] is None and result["close_known_at"] is None
+
+
+def test_selection_history_uses_actual_close_publication_clock(monkeypatch, tmp_path):
+    row = {
+        "day": "2025-01-03",
+        "subject": "CFFEX.IF2503",
+        "timestamp": "2025-01-03T07:00:00+00:00",
+        "known_at": "2025-01-03T06:50:00+00:00",
+        "availability": {"close": "2025-01-03T06:55:00+00:00"},
+        "close": 2990.0,
+    }
+    result = read_history_row(monkeypatch, tmp_path, row)
+    assert result["close"] == 2990.0
+    assert result["close_known_at"] == datetime.fromisoformat("2025-01-03T06:55:00+00:00")
+
+
+def test_daily_bar_does_not_invent_known_at():
+    from joseph_mini.daily_futures import _daily_bar_row
+
+    day = date(2025, 1, 6)
+    end = datetime.fromisoformat("2025-01-06T07:00:00+00:00")
+    cell = CoverageCell("daily_ticks", day, "CFFEX.IF2502")
+    bar = Bar(
+        symbol=cell.symbol,
+        exchange="CFFEX",
+        start=datetime.fromisoformat("2025-01-06T01:30:00+00:00"),
+        end=end,
+        open=100,
+        high=110,
+        low=90,
+        close=105,
+        volume=500,
+    )
+    assert "known_at" not in _daily_bar_row(bar, end, cell)
+    evidenced = bar.model_copy(update={"extra": {"known_at": "2025-01-06T06:55:00+00:00"}})
+    row = _daily_bar_row(evidenced, end, cell)
+    assert row["known_at"] == "2025-01-06T06:55:00+00:00"

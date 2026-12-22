@@ -158,14 +158,14 @@ def test_batch_publishes_margin_cancellation(tmp_path, monkeypatch):
     for row in data["contract-observation"]:
         if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2503":
             row["open_interest"]["value"] = 9000
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["day"] in ("2025-01-02", "2025-01-03"):
             row["margin_rate"] = 0.95 if row["symbol"] == "CFFEX.IF2503" else 0.5
     stamp = shanghai("2025-01-03", "11:00")
     data["example-bars"].append(
         {"day": "2025-01-03", "subject": "IF", "symbol": "IF", "timestamp": stamp, "close": 3000.0}
     )
-    data["contract-bars-5m"].append(
+    data["future-bar-minute"].append(
         {
             "day": "2025-01-03",
             "subject": "IF",

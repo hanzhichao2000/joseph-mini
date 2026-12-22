@@ -14,7 +14,7 @@ import joseph_exec
 import joseph_trading_gw
 import yaml
 from joseph_api.enums import Exchange
-from joseph_api.symbol_utils import validate_symbol_contract
+from joseph_api.symbol_utils import extract_variety_and_date, validate_symbol_contract
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -452,7 +452,7 @@ class UniverseItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     symbol: str = Field(min_length=1)
-    name: str = Field(min_length=1)
+    name: str | None = Field(default=None, min_length=1)
     index: str | None = None
     role: str | None = None
 
@@ -465,6 +465,28 @@ class UniverseItem(BaseModel):
                 "symbol requires a known exchange, a nonblank suffix and no whitespace"
             )
         return value
+
+
+def _check_universe_filters(filters: dict[str, dict[str, Any]]) -> None:
+    for options in filters.values():
+        for key in (
+            "min_volume",
+            "min_open_interest",
+            "min_days_before_expiry",
+            "min_sessions_before_expiry",
+        ):
+            if (
+                key == "min_sessions_before_expiry"
+                and key in options
+                and type(options[key]) is not int
+            ):
+                raise ValueError("min_sessions_before_expiry must be a non-negative integer")
+            if key in options and (
+                type(options[key]) not in (int, float)
+                or options[key] < 0
+                or (type(options[key]) is float and not isfinite(options[key]))
+            ):
+                raise ValueError(f"{key} must be a non-negative number")
 
 
 class UniverseConfig(BaseModel):
@@ -481,32 +503,48 @@ class UniverseConfig(BaseModel):
             raise ValueError("duplicate Universe plugin activation")
         if self.filters.keys() - set(self.plugins):
             raise ValueError("filters require an activated Universe plugin")
-        for options in self.filters.values():
-            for key in (
-                "min_volume",
-                "min_open_interest",
-                "min_days_before_expiry",
-                "min_sessions_before_expiry",
-            ):
-                if (
-                    key == "min_sessions_before_expiry"
-                    and key in options
-                    and type(options[key]) is not int
-                ):
-                    raise ValueError("min_sessions_before_expiry must be a non-negative integer")
-                if key in options and (
-                    type(options[key]) not in (int, float)
-                    or options[key] < 0
-                    or (type(options[key]) is float and not isfinite(options[key]))
-                ):
-                    raise ValueError(f"{key} must be a non-negative number")
+        _check_universe_filters(self.filters)
+        return self
+
+
+class UniverseSymbolsConfig(BaseModel):
+    """Universe declared as symbols, optional market filters and explicit external plugins."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    symbols: list[UniverseItem] = Field(min_length=1)
+    allow_duplicate_products: bool = Field(default=False, strict=True)
+    filters: dict[Name, dict[str, Any]] = Field(default_factory=dict)
+    plugins: list[Name] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_symbols(self) -> Self:
+        symbols = [item.symbol for item in self.symbols]
+        if len(set(symbols)) != len(symbols):
+            raise ValueError("duplicate Universe symbol")
+        by_product: dict[str, str] = {}
+        for symbol in symbols:
+            product = _universe_product(symbol)
+            if not self.allow_duplicate_products and product in by_product:
+                raise ConfigError(
+                    f"duplicate futures product {product} in universe.symbols: "
+                    f"{by_product[product]} and {symbol}"
+                )
+            by_product[product] = symbol
+        if len(self.plugins) != len(set(self.plugins)):
+            raise ValueError("duplicate Universe plugin activation")
+        if self.filters.keys() - set(self.plugins) - {"futures", "spot"}:
+            raise ValueError("filters require an activated Universe plugin")
+        if self.filters.get("spot"):
+            raise ConfigError("filters.spot is not implemented")
+        _check_universe_filters(self.filters)
         return self
 
 
 class CorporateActionsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    source: Literal["daily_bars"]
+    source: Literal["spot-bar"]
 
 
 class DalConfig(BaseModel):
@@ -533,7 +571,7 @@ class DalConfig(BaseModel):
     def check_sources(self) -> Self:
         if "contract-authority" in self.expected_records:
             raise ConfigError(
-                "contract-authority uses separate receipt verification, not expected records"
+                "retired contract-authority receipt key; use future-contract-authority for its independent record"
             )
         if any(
             capability not in self.revisions or len(self.revisions[capability]) != 1
@@ -541,18 +579,18 @@ class DalConfig(BaseModel):
         ):
             raise ValueError("expected records require exactly one revision per capability")
         if self.corporate_actions is not None and (
-            "daily_bars" not in self.sources
-            or len(self.sources["daily_bars"]) != 1
-            or len(self.revisions.get("daily_bars", [])) != 1
-            or "daily_bars" not in self.expected_records
+            "spot-bar" not in self.sources
+            or len(self.sources["spot-bar"]) != 1
+            or len(self.revisions.get("spot-bar", [])) != 1
+            or "spot-bar" not in self.expected_records
         ):
             raise ValueError(
-                "corporate actions require one pinned daily_bars revision and expected record"
+                "corporate actions require one pinned spot-bar revision and expected record"
             )
         pinned = self.revisions.keys() | self.replay_manifests.keys()
         if self.revisions.keys() & self.replay_manifests.keys():
             raise ValueError("revisions and replay manifests are mutually exclusive")
-        authority = "contract-authority"
+        authority = "future-contract-authority"
         if authority in self.replay_manifests:
             raise ValueError("use dal.revisions to pin contract-authority")
         if authority in self.revisions and (
@@ -595,7 +633,7 @@ class BatchConfig(BaseModel):
     accounts: list[AccountConfig] = Field(min_length=1)
     strategies: list[StrategyConfig] = Field(min_length=1)
     dal: DalConfig
-    universe: UniverseConfig | list[UniverseItem] | None = None
+    universe: UniverseSymbolsConfig | UniverseConfig | list[UniverseItem] | None = None
     trading_gateway: GatewayConfig = Field(default_factory=GatewayConfig)
     execution: str = "immediate"
     execution_params: dict[str, Any] = Field(default_factory=dict)
@@ -609,8 +647,10 @@ class BatchConfig(BaseModel):
         return _gateway_registration(self.trading_gateway.klass)
 
     @property
-    def filters(self) -> UniverseConfig | None:
-        return self.universe if isinstance(self.universe, UniverseConfig) else None
+    def filters(self) -> UniverseSymbolsConfig | UniverseConfig | None:
+        if isinstance(self.universe, (UniverseSymbolsConfig, UniverseConfig)):
+            return self.universe
+        return None
 
     @model_validator(mode="before")
     @classmethod
@@ -687,7 +727,7 @@ class BatchConfig(BaseModel):
             raise ConfigError("unknown gateway")
         if isinstance(self.universe, list):
             if not all(
-                self.dal.sources.get(key) for key in ("daily_bars", "trading_calendar")
+                self.dal.sources.get(key) for key in ("spot-bar", "trading-calendar")
             ) or not (
                 self.dal.sources.get("execution-costs")
                 or (
@@ -696,7 +736,7 @@ class BatchConfig(BaseModel):
                 )
             ):
                 raise ConfigError(
-                    "universe list requires daily_bars, trading_calendar and execution-costs or an explicit commission_bp"
+                    "universe list requires spot-bar, trading-calendar and execution-costs or an explicit commission_bp"
                 )
             symbols = [item.symbol for item in self.universe]
             if (
@@ -750,6 +790,17 @@ class BatchConfig(BaseModel):
         if len(self.plugins) != len(set(self.plugins)):
             raise ValueError("plugins contains a duplicate module name")
         for strategy in self.strategies:
+            if isinstance(self.universe, UniverseSymbolsConfig):
+                repeated = sorted(
+                    key
+                    for key in ("primary_instrument", "additional_instruments", "products")
+                    if key in strategy.params
+                )
+                if repeated:
+                    raise ConfigError(
+                        "universe.symbols supplies instruments; remove strategy params "
+                        + ", ".join(repeated)
+                    )
             primary = strategy.params.get("primary_instrument")
             additional = strategy.params.get("additional_instruments", ())
             if not isinstance(additional, (tuple, list)) or any(
@@ -909,6 +960,50 @@ class BatchConfig(BaseModel):
             raise ConfigError("physical accounts require unique simulated routes") from None
         keys.update({key: f"physical:{routes[key]}" for key in physical})
         return keys
+
+
+def universe_filter_plugins(config: BatchConfig) -> list[str] | None:
+    filters = config.filters
+    if filters is None:
+        return None
+    names = list(filters.plugins)
+    if (
+        isinstance(config.universe, UniverseSymbolsConfig)
+        and (
+            "futures" in config.universe.filters
+            or any(
+                any(marker in item.symbol for marker in "%@$*") for item in config.universe.symbols
+            )
+        )
+        and "futures" not in names
+    ):
+        names.append("futures")
+    return names
+
+
+def _universe_product(symbol: str) -> str:
+    match = re.fullmatch(r"(.+?)([%@$*][1-9][0-9]*)", symbol)
+    if match is not None:
+        return match.group(1)
+    exchange, exchange_symbol = validate_symbol_contract(symbol)
+    try:
+        variety, _ = extract_variety_and_date(exchange_symbol)
+    except ValueError:
+        return symbol
+    if exchange == Exchange.UNKNOWN or not variety:
+        return symbol
+    return f"{exchange.value}.{variety}"
+
+
+def bind_universe_symbols(strategy: Any, config: BatchConfig) -> None:
+    if not isinstance(config.universe, UniverseSymbolsConfig):
+        return
+    symbols = tuple(item.symbol for item in config.universe.symbols)
+    if not symbols:
+        raise ConfigError("universe symbols must not be empty")
+    strategy.primary_instrument = symbols[0]
+    strategy.additional_instruments = symbols[1:]
+    strategy.products = tuple(_universe_product(symbol) for symbol in symbols)
 
 
 def valid_instance_id(value: str) -> bool:

@@ -52,6 +52,6 @@ def test_explicit_universe_requires_daily_sources(tmp_path):
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     with pytest.raises(
-        ConfigError, match="universe list requires daily_bars, trading_calendar and execution-costs"
+        ConfigError, match="universe list requires spot-bar, trading-calendar and execution-costs"
     ):
         load_config(path, start="2025-01-02", end="2025-01-03")
