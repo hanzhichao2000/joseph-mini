@@ -424,7 +424,7 @@ def test_rejected_intraday_order_is_not_enqueued(monkeypatch):
 
     from gateway_stub import gateway_replay as replay_day
 
-    from joseph_mini.trading.hard_risk import MarginCheckResult, SimpleMarginChecker
+    from joseph_mini.experimental.hard_risk import MarginCheckResult, SimpleMarginChecker
 
     monkeypatch.setattr(
         SimpleMarginChecker,

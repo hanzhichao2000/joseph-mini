@@ -120,7 +120,7 @@ def test_cancelled_order_rejects_fill():
 
 
 def test_day_end_recheck_before_session_end(monkeypatch):
-    from joseph_mini.trading.hard_risk import MarginCheckResult, SimpleMarginChecker
+    from joseph_mini.experimental.hard_risk import MarginCheckResult, SimpleMarginChecker
 
     original = SimpleMarginChecker.check_margin
     calls = 0

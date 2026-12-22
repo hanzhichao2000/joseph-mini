@@ -176,8 +176,8 @@ def margin_rejection(tmp_path, monkeypatch):
     from cost_stub import Costs
     from gateway_stub import bar_session
 
+    from joseph_mini.experimental.hard_risk import MarginCheckResult, SimpleMarginChecker
     from joseph_mini.trading.day_engine import TradingDayEngine
-    from joseph_mini.trading.hard_risk import MarginCheckResult, SimpleMarginChecker
 
     monkeypatch.setattr(
         SimpleMarginChecker,

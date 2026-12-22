@@ -383,6 +383,59 @@ Preparation reads cached observations by default. With a trusted source, explici
 standard deviation (ddof 1) of daily simple returns on a daily-rebalanced equal-weight portfolio.
 This diagnostic leaves capital allocation, live risk limits and order routing unchanged.
 
+## Experimental hard-risk policy
+
+`joseph_mini.experimental.hard_risk` is the reusable home of the experimental hard-risk
+contract and its default implementation. `HardRiskPolicy` has three operations:
+`admit_targets` sizes an ordered target basket, `admit_opening` evaluates one opening order,
+and `review_execution` keeps or cancels a pending order. Inputs are read-only decision
+snapshots. Price and fee estimates use the owner-supplied economics interface; repeated
+estimates with the same parameters are stable within one decision and never read later state.
+
+```python
+from joseph_mini.experimental.hard_risk import (
+    DefaultHardRiskPolicy,
+    HardRiskPolicy,
+    MarginCheckResult,
+    SimpleMarginChecker,
+)
+
+policy = DefaultHardRiskPolicy()
+assert isinstance(policy, HardRiskPolicy)
+```
+
+The registered `mini-reference` owner uses that default. Pass `hard_risk=` through the existing
+owner composition point to replace it; the host supplies the checked session:
+
+```python
+from joseph_mini.oms import open_order_owner
+
+owner = open_order_owner(
+    "mini-reference", session=session, hard_risk=DefaultHardRiskPolicy()
+)
+```
+
+The policy computes decisions without receiving the mutable owner, ledger, execution algorithm,
+or gateway session. The owner retains all account, reservation, order, cancellation, stop, and
+publication authority. Default admission and review behavior is unchanged: funded targets trim
+to affordable whole units; an unaffordable pending buy is cancelled in full with
+`insufficient cash at execution`; affordable siblings remain; margin, leverage, lot, recheck,
+and suspended-basket semantics keep their existing rules.
+
+The former `joseph_mini.trading.hard_risk` module and
+`joseph_mini.trading.day_engine.SimpleMarginChecker` export are retired. Import
+`SimpleMarginChecker` and `MarginCheckResult` from the experimental module instead. Direct
+`MiniReferenceOrderOwner` construction now takes `hard_risk=DefaultHardRiskPolicy()` explicitly;
+ordinary host composition keeps the `mini-reference` ID and its default policy. Batch-specific
+subclasses that use the registered class-compatibility path inherit
+`ExperimentalMiniReferenceOrderOwner`; independent owner factories may instead compose the policy
+without inheriting the reference implementation.
+
+Promotion out of `experimental` requires a separate change with a demonstrated consumer,
+contract and compatibility review, migration evidence, full affected regressions, public-boundary
+review, and owner acceptance. It preserves the registered owner ID and documented reason strings
+unless a versioned contract explicitly changes them.
+
 ## Experimental research analytics
 
 Use `joseph_mini.experimental.analytics` with aligned arrays. Each row is a
