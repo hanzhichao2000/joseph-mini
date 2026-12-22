@@ -29,6 +29,7 @@ def config():
             }
         ],
         "dal": {"sources": {"spot-bar": ["example"]}},
+        "trading_gateway": {"params": {"fill_timing": "same_close"}},
     }
 
 

@@ -65,7 +65,12 @@ def instance():
         tuple(results),
         [{"capability": "bars", "provider": "fixture", "revisions": []}],
         "same_close",
+        True,
     )
+
+
+def test_instance_requires_decision_lookahead_metadata() -> None:
+    assert "look_ahead_sensitive" in BatchInstanceResult.__dataclass_fields__
 
 
 @pytest.mark.parametrize("expected_records", [{}, {"bars": "record.json"}])
@@ -106,6 +111,14 @@ def test_round_trip_keeps_settlement_and_counts_cumulative_ledger_once(tmp_path,
         "terminal_equity": instance.days[-1][1].capital,
         "total_fees": 2.0,
         "fill_count": 1,
+        "warnings": [
+            {
+                "code": "window_end_open_positions",
+                "positions": [
+                    {"symbol": SYMBOL, "direction": "LONG", "quantity": 1.0},
+                ],
+            }
+        ],
     }
     assert result.manifest["instances"][0]["provenance"] == instance.provenance
     assert result.manifest["instances"][0]["look_ahead_sensitive"] is True
@@ -177,7 +190,7 @@ def test_flat_no_signal_days_keep_daily_equity(tmp_path):
         )
         for day in (START, END, final_day)
     )
-    instance = BatchInstanceResult("strategy-1", "Example", days, [], "same_close")
+    instance = BatchInstanceResult("strategy-1", "Example", days, [], "same_close", True)
     reserve_output(tmp_path)
     write_results(tmp_path, START, final_day, [instance])
     published = read_results(tmp_path).instances["strategy-1"]

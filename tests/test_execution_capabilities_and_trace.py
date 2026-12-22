@@ -464,7 +464,6 @@ def test_external_split_owner_stepped_trace_round_trip(tmp_path, monkeypatch, re
                 type="LIMIT" if name == "wakeup" else command.type,
                 quantity=1,
                 price=1 if name == "wakeup" else command.price,
-                timing=command.timing,
                 deadline=at + timedelta(hours=1) if name == "wakeup" else None,
                 as_of=at,
                 after=command.after,
@@ -580,7 +579,6 @@ def test_external_split_partial_fill_cancel_round_trip(tmp_path, monkeypatch, re
                     type=command.type,
                     quantity=3,
                     price=command.price,
-                    timing=command.timing,
                     as_of=command.as_of,
                     after=command.after,
                     order_id="child",
@@ -654,7 +652,6 @@ def test_unconfirmed_stepped_child_and_overnight_fill_round_trip(
                 type="LIMIT",
                 quantity=quantity,
                 price=1,
-                timing=command.timing,
                 as_of=at,
                 after=command.after,
                 order_id=name,
@@ -810,7 +807,6 @@ def test_planning_port_uses_later_clock_view():
                     type=c.type,
                     quantity=1,
                     price=c.price,
-                    timing=c.timing,
                     as_of=c.as_of,
                     after=c.after,
                     order_id=f"{c.order_id}:0",
@@ -834,7 +830,6 @@ def test_planning_port_uses_later_clock_view():
             "offset": "OPEN",
             "type": "MARKET",
             "quantity": 2,
-            "timing": "next_open",
             "as_of": t0,
             "decision_id": "2025-01-02#0",
             "leg": 0,
@@ -871,7 +866,6 @@ def test_overnight_partial_cancel_and_step_refusal_recorded(monkeypatch):
                 type="MARKET",
                 quantity=qty,
                 price=None,
-                timing=c.timing,
                 as_of=at,
                 after=c.after,
                 order_id=name,
@@ -933,7 +927,9 @@ def test_overnight_partial_cancel_and_step_refusal_recorded(monkeypatch):
         return created
 
     monkeypatch.setattr(day_engine, "open_order_owner", make_owner)
-    engine, _ = make_recording_engine(joseph_exec.Execution(Split()), participation=1)
+    engine, _ = make_recording_engine(
+        joseph_exec.Execution(Split()), participation=1, fill_timing="next_open"
+    )
     symbol = "CFFEX.IF2502"
     first, later, second = (
         engine_bar(2, "10:00", symbol),

@@ -14,6 +14,7 @@ def make_engine(capital=100):
         multiplier=1,
         margin_rate=1,
         cost_inputs=Costs(multiplier=1),
+        gateway_inputs={"fill_timing": "next_open"},
     )
 
 

@@ -37,7 +37,6 @@ def test_batch_refuses_bad_children_before_gateway(tmp_path, monkeypatch, alter)
                         type=command.type,
                         quantity=command.quantity + 1,
                         price=command.price,
-                        timing=command.timing,
                         as_of=command.as_of,
                         after=command.after,
                     )

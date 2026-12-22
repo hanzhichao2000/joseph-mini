@@ -114,7 +114,6 @@ def test_fake_owner_contract():
         "offset": "OPEN",
         "type": "MARKET",
         "quantity": 1,
-        "timing": "next_open",
         "as_of": now,
     }
     logical = LogicalOrder(**fields, decision_id="d", leg=0)

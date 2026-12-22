@@ -35,7 +35,6 @@
                   "offset": "OPEN",
                   "type": "MARKET",
                   "quantity": 1,
-                  "timing": "next_open",
                   "as_of": "2025-01-01T09:00:00",
                   "logical_order_id": "deadline",
                   "deadline": "2025-01-01T09:01:00"
@@ -53,7 +52,6 @@
                   "offset": "OPEN",
                   "type": "MARKET",
                   "quantity": 1,
-                  "timing": "next_open",
                   "as_of": "2025-01-01T09:00:00",
                   "logical_order_id": "risk"
                 }
@@ -70,7 +68,6 @@
                   "offset": "OPEN",
                   "type": "MARKET",
                   "quantity": 1,
-                  "timing": "next_open",
                   "as_of": "2025-01-01T09:00:00",
                   "logical_order_id": "window"
                 }
@@ -93,7 +90,6 @@
               "offset": "OPEN",
               "type": "MARKET",
               "quantity": 1,
-              "timing": "next_open",
               "as_of": "2025-01-01T09:00:00",
               "decision_id": "d-deadline",
               "leg": 0
@@ -109,7 +105,6 @@
               "offset": "OPEN",
               "type": "MARKET",
               "quantity": 1,
-              "timing": "next_open",
               "as_of": "2025-01-01T09:00:00",
               "decision_id": "d-risk",
               "leg": 0
@@ -125,7 +120,6 @@
               "offset": "OPEN",
               "type": "MARKET",
               "quantity": 1,
-              "timing": "next_open",
               "as_of": "2025-01-01T09:00:00",
               "decision_id": "d-window",
               "leg": 0
@@ -197,7 +191,6 @@
                   "offset": "OPEN",
                   "type": "MARKET",
                   "quantity": 5,
-                  "timing": "next_open",
                   "as_of": "2025-01-01T09:00:00",
                   "logical_order_id": "race",
                   "deadline": "2025-01-01T09:01:00"
@@ -215,7 +208,6 @@
                   "offset": "OPEN",
                   "type": "MARKET",
                   "quantity": 1,
-                  "timing": "next_open",
                   "as_of": "2025-01-01T09:02:00",
                   "logical_order_id": "race"
                 }
@@ -238,7 +230,6 @@
               "offset": "OPEN",
               "type": "MARKET",
               "quantity": 5,
-              "timing": "next_open",
               "as_of": "2025-01-01T09:00:00",
               "decision_id": "d-race",
               "leg": 0
@@ -344,7 +335,6 @@
             "offset": "OPEN",
             "type": "MARKET",
             "price": null,
-            "timing": "next_open",
             "after": [],
             "order_id": "child",
             "quantity": 5,
@@ -356,7 +346,6 @@
             "offset": "OPEN",
             "type": "MARKET",
             "price": null,
-            "timing": "next_open",
             "after": [],
             "order_id": "replacement",
             "quantity": 1,
@@ -413,7 +402,6 @@
                   "offset": "OPEN",
                   "type": "MARKET",
                   "quantity": 2,
-                  "timing": "next_open",
                   "as_of": "2025-01-01T09:00:00",
                   "logical_order_id": "x",
                   "deadline": "2025-01-01T09:01:00"
@@ -431,7 +419,6 @@
                   "offset": "OPEN",
                   "type": "MARKET",
                   "quantity": 3,
-                  "timing": "next_open",
                   "as_of": "2025-01-01T09:02:00",
                   "logical_order_id": "x"
                 }
@@ -454,7 +441,6 @@
               "offset": "OPEN",
               "type": "MARKET",
               "quantity": 2,
-              "timing": "next_open",
               "as_of": "2025-01-01T09:00:00",
               "decision_id": "d-x",
               "leg": 0
@@ -507,7 +493,6 @@
             "type": "MARKET",
             "quantity": 2,
             "price": null,
-            "timing": "next_open",
             "as_of": "2025-01-01T09:00:00",
             "after": []
           }
@@ -540,7 +525,6 @@
                   "offset": "OPEN",
                   "type": "MARKET",
                   "quantity": 2,
-                  "timing": "next_open",
                   "as_of": "2025-01-01T09:00:00",
                   "logical_order_id": "x",
                   "deadline": "2025-01-01T09:01:00"
@@ -569,7 +553,6 @@
               "offset": "OPEN",
               "type": "MARKET",
               "quantity": 2,
-              "timing": "next_open",
               "as_of": "2025-01-01T09:00:00",
               "decision_id": "d-x",
               "leg": 0
@@ -621,7 +604,6 @@
             "type": "MARKET",
             "quantity": 2,
             "price": null,
-            "timing": "next_open",
             "as_of": "2025-01-01T09:00:00",
             "after": []
           }
@@ -657,7 +639,6 @@
                   "offset": "OPEN",
                   "type": "MARKET",
                   "quantity": 2,
-                  "timing": "next_open",
                   "as_of": "2025-01-01T09:00:00",
                   "logical_order_id": "x",
                   "deadline": "2025-01-01T09:01:00"
@@ -675,7 +656,6 @@
                   "offset": "OPEN",
                   "type": "MARKET",
                   "quantity": 1,
-                  "timing": "next_open",
                   "as_of": "2025-01-01T09:02:00",
                   "logical_order_id": "x"
                 }
@@ -698,7 +678,6 @@
               "offset": "OPEN",
               "type": "MARKET",
               "quantity": 2,
-              "timing": "next_open",
               "as_of": "2025-01-01T09:00:00",
               "decision_id": "d-x",
               "leg": 0
@@ -753,7 +732,6 @@
             "type": "MARKET",
             "quantity": 2,
             "price": null,
-            "timing": "next_open",
             "as_of": "2025-01-01T09:00:00",
             "after": []
           }
@@ -785,7 +763,6 @@
                   "offset": "OPEN",
                   "type": "MARKET",
                   "quantity": 2,
-                  "timing": "next_open",
                   "as_of": "2025-01-01T09:00:00",
                   "logical_order_id": "x",
                   "deadline": "2025-01-01T09:01:00"
@@ -808,7 +785,6 @@
               "offset": "OPEN",
               "type": "MARKET",
               "quantity": 2,
-              "timing": "next_open",
               "as_of": "2025-01-01T09:00:00",
               "decision_id": "d-x",
               "leg": 0
@@ -855,7 +831,6 @@
             "type": "MARKET",
             "quantity": 2,
             "price": null,
-            "timing": "next_open",
             "as_of": "2025-01-01T09:00:00",
             "after": []
           }
@@ -888,7 +863,6 @@
                   "offset": "OPEN",
                   "type": "MARKET",
                   "quantity": 2,
-                  "timing": "next_open",
                   "as_of": "2025-01-01T09:00:00",
                   "logical_order_id": "x",
                   "deadline": "2025-01-01T09:01:00"
@@ -912,7 +886,6 @@
               "offset": "OPEN",
               "type": "MARKET",
               "quantity": 2,
-              "timing": "next_open",
               "as_of": "2025-01-01T09:00:00",
               "decision_id": "d-x",
               "leg": 0
@@ -964,7 +937,6 @@
             "type": "MARKET",
             "quantity": 2,
             "price": null,
-            "timing": "next_open",
             "as_of": "2025-01-01T09:00:00",
             "after": []
           }
@@ -995,7 +967,6 @@
                   "offset": "OPEN",
                   "type": "MARKET",
                   "quantity": 4,
-                  "timing": "next_open",
                   "as_of": "2025-01-01T09:00:00",
                   "logical_order_id": "s"
                 }
@@ -1013,7 +984,6 @@
                   "offset": "OPEN",
                   "type": "MARKET",
                   "quantity": 3,
-                  "timing": "next_open",
                   "as_of": "2025-01-01T09:02:00",
                   "logical_order_id": "s"
                 }
@@ -1031,7 +1001,6 @@
                   "offset": "OPEN",
                   "type": "MARKET",
                   "quantity": 3,
-                  "timing": "next_open",
                   "as_of": "2025-01-01T09:03:00",
                   "logical_order_id": "s"
                 }
@@ -1068,7 +1037,6 @@
               "offset": "OPEN",
               "type": "MARKET",
               "quantity": 10,
-              "timing": "next_open",
               "as_of": "2025-01-01T09:00:00",
               "decision_id": "d-s",
               "leg": 0
@@ -1213,7 +1181,6 @@
             "offset": "OPEN",
             "type": "MARKET",
             "price": null,
-            "timing": "next_open",
             "after": [],
             "order_id": "s1",
             "quantity": 4,
@@ -1225,7 +1192,6 @@
             "offset": "OPEN",
             "type": "MARKET",
             "price": null,
-            "timing": "next_open",
             "after": [],
             "order_id": "s2",
             "quantity": 3,
@@ -1237,7 +1203,6 @@
             "offset": "OPEN",
             "type": "MARKET",
             "price": null,
-            "timing": "next_open",
             "after": [],
             "order_id": "s3",
             "quantity": 3,
@@ -1407,7 +1372,6 @@
                   "offset": "OPEN",
                   "type": "MARKET",
                   "quantity": 2,
-                  "timing": "next_open",
                   "as_of": "2025-01-01T09:00:00",
                   "logical_order_id": "x",
                   "deadline": "2025-01-01T09:01:00"
@@ -1431,7 +1395,6 @@
               "offset": "OPEN",
               "type": "MARKET",
               "quantity": 2,
-              "timing": "next_open",
               "as_of": "2025-01-01T09:00:00",
               "decision_id": "d-x",
               "leg": 0
@@ -1479,7 +1442,6 @@
             "type": "MARKET",
             "quantity": 2,
             "price": null,
-            "timing": "next_open",
             "as_of": "2025-01-01T09:00:00",
             "after": []
           }
@@ -1488,16 +1450,16 @@
     }
   ],
   "digests": {
-    "deadline_cancel_and_distinct_reasons": "48acd4c8fe6e4ee660365f100b619547f026694525e8e0865f317e1eeaf464b2",
-    "deadline_delta_race_and_duplicate_confirm": "ff83a1ccbe2f47b53edd2d4b517fe75ff3b1a1fdcc44e053a8512be5290d80e7",
-    "deadline_delta_refusals_and_abandonment": "1b8d2d144304669de5b05b16b1379fea3a0b7167ccf760516aec023aa9694223",
-    "deadline_delta_empty": "3c4596e7e9f755e5f0733b50b0636775872cba6fdda82cba9eab9dc26e0062eb",
-    "deadline_delta_risk_refusal": "a01cf2bea334eda11986e78db42a310dfe7eca8574698aca10952545fe8edf6c",
-    "deadline_no_gap_fill": "6e289665cf3c8bd0bcb92c0a54467950b278c787ea42a0b97b7df7c37c917725",
-    "deadline_window_overtakes": "ac9bc480a4c8d75a32fa9f8c1ee67c4c77739c7491e33ab57a196c89815d0682",
-    "stepping_wakeup_and_event_order": "4d77a8ffd431603cc4508437ecd53c146845263fb2191044d88c675d1cced1f7",
+    "deadline_cancel_and_distinct_reasons": "be20721057d35c60ce9a9095f91b551f42077a84dba68b07f441bc686eec8b19",
+    "deadline_delta_race_and_duplicate_confirm": "89eaa4318543aa5a802904fdb55b212ec6bf7fabf50e47bac67127bbf47893f7",
+    "deadline_delta_refusals_and_abandonment": "cdd782d7eadaa99a89428450141b49e08bcd00b23ef09dfa103149a620b74658",
+    "deadline_delta_empty": "0ace9577acd698e2c8d69b293eda18b5e11aa64c1fb29ff14868cf6667677223",
+    "deadline_delta_risk_refusal": "1023093221b9cbd41a60dff9e9b7f50457fa80413fe3c9d21e052a27b7d29ecb",
+    "deadline_no_gap_fill": "2170d24842fce288ae127935496872a1e7ecda2658baf3658e5c0caa05d4f93d",
+    "deadline_window_overtakes": "b225ba82e753ba9e3a634b8772938ee8036d6e6179695d644ee2c173e2551de7",
+    "stepping_wakeup_and_event_order": "8f784281eed14bf4ebab4668e0915977bb42ed1974e2a57ec10e213e742eca5e",
     "unsupported_owner_capabilities_refused": "9daba3ba84c85a9b7528a565191004e550a0c8389550949cb3f55adac9eab5c7",
     "invalid_algo_and_timing_combinations_refused": "9024d3c437d6a5cf4830f533cf64cb907f522ffbed209003c42aa88d83e7c432",
-    "window_cancel_without_delta": "3d872e600c6f5748e272cf0f19ac282b5e23df08f19db4e6b2ca0cb391c95163"
+    "window_cancel_without_delta": "864b862724a057900413ae01934ae11f98e0cbe7ba3c7fb712cfaa34f25ff2e6"
   }
 }

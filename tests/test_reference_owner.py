@@ -64,7 +64,6 @@ def test_checkpoint_restore_isolates_subsequent_mutations():
             "offset": "OPEN",
             "type": "MARKET",
             "quantity": 1,
-            "timing": "next_open",
             "as_of": at,
         }
     )
@@ -91,7 +90,6 @@ def _orders(at):
         "offset": "OPEN",
         "type": "MARKET",
         "quantity": 2,
-        "timing": "next_open",
         "as_of": at,
     }
     logical = LogicalOrder.model_validate(
@@ -203,7 +201,6 @@ def test_amount_order_rejected_before_owner_mutation(logical, amount):
         side="BUY",
         offset="OPEN",
         type="MARKET",
-        timing="same_close",
         as_of=at,
         **amount,
     )

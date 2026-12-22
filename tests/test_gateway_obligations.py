@@ -204,6 +204,7 @@ def test_an_engine_without_a_session_uses_the_bar_gateway():
         multiplier=1,
         margin_rate=1,
         cost_inputs=ZeroCosts(),
+        fill_timing="next_open",
     )
     result = engine.replay_target_day(
         trading_date=DAY,

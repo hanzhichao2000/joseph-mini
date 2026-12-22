@@ -154,10 +154,10 @@ def direct(tmp_path, kind):
         )
         if kind == "finalization":
             assert [(o.status, o.reason) for o in second.orders] == [
-                ("FILLED", None),
                 ("CANCELLED", "window end"),
                 ("CANCELLED", "window end"),
             ]
+            assert second.positions[0].symbol == OLD
         else:
             assert not second.orders
     days.append((date(2025, 1, 2), second))
@@ -167,7 +167,7 @@ def direct(tmp_path, kind):
         days.append((date(2025, 1, 3), third))
     output = tmp_path / "out"
     reserve_output(output)
-    instance = BatchInstanceResult("strategy-1", "Example", tuple(days), [], "next_open")
+    instance = BatchInstanceResult("strategy-1", "Example", tuple(days), [], "next_open", False)
     write_results(output, days[0][0], days[-1][0], [instance], date_source="cli")
     return output
 
@@ -222,7 +222,7 @@ def margin_rejection(tmp_path, monkeypatch):
         bar.trading_date,
         [
             BatchInstanceResult(
-                "strategy-1", "Example", ((bar.trading_date, day),), [], "same_close"
+                "strategy-1", "Example", ((bar.trading_date, day),), [], "same_close", True
             )
         ],
         date_source="cli",

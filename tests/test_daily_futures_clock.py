@@ -528,7 +528,12 @@ def run_daily_batch(
     cfg["accounts"][0]["fractional_diagnostic"] = False
     cfg["trading_gateway"] = {
         "klass": gateway,
-        "params": {"participation": participation, "post_close_time": "15:00"},
+        "params": {
+            "participation": participation,
+            "post_close_time": "15:00",
+            "fill_timing": timing,
+            **({"bar_class": "daily"} if timing == "next_close" else {}),
+        },
     }
     config.write_text(yaml.safe_dump(cfg))
     from joseph_mini.batch import run_batch
@@ -681,11 +686,40 @@ def test_open_capacity_never_fills_remainder_at_close(tmp_path, monkeypatch):
     assert pushed and all(stamp.hour == 9 and stamp.minute == 30 for stamp in pushed)
 
 
-def test_final_position_without_closing_liquidity_is_rejected(tmp_path, monkeypatch):
-    from joseph_mini.batch import BatchError
+def test_final_position_without_closing_liquidity_is_retained_with_warning(tmp_path, monkeypatch):
+    tables = run_daily_batch(tmp_path, monkeypatch, exit=False)
+    assert tables["positions"].num_rows > 0
 
-    with pytest.raises(BatchError, match="replay failed"):
-        run_daily_batch(tmp_path, monkeypatch, exit=False)
+    from joseph_mini.batch_results import read_results
+
+    summary = read_results(tmp_path / "out").instances["strategy-1"].summary
+    assert summary["warnings"][0]["code"] == "window_end_open_positions"
+
+
+def test_next_close_final_position_requires_visible_final_bar(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from joseph_mini.batch import BatchError
+    from joseph_mini.batch_replay import ReplayScheduler
+
+    original = ReplayScheduler.run_day
+
+    def reject_final_bar(self, day):
+        if day.finalize:
+            day = replace(day, liquidation_bar_visible=lambda symbol, timestamp: False)
+        return original(self, day)
+
+    monkeypatch.setattr(ReplayScheduler, "run_day", reject_final_bar)
+    with pytest.raises(BatchError) as error:
+        run_daily_batch(
+            tmp_path,
+            monkeypatch,
+            timing="next_close",
+            exit=False,
+            decision_weights={"2025-01-03": 0.31, "2025-01-06": 0.31},
+        )
+    assert "invisible final bar" in str(error.value.__cause__)
+    assert not (tmp_path / "out" / "manifest.json").exists()
 
 
 @pytest.mark.parametrize(
@@ -1449,7 +1483,12 @@ def test_native_strategy_entries_replay_without_research_sources(tmp_path, monke
     config["accounts"][0]["fractional_diagnostic"] = False
     config["trading_gateway"] = {
         "klass": "NaiveBarGateway",
-        "params": {"participation": 1.0, "post_close_time": "15:00"},
+        "params": {
+            "participation": 1.0,
+            "post_close_time": "15:00",
+            "fill_timing": "next_close",
+            "bar_class": "daily",
+        },
     }
     config_path.write_text(yaml.safe_dump(config))
     if entry == "missing":
@@ -1635,7 +1674,12 @@ def test_49_selector_native_contract_rows_preflight_and_read(tmp_path, monkeypat
         margin_rate=0.1,
         cost_inputs=Costs(multiplier=1),
         integer_lots=True,
-        gateway_inputs={"bar_class": "daily", "participation": 1, "post_close_time": "15:00"},
+        gateway_inputs={
+            "bar_class": "daily",
+            "participation": 1,
+            "post_close_time": "15:00",
+            "fill_timing": "next_close",
+        },
     )
     first = {symbol: engine_bar(2, "15:00", symbol, 10.5) for symbol in contracts}
     result = engine.replay_batch_day(
@@ -1683,7 +1727,12 @@ def test_next_close_two_contracts_fill_from_each_next_session_row():
         margin_rate=0.1,
         cost_inputs=Costs(multiplier=1),
         integer_lots=True,
-        gateway_inputs={"bar_class": "daily", "participation": 1, "post_close_time": "15:00"},
+        gateway_inputs={
+            "bar_class": "daily",
+            "participation": 1,
+            "post_close_time": "15:00",
+            "fill_timing": "next_close",
+        },
     )
     first = {A: engine_bar(2, "15:00", A, 100), B: engine_bar(2, "15:00", B, 200)}
     initial = engine.replay_batch_day(

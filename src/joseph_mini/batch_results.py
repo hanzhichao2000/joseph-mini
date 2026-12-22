@@ -210,6 +210,7 @@ class BatchInstanceResult:
     days: tuple[tuple[date, DayResult], ...]
     provenance: list[dict[str, Any]]
     decision_timing: str
+    look_ahead_sensitive: bool
     planning: list[dict[str, Any]] = field(default_factory=list)
     sessions: tuple[date, ...] = ()
     warmup_dates: tuple[date, ...] = ()
@@ -245,6 +246,7 @@ class _Summary(BaseModel):
     terminal_equity: float
     total_fees: float
     fill_count: int = Field(ge=0)
+    warnings: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class _ManifestInstance(BaseModel):
@@ -1170,7 +1172,7 @@ def _compose_results(
                     "klass": instance.klass,
                     "provenance": instance.provenance,
                     "decision_timing": instance.decision_timing,
-                    "look_ahead_sensitive": instance.decision_timing == "same_close",
+                    "look_ahead_sensitive": instance.look_ahead_sensitive,
                     "files": _files(
                         instance.instance_id,
                         trace,
@@ -1212,10 +1214,32 @@ def _compose_results(
                     available_cash=result.available_cash,
                 )
             )
+        retained_positions = sorted(
+            instance.days[-1][1].positions,
+            key=lambda position: (position.symbol, position.direction),
+        )
+        warnings = (
+            [
+                {
+                    "code": "window_end_open_positions",
+                    "positions": [
+                        {
+                            "symbol": position.symbol,
+                            "direction": position.direction,
+                            "quantity": float(position.quantity),
+                        }
+                        for position in retained_positions
+                    ],
+                }
+            ]
+            if retained_positions
+            else []
+        )
         summary = _Summary(
             terminal_equity=instance.days[-1][1].capital,
             total_fees=fsum(row["fee"] for row in rows["fills"]),
             fill_count=len(rows["fills"]),
+            warnings=warnings,
         )
         schemas = {**_SCHEMAS, **_SPLIT_SCHEMAS} if instance.split_trace else _SCHEMAS
         tables: dict[str, pa.Table] = {}

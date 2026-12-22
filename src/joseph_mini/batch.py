@@ -1209,6 +1209,7 @@ def run_batch(
                     days,
                     provenance,
                     instance.settings.timing,
+                    instance.settings.timing == "same_close",
                     planning=instance.planning,
                     **result_fields(strategy, instance.security),
                     decisions=list(strategy.decisions) if hasattr(strategy, "decisions") else [],

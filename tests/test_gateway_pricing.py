@@ -23,7 +23,12 @@ def test_post_settlement_decision_uses_only_next_close(second_volume):
         margin_rate=0.1,
         cost_inputs=Costs(multiplier=1),
         integer_lots=True,
-        gateway_inputs={"bar_class": "daily", "participation": 1, "post_close_time": "15:00"},
+        gateway_inputs={
+            "bar_class": "daily",
+            "participation": 1,
+            "post_close_time": "15:00",
+            "fill_timing": "next_close",
+        },
     )
     first = engine_bar(2, "15:00", SYMBOL, 100)
     result = host.replay_batch_day(
@@ -70,7 +75,12 @@ def test_post_settlement_decision_sizes_from_settled_equity():
         margin_rate=0.1,
         cost_inputs=Costs(multiplier=1),
         integer_lots=True,
-        gateway_inputs={"bar_class": "daily", "participation": 1, "post_close_time": "15:00"},
+        gateway_inputs={
+            "bar_class": "daily",
+            "participation": 1,
+            "post_close_time": "15:00",
+            "fill_timing": "next_close",
+        },
     )
     seen = []
 
@@ -112,7 +122,12 @@ def test_post_settlement_roll_waits_for_old_contract_exit():
         margin_rate=0.1,
         cost_inputs=Costs(multiplier=1),
         integer_lots=True,
-        gateway_inputs={"bar_class": "daily", "participation": 1, "post_close_time": "15:00"},
+        gateway_inputs={
+            "bar_class": "daily",
+            "participation": 1,
+            "post_close_time": "15:00",
+            "fill_timing": "next_close",
+        },
     )
     new = "CFFEX.IF2506"
 
@@ -148,7 +163,12 @@ def test_post_settlement_batch_uses_one_equity_snapshot():
         margin_rate=0.1,
         cost_inputs=Costs(multiplier=1),
         integer_lots=True,
-        gateway_inputs={"bar_class": "daily", "participation": 1, "post_close_time": "15:00"},
+        gateway_inputs={
+            "bar_class": "daily",
+            "participation": 1,
+            "post_close_time": "15:00",
+            "fill_timing": "next_close",
+        },
     )
     second = "CFFEX.IH2503"
     seen = []
@@ -190,7 +210,12 @@ def test_post_settlement_margin_change_does_not_precede_settlement():
         margin_rate=0.1,
         cost_inputs=Costs(multiplier=1),
         integer_lots=True,
-        gateway_inputs={"bar_class": "daily", "participation": 1, "post_close_time": "15:00"},
+        gateway_inputs={
+            "bar_class": "daily",
+            "participation": 1,
+            "post_close_time": "15:00",
+            "fill_timing": "next_close",
+        },
     )
 
     def day(n, target, post_rate):
@@ -356,6 +381,7 @@ def test_pending_open_reserves_cost_once_until_filled(stamp, capital):
         cost_inputs=Costs(multiplier=1, fixed_per_lot=2),
         integer_lots=True,
         leverage_limit=1,
+        gateway_inputs={"fill_timing": "next_open"},
     )
     result = engine_day(
         host,
@@ -392,6 +418,7 @@ def test_carried_order_is_repriced_at_the_current_preflight_clock():
         margin_rate=1,
         cost_inputs=CurrentCosts(multiplier=1, fixed_per_lot=2),
         integer_lots=True,
+        gateway_inputs={"fill_timing": "next_open"},
     )
     engine_day(host, 2, [(A, 1, {A}, {A: engine_bar(2, "09:30", A)})], [])
     result = engine_day(
@@ -436,6 +463,7 @@ def test_next_day_expensive_carried_order_reserves_repriced_fee():
         margin_rate=1,
         cost_inputs=DailyCosts(),
         integer_lots=True,
+        gateway_inputs={"fill_timing": "next_open"},
     )
     engine_day(host, 2, [(A, 1, {A}, {A: engine_bar(2, "09:30", A)})], [])
     result = engine_day(
@@ -454,7 +482,7 @@ def test_partially_filled_order_releases_cancelled_remainder_cost():
         multiplier=1,
         margin_rate=1,
         cost_inputs=Costs(multiplier=1, fixed_per_lot=2),
-        gateway_inputs={"participation": 0.5},
+        gateway_inputs={"participation": 0.5, "fill_timing": "next_open"},
         integer_lots=True,
     )
     result = engine_day(
@@ -483,7 +511,12 @@ def funded_engine(cash, costs=None, **settings):
         margin_rate=0,
         cost_inputs=costs or Costs(multiplier=1),
         integer_lots=True,
-        gateway_inputs={"bar_class": "daily", "participation": 1, **settings},
+        gateway_inputs={
+            "bar_class": "daily",
+            "participation": 1,
+            "fill_timing": "same_close",
+            **settings,
+        },
     )
 
 
@@ -776,7 +809,12 @@ def test_post_close_decision_at_settlement_tick_uses_settled_equity():
         margin_rate=0.1,
         cost_inputs=Costs(multiplier=1),
         integer_lots=True,
-        gateway_inputs={"bar_class": "daily", "participation": 1, "post_close_time": "15:00"},
+        gateway_inputs={
+            "bar_class": "daily",
+            "participation": 1,
+            "post_close_time": "15:00",
+            "fill_timing": "next_close",
+        },
     )
     first = engine_bar(2, "15:00", SYMBOL, 100)
     seen = []

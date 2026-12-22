@@ -28,6 +28,7 @@ def data():
             }
         ],
         "dal": {"sources": {"spot-bar": ["fixture"]}},
+        "trading_gateway": {"params": {"fill_timing": "same_close"}},
     }
 
 
@@ -36,7 +37,7 @@ def test_defaults_and_explicit_bindings(data):
     assert parsed.strategies[0].account == "a"
     assert parsed.plugins == []
     assert parsed.gateway == "NaiveBarGateway"
-    assert parsed.trading_gateway.params == {}
+    assert parsed.trading_gateway.params == {"fill_timing": "same_close"}
     data["accounts"].append({"id": "b", "initial_capital": 20})
     data["strategies"][0]["accounts"] = ["b"]
     assert validate_batch_config(data).strategies[0].account == "b"

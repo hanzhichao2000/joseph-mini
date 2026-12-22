@@ -243,6 +243,7 @@ def test_next_open_exits_contract_filled_after_overnight_plan(replacement):
         multiplier=300,
         margin_rate=0.1,
         cost_inputs=Costs(rate=0.0001, multiplier=300),
+        gateway_inputs={"fill_timing": "next_open"},
     )
 
     def run(day, stamp, positions):

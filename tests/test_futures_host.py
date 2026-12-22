@@ -60,6 +60,7 @@ def test_ordinary_host_composes_one_cross_product_snapshot(same_product):
                 {"id": "s", "portfolio": "p", "accounts": ["main"], "klass": "Strategy"}
             ],
             "dal": {"cache_dir": "cache", "sources": {FUTURE_BAR: ["fixture"]}},
+            "trading_gateway": {"params": {"fill_timing": "next_close", "bar_class": "daily"}},
         }
     )
     second = "SHFE.ag*1" if same_product else "SHFE.au%1"

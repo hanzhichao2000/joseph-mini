@@ -379,7 +379,12 @@ def document(**overrides):
         "dal": {"sources": {"spot-bar": ["fixture"], "trading-calendar": ["fixture"]}},
         "trading_gateway": {
             "klass": "NaiveBarGateway",
-            "params": {"participation": 1.0, "commission_bp": 0},
+            "params": {
+                "participation": 1.0,
+                "commission_bp": 0,
+                "fill_timing": "same_close",
+                "bar_class": "daily",
+            },
         },
     }
     doc.update(overrides)
@@ -2106,7 +2111,12 @@ def test_public_paths_and_schedule_match_legacy_review(roles):
         ],
         trading_gateway={
             "klass": "joseph_trading_gw_bar.BarGateway",
-            "params": {"participation": 1.0, "commission_bp": 0},
+            "params": {
+                "participation": 1.0,
+                "commission_bp": 0,
+                "fill_timing": "same_close",
+                "bar_class": "daily",
+            },
         },
     )
     old, new = host(roles, legacy_doc), host(roles, explicit)
@@ -2260,7 +2270,12 @@ def test_gateway_rejects_same_class_name_from_unregistered_module():
             document(
                 trading_gateway={
                     "klass": "other.BarGateway",
-                    "params": {"participation": 1.0, "commission_bp": 0},
+                    "params": {
+                        "participation": 1.0,
+                        "commission_bp": 0,
+                        "fill_timing": "same_close",
+                        "bar_class": "daily",
+                    },
                 }
             )
         )
@@ -2276,7 +2291,12 @@ def test_public_gateway_path_must_match_registered_factory(monkeypatch):
             document(
                 trading_gateway={
                     "klass": "joseph_trading_gw_bar.BarGateway",
-                    "params": {"participation": 1.0, "commission_bp": 0},
+                    "params": {
+                        "participation": 1.0,
+                        "commission_bp": 0,
+                        "fill_timing": "same_close",
+                        "bar_class": "daily",
+                    },
                 }
             )
         )
@@ -2317,7 +2337,12 @@ def test_cli_full_paths_and_schedule_use_registered_candidate(candidate, tmp_pat
         ],
         trading_gateway={
             "klass": "joseph_trading_gw_bar.BarGateway",
-            "params": {"participation": 1.0, "commission_bp": 0},
+            "params": {
+                "participation": 1.0,
+                "commission_bp": 0,
+                "fill_timing": "same_close",
+                "bar_class": "daily",
+            },
         },
     )
     _cli_round_trip(tmp_path, monkeypatch, configured)

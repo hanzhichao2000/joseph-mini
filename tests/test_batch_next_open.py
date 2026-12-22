@@ -349,11 +349,14 @@ def engine_bar(day, clock, symbol, price=100.0):
 def make_engine(capital=100, **gateway_inputs):
     from gateway_stub import gateway_engine as TradingDayEngine
 
+    inputs = gateway_inputs.pop("gateway_inputs", {})
+    inputs.setdefault("fill_timing", "next_open")
     return TradingDayEngine(
         initial_capital=capital,
         multiplier=1,
         margin_rate=1,
         cost_inputs=Costs(multiplier=1),
+        gateway_inputs=inputs,
         **gateway_inputs,
     )
 
@@ -780,11 +783,11 @@ def test_a_roll_on_the_windows_last_day_is_cancelled_at_the_window_end():
     )
     result = engine_day(engine, 2, [(new, 1, {old, new}, bars(2, "15:00"))], [], finalize=True)
     assert [(o.symbol, o.status, o.reason) for o in result.orders] == [
-        (old, "FILLED", None),
         (old, "CANCELLED", "window end"),
         (new, "CANCELLED", "window end"),
     ]
-    assert not result.positions
+    assert not result.fills
+    assert result.positions[0].symbol == old
 
 
 def test_submission_is_identical_with_or_without_later_bar(tmp_path, env, next_open):

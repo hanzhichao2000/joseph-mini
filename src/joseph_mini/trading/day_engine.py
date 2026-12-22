@@ -152,7 +152,6 @@ class _ExecutionPlanningPort:
                 "type",
                 "quantity",
                 "price",
-                "timing",
                 "as_of",
                 "after",
             )
@@ -1338,55 +1337,18 @@ def replay_day(
                 # Confirmed reductions have credited the ledger by now.
                 for item in sequence(admit(increases)):
                     yield from submit(*item)
-        if _finalize and not _next_close:
-            context.finalizing = True
-            try:
-                final_timestamp = _liquidation_timestamp or settlement_timestamp
-                last_bars = {
-                    symbol: bar
-                    for symbol, bar in latest.items()
-                    if bar.timestamp == final_timestamp
-                }
-                for index, position in enumerate(positions.get_all_positions()):
-                    if position.symbol not in last_bars:
-                        raise ValueError(f"missing final bar for {position.symbol}")
-                    if _feed._liquidation_bar_visible is not None and not (
-                        _feed._liquidation_bar_visible(position.symbol, final_timestamp)
-                    ):
-                        raise ValueError(f"invisible final bar for {position.symbol}")
-                    order_id = f"backtest-finalize-{trading_date.isoformat()}-{index}"
-                    if order_id in used_ids:
-                        raise ValueError("order id already used")
-                    used_ids.add(order_id)
-                    final_admission = yield _Submit(
-                        Order(
-                            order_id=order_id,
-                            timestamp=last_bars[position.symbol].timestamp,
-                            symbol=position.symbol,
-                            side="SELL" if position.direction == "LONG" else "BUY",
-                            offset="CLOSE",
-                            quantity=position.quantity,
-                            intent_kind="FORCED_CLOSE",
-                            intent_source="BACKTEST_FINALIZE",
-                        ),
-                        last_bars[position.symbol],
-                    )
-                    if begin_day is None:
-                        remaining = sum(
-                            p.quantity
-                            for p in positions.get_all_positions()
-                            if p.symbol == position.symbol and p.direction == position.direction
-                        )
-                        if remaining > 1e-9:
-                            raise ValueError(f"forced close returned no fill for {position.symbol}")
-                    if (
-                        not final_admission
-                        or not final_admission.admitted
-                        or final_admission.refused
-                    ):
-                        raise ValueError(f"forced close returned no fill for {position.symbol}")
-            finally:
-                context.finalizing = False
+        if _finalize:
+            final_timestamp = _liquidation_timestamp or settlement_timestamp
+            last_bars = {
+                symbol: bar for symbol, bar in latest.items() if bar.timestamp == final_timestamp
+            }
+            for position in positions.get_all_positions():
+                if not _next_close and position.symbol not in last_bars:
+                    raise ValueError(f"missing final bar for {position.symbol}")
+                if _feed._liquidation_bar_visible is not None and not (
+                    _feed._liquidation_bar_visible(position.symbol, final_timestamp)
+                ):
+                    raise ValueError(f"invisible final bar for {position.symbol}")
 
     try:
         if bind_economics is not None:
@@ -1441,13 +1403,6 @@ def replay_day(
                     "type": order.order_type,
                     "quantity": order.quantity,
                     "price": order.price,
-                    "timing": "same_close"
-                    if _funded and _next_close
-                    else "next_close"
-                    if _next_close
-                    else "next_open"
-                    if _next_open and order.intent_source != "BACKTEST_FINALIZE"
-                    else "same_close",
                     "as_of": order.timestamp,
                     "after": event.after,
                 }
@@ -1634,6 +1589,7 @@ class TradingDayEngine:
         multiplier: float | Mapping[str, float],
         margin_rate: float | Mapping[str, float],
         cost_inputs: CostInputs,
+        fill_timing: str | None = None,
         session_admission: bool = False,
         gateway: GatewaySession | None = None,
         feed: GatewayFeed | None = None,
@@ -1672,7 +1628,10 @@ class TradingDayEngine:
             import joseph_trading_gw
 
             session = joseph_trading_gw.open_session(
-                "NaiveBarGateway", feed=self._feed, cost_inputs=cost_inputs
+                "NaiveBarGateway",
+                feed=self._feed,
+                cost_inputs=cost_inputs,
+                fill_timing=fill_timing,
             )
         self._session_counter = _CountingSession(session)
         self._decision_views: dict[datetime, joseph_exec.AsOfView] = {}
@@ -1793,8 +1752,8 @@ class TradingDayEngine:
     ) -> DayResult:
         """Replay targets, including explicitly planned days with no opportunities.
 
-        Next-close finalization cancels pending orders and preserves open positions.
-        Other timings require each open contract's bar at the liquidation timestamp.
+        Window-end finalization cancels pending orders, values positions and preserves them.
+        Next-close keeps its settlement validation; other timings require a visible final bar.
         """
         if type(funded) is not bool or (self._date is not None and self._funded != funded):
             raise ValueError("cannot change account funding policy during replay")

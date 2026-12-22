@@ -226,7 +226,12 @@ def document(**overrides):
         "dal": {"sources": {"spot-bar": ["fixture"], "trading-calendar": ["fixture"]}},
         "trading_gateway": {
             "klass": "NaiveBarGateway",
-            "params": {"participation": 1.0, "commission_bp": 0},
+            "params": {
+                "participation": 1.0,
+                "commission_bp": 0,
+                "fill_timing": "same_close",
+                "bar_class": "daily",
+            },
         },
     }
     doc.update(overrides)

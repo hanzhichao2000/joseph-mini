@@ -72,31 +72,31 @@ JSON object containing exactly `kind`, `required_features`, `input`, and `expect
 
 | Case | SHA-256 |
 | --- | --- |
-| `book_six_quantities_larger_side` | `346084e9f8e22ea11ddfe2c1ce550d2da04baeddc82573cbd1db2400bf745121` |
-| `book_six_quantities_sum_both_sides` | `162c531238d9174b0988a3b80cb745c0232fae8f9f7949e4875caffbc0f680c9` |
-| `available_to_close_guard` | `2fd170412d3c68e62d0ce6ee4d1468db8c01f9584b5f8195a62b8cb30e60ca49` |
-| `reports_partial_fill_cancel_and_duplicate` | `e0ab54bbe8fa59a2297a4a0c347469cda81a33d724640fbd711355c1b1011f0a` |
-| `report_fill_beyond_remainder` | `c14552f6ef95aaa59de61416644b21750ec593d4da9440bddbfd737556b8b139` |
-| `report_fill_after_cancel` | `7ce7d798c46377d187dd61455e22b7bdbffe8c34ea76f2e604ae56c9be391478` |
+| `book_six_quantities_larger_side` | `36c783fe5d6b696e9cdc0c2c147f902095176af2b6e87418a14a618d1282229e` |
+| `book_six_quantities_sum_both_sides` | `1df8c3b5b13f25c58c1a1aabd2f4ab04173251f763be20712d8f0f580197debb` |
+| `available_to_close_guard` | `0d9980c128165c0d125c57f362ec32801b3b662ae9283421fb2ecfe804bc7ce3` |
+| `reports_partial_fill_cancel_and_duplicate` | `1bd51119c6fed2eb25b05daa9a7e1cf527cd2980f139f9cad384aba29577c6d5` |
+| `report_fill_beyond_remainder` | `31e9e67ae6381ecfcb3f4e8108ca65115bd2618bbcd829bff1f1a323dab71302` |
+| `report_fill_after_cancel` | `636b61052129c8176e15356a22644bacdef9f406154ea84d51f82ba70a10f0a5` |
 | `report_unknown_order` | `91903fa31fad82c8bfd7d649e64ec6080e7ffcc57bb9d8380988054e34a8b756` |
-| `replay_day_checkpoint_and_restore` | `c209a651ffaf8336e5db55d891ab7848f5777f3547ead0e8a0011168e2c06740` |
-| `risk_recheck_cancels_latest_decision_first` | `921c09fd4f56df83352fd47d1901fbacf05c4860978eb3ceed70a66710b5b788` |
-| `admission_refusals_and_allowance` | `49bd6ca8a1d6b3523cb67356aa1c0d6cbd921d659c6aaa8ba7a72fe70b922375` |
-| `logical_status_and_direct_physical` | `7d7c6de2cc27343aa51096ce0bcbcb0d320f18c837f7fefdab0789014c6eeca8` |
-| `risk_recheck_same_timestamp_reverse_submission` | `9542699aad18d440d952d8771f29613f91672a7dabcaf88aaa6aca5f48b384d7` |
+| `replay_day_checkpoint_and_restore` | `f0ec9743ad27215eef6a4fe94ff42bb6968766c44158fa6e785a586cd60dd8ba` |
+| `risk_recheck_cancels_latest_decision_first` | `138134b4fddc56500a5a298f04087ce2763da037dd9d3b7e498cf821dff2d805` |
+| `admission_refusals_and_allowance` | `2c0a1ee8eb893cdd83d928a75eff0a8e6a612973e6163ee19413de04fb3c3f02` |
+| `logical_status_and_direct_physical` | `48064b9a9e020e8317d0dfbf409fa5feeabec0bbaf5fa9b7feea3b3b232f1e99` |
+| `risk_recheck_same_timestamp_reverse_submission` | `dca49360e2bdfa1f388151051d526b273a3926562d83549056817a7160781a62` |
 
 ### Extensions
 
 | Case | SHA-256 |
 | --- | --- |
-| `deadline_cancel_and_distinct_reasons` | `48acd4c8fe6e4ee660365f100b619547f026694525e8e0865f317e1eeaf464b2` |
-| `deadline_delta_race_and_duplicate_confirm` | `ff83a1ccbe2f47b53edd2d4b517fe75ff3b1a1fdcc44e053a8512be5290d80e7` |
-| `deadline_delta_refusals_and_abandonment` | `1b8d2d144304669de5b05b16b1379fea3a0b7167ccf760516aec023aa9694223` |
-| `deadline_delta_empty` | `3c4596e7e9f755e5f0733b50b0636775872cba6fdda82cba9eab9dc26e0062eb` |
-| `deadline_delta_risk_refusal` | `a01cf2bea334eda11986e78db42a310dfe7eca8574698aca10952545fe8edf6c` |
-| `deadline_no_gap_fill` | `6e289665cf3c8bd0bcb92c0a54467950b278c787ea42a0b97b7df7c37c917725` |
-| `deadline_window_overtakes` | `ac9bc480a4c8d75a32fa9f8c1ee67c4c77739c7491e33ab57a196c89815d0682` |
-| `stepping_wakeup_and_event_order` | `4d77a8ffd431603cc4508437ecd53c146845263fb2191044d88c675d1cced1f7` |
+| `deadline_cancel_and_distinct_reasons` | `be20721057d35c60ce9a9095f91b551f42077a84dba68b07f441bc686eec8b19` |
+| `deadline_delta_race_and_duplicate_confirm` | `89eaa4318543aa5a802904fdb55b212ec6bf7fabf50e47bac67127bbf47893f7` |
+| `deadline_delta_refusals_and_abandonment` | `cdd782d7eadaa99a89428450141b49e08bcd00b23ef09dfa103149a620b74658` |
+| `deadline_delta_empty` | `0ace9577acd698e2c8d69b293eda18b5e11aa64c1fb29ff14868cf6667677223` |
+| `deadline_delta_risk_refusal` | `1023093221b9cbd41a60dff9e9b7f50457fa80413fe3c9d21e052a27b7d29ecb` |
+| `deadline_no_gap_fill` | `2170d24842fce288ae127935496872a1e7ecda2658baf3658e5c0caa05d4f93d` |
+| `deadline_window_overtakes` | `b225ba82e753ba9e3a634b8772938ee8036d6e6179695d644ee2c173e2551de7` |
+| `stepping_wakeup_and_event_order` | `8f784281eed14bf4ebab4668e0915977bb42ed1974e2a57ec10e213e742eca5e` |
 | `unsupported_owner_capabilities_refused` | `9daba3ba84c85a9b7528a565191004e550a0c8389550949cb3f55adac9eab5c7` |
 | `invalid_algo_and_timing_combinations_refused` | `9024d3c437d6a5cf4830f533cf64cb907f522ffbed209003c42aa88d83e7c432` |
-| `window_cancel_without_delta` | `3d872e600c6f5748e272cf0f19ac282b5e23df08f19db4e6b2ca0cb391c95163` |
+| `window_cancel_without_delta` | `864b862724a057900413ae01934ae11f98e0cbe7ba3c7fb712cfaa34f25ff2e6` |

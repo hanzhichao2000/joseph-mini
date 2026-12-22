@@ -3,6 +3,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
 import pytest
+import weight_stub
 import yaml
 
 from joseph_mini.batch import BatchError, run_batch
@@ -186,6 +187,9 @@ def env_builder(tmp_path, monkeypatch):
                 "cache_dir": "cache",
                 "sources": sources or {c: ["fixture"] for c in CAPABILITIES},
             },
+            "trading_gateway": {
+                "params": {"fill_timing": weight_stub.STRATEGIES["WeightStub"].decision_timing}
+            },
         }
         if universe is not None:
             config["universe"] = {
@@ -255,22 +259,13 @@ def test_post_eod_settlement_uses_explicit_cutoffs_and_real_final_bar(tmp_path, 
     result = run(tmp_path, path)
     instance = result.instances["strategy-1"]
     fills = instance.tables["fills"].to_pylist()
-    close = fills[-1]
-    assert (close["timestamp"], close["submitted_at"], close["filled_at"]) == (
-        "2025-01-03T15:00:00",
-        "2025-01-03T15:00:00",
-        "2025-01-03T15:00:00",
-    )
-    assert (
-        close["side"],
-        close["offset"],
-        close["fill_price"],
-        close["fill_quantity"],
-        close["fee"],
-    ) == ("SELL", "CLOSE", 3000.0, 2.0, 180.0)
-    assert instance.summary["terminal_equity"] == 2_999_640.0
-    assert instance.summary["total_fees"] == 360.0
-    assert instance.tables["daily"].to_pylist()[-1]["account_margin"] == 0.0
+    assert len(fills) == 1
+    assert all(fill["offset"] == "OPEN" for fill in fills)
+    assert instance.summary["terminal_equity"] == 2_999_820.0
+    assert instance.summary["total_fees"] == 180.0
+    assert instance.summary["warnings"][0]["code"] == "window_end_open_positions"
+    assert instance.tables["daily"].to_pylist()[-1]["account_margin"] == 180_000.0
+    assert all(row["kind"] == "decision" for row in instance.tables["orders"].to_pylist())
     assert result.run["configuration"]["settlement_cutoffs"] == {
         day: shanghai(day, "17:00").replace("+00:00", "Z") for day in ("2025-01-02", "2025-01-03")
     }
@@ -1283,11 +1278,12 @@ def test_weights_become_engine_days_sized_by_the_portfolio(tmp_path, env):
     allocations = tables["allocations"].to_pylist()
     assert [(row["share"], row["notional"]) for row in allocations] == [(3_000_000, 1_800_000)] * 4
     assert all(row["requested_quantity"] == 2.0 for row in allocations)
-    assert len(tables["positions"].to_pylist()) == 1
+    assert len(tables["positions"].to_pylist()) == 2
     orders = tables["orders"].to_pylist()
-    assert [row["kind"] for row in orders] == ["decision", "finalization"]
+    assert [row["kind"] for row in orders] == ["decision"]
     assert orders[0]["quantity"] == 2.0 and orders[0]["decision_id"] == "2025-01-02#0"
-    assert result.instances["strategy-1"].summary["fill_count"] == 2
+    assert result.instances["strategy-1"].summary["fill_count"] == 1
+    assert result.instances["strategy-1"].summary["warnings"][0]["positions"][0]["quantity"] == 2.0
     universe = result.run["strategies"][0]["universe"]
     assert [(e["day"], e["index"], e["contract"], e["status"]) for e in universe] == [
         ("2025-01-02", 0, "CFFEX.IF2502", "resolved"),

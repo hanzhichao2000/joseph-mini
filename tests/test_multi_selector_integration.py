@@ -54,9 +54,9 @@ def test_actual_batch_resolves_two_selectors_and_keeps_one_account(tmp_path, mon
     fills = result.instances["strategy-1"].tables["fills"].to_pylist()
     assert {fill["symbol"] for fill in fills} == {"CFFEX.IF2502", "CFFEX.IF2503"}
     assert len(result.run["account_daily"]) == 2
-    assert [row["fees"] for row in result.run["account_daily"]] == pytest.approx([150, 150])
+    assert [row["fees"] for row in result.run["account_daily"]] == pytest.approx([150, 0])
     assert [row["equity"] for row in result.run["account_daily"]] == pytest.approx(
-        [2_999_850, 2_999_700]
+        [2_999_850, 2_999_850]
     )
     assert sorted(
         (fill["symbol"], fill["fill_quantity"], fill["fee"])

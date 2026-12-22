@@ -150,6 +150,11 @@ def batch(tmp_path, monkeypatch):
         if overrides.pop("without_cost_source", False):
             del config["dal"]["sources"]["execution-costs"]
         config.update(overrides)
+        gateway = config.get("trading_gateway", {})
+        if gateway.get("klass") == "NaiveBarGateway":
+            params = gateway.setdefault("params", {})
+            params.setdefault("fill_timing", "same_close")
+            params.setdefault("bar_class", "daily")
         path.write_text(yaml.safe_dump(config))
         return main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")])
 
@@ -219,16 +224,18 @@ def test_daily_funded_targets(batch, tmp_path, monkeypatch, weight, target):
     assert [o["status"] for o in tables["orders"].to_pylist()] == ["FILLED", "FILLED"]
 
 
-def test_daily_funded_next_close_command_timing_matches_execution_close(
+def test_daily_funded_next_close_uses_execution_day_fill_configuration(
     batch, tmp_path, monkeypatch
 ):
     from joseph_trading_gw_bar import BarGateway
 
     commands = []
+    policies = []
     submit = BarGateway.submit
 
     def record(self, command):
         commands.append(command)
+        policies.append(self._fill_timing)
         return submit(self, command)
 
     monkeypatch.setattr(BarGateway, "submit", record)
@@ -254,7 +261,8 @@ def test_daily_funded_next_close_command_timing_matches_execution_close(
         assert order["submitted_at"] == order["filled_at"] == execution_day + "T16:00:00"
         assert fills[order["order_id"]]["timestamp"] == execution_day + "T16:00:00"
         assert command.as_of.isoformat() == execution_day + "T16:00:00"
-        assert command.timing == "same_close"
+        assert not hasattr(command, "timing")
+        assert policies[-1] == "same_close"
         assert decision["timestamp"] < command.as_of.isoformat()
 
 
@@ -657,7 +665,12 @@ def basket(tmp_path, monkeypatch):
             accounts=[{"id": "main", "initial_capital": capital}],
             trading_gateway={
                 "klass": "NaiveBarGateway",
-                "params": {"participation": 1.0, "commission_bp": bp},
+                "params": {
+                    "participation": 1.0,
+                    "commission_bp": bp,
+                    "fill_timing": "same_close",
+                    "bar_class": "daily",
+                },
             },
         )
         config["strategies"][0].update(

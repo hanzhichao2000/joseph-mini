@@ -33,7 +33,6 @@ def carried_engine(monkeypatch):
                     type="LIMIT",
                     quantity=5,
                     price=1,
-                    timing=c.timing,
                     as_of=c.as_of,
                     after=c.after,
                     order_id="carried",
