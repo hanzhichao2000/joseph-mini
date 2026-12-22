@@ -1,8 +1,11 @@
 """Validate provider declarations and present safe Batch admission diagnostics."""
 
 from collections.abc import Iterable, Sequence
+from dataclasses import replace
+from datetime import date, datetime
 from types import ModuleType
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from joseph_api.env import Declaration
 from joseph_dal import CoverageCell
@@ -16,6 +19,56 @@ from joseph_mini.batch_config import BatchConfig
 
 class BatchError(ValueError):
     """An error with a diagnostic safe to show at the CLI boundary."""
+
+
+class _CombinedExecutionCostInputs:
+    def __init__(self, inputs: tuple[Any, ...]) -> None:
+        self._inputs = inputs
+
+    @property
+    def receipt(self) -> Any:
+        return self._inputs[0].receipt
+
+    def cost(self, symbol: str, trading_day: date, at: datetime) -> Any:
+        records = []
+        for inputs in self._inputs:
+            try:
+                records.append(inputs.cost(symbol, trading_day, at))
+            except ValueError:
+                continue
+        if not records:
+            raise ValueError("missing or unavailable execution costs")
+        latest = max(record.known_at for record in records)
+        matches = {record for record in records if record.known_at == latest}
+        if len(matches) != 1:
+            raise ValueError("conflicting execution costs")
+        return matches.pop()
+
+
+class _ZonedCostInputs:
+    def __init__(self, inputs: Any, timezone: str):
+        self._inputs: Any = inputs
+        self._zone = ZoneInfo(timezone)
+
+    @property
+    def receipt(self) -> Any:
+        return self._inputs.receipt
+
+    def cost(self, symbol: str, trading_day: date, at: datetime) -> Any:
+        if at.utcoffset() is None:
+            at = at.replace(tzinfo=self._zone)
+        record = self._inputs.cost(symbol, trading_day, at)
+        # The gateway compares a naive venue clock in the time zone of known_at.
+        # Preserve the instant while expressing it in the strategy's market zone.
+        return replace(record, known_at=record.known_at.astimezone(self._zone))
+
+
+def _execution_cost_cells(strategy: Any, start: date, end: date) -> set[CoverageCell]:
+    """The execution-cost cells one strategy's replay sessions need."""
+    days = tuple(getattr(strategy, "sessions", ())) or tuple(
+        {cell.day for cell in strategy.demands(start, end) if cell.day is not None}
+    )
+    return {CoverageCell("execution-costs", day, None) for day in days}
 
 
 def coalesce_scoped_revisions(

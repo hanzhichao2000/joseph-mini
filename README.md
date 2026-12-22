@@ -147,21 +147,31 @@ How orders travel:
 
 - The engine admits an order once, at its decision, and submits it to the gateway; it never
   reschedules it or submits it again.
-- `same_close` fills at the decision bar's close and is marked look-ahead-sensitive. `next_open`,
-  a weight strategy's declared `decision_timing`, is held by the gateway and filled at the open of
-  the contract's next bar: the next bar of the day, or the first bar of the next trading day
-  across a session boundary, on the admission of its decision. An order still held when the
-  window ends is cancelled with the reason `window end`. `next_close` holds each intent until the
-  following trading session's close and fills it from that instrument's admitted daily row.
-  Finalization orders use `same_close`.
+- A strategy's `decision_timing` selects when its intent executes. `same_close` fills at the
+  decision bar's close and is marked look-ahead-sensitive. `next_open`, a weight strategy's
+  declared `decision_timing`, is held by the gateway and filled at the open of the contract's next
+  bar: the next bar of the day, or the first bar of the next trading day across a session
+  boundary, on the admission of its decision. An order still held when the window ends is
+  cancelled with the reason `window end`. `next_close` holds each intent until the following
+  trading session's close and fills it from that instrument's admitted daily row. The command's
+  internal `timing` field is relative to its `as_of` bar, not the strategy review bar: in the
+  funded daily-security (ETF and composed) `next_close` path the decision is recorded at review
+  session T close, and its order is materialized and submitted on execution session T+1 with
+  `as_of` at T+1 close and command `timing` `same_close`, so the gateway matches that same
+  execution bar.
+  Result metadata keeps `decision_timing` `next_close` and `look_ahead_sensitive` false; the
+  signal uses T close and the fill uses T+1 close. Finalization orders use `same_close`.
 - The legs of a roll leave together, the closing legs first and the opening leg waiting for them;
   an opening leg whose closing leg did not fill is cancelled with `dependency unfilled`.
 - A cancelled order's published reason is the owner's when the risk re-check asked for the
   cancellation, and the gateway's otherwise: `window end`, `no fill at the bar`, `participation`
   or `dependency unfilled`. A cancellation takes effect when the gateway confirms it; a fill
   reported before that is applied.
-- An order row carries `submitted_at`, the decision time, `placed_at`, when the gateway placed
-  the order, and `filled_at`.
+- An order row carries `submitted_at`, normally the decision timestamp, `placed_at`, when the
+  gateway placed the order, and `filled_at`. In the funded daily-security `next_close` path
+  `submitted_at` is the execution close, when the order is materialized. A decision row's
+  `timestamp` is the review close, while `execution_date` and the linked order's `trading_date`
+  name the execution session.
 - A day that fails after its orders reached the gateway leaves the carried state at the previous
   successful day; a `TradingDayEngine` that saw such a day must be replaced before replaying.
 
@@ -484,10 +494,17 @@ signal; it cannot be traded, and contradictory tradability or asset identity is 
 Missing asset identity is rejected rather than inferred from a symbol.
 
 Each daily bar and its fields must arrive by the close. Missing sessions fail validation. ETF
-weight reviews set targets at the decision close; their existing adapter sizes the basket from
-marked equity and visible prices at the following close. Direct `DailySecurity` cash strategies
-with `next_close` are unsupported and rejected before replay. The owner reserves cash including
-estimated fees.
+weight reviews set targets at the decision close; the unified funded execution path sizes the
+basket from marked equity and visible prices at the following close. Daily ETF and composed
+weight strategies use the unified funded weight replay and engine chain; no separate cash/ETF
+dedicated generator, legacy module or compatibility wrapper remains, while the daily-security
+terms and normalization path above is retained. The decision records the review close
+in `trading_date` and `timestamp` and the execution session in `execution_date`; the order is
+materialized and submitted at the execution session's close with `as_of` and `submitted_at`
+there and command `timing` `same_close`, so it matches that execution bar rather than the review
+bar. The result metadata remains `decision_timing` `next_close` with `look_ahead_sensitive`
+false. Direct `DailySecurity` strategies with `next_close` are unsupported and rejected
+before replay. The owner reserves cash including estimated fees.
 A gap that makes the outstanding purchase unaffordable cancels it before
 matching. A fresh decision uses actual holdings. Suspended sessions have no
 capacity. Fills debit or credit trade value and debit the reported fee once.

@@ -161,14 +161,14 @@ def test_daily_funded_targets(batch, tmp_path, monkeypatch, weight, target):
     from joseph_mini.daily_securities import DailySecurity
 
     adapted = []
-    original = joseph_batch.adapt_daily
+    original = joseph_batch.admit_security_strategy
 
     def capture(strategy, config, providers):
         result = original(strategy, config, providers)
         adapted.append((strategy, result))
         return result
 
-    monkeypatch.setattr(joseph_batch, "adapt_daily", capture)
+    monkeypatch.setattr(joseph_batch, "admit_security_strategy", capture)
 
     def reject_direct_replay(*args, **kwargs):
         raise AssertionError("ETF weights must use the unified execution chain")
@@ -177,7 +177,7 @@ def test_daily_funded_targets(batch, tmp_path, monkeypatch, weight, target):
     assert batch(weight) == 0
     assert len(adapted) == 1
     assert isinstance(adapted[0][0], DailyETF)
-    assert not isinstance(adapted[0][1], DailySecurity)
+    assert adapted[0][1] is not None and not isinstance(adapted[0][1], DailySecurity)
     result = read_results(tmp_path / "out")
     tables = result.instances["strategy-1"].tables
     assert result.manifest["instances"][0]["decision_timing"] == "next_close"
@@ -217,6 +217,45 @@ def test_daily_funded_targets(batch, tmp_path, monkeypatch, weight, target):
     ]
     assert all(r["target_quantity"] is None for r in tables["decisions"].to_pylist())
     assert [o["status"] for o in tables["orders"].to_pylist()] == ["FILLED", "FILLED"]
+
+
+def test_daily_funded_next_close_command_timing_matches_execution_close(
+    batch, tmp_path, monkeypatch
+):
+    from joseph_trading_gw_bar import BarGateway
+
+    commands = []
+    submit = BarGateway.submit
+
+    def record(self, command):
+        commands.append(command)
+        return submit(self, command)
+
+    monkeypatch.setattr(BarGateway, "submit", record)
+    assert batch() == 0
+    result = read_results(tmp_path / "out")
+    instance = result.instances["strategy-1"]
+    manifest = result.manifest["instances"][0]
+    assert (manifest["decision_timing"], manifest["look_ahead_sensitive"]) == ("next_close", False)
+    decisions = instance.tables["decisions"].to_pylist()
+    orders = instance.tables["orders"].to_pylist()
+    fills = {row["order_id"]: row for row in instance.tables["fills"].to_pylist()}
+    assert len(commands) == len(orders) == 2
+    for review_day, execution_day, decision, command in zip(
+        DAYS[:2], DAYS[1:3], decisions[:2], commands, strict=True
+    ):
+        assert str(decision["trading_date"]) == review_day
+        assert str(decision["execution_date"]) == execution_day
+        assert decision["timestamp"] == review_day + "T16:00:00"
+        assert decision["decision_id"] == execution_day + "#0"
+        order = next(row for row in orders if row["order_id"] == command.order_id)
+        assert order["decision_id"] == decision["decision_id"]
+        assert str(order["trading_date"]) == execution_day
+        assert order["submitted_at"] == order["filled_at"] == execution_day + "T16:00:00"
+        assert fills[order["order_id"]]["timestamp"] == execution_day + "T16:00:00"
+        assert command.as_of.isoformat() == execution_day + "T16:00:00"
+        assert command.timing == "same_close"
+        assert decision["timestamp"] < command.as_of.isoformat()
 
 
 @pytest.mark.parametrize(
@@ -295,10 +334,10 @@ def test_future_fields_cannot_price_or_match_orders(batch, tmp_path, field):
     assert not (tmp_path / "out/manifest.json").exists()
 
 
-def test_daily_adapter_admits_multiple_symbols_and_history():
+def test_daily_admission_admits_multiple_symbols_and_history():
     from types import SimpleNamespace
 
-    from joseph_mini.daily_securities import adapt_daily, admit_daily
+    from joseph_mini.daily_securities import admit_security_market
 
     class CrossSection(DailyETF):
         warmup_sessions = lookback_sessions = 2
@@ -322,8 +361,9 @@ def test_daily_adapter_admits_multiple_symbols_and_history():
         model_dump=dict,
     )
     strategy = CrossSection(1)
-    assert adapt_daily(strategy, config, providers) is strategy
-    assert admit_daily(strategy, config, providers)[0] == (SYMBOL, "NYSE_ARCA.QQQ")
+    market = admit_security_market(strategy, config, providers)
+    assert market is not None
+    assert market.symbols == (SYMBOL, "NYSE_ARCA.QQQ")
 
 
 def test_late_delivery_cannot_match_at_an_earlier_close(batch, tmp_path, monkeypatch):
@@ -826,7 +866,7 @@ def test_provider_daily_terms_are_consumed_before_data(basket):
 @pytest.mark.parametrize(
     "event", [{"dividend": 0.5, "payment": DAYS[3]}, {"split": 1.5, "round_up": True}]
 )
-def test_unverified_bar_cannot_supply_cash_actions(basket, event):
+def test_unverified_bar_cannot_supply_security_actions(basket, event):
     listings = {symbol: date.fromisoformat(WARM[0]) for symbol in BASKET}
     rc, result, captured = basket(
         EQUAL, {}, terms=(listings, {}), raw_events={(DAYS[2], BASKET[0]): event}
@@ -1071,10 +1111,10 @@ def test_memory_daily_preserves_vendor_levels_and_isolates_auxiliary():
         ZoneInfo("America/New_York"),
     )
     replay = WeightReplay((SYMBOL,), "America/New_York", EpisodeSizing(1), 1, "test", None)
-    plan = replay.plan_cash_day(
+    plan = replay.plan_security_day(
         day, indexed[day].values(), None, (), lot_size=1, auxiliary={hurdle}
     )
-    assert set(plan.day.bars[0]) == {SYMBOL}
+    assert set(plan.bars[0]) == {SYMBOL}
     source = DailyETF(1)
     source.decide = lambda *_: [(hurdle, 1.0)]
     with pytest.raises(ValueError, match="invalid funded target"):
@@ -1142,7 +1182,7 @@ def test_memory_actions_exclude_auxiliary_from_engine():
         dict(base, symbol=hurdle, dividend=0.1, split=2, payment=DAYS[0]),
     ]
     replay = WeightReplay((SYMBOL,), "America/New_York", EpisodeSizing(1), 1, "test", None)
-    plan = replay.plan_cash_day(day, rows, None, (), lot_size=1, auxiliary={hurdle})
+    plan = replay.plan_security_day(day, rows, None, (), lot_size=1, auxiliary={hurdle})
     assert set(plan.security_actions) == {SYMBOL}
     assert plan.security_actions[SYMBOL]["payment"] == DAYS[0]
 
@@ -1175,14 +1215,16 @@ def test_memory_mode_requires_binding_and_protects_auxiliary_across_accounts(mon
         model_dump=dict,
     )
     monkeypatch.setattr(daily_securities, "_admitted_portfolios", lambda *_: True)
-    admitted = daily_securities.admit_daily(DailyETF(1), config, {"provider": registration})
-    assert admitted[2] and admitted[3] == {hurdle} and not admitted[1][0]
+    market = daily_securities.admit_security_market(DailyETF(1), config, {"provider": registration})
+    assert market is not None
+    assert market.memory and market.auxiliary == {hurdle} and not market.listings
     entries[1].instruments = [hurdle]
     with pytest.raises(ValueError, match="read-only auxiliary"):
-        daily_securities.admit_daily(DailyETF(1), config, {"provider": registration})
+        daily_securities.admit_security_market(DailyETF(1), config, {"provider": registration})
     entries[1].instruments = [SYMBOL]
     config.dal.providers = {}
-    assert not daily_securities.admit_daily(DailyETF(1), config, {"provider": registration})[2]
+    market = daily_securities.admit_security_market(DailyETF(1), config, {"provider": registration})
+    assert market is not None and not market.memory
 
 
 def test_memory_adjusted_closes_are_not_rebased_or_recalculated():
@@ -1250,23 +1292,23 @@ def test_direct_daily_security_next_close_rejected_before_replay(tmp_path, monke
 
 
 @pytest.mark.parametrize("timing", ["same_close", "next_open"])
-def test_direct_daily_security_other_timing_is_not_rejected_by_adaptation(timing):
+def test_direct_daily_security_other_timing_is_not_rejected_by_admission(timing):
     from types import SimpleNamespace
 
-    from joseph_mini.daily_securities import DailySecurity, adapt_daily
+    from joseph_mini.daily_securities import DailySecurity, admit_security_market
 
     direct = DailySecurity(DailyETF(1), (SYMBOL,))
     direct.decision_timing = timing
-    assert adapt_daily(direct, SimpleNamespace(universe=None), {}) is direct
+    assert admit_security_market(direct, SimpleNamespace(universe=None), {}) is None
 
 
-def test_futures_open_passes_daily_adaptation_unchanged():
+def test_futures_open_passes_security_admission_unchanged():
     from types import SimpleNamespace
 
-    from joseph_mini.daily_securities import adapt_daily
+    from joseph_mini.daily_securities import admit_security_market
 
     strategy = SimpleNamespace(clock="futures_open", decision_timing="next_close")
-    assert adapt_daily(strategy, SimpleNamespace(universe=None), {}) is strategy
+    assert admit_security_market(strategy, SimpleNamespace(universe=None), {}) is None
 
 
 def test_reusable_daily_preparation_matches_existing_security():
@@ -1343,7 +1385,7 @@ def test_daily_review_mapping_and_skipped_decision_records():
     ]
 
 
-def test_etf_uses_shared_funding_cash_plans_and_engine(batch, monkeypatch):
+def test_etf_uses_shared_funding_security_plans_and_engine(batch, monkeypatch):
     from joseph_mini.portfolio import SessionFunding
     from joseph_mini.trading.day_engine import TradingDayEngine
     from joseph_mini.trading.sizing import WholeLots
@@ -1351,7 +1393,7 @@ def test_etf_uses_shared_funding_cash_plans_and_engine(batch, monkeypatch):
 
     calls = {"funding": 0, "plans": 0, "engine": []}
     allocate = SessionFunding.allocate
-    plan_cash = WeightReplay.plan_cash_day
+    plan_security = WeightReplay.plan_security_day
     replay_day = TradingDayEngine.replay_batch_day
 
     def capture_funding(self, states):
@@ -1360,14 +1402,14 @@ def test_etf_uses_shared_funding_cash_plans_and_engine(batch, monkeypatch):
 
     def capture_plan(self, *args, **kwargs):
         calls["plans"] += 1
-        return plan_cash(self, *args, **kwargs)
+        return plan_security(self, *args, **kwargs)
 
     def capture_engine(self, **kwargs):
         calls["engine"].append(kwargs)
         return replay_day(self, **kwargs)
 
     monkeypatch.setattr(SessionFunding, "allocate", capture_funding)
-    monkeypatch.setattr(WeightReplay, "plan_cash_day", capture_plan)
+    monkeypatch.setattr(WeightReplay, "plan_security_day", capture_plan)
     monkeypatch.setattr(TradingDayEngine, "replay_batch_day", capture_engine)
     assert batch() == 0
     assert calls["funding"] == calls["plans"] == len(calls["engine"]) == len(DAYS)
@@ -1376,10 +1418,10 @@ def test_etf_uses_shared_funding_cash_plans_and_engine(batch, monkeypatch):
     assert all("security_actions" in call and call["lot_size"] == 1 for call in calls["engine"])
 
 
-def test_cash_admission_uses_declared_tick_name():
+def test_security_admission_uses_declared_tick_name():
     from types import SimpleNamespace as NS
 
-    from joseph_mini.daily_securities import admit_daily, daily_demands
+    from joseph_mini.daily_securities import admit_security_market, daily_demands
 
     class RenamedETF(DailyETF):
         clock = "renamed_daily"
@@ -1403,13 +1445,14 @@ def test_cash_admission_uses_declared_tick_name():
         trading_gateway=NS(params={"participation": 1.0}),
         model_dump=dict,
     )
-    assert admit_daily(strategy, config, providers)[0] == (SYMBOL,)
+    market = admit_security_market(strategy, config, providers)
+    assert market is not None and market.symbols == (SYMBOL,)
     assert daily_demands(strategy, (day,), (SYMBOL,), {}, {}, day, day) == {
         CoverageCell(strategy.clock, day, SYMBOL)
     }
 
 
-def test_renamed_cash_clock_keeps_funded_economics(batch, tmp_path):
+def test_renamed_daily_clock_keeps_funded_economics(batch, tmp_path):
     assert batch(clock_capability="renamed_daily") == 0
     result = read_results(tmp_path / "out")
     tables = result.instances["strategy-1"].tables
