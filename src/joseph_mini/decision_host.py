@@ -22,6 +22,7 @@ from joseph_dal import CoverageCell
 from joseph_mini.as_of import AsOfView
 from joseph_mini.batch_config import BatchConfig, ConfigError, StrategyConfig
 from joseph_mini.batch_signals import register
+from joseph_mini.capabilities import SPOT_BAR
 
 _LOG = logging.getLogger(__name__)
 
@@ -356,7 +357,7 @@ class ComposedDecision:
     """Weight strategy whose every review is one Factor, Signal, Strategy and Portfolio pass."""
 
     target_kind = "weights"
-    clock = "spot-bar"
+    clock = SPOT_BAR
     decision_timing = "next_close"
     planning = "calendar"
     session_admission = False

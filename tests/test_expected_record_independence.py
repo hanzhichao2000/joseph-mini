@@ -1,22 +1,20 @@
-"""Expected records must have independent file identity at the admission boundary."""
+"""Expected records must have independent file identity at the DAL admission boundary."""
 
 import os
-from datetime import date
 from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
 from joseph_api import RevisionFile, RevisionRecord
-from joseph_dal.coverage import CoverageCell
-from joseph_dal.preflight import PreflightResult
-from test_batch_admit_errors import _config
+from joseph_dal import SPOT_BAR, TRADING_CALENDAR, AdmissionError, resolve_expected_record
 
 from joseph_mini import batch
+from joseph_mini.batch_config import ConfigError
 
 
-@pytest.mark.parametrize("capability", ["daily_bars", "trading_calendar"])
+@pytest.mark.parametrize("capability", [SPOT_BAR, TRADING_CALENDAR])
 @pytest.mark.parametrize("kind", ["outside_copy", "inside_copy", "symlink", "hardlink"])
-def test_expected_record_must_be_independent(tmp_path, monkeypatch, capability, kind):
+def test_expected_record_must_be_independent(tmp_path, capability, kind):
     root = tmp_path / capability
     root.mkdir()
     payload = b"data"
@@ -38,44 +36,44 @@ def test_expected_record_must_be_independent(tmp_path, monkeypatch, capability, 
         pin.symlink_to(receipt)
     else:
         os.link(receipt, pin)
-    data = _config(tmp_path).model_dump(mode="json")
-    data["dal"] = {
-        "sources": {capability: ["provider"]},
-        "revisions": {capability: [capability]},
-        "expected_records": {capability: str(pin.relative_to(tmp_path))},
-    }
-    config = batch.BatchConfig.model_validate(data)
-    providers = {"provider": SimpleNamespace(provider=SimpleNamespace(receipt_name=receipt.name))}
-    calls = []
-
-    def admit(*args, **kwargs):
-        calls.append(kwargs["expected_record"])
-        return "provider", PreflightResult((), [], {"revisions": []})
-
-    monkeypatch.setattr(batch, "_admit", admit)
-    cell = CoverageCell(capability, date(2025, 1, 2), "X")
-    args = (config, capability, {cell})
-    kwargs = {
-        "required": {cell},
-        "providers": providers,
-        "work_dir": tmp_path,
-        "base_dir": tmp_path,
-    }
+    registration = SimpleNamespace(
+        provider=SimpleNamespace(receipt_name=receipt.name),
+        capabilities={
+            capability: SimpleNamespace(source="fixture", schema_version="1"),
+        },
+    )
+    providers = {"provider": registration}
+    args = (capability, pin, [root], ["provider"], providers)
     if kind == "outside_copy":
-        batch._admit_pinned(*args, **kwargs)
-        assert calls == [record]
+        assert resolve_expected_record(*args, base_dir=tmp_path) == record
     else:
-        with pytest.raises(batch.BatchError, match="invalid expected record"):
-            batch._admit_pinned(*args, **kwargs)
-        assert calls == []
+        with pytest.raises(AdmissionError, match=f"capability '{capability}'"):
+            resolve_expected_record(*args, base_dir=tmp_path)
 
 
 def test_explicit_revision_rejects_multiple_providers(tmp_path):
-    data = _config(tmp_path).model_dump(mode="json")
-    data["dal"] = {
-        "sources": {"daily_bars": ["one", "two"]},
-        "revisions": {"daily_bars": ["revision"]},
-        "expected_records": {"daily_bars": "expected.json"},
+    data = {
+        "start": "2025-01-02",
+        "end": "2025-01-03",
+        "portfolios": [{"id": "equal", "klass": "EqualNotional"}],
+        "accounts": [{"id": "main", "initial_capital": 200000}],
+        "strategies": [
+            {
+                "id": "strategy-1",
+                "portfolio": "equal",
+                "accounts": ["main"],
+                "klass": "Example",
+                "params": {"quantity": 2},
+            }
+        ],
+        "dal": {
+            "sources": {SPOT_BAR: ["one", "two"]},
+            "revisions": {SPOT_BAR: ["revision"]},
+            "expected_records": {SPOT_BAR: "expected.json"},
+        },
     }
-    with pytest.raises(ValueError, match="explicit replay requires one provider per demand"):
+    with pytest.raises(
+        (ValueError, ConfigError),
+        match="explicit replay for capability 'spot-bar' requires one provider",
+    ):
         batch.BatchConfig.model_validate(data)

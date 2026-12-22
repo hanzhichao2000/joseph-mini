@@ -11,17 +11,21 @@ def test_catalog_and_observations_expose_only_current_scope(tmp_path, monkeypatc
     original_demand = FuturesUniverseFilter.observation_demand
     original_resolve = FuturesUniverseFilter.resolve
     observed = []
-    from joseph_mini import batch
 
-    original_admit = batch._admit
+    import joseph_dal
+
+    original_admit = joseph_dal.admit_capabilities
     admitted = []
 
-    def track_admit(config, capability, *args, **kwargs):
-        if capability in ("future-contract-catalog", "contract-observation"):
-            admitted.append(capability)
-        return original_admit(config, capability, *args, **kwargs)
+    def track_admit(request):
+        admitted.extend(
+            capability
+            for capability in request.demands
+            if capability in ("future-contract-catalog", "contract-observation")
+        )
+        return original_admit(request)
 
-    monkeypatch.setattr(batch, "_admit", track_admit)
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", track_admit)
 
     def check(result, expected):
         assert {row["day"] for row in result.manifest["demand"]} == {expected.isoformat()}

@@ -27,7 +27,7 @@ def data():
                 "params": {"quantity": 1},
             }
         ],
-        "dal": {"sources": {"bars": ["fixture"]}},
+        "dal": {"sources": {"spot-bar": ["fixture"]}},
     }
 
 

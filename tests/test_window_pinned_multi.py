@@ -8,7 +8,12 @@ from types import ModuleType
 import pytest
 import yaml
 from joseph_alpha._composite_strategy import CompositeWeightStrategy
-from joseph_dal import CapabilityDeclaration, CoverageCell
+from joseph_dal import (
+    FUTURE_CONTRACT_AUTHORITY,
+    CapabilityDeclaration,
+    CoverageCell,
+    capability_descriptor,
+)
 from joseph_dal.coverage import Coverage
 from joseph_dal.republication import authority_lineage
 from joseph_dal.universe_filter import Resolved
@@ -54,7 +59,11 @@ def build_case(tmp_path, monkeypatch, mode, missing):
         revision = admit_receipt_file(path.parent, path.name)
         cap = revision.record.capability_id
         roots.setdefault(cap, []).append(str(path.parent))
-        if cap in batch._GOVERNED:
+        try:
+            descriptor = capability_descriptor(cap)
+        except ValueError:
+            continue
+        if descriptor.policy.authority_governed:
             records.append(revision.record)
     assert {
         "future-contract-catalog",
@@ -78,7 +87,7 @@ def build_case(tmp_path, monkeypatch, mode, missing):
         published_only = True
         capabilities = (
             CapabilityDeclaration(
-                capability_id="future-contract-authority",
+                capability_id=FUTURE_CONTRACT_AUTHORITY,
                 schema_version="1",
                 source="authority",
                 history_mode="by_date",
@@ -99,7 +108,7 @@ def build_case(tmp_path, monkeypatch, mode, missing):
                 "authority",
                 "1",
                 frozenset(
-                    CoverageCell("future-contract-authority", date.fromisoformat(day), None)
+                    CoverageCell(FUTURE_CONTRACT_AUTHORITY, date.fromisoformat(day), None)
                     for day in ("2024-12-31", "2025-01-02", "2025-01-03")
                 ),
                 True,
@@ -117,13 +126,13 @@ def build_case(tmp_path, monkeypatch, mode, missing):
     cfg = yaml.safe_load(config_path.read_text())
     cfg["plugins"].append(module.__name__)
     cfg["strategies"][0]["params"]["additional_instruments"] = ["CFFEX.IF%2"]
-    cfg["dal"]["sources"]["future-contract-authority"] = ["authority"]
+    cfg["dal"]["sources"][FUTURE_CONTRACT_AUTHORITY] = ["authority"]
     if mode == "window":
         cfg["dal"]["cache_dir"] = str(cache)
         monkeypatch.setenv("JOSEPH_DAL_AUTHORITY", str(root.relative_to(cache)))
     elif mode == "pinned":
         cfg["dal"].pop("cache_dir", None)
-        roots["future-contract-authority"] = [str(root)]
+        roots[FUTURE_CONTRACT_AUTHORITY] = [str(root)]
         cfg["dal"]["revisions"] = roots
         monkeypatch.delenv("JOSEPH_DAL_AUTHORITY", raising=False)
     else:
@@ -161,14 +170,6 @@ def build_case(tmp_path, monkeypatch, mode, missing):
         raising=False,
     )
     entered = []
-    for function_name in ("_prepare_window_admissions", "_prepare_pinned_admissions"):
-        function = getattr(batch, function_name)
-
-        def spy(*args, _function=function, _name=function_name, **kwargs):
-            entered.append(_name)
-            return _function(*args, **kwargs)
-
-        monkeypatch.setattr(batch, function_name, spy)
     observed = []
     original = FuturesUniverseFilter.resolve
 
@@ -183,11 +184,9 @@ def build_case(tmp_path, monkeypatch, mode, missing):
 
 @pytest.mark.parametrize("mode", ["window", "pinned"])
 def test_two_selectors_trade_with_verified_mode_receipts(tmp_path, monkeypatch, mode):
-    path, calls, entered = build_case(tmp_path, monkeypatch, mode, False)
+    path, calls, _entered = build_case(tmp_path, monkeypatch, mode, False)
     output = run(tmp_path, path, "target")
-    assert (
-        "_prepare_window_admissions" if mode == "window" else "_prepare_pinned_admissions"
-    ) in entered
+    assert output.run["contract_authority"]["pinned"] is (mode == "pinned")
     first = [
         (selector, value)
         for selector, value in calls
@@ -202,12 +201,9 @@ def test_two_selectors_trade_with_verified_mode_receipts(tmp_path, monkeypatch, 
 
 @pytest.mark.parametrize("mode", ["window", "pinned"])
 def test_second_contract_missing_bar_fails_without_published_output(tmp_path, monkeypatch, mode):
-    path, calls, entered = build_case(tmp_path, monkeypatch, mode, True)
+    path, calls, _entered = build_case(tmp_path, monkeypatch, mode, True)
     with pytest.raises(batch.BatchError, match=r"(future-bar-minute|contract bar)"):
         run(tmp_path, path, "target")
-    assert (
-        "_prepare_window_admissions" if mode == "window" else "_prepare_pinned_admissions"
-    ) in entered
     assert any(
         s == "CFFEX.IF%2" and isinstance(v, Resolved) and v.contract == "CFFEX.IF2503"
         for s, v in calls

@@ -19,7 +19,7 @@ src/joseph_mini/__main__.py
 src/joseph_mini/_clock_admission.py
 src/joseph_mini/as_of.py
 src/joseph_mini/batch.py
-src/joseph_mini/batch_authority.py
+src/joseph_mini/batch_admission.py
 src/joseph_mini/batch_cli.py
 src/joseph_mini/batch_config.py
 src/joseph_mini/batch_pin.py
@@ -27,6 +27,8 @@ src/joseph_mini/batch_progress.py
 src/joseph_mini/batch_providers.py
 src/joseph_mini/batch_results.py
 src/joseph_mini/batch_signals.py
+src/joseph_mini/batch_universe.py
+src/joseph_mini/capabilities.py
 src/joseph_mini/cli.py
 src/joseph_mini/comparison.py
 src/joseph_mini/decision_host.py
@@ -116,6 +118,7 @@ tests/test_batch_streaming.py
 tests/test_batch_universe_wiring.py
 tests/test_batch_weights.py
 tests/test_builtin_futures_installation.py
+tests/test_capability_configuration.py
 tests/test_clock_admission.py
 tests/test_composed_decision.py
 tests/test_composite_candidate.py
@@ -163,6 +166,7 @@ tests/test_gateway_obligations.py
 tests/test_gateway_pricing.py
 tests/test_intraday_callback.py
 tests/test_margin_release_points.py
+tests/test_minute_expected_record.py
 tests/test_missing_snapshot.py
 tests/test_month_end_decision.py
 tests/test_multi_acceptance.py

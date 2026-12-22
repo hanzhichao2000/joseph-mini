@@ -1,6 +1,7 @@
 from datetime import date, datetime
 from types import SimpleNamespace
 
+import joseph_dal
 import pytest
 import yaml
 from test_order_owner_config import ROOT, config_path
@@ -141,8 +142,8 @@ def test_weight_batch_rejects_direct_only_external_owner_before_data(monkeypatch
     path.write_text(yaml.safe_dump(data))
     config = load_config(path, start="2025-01-02", end="2025-01-03")
     monkeypatch.setattr(
-        batch,
-        "_admit",
+        joseph_dal,
+        "admit_capabilities",
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("data admitted")),
     )
     try:
@@ -273,7 +274,9 @@ def test_weight_only_owner_requires_admission_and_cannot_run_direct(monkeypatch,
     monkeypatch.setattr(WeightOnly, "admit_weight_targets", lambda *a, **kw: (), raising=False)
     monkeypatch.syspath_prepend(str(ROOT / "examples/batch-fixture"))
     config = load_config(path, start="2025-01-02", end="2025-01-03")
-    monkeypatch.setattr(batch, "_admit", lambda *a, **kw: pytest.fail("data admitted"))
+    monkeypatch.setattr(
+        joseph_dal, "admit_capabilities", lambda *a, **kw: pytest.fail("data admitted")
+    )
     with pytest.raises(batch.BatchError, match="direct-quantity"):
         batch.run_batch(config, base_dir=tmp_path / "work", output=tmp_path / "out")
 

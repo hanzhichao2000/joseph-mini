@@ -1,6 +1,7 @@
 from datetime import date
 from pathlib import Path
 
+import joseph_dal
 import pytest
 import yaml
 from test_order_owner_config import config_path
@@ -142,12 +143,13 @@ def test_constructor_exception_is_safely_hidden(monkeypatch, tmp_path):
 
 
 def test_direct_strategy_rejects_nondefault_algorithm_before_data(monkeypatch, tmp_path):
-    from joseph_mini import batch
     from joseph_mini.batch import BatchError, run_batch
 
     install_configurable(monkeypatch, [])
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "examples" / "batch-fixture"))
-    monkeypatch.setattr(batch, "_admit", lambda *args, **kwargs: pytest.fail("data admitted"))
+    monkeypatch.setattr(
+        joseph_dal, "admit_capabilities", lambda *args, **kwargs: pytest.fail("data admitted")
+    )
     config = load_config(
         configurable_config(tmp_path, {"slices": 3}),
         start="2025-01-02",

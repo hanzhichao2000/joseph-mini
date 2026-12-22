@@ -2,14 +2,22 @@ import inspect
 import json
 from datetime import UTC, date, datetime, time
 from hashlib import sha256
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
-from joseph_dal import CapabilityDeclaration, CoverageCell, discover_batch_providers
+from joseph_dal import (
+    AdmissionContext,
+    AdmissionRequest,
+    CapabilityDeclaration,
+    CoverageCell,
+    admit_capabilities,
+    discover_batch_providers,
+)
 from joseph_dal.batch import select_preflight
 from joseph_dal.coverage import Coverage
 
 from joseph_mini import batch
+from joseph_mini.batch_admission import AdmissionState, TrackedWindow
 
 
 @pytest.mark.skipif(
@@ -69,16 +77,36 @@ def test_window_uses_real_dal_partial_admission_without_acquisition(tmp_path, mo
     module = ModuleType("fixture")
     module.DAL_PROVIDERS = {"fixture": FileProvider}
     providers = discover_batch_providers([module])
-    window = batch._WindowAdmission(
-        "daily",
-        {first, missing},
-        ["fixture"],
-        providers,
-        work_dir=tmp_path / "work",
-        cache_dir=cache,
+    result = admit_capabilities(
+        AdmissionRequest(
+            demands={"daily": {first, missing}},
+            sources={"daily": ["fixture"]},
+            providers=providers,
+            work_dir=tmp_path / "work",
+            base_dir=tmp_path,
+            cache_dir=cache,
+            allow_partial=True,
+            read_policy="local_first",
+            context=AdmissionContext(corporate_actions=False),
+        )
     )
-    provider, result = window.select({first})
+    config = SimpleNamespace(
+        dal=SimpleNamespace(
+            sources={"daily": ["fixture"]},
+            revisions={},
+            replay_manifests={},
+            expected_records={},
+            providers={},
+            corporate_actions=None,
+        )
+    )
+    state = AdmissionState(
+        config=config, providers=providers, base_dir=tmp_path, cache_dir=cache, manifests={}
+    )
+    state.windows["daily"] = TrackedWindow(state, "daily", result.window("daily"))
+    state.window_mode = True
+    provider, admitted = state.scope_window("daily", {first})
     assert provider == "fixture"
-    assert [event for _, event in batch._merged_events("daily", result)] == [{"value": 1}]
+    assert [event for _, event in batch._merged_events("daily", admitted)] == [{"value": 1}]
     with pytest.raises(batch.BatchError, match="required cells missing"):
-        window.select({missing})
+        state.scope_window("daily", {missing})

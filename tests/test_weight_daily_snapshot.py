@@ -331,7 +331,7 @@ def test_resolved_contract_without_contract_rows_fails_closed():
             return Resolved("CFFEX.IF2402", receipt())
 
     instance.prepare_snapshot(day, previous, cutoff, "CFFEX.IF%1", ResolvedPlugin(), {}, {})
-    with pytest.raises(WeightStrategyError, match="missing contract-day rows"):
+    with pytest.raises(WeightStrategyError, match="missing future-bar rows"):
         instance.plan(day, [], ())
 
 
@@ -395,7 +395,7 @@ def test_unfinished_order_without_contract_rows_fails_closed():
             return NormalNull("empty", null_receipt)
 
     instance.prepare_snapshot(day, previous, cutoff, "CFFEX.IF%1", NullPlugin(), {}, {})
-    with pytest.raises(WeightStrategyError, match="missing contract-day rows"):
+    with pytest.raises(WeightStrategyError, match="missing future-bar rows"):
         instance.plan(day, [], (), unfinished_contracts={"CFFEX.IF2502"})
 
 
@@ -421,5 +421,5 @@ def test_held_position_without_contract_rows_fails_closed():
             margin=100,
         ),
     )
-    with pytest.raises(WeightStrategyError, match="missing contract-day rows"):
+    with pytest.raises(WeightStrategyError, match="missing future-bar rows"):
         instance.plan(day, [], held)

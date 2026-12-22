@@ -15,7 +15,7 @@ def settings():
     return {
         "start": date(2024, 1, 2),
         "end": date(2024, 1, 3),
-        "dal": {"sources": {"daily_bars": ["provider"], "trading_calendar": ["provider"]}},
+        "dal": {"sources": {"spot-bar": ["provider"], "trading-calendar": ["provider"]}},
         "strategies": [
             {
                 "id": "one",
@@ -32,19 +32,19 @@ def test_frozen_inputs_and_redaction(tmp_path, monkeypatch, capsys):
     source.write_text(yaml.safe_dump(settings()))
     root = tmp_path / "secret-root"
     (root / "expected").mkdir(parents=True)
-    for capability in ("daily_bars", "trading_calendar"):
+    for capability in ("spot-bar", "trading-calendar"):
         (root / capability).mkdir()
         (root / "expected" / f"{capability}.json").write_text("[]")
     monkeypatch.setenv("DATA_ROOT", str(root))
     config = batch.load(source, revisions_root=root)
-    assert config.data["dal"]["revisions"]["daily_bars"] == [str(root / "daily_bars")]
-    assert config.data["dal"]["expected_records"]["daily_bars"] == str(
-        root / "expected/daily_bars.json"
+    assert config.data["dal"]["revisions"]["spot-bar"] == [str(root / "spot-bar")]
+    assert config.data["dal"]["expected_records"]["spot-bar"] == str(
+        root / "expected/spot-bar.json"
     )
     batch.show_config(config)
     out = capsys.readouterr().out
     assert "example.Strategy" in out and "secret-root" not in out and "hidden" not in out
-    (root / "expected/trading_calendar.json").unlink()
+    (root / "expected/trading-calendar.json").unlink()
     with pytest.raises(ValueError, match="Cannot load"):
         batch.load(source, revisions_root=root)
     assert "revisions" not in batch.load(source).data["dal"]
@@ -56,7 +56,7 @@ def test_reject_existing_bindings_and_path_traversal(tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_ROOT", str(root))
     path = tmp_path / "batch.yaml"
     data = settings()
-    data["dal"]["revisions"] = {"daily_bars": ["existing"]}
+    data["dal"]["revisions"] = {"spot-bar": ["existing"]}
     path.write_text(yaml.safe_dump(data))
     with pytest.raises(ValueError):
         batch.load(path, revisions_root=root)
@@ -277,9 +277,7 @@ def test_display_universe_symbols_without_daily_price_policy(capsys, tmp_path):
     assert "raw close" not in out
 
 
-@pytest.mark.parametrize(
-    ("bars", "calendar"), [("spot-bar", "trading-calendar"), ("daily_bars", "trading_calendar")]
-)
+@pytest.mark.parametrize(("bars", "calendar"), [("spot-bar", "trading-calendar")])
 def test_display_declared_inputs_and_price_policy(capsys, tmp_path, bars, calendar):
     data = settings()
     data["decision_path"] = "composed"
@@ -303,7 +301,7 @@ def test_display_declared_inputs_and_price_policy(capsys, tmp_path, bars, calend
 def test_account_action_examples_after_result_validation(tmp_path, monkeypatch, capsys):
     pytest.importorskip("exchange_calendars")
     data = settings()
-    data["dal"]["corporate_actions"] = {"source": "daily_bars"}
+    data["dal"]["corporate_actions"] = {"source": "spot-bar"}
     run = batch.Run(batch.Config(data, tmp_path / "batch.yaml"), tmp_path / "out", tmp_path)
     result = published()
     result.run["strategies"][0]["identity"] = {

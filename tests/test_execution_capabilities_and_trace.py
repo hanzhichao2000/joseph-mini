@@ -1,6 +1,7 @@
 import json
 from dataclasses import replace
 
+import joseph_dal
 import joseph_exec
 import pytest
 import yaml
@@ -208,13 +209,13 @@ def test_split_same_close_rejected_before_market_data(tmp_path, monkeypatch):
     assert "split" in execution.features
     monkeypatch.setattr(joseph_exec, "open_execution", lambda _: execution)
     admissions = []
-    admit = batch._admit
+    admit = joseph_dal.admit_capabilities
 
-    def spy(config, capability, *args, **kwargs):
-        admissions.append(capability)
-        return admit(config, capability, *args, **kwargs)
+    def spy(request):
+        admissions.extend(request.demands)
+        return admit(request)
 
-    monkeypatch.setattr(batch, "_admit", spy)
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", spy)
     path = env_builder(tmp_path, monkeypatch)(rows())
     config_data = yaml.safe_load(path.read_text())
     config_data.update(execution="split-test", order_owner="capable")
@@ -279,13 +280,13 @@ def test_split_views_refused_before_calendar_admission(tmp_path, monkeypatch, de
     monkeypatch.setattr(joseph_exec, "open_execution", open_execution)
     monkeypatch.setattr(batch, "validate_execution_config", validate_spy)
     admissions = []
-    admit = batch._admit
+    admit = joseph_dal.admit_capabilities
 
-    def spy(config, capability, *args, **kwargs):
-        admissions.append(capability)
-        return admit(config, capability, *args, **kwargs)
+    def spy(request):
+        admissions.extend(request.demands)
+        return admit(request)
 
-    monkeypatch.setattr(batch, "_admit", spy)
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", spy)
     path = env_builder(tmp_path, monkeypatch)(rows())
     data = yaml.safe_load(path.read_text())
     data.update(execution="split-views", order_owner="capable")
@@ -406,7 +407,6 @@ def test_opened_instance_declaration_rejected_before_market_data(tmp_path, monke
     from joseph_exec_immediate import Immediate
     from test_batch_weights import env_builder, rows
 
-    from joseph_mini import batch
     from joseph_mini.batch import BatchError, run_batch
 
     class Mutable(Immediate):
@@ -423,13 +423,13 @@ def test_opened_instance_declaration_rejected_before_market_data(tmp_path, monke
     )
     monkeypatch.setattr(joseph_exec, "open_execution", lambda _: joseph_exec.Execution(Mutable()))
     admissions = []
-    original = batch._admit
+    original = joseph_dal.admit_capabilities
 
-    def admit(config, capability, *args, **kwargs):
-        admissions.append(capability)
-        return original(config, capability, *args, **kwargs)
+    def admit(request):
+        admissions.extend(request.demands)
+        return original(request)
 
-    monkeypatch.setattr(batch, "_admit", admit)
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", admit)
     path = env_builder(tmp_path, monkeypatch)(rows())
     data = yaml.safe_load(path.read_text())
     data["execution"] = "mutable"

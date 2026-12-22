@@ -1,0 +1,150 @@
+"""Strategy universe and framework demand helpers shared by Batch orchestration."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import date
+from typing import Any
+
+from joseph_dal import CoverageCell
+
+from joseph_mini.batch_providers import BatchError
+from joseph_mini.capabilities import (
+    FUTURE_BAR,
+    FUTURE_BAR_MINUTE,
+    FUTURE_BAR_MINUTE_INTERVAL,
+    future_bar_minute_cell,
+)
+
+
+def is_selector(value: str) -> bool:
+    return any(marker in value for marker in "%@$*")
+
+
+def instruments(strategy: Any) -> tuple[str, ...]:
+    """Return the ordered explicit instruments declared by a weight strategy."""
+    primary = getattr(strategy, "primary_instrument", None)
+    additional = getattr(strategy, "additional_instruments", ())
+    if not isinstance(primary, str) or not primary or primary.strip() != primary:
+        raise BatchError("a primary_instrument is required")
+    if not isinstance(additional, tuple) or any(
+        not isinstance(item, str) or not item or item.strip() != item for item in additional
+    ):
+        raise BatchError("additional_instruments must be a tuple of nonempty instruments")
+    values = (primary, *additional)
+    if len(set(values)) != len(values):
+        raise BatchError("instrument declarations must be unique")
+    if additional and not callable(getattr(strategy, "decide_composite", None)):
+        raise BatchError("additional instruments require a composite strategy")
+    return values
+
+
+def fixed_catalog_products(strategy: Any) -> tuple[str, ...]:
+    """Use only explicitly declared catalog scopes for fixed composite legs."""
+    if not callable(getattr(strategy, "decide_composite", None)):
+        return ()
+    declared_instruments = instruments(strategy)
+    if all(map(is_selector, declared_instruments)):
+        return ()
+    scopes = getattr(strategy, "catalog_products", None)
+    if scopes is None:
+        if any(map(is_selector, declared_instruments)):
+            return ()
+        scopes = getattr(strategy, "products", None)
+        if isinstance(scopes, tuple):
+            scopes = tuple(dict.fromkeys(scopes))
+    if (
+        not isinstance(scopes, tuple)
+        or not scopes
+        or any(not isinstance(item, str) or not item or item.strip() != item for item in scopes)
+        or len(set(scopes)) != len(scopes)
+    ):
+        raise BatchError("catalog_products must be a unique nonempty tuple")
+    return scopes
+
+
+def has_selector_evidence(strategy: Any) -> bool:
+    children = getattr(strategy, "children", {})
+    return callable(getattr(strategy, "selection_evidence", None)) or any(
+        callable(getattr(child, "selection_evidence", None)) for child in children.values()
+    )
+
+
+def weight_products(strategy: Any, config: Any) -> tuple[str, ...]:
+    """Validate a weight strategy and return its products."""
+    products = getattr(strategy, "products", None)
+    timezone = getattr(strategy, "timezone", None)
+    if (
+        not isinstance(products, tuple)
+        or not products
+        or any(not isinstance(product, str) or not product for product in products)
+        or not isinstance(timezone, str)
+        or not timezone
+    ):
+        raise BatchError("a weight strategy declares products and a timezone")
+    if getattr(strategy, "planning", "none") != "calendar":
+        raise BatchError("a weight strategy opts into calendar planning")
+    if not callable(getattr(strategy, "build_targets", None)):
+        raise BatchError("a weight strategy builds its targets through build_targets")
+    return products
+
+
+def framework_cells(history: Any, sessions: Any, product: str) -> list[CoverageCell]:
+    """Contract-day history and replay-session bars for a product."""
+    cells = [CoverageCell(FUTURE_BAR, day, product) for day in history]
+    cells.extend(
+        CoverageCell(FUTURE_BAR_MINUTE, day, product, FUTURE_BAR_MINUTE_INTERVAL)
+        for day in sessions
+    )
+    return cells
+
+
+def execution_cost_cells(strategy: Any, start: date, end: date) -> set[CoverageCell]:
+    """The execution-cost cells one strategy's replay sessions need."""
+    from joseph_mini.capabilities import EXECUTION_COSTS
+
+    days = tuple(getattr(strategy, "sessions", ())) or tuple(
+        {cell.day for cell in strategy.demands(start, end) if cell.day is not None}
+    )
+    return {CoverageCell(EXECUTION_COSTS, day, None) for day in days}
+
+
+def selector_catalog_cells(
+    strategy: Any,
+    plugin: Any,
+    config: Any,
+    universe_plugins: Mapping[str, Any],
+    previous: Any,
+    *,
+    ignore_missing: bool = False,
+) -> set[CoverageCell]:
+    from joseph_mini.capabilities import FUTURE_CONTRACT_CATALOG
+
+    cells: set[CoverageCell] = {
+        CoverageCell(FUTURE_CONTRACT_CATALOG, day, product)
+        for day in previous
+        for product in fixed_catalog_products(strategy)
+    }
+    from joseph_dal.universe_filter import require_filter
+
+    for selector in filter(is_selector, instruments(strategy)):
+        try:
+            active = require_filter(dict(universe_plugins), selector)
+        except ValueError:
+            if ignore_missing:
+                continue
+            raise
+        name = next(key for key, value in universe_plugins.items() if value is active)
+        options = config.filters.filters.get(name, {}) if config.filters else {}
+        cells.update(active.expand([selector], previous, options).items)
+    return cells
+
+
+def future_bar_minute_cells(
+    strategy: Any, days: Any, *, capability: str = FUTURE_BAR_MINUTE
+) -> set[CoverageCell]:
+    return {
+        future_bar_minute_cell(capability, day, product)
+        for day in days
+        for product in strategy.products
+    }

@@ -97,7 +97,7 @@ def test_contract_day_identity_validation(symbol, product, subject, valid):
         result = _decision_view(source).rows("future-bar")[0]
         assert (result["symbol"], result["product"]) == (symbol, product)
     else:
-        with pytest.raises(ValueError, match="invalid contract-day identity"):
+        with pytest.raises(ValueError, match="invalid future-bar identity"):
             _decision_view(source)
 
 
@@ -149,7 +149,7 @@ def test_inconsistent_original_contract_subject_rejected_before_visibility(parse
         "subject": "IH",
         "availability": {"subject": subject_clock},
     }
-    with pytest.raises(ValueError, match="invalid contract-day identity"):
+    with pytest.raises(ValueError, match="invalid future-bar identity"):
         if parsed:
             _ParsedWindow({"future-bar": [(EARLY, row)]}, (DAY,))
         else:

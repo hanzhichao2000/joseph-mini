@@ -1,13 +1,23 @@
+import json
 from datetime import date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from joseph_dal import CoverageCell, Window, publish_revision
+from joseph_dal import (
+    AdmissionContext,
+    AdmittedCandidate,
+    AdmittedWindow,
+    CoverageCell,
+    Window,
+    publish_revision,
+)
 from joseph_dal.preflight import PreflightResult
 from joseph_dal.streaming import ScopedRevision
 from joseph_dal.verify import admit_receipt_file
 
 from joseph_mini._clock_admission import _admit_incremental_clock
+from joseph_mini.batch_admission import AdmissionState, TrackedWindow
 
 
 @pytest.fixture
@@ -45,9 +55,59 @@ def clock_data(tmp_path, monkeypatch):
                 for result in Provider.mutate(dict(row)):
                     yield cell, stamp, result
 
-    admitted = PreflightResult((ScopedRevision(revision, frozenset(cells), Provider),), [], {})
+    manifest = {
+        "capability_id": "spot-bar-minute",
+        "revisions": [
+            {
+                "root": str(tmp_path / "revision"),
+                "record": json.loads(revision.record.to_json()),
+                "scope": [
+                    {
+                        "capability_id": cell.capability_id,
+                        "day": cell.day.isoformat(),
+                        "symbol": cell.symbol,
+                        "interval": cell.interval,
+                    }
+                    for cell in cells
+                ],
+            }
+        ],
+    }
+    admitted = PreflightResult(
+        (ScopedRevision(revision, frozenset(cells), Provider),), [], manifest
+    )
     grid = {cell: {datetime.fromisoformat(row["timestamp"])} for cell, row in zip(cells, rows)}
     return admitted, grid, Provider, revision
+
+
+def _tracked_window(tmp_path, capability, admitted, cells):
+    state = AdmissionState(
+        config=SimpleNamespace(
+            dal=SimpleNamespace(
+                sources={capability: ["fixture"]},
+                revisions={},
+                replay_manifests={},
+                expected_records={},
+                providers={},
+                corporate_actions=None,
+            )
+        ),
+        providers={},
+        base_dir=tmp_path,
+        cache_dir=tmp_path / "cache",
+        manifests={},
+    )
+    window = AdmittedWindow(
+        capability_id=capability,
+        demand=frozenset(cells),
+        candidates=(AdmittedCandidate("fixture", admitted, frozenset()),),
+        mode="file",
+        context=AdmissionContext(corporate_actions=False),
+    )
+    tracked = TrackedWindow(state, capability, window)
+    state.windows[capability] = tracked
+    state.window_mode = True
+    return tracked
 
 
 def test_coalesce_scoped_revisions_merges_disjoint_same_revision_and_preserves_distinct_or_overlapping(
@@ -93,10 +153,7 @@ def test_window_clock_admission_coalesces_per_day_streams_for_single_revision(
 
     admitted, grid, _, _ = clock_data
     capability = next(iter(grid)).capability_id
-    monkeypatch.setattr(batch, "select_preflight", lambda *args, **kwargs: ("fixture", admitted))
-    window = batch._WindowAdmission(
-        capability, grid, ["fixture"], {}, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
-    )
+    window = _tracked_window(tmp_path, capability, admitted, set(grid))
     inputs = batch._WeightInputs({}, {capability: set(grid)}, {}, (), {capability: window}, [])
     strategy = SimpleNamespace(incremental_clock_request=lambda: (grid, {"close"}))
     captured = []
@@ -280,11 +337,8 @@ def _window_clock_fixture(clock_data, monkeypatch, tmp_path):
 
     admitted, grid, provider, _ = clock_data
     capability = "spot-bar-minute"
-    monkeypatch.setattr(batch, "select_preflight", lambda *args, **kwargs: ("fixture", admitted))
     monkeypatch.setattr(verify, "replay_verification_covers", lambda revisions: True)
-    window = batch._WindowAdmission(
-        capability, grid, ["fixture"], {}, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
-    )
+    window = _tracked_window(tmp_path, capability, admitted, set(grid))
     inputs = batch._WeightInputs({}, {capability: set(grid)}, {}, (), {capability: window}, [])
     seen = []
     strategy = SimpleNamespace(
@@ -330,7 +384,9 @@ def test_ordered_weight_days_uses_window_history_and_records_clock_provenance_on
             {"capability_id": "spot-bar-minute", "day": str(day), "symbol": "IF", "interval": 5}
         ]
         receipts.append(item["revisions"][0]["receipt"])
-    assert isinstance(receipts[0], batch._WindowReceipt)
+    from joseph_mini.batch_results import _WindowReceipt
+
+    assert isinstance(receipts[0], _WindowReceipt)
     assert receipts[0] is receipts[1]
 
 
@@ -508,7 +564,7 @@ def test_native_common_clock_calls_shared_decision_once_at_admitted_tick(monkeyp
 
     day = date(2025, 1, 2)
     stamp = datetime.fromisoformat("2025-01-02T09:00:00+00:00")
-    clock = "contract-day"
+    clock = "future-bar"
     cells = {CoverageCell(clock, day, "SHFE.ag"), CoverageCell(clock, day, "SHFE.au")}
     rows = [
         {
@@ -549,10 +605,10 @@ def test_bare_weight_evidence_uses_same_decision_view(monkeypatch):
         decide=lambda as_of, view: seen.append(view) or (("SHFE.ag", 0.2),),
         selection_evidence=lambda as_of, view: {"same_view": view is seen[0]},
     )
-    inputs = batch._WeightInputs({}, {"contract-day": set()}, {}, ())
+    inputs = batch._WeightInputs({}, {"future-bar": set()}, {}, ())
     monkeypatch.setattr(batch, "_weight_events", lambda *args: (row for row in ()))
     batch._weight_decisions(
-        strategy, _WeightDecisionDeclaration("contract-day", 0), inputs, day, (day,), stamp, {}
+        strategy, _WeightDecisionDeclaration("future-bar", 0), inputs, day, (day,), stamp, {}
     )
     assert inputs.selector_evidence[stamp] == {"same_view": True}
 
@@ -566,7 +622,7 @@ def test_native_decision_tick_uses_known_at_not_earlier_market_close(monkeypatch
     day = date(2025, 1, 2)
     stamp = datetime.fromisoformat("2025-01-02T09:00:00+00:00")
     close = datetime.fromisoformat("2025-01-02T07:00:00+00:00")
-    clock = "contract-day"
+    clock = "future-bar"
     cells = {CoverageCell(clock, day, "SHFE.ag")}
     row = {
         "day": str(day),
@@ -628,11 +684,11 @@ def test_bare_weight_evidence_cannot_mutate_strategy(monkeypatch):
         return {}
 
     strategy.selection_evidence = evidence
-    inputs = batch._WeightInputs({}, {"contract-day": set()}, {}, ())
+    inputs = batch._WeightInputs({}, {"future-bar": set()}, {}, ())
     monkeypatch.setattr(batch, "_weight_events", lambda *args: (row for row in ()))
     with pytest.raises(ValueError, match="mutat"):
         batch._weight_decisions(
-            strategy, _WeightDecisionDeclaration("contract-day", 0), inputs, day, (day,), stamp, {}
+            strategy, _WeightDecisionDeclaration("future-bar", 0), inputs, day, (day,), stamp, {}
         )
     assert strategy.counter == 0
 
@@ -645,7 +701,7 @@ def test_native_clock_rejects_late_fields_before_decision(monkeypatch, field):
 
     day = date(2025, 1, 2)
     stamp = datetime.fromisoformat("2025-01-02T09:00:00+00:00")
-    clock = "contract-day"
+    clock = "future-bar"
     cells = {CoverageCell(clock, day, "SHFE.ag")}
     row = {
         "day": str(day),
@@ -686,11 +742,11 @@ def test_optional_bare_evidence_preserves_decision_and_order(monkeypatch):
     monkeypatch.setattr(batch, "_weight_events", lambda *args: (row for row in ()))
     result = []
     for strategy in (no_hook, with_hook):
-        inputs = batch._WeightInputs({}, {"contract-day": set()}, {}, ())
+        inputs = batch._WeightInputs({}, {"future-bar": set()}, {}, ())
         result.append(
             batch._weight_decisions(
                 strategy,
-                _WeightDecisionDeclaration("contract-day", 0),
+                _WeightDecisionDeclaration("future-bar", 0),
                 inputs,
                 day,
                 (day,),

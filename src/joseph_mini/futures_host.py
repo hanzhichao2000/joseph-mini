@@ -16,6 +16,7 @@ from joseph_mini.batch_config import (
     UniverseSymbolsConfig,
     bind_universe_symbols,
 )
+from joseph_mini.capabilities import FUTURE_CONTRACT_CATALOG
 from joseph_mini.decision_host import decision_registries, registered_factory
 
 
@@ -189,7 +190,7 @@ class FuturesHost:
                     raise ValueError
                 product = cell.symbol
                 if (
-                    cell.capability_id != "contract-catalog"
+                    cell.capability_id != FUTURE_CONTRACT_CATALOG
                     or cell.day != snap.previous_day
                     or not isinstance(product, str)
                     or re.fullmatch(re.escape(product) + r"[%@$*][1-9][0-9]*", snap.selector)

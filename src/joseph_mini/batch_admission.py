@@ -1,0 +1,692 @@
+"""Generic DAL capability admission orchestration for Mini batch runs.
+
+Mini owns planning, strategy demands and replay; DAL owns capability identity,
+configuration boundaries, expected-record resolution, authority lineage, provider
+policy and opt-in projection. This module only translates Mini's grouped demands and
+contexts into DAL admission requests and preserves Mini's diagnostics/provenance shape.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import joseph_dal
+from joseph_dal import (
+    AdmissionContext,
+    AdmissionError,
+    AdmissionRequest,
+    AdmissionResult,
+    AdmittedWindow,
+    AuthorityContext,
+    CoverageCell,
+)
+from joseph_dal.exceptions import DalHostError
+from joseph_dal.preflight import GapError, PreflightResult
+from joseph_dal.streaming import ScopedRevision
+
+from joseph_mini.batch_config import BatchConfig
+from joseph_mini.batch_pin import _provenance
+from joseph_mini.batch_providers import (
+    BatchError,
+    _admission_error_message,
+    _insufficient_coverage,
+)
+from joseph_mini.batch_results import _WindowReceipt
+from joseph_mini.batch_universe import (
+    execution_cost_cells,
+    future_bar_minute_cells,
+    has_selector_evidence,
+    selector_catalog_cells,
+)
+from joseph_mini.capabilities import (
+    CONTRACT_OBSERVATION,
+    EXECUTION_COSTS,
+    FUTURE_BAR,
+    FUTURE_BAR_MINUTE,
+    FUTURE_CONTRACT_AUTHORITY,
+    FUTURE_CONTRACT_CATALOG,
+    provider_declarations,
+)
+from joseph_mini.capabilities import (
+    capability_descriptor as descriptor,
+)
+
+_UNSET = object()
+
+
+def scope_rows(cells: Any) -> list[dict[str, str | int | None]]:
+    """Write scope cells in the order DAL writes them into a receipt manifest."""
+    return [
+        {
+            "capability_id": cell.capability_id,
+            "day": cell.day.isoformat() if cell.day else None,
+            "symbol": cell.symbol,
+            **({"interval": cell.interval} if cell.interval is not None else {}),
+        }
+        for cell in sorted(
+            cells,
+            key=lambda cell: (
+                cell.capability_id,
+                cell.day.isoformat() if cell.day else "",
+                cell.symbol or "",
+                cell.interval or 0,
+            ),
+        )
+    ]
+
+
+def _gap_cause(exc: BaseException) -> GapError | None:
+    if isinstance(exc, GapError):
+        return exc
+    cause = exc.__cause__
+    if isinstance(cause, GapError):
+        return cause
+    return None
+
+
+def _gap_capability(gaps: frozenset[CoverageCell] | Any, fallback: str | None = None) -> str:
+    names = {cell.capability_id for cell in gaps}
+    if len(names) == 1:
+        return next(iter(names))
+    return fallback or "capability"
+
+
+def _safe_message(exc: BaseException) -> str:
+    if isinstance(exc, AdmissionError) and exc.__cause__ is not None:
+        cause = exc.__cause__
+        if not isinstance(cause, GapError):
+            shown = _admission_error_message(cause) if isinstance(cause, Exception) else None
+            if shown is not None and shown != str(cause):
+                return shown
+    if isinstance(exc, Exception):
+        return _admission_error_message(exc)
+    return type(exc).__name__
+
+
+def selector_manifest_scope(
+    capability: str,
+    provider: str,
+    admitted: PreflightResult,
+    cells: Any,
+) -> PreflightResult:
+    """Expose requested cells from an already fully verified replay manifest."""
+    requested = frozenset(cells)
+    if not requested:
+        raise BatchError(f"invalid scoped demand for {capability}")
+    revisions = []
+    rows = []
+    for scoped, row in zip(
+        admitted.revisions, admitted.manifest.get("revisions", ()), strict=False
+    ):
+        scope = scoped.scope & requested
+        if not scope:
+            continue
+        revisions.append(ScopedRevision(scoped.revision, frozenset(scope), scoped.provider))
+        rows.append(
+            {
+                "root": row.get("root"),
+                "record": row["record"],
+                "scope": scope_rows(scope),
+            }
+        )
+    manifest = dict(admitted.manifest)
+    manifest["demand"] = scope_rows(requested)
+    manifest["revisions"] = rows
+    return PreflightResult(tuple(revisions), [], manifest)
+
+
+def _selector_revisions(
+    result: PreflightResult, capability: str, cells: Any
+) -> list[ScopedRevision[Any]]:
+    requested = frozenset(cells)
+    return [
+        ScopedRevision(item.revision, item.scope & requested, item.provider)
+        for item in result.revisions
+        if item.scope & requested
+    ]
+
+
+class TrackedWindow:
+    """Forward a DAL admitted window while sharing replay-verification receipts."""
+
+    def __init__(self, state: AdmissionState, capability: str, window: AdmittedWindow) -> None:
+        self._state = state
+        self._window = window
+        self.capability = capability
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._window, name)
+
+    @property
+    def cells(self) -> frozenset[CoverageCell]:
+        return self._window.demand
+
+    def select(self, cells: Any) -> tuple[str, PreflightResult]:
+        return self._state._scope_window(self.capability, self._window, cells)
+
+    def scoped(self, cells: Any) -> tuple[str, PreflightResult]:
+        return self._state._scope_window(self.capability, self._window, cells)
+
+    def open_stream(self, cells: Any = None, *, cutoff: Any = None) -> Any:
+        return self._window.open_stream(cells, cutoff=cutoff)
+
+    def provenance_for_result(self, provider: str, result: PreflightResult) -> dict[str, Any]:
+        return self._state.window_provenance(self.capability, provider, result)
+
+
+@dataclass
+class AdmissionState:
+    """One run's DAL admission context plus pinned/window/default admitted results."""
+
+    config: BatchConfig
+    providers: Any
+    base_dir: Path
+    cache_dir: Path | None
+    manifests: Any
+    authority: AuthorityContext | None = None
+    pinned: dict[str, AdmittedWindow] = field(default_factory=dict)
+    windows: dict[str, Any] = field(default_factory=dict)
+    window_mode: bool = False
+    single: dict[tuple[str, frozenset[CoverageCell]], tuple[str, PreflightResult]] = field(
+        default_factory=dict
+    )
+    receipts: dict[str, _WindowReceipt] = field(default_factory=dict)
+    declared: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.declared:
+            self.declared = provider_declarations(self.providers)
+
+    def _descriptor(self, capability: str) -> Any:
+        return descriptor(capability, declared=self.declared)
+
+    def _default_context(self, sources: Any) -> AdmissionContext:
+        governed = any(
+            self._descriptor(capability).policy.authority_governed for capability in sources
+        )
+        binding = "futures" if self.authority is not None and governed else None
+        return AdmissionContext(
+            authority_binding=binding,
+            corporate_actions=self.config.dal.corporate_actions is not None,
+        )
+
+    @staticmethod
+    def _revision_paths(value: Any) -> tuple[Path, ...]:
+        if isinstance(value, (str, Path)):
+            return (Path(value),)
+        return tuple(Path(item) for item in value)
+
+    def _expected_subset(self, capabilities: Any, derived: Any = ()) -> dict[str, Any]:
+        names = set(capabilities) | set(derived)
+        return {
+            capability: path
+            for capability, path in self.config.dal.expected_records.items()
+            if capability in names
+        }
+
+    def _request(
+        self,
+        demands: dict[str, Any],
+        work_dir: Path,
+        *,
+        allow_partial: bool,
+        required_demands: dict[str, Any] | None,
+        context: AdmissionContext | None,
+        capability_contexts: dict[str, AdmissionContext] | None,
+        cache_dir: Any,
+        expected_records: dict[str, Any],
+        revisions: Any = _UNSET,
+        replay_manifests: Any = _UNSET,
+    ) -> AdmissionRequest:
+        sources = self.config.dal.sources
+        return AdmissionRequest(
+            demands=demands,
+            sources=sources,
+            providers=self.providers,
+            work_dir=Path(work_dir),
+            base_dir=self.base_dir,
+            cache_dir=self.cache_dir if cache_dir is _UNSET else cache_dir,
+            revisions=self.config.dal.revisions if revisions is _UNSET else revisions,
+            replay_manifests=self.manifests if replay_manifests is _UNSET else replay_manifests,
+            expected_records=expected_records,
+            provider_settings=self.config.dal.providers,
+            authority=self.authority,
+            context=context if context is not None else self._default_context(sources),
+            capability_contexts=capability_contexts or {},
+            read_policy="local_first",
+            allow_partial=allow_partial,
+            required_demands=required_demands,
+            persist_manifest=False,
+        )
+
+    def _admit_raw(
+        self,
+        demands: dict[str, Any],
+        work_dir: Path,
+        *,
+        allow_partial: bool = False,
+        required_demands: dict[str, Any] | None = None,
+        context: AdmissionContext | None = None,
+        capability_contexts: dict[str, AdmissionContext] | None = None,
+        cache_dir: Any = _UNSET,
+        expected_records: dict[str, Any] | None = None,
+        revisions: Any = _UNSET,
+        replay_manifests: Any = _UNSET,
+    ) -> AdmissionResult:
+        normalized: dict[str, tuple[Any, ...]] = {}
+        for capability, cells in demands.items():
+            values = tuple(cells)
+            if values:
+                normalized[capability] = values
+        if not normalized:
+            raise BatchError("admission requires grouped capability demands")
+        if expected_records is None:
+            expected_records = self._expected_subset(normalized)
+        request = self._request(
+            normalized,
+            work_dir,
+            allow_partial=allow_partial,
+            required_demands=required_demands,
+            context=context,
+            capability_contexts=capability_contexts,
+            cache_dir=cache_dir,
+            expected_records=expected_records,
+            revisions=revisions,
+            replay_manifests=replay_manifests,
+        )
+        return joseph_dal.admit_capabilities(request)
+
+    def admit_single(
+        self,
+        capability: str,
+        cells: Any,
+        work_dir: Path,
+        *,
+        cache_dir: Any = _UNSET,
+        context: AdmissionContext | None = None,
+    ) -> tuple[str, PreflightResult]:
+        """Admit one capability's exact demand through the DAL generic entry."""
+        if capability not in self.config.dal.sources:
+            raise BatchError(f"configure a source for {capability}")
+        try:
+            result = self._admit_raw(
+                {capability: cells},
+                work_dir,
+                cache_dir=cache_dir,
+                context=context,
+            )
+        except GapError as exc:
+            raise BatchError(_insufficient_coverage(capability, exc.gaps)) from exc
+        except Exception as exc:
+            gap = _gap_cause(exc)
+            if gap is not None:
+                raise BatchError(_insufficient_coverage(capability, gap.gaps)) from exc
+            raise BatchError(f"data access failed for {capability}: {_safe_message(exc)}") from exc
+        window = result.window(capability)
+        return window.provider_id, window.result
+
+    def pinned_one(
+        self,
+        capability: str,
+        cells: Any,
+        required: Any,
+        work_dir: Path,
+    ) -> AdmittedWindow:
+        """Admit one pinned capability once for the whole run."""
+        if capability not in self.config.dal.sources:
+            raise BatchError(f"configure a source for {capability}")
+        required_demands = {capability: tuple(required)} if required else None
+        try:
+            result = self._admit_raw(
+                {capability: cells},
+                work_dir,
+                allow_partial=True,
+                required_demands=required_demands,
+            )
+        except Exception as exc:
+            gap = _gap_cause(exc)
+            if gap is not None:
+                raise BatchError(_insufficient_coverage(capability, gap.gaps)) from exc
+            raise BatchError(f"data access failed for {capability}: {_safe_message(exc)}") from exc
+        window = result.window(capability)
+        if capability in self.config.dal.revisions or capability in self.manifests:
+            self.pinned[capability] = window
+        return window
+
+    def _scope_pinned(
+        self, capability: str, window: AdmittedWindow, cells: Any
+    ) -> tuple[str, PreflightResult]:
+        try:
+            return window.scoped(cells)
+        except AdmissionError as exc:
+            gap = _gap_cause(exc)
+            if gap is not None:
+                raise BatchError(_insufficient_coverage(capability, gap.gaps)) from gap
+            if str(exc).startswith("invalid scoped demand for capability"):
+                raise BatchError(f"invalid scoped demand for {capability}") from exc
+            raise BatchError(f"data access failed for {capability}: {_safe_message(exc)}") from exc
+        except GapError as exc:
+            raise BatchError(_insufficient_coverage(capability, exc.gaps)) from exc
+
+    def _scope_window(
+        self, capability: str, window: AdmittedWindow, cells: Any
+    ) -> tuple[str, PreflightResult]:
+        try:
+            return window.scoped(cells)
+        except AdmissionError as exc:
+            gap = _gap_cause(exc)
+            if gap is not None or str(exc).startswith("insufficient coverage for capability"):
+                raise BatchError(
+                    f"insufficient coverage for {capability}: required cells missing"
+                ) from exc
+            if str(exc).startswith("invalid scoped demand for capability"):
+                raise BatchError(f"invalid scoped demand for {capability}") from exc
+            raise BatchError(f"data access failed for {capability}: {_safe_message(exc)}") from exc
+        except GapError as exc:
+            raise BatchError(
+                f"insufficient coverage for {capability}: required cells missing"
+            ) from exc
+
+    def scope_pinned(self, capability: str, cells: Any) -> tuple[str, PreflightResult]:
+        return self._scope_pinned(capability, self.pinned[capability], cells)
+
+    def scope_window(self, capability: str, cells: Any) -> tuple[str, PreflightResult]:
+        return self._scope_window(capability, self.windows[capability], cells)
+
+    def admit_cached(
+        self,
+        capability: str,
+        cells: Any,
+        *,
+        work_dir: Path,
+        cache_dir: Any = _UNSET,
+        allow_manifest_subset: bool = False,
+    ) -> tuple[str, PreflightResult]:
+        """Serve a demand from its pinned/window admission or admit and cache it once."""
+        requested = frozenset(cells)
+        if capability in self.pinned:
+            return self._scope_pinned(capability, self.pinned[capability], requested)
+        if self.window_mode and capability in self.windows:
+            return self._scope_window(capability, self.windows[capability], requested)
+        if self.window_mode and self._descriptor(capability).policy.authority_governed:
+            raise BatchError(f"insufficient coverage for {capability}: required cells missing")
+        manifest = self.manifests.get(capability)
+        if allow_manifest_subset and manifest is not None:
+            try:
+                manifest_cells = frozenset(
+                    CoverageCell(
+                        row["capability_id"],
+                        date.fromisoformat(row["day"]),
+                        row["symbol"],
+                        row.get("interval"),
+                    )
+                    for row in manifest["demand"]
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise BatchError(f"invalid DAL replay manifest for {capability}") from exc
+            if missing := requested - manifest_cells:
+                raise BatchError(
+                    f"insufficient coverage for {capability} in replay manifest: "
+                    f"{len(missing)} missing cells"
+                )
+            requested = manifest_cells
+        key = (capability, requested)
+        if key in self.single:
+            return self.single[key]
+        admitted = self.admit_single(
+            capability,
+            requested,
+            work_dir,
+            cache_dir=cache_dir,
+        )
+        self.single[key] = admitted
+        return admitted
+
+    def receive(self, record: Any) -> _WindowReceipt:
+        key = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        receipt = self.receipts.get(key)
+        if receipt is None:
+            receipt = _WindowReceipt(dict(record))
+            self.receipts[key] = receipt
+        return receipt
+
+    def window_provenance(
+        self, capability: str, provider: str, result: PreflightResult
+    ) -> dict[str, Any]:
+        source = _provenance(capability, provider, result)
+        rows = sorted(
+            zip(result.revisions, result.manifest["revisions"], strict=True),
+            key=lambda pair: (pair[1]["record"]["revision_id"], repr(pair[1]["scope"])),
+        )
+        for revision, (_, row) in zip(source["revisions"], rows, strict=True):
+            revision["receipt"] = self.receive(row["record"])
+        return source
+
+    def read_provenance(
+        self, capability: str, provider: str, result: PreflightResult
+    ) -> dict[str, Any]:
+        if capability in self.windows:
+            return self.window_provenance(capability, provider, result)
+        return _provenance(capability, provider, result)
+
+
+def prepare_pinned_admissions(
+    state: AdmissionState,
+    instances: Any,
+    universe_plugins: Any,
+    *,
+    work_dir: Path,
+) -> None:
+    """Admit each remaining exact-pinned capability once, before the first replay session."""
+    config = state.config
+    start, end = (config.start, config.end)
+    if start is None or end is None:
+        raise BatchError("start and end dates are required")
+    declared: dict[str, set[CoverageCell]] = {}
+    sessions: dict[str, set[CoverageCell]] = {}
+    for instance in instances:
+        for capability, cells in instance.demands.items():
+            if capability in config.dal.revisions:
+                declared.setdefault(capability, set()).update(cells)
+        if instance.uses_selector and not has_selector_evidence(instance.strategy):
+            strategy = instance.strategy
+            days = tuple(getattr(strategy, "sessions", ()))
+            history = (*getattr(strategy, "warmup_dates", ()), *days)
+            previous = [history[history.index(day) - 1] for day in days if history.index(day) > 0]
+            if FUTURE_CONTRACT_CATALOG in config.dal.revisions:
+                sessions.setdefault(FUTURE_CONTRACT_CATALOG, set()).update(
+                    selector_catalog_cells(
+                        strategy,
+                        None,
+                        config,
+                        universe_plugins,
+                        previous,
+                        ignore_missing=True,
+                    )
+                )
+            if FUTURE_BAR_MINUTE in config.dal.revisions:
+                sessions.setdefault(FUTURE_BAR_MINUTE, set()).update(
+                    future_bar_minute_cells(strategy, days)
+                )
+    if EXECUTION_COSTS in config.dal.revisions:
+        for instance in instances:
+            declared.setdefault(EXECUTION_COSTS, set()).update(
+                execution_cost_cells(instance.strategy, start, end)
+            )
+    demands = {
+        capability: declared.get(capability, set()) | sessions.get(capability, set())
+        for capability in sorted(declared.keys() | sessions.keys())
+    }
+    demands = {capability: cells for capability, cells in demands.items() if cells}
+    if not demands:
+        return
+    native_sessions = {
+        day
+        for instance in instances
+        if instance.uses_selector and has_selector_evidence(instance.strategy)
+        for day in getattr(instance.strategy, "sessions", ())
+    }
+    needs_observations = any(
+        instance.uses_selector and not has_selector_evidence(instance.strategy)
+        for instance in instances
+    )
+    catalog_pinned = FUTURE_CONTRACT_CATALOG in demands
+    project_observations = (
+        bool(needs_observations)
+        and catalog_pinned
+        and CONTRACT_OBSERVATION in config.dal.revisions
+        and CONTRACT_OBSERVATION in config.dal.sources
+    )
+    project_future = (
+        bool(native_sessions)
+        and catalog_pinned
+        and FUTURE_BAR in config.dal.revisions
+        and FUTURE_BAR in config.dal.sources
+    )
+    session_days = (
+        frozenset(native_sessions) if native_sessions and not needs_observations else None
+    )
+    context = AdmissionContext(
+        corporate_actions=config.dal.corporate_actions is not None,
+        authority_binding="futures" if state.authority is not None else None,
+        project_catalog_to_observation=project_observations,
+        project_catalog_to_future_bar=project_future,
+        session_days=session_days,
+    )
+    derived: set[str] = set()
+    if project_observations:
+        derived.add(CONTRACT_OBSERVATION)
+    if project_future:
+        derived.add(FUTURE_BAR)
+    expected = state._expected_subset(demands, derived)
+    required = {
+        capability: tuple(cells)
+        for capability, cells in declared.items()
+        if capability in demands and cells
+    }
+    try:
+        result = state._admit_raw(
+            demands,
+            work_dir,
+            allow_partial=True,
+            required_demands=required or None,
+            context=context,
+            expected_records=expected,
+        )
+    except Exception as exc:
+        gap = _gap_cause(exc)
+        if gap is not None:
+            capability = _gap_capability(gap.gaps)
+            raise BatchError(_insufficient_coverage(capability, gap.gaps)) from exc
+        raise BatchError(_safe_message(exc)) from exc
+    for capability in result.windows:
+        state.pinned[capability] = result.window(capability)
+
+
+def prepare_window_admissions(
+    state: AdmissionState,
+    instances: Any,
+    universe_plugins: Any,
+    *,
+    work_dir: Path,
+) -> None:
+    """Admit file-only windows once and bind retained fragments to one authority."""
+    config = state.config
+    if state.authority is None:
+        raise BatchError(f"window admission requires {FUTURE_CONTRACT_AUTHORITY}")
+    demands: dict[str, set[CoverageCell]] = {}
+    for instance in instances:
+        strategy = instance.strategy
+        days = tuple(getattr(strategy, "sessions", ()))
+        history = (*getattr(strategy, "warmup_dates", ()), *days)
+        for capability, cells in instance.demands.items():
+            demands.setdefault(capability, set()).update(cells)
+        if instance.uses_selector and not has_selector_evidence(strategy):
+            previous = [history[history.index(day) - 1] for day in days if history.index(day) > 0]
+            demands.setdefault(FUTURE_CONTRACT_CATALOG, set()).update(
+                selector_catalog_cells(strategy, None, config, universe_plugins, previous)
+            )
+            demands.setdefault(FUTURE_BAR_MINUTE, set()).update(
+                future_bar_minute_cells(strategy, days)
+            )
+    for capability, cells in demands.items():
+        if not cells:
+            continue
+        if not state._descriptor(capability).policy.authority_governed:
+            continue
+        priority = config.dal.sources.get(capability)
+        if not priority or any(
+            getattr(state.providers[name], "transports", None) != ("file",) for name in priority
+        ):
+            raise BatchError(f"window admission requires file-only providers for {capability}")
+    native_sessions = {
+        day
+        for instance in instances
+        if instance.uses_selector and has_selector_evidence(instance.strategy)
+        for day in getattr(instance.strategy, "sessions", ())
+    }
+    needs_observations = any(
+        instance.uses_selector and not has_selector_evidence(instance.strategy)
+        for instance in instances
+    )
+    catalog_present = bool(demands.get(FUTURE_CONTRACT_CATALOG))
+    project_observations = bool(needs_observations) and catalog_present
+    project_future = bool(native_sessions) and catalog_present
+    context = AdmissionContext(
+        corporate_actions=config.dal.corporate_actions is not None,
+        authority_binding="futures",
+        project_catalog_to_observation=project_observations,
+        project_catalog_to_future_bar=project_future,
+        session_days=(
+            frozenset(native_sessions) if native_sessions and not needs_observations else None
+        ),
+    )
+    derived: set[str] = set()
+    if project_observations:
+        derived.add(CONTRACT_OBSERVATION)
+    if project_future:
+        derived.add(FUTURE_BAR)
+    expected = state._expected_subset(demands, derived)
+    try:
+        result = state._admit_raw(
+            demands,
+            work_dir,
+            allow_partial=True,
+            context=context,
+            expected_records=expected,
+        )
+    except Exception as exc:
+        gap = _gap_cause(exc)
+        if gap is not None:
+            capability = _gap_capability(gap.gaps)
+            raise BatchError(_insufficient_coverage(capability, gap.gaps)) from exc
+        raise BatchError(_safe_message(exc)) from exc
+    for capability in result.windows:
+        state.windows[capability] = TrackedWindow(state, capability, result.window(capability))
+    state.window_mode = True
+
+
+def resolve_authority_context(
+    config: BatchConfig,
+    providers: Any,
+    base_dir: Path,
+    cache_dir: Path | None,
+) -> AuthorityContext | None:
+    """Resolve Mini's configured authority through DAL's generic entry."""
+    try:
+        return joseph_dal.resolve_authority(
+            sources=config.dal.sources,
+            providers=providers,
+            revisions=config.dal.revisions,
+            expected_records=config.dal.expected_records,
+            base_dir=base_dir,
+            cache_dir=cache_dir,
+            provider_settings=config.dal.providers,
+        )
+    except (DalHostError, ValueError, OSError, RuntimeError) as exc:
+        detail = _admission_error_message(exc) if isinstance(exc, Exception) else str(exc)
+        raise BatchError(f"invalid contract authority: {detail}") from exc

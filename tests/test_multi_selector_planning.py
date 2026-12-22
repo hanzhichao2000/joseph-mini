@@ -2,13 +2,16 @@ from datetime import date
 from types import SimpleNamespace
 
 import pytest
-from joseph_dal import CoverageCell
+from joseph_dal import (
+    FUTURE_BAR_MINUTE,
+    FUTURE_CONTRACT_CATALOG,
+    CoverageCell,
+)
 
 from joseph_mini.batch import (
     BatchError,
     _calendar_end,
     _instruments,
-    _prepare_pinned_admissions,
 )
 
 
@@ -29,9 +32,7 @@ class Plugin:
 
     def expand(self, selectors, days, options):
         self.calls.append((selectors, tuple(days)))
-        return SimpleNamespace(
-            items={CoverageCell("future-contract-catalog", days[0], selectors[0])}
-        )
+        return SimpleNamespace(items={CoverageCell(FUTURE_CONTRACT_CATALOG, days[0], selectors[0])})
 
 
 def test_declared_instruments_are_ordered_and_unique():
@@ -54,80 +55,96 @@ def test_additional_selector_extends_calendar():
     assert _calendar_end(config, obj, date(2025, 1, 3)) > date(2025, 1, 3)
 
 
-def test_pinned_catalog_contains_all_selector_demands(monkeypatch, tmp_path):
-    import joseph_dal.universe_filter as uf
+def _state(tmp_path, capability_sources, revisions, authority=False):
+    from joseph_mini.batch_admission import AdmissionState
 
-    from joseph_mini import batch
-
-    plugin = Plugin()
-    monkeypatch.setattr(uf, "require_filter", lambda plugins, selector: plugin)
-    calls = {}
-
-    def fake_admit(config, capability, cells, **kwargs):
-        calls[capability] = set(cells)
-
-    monkeypatch.setattr(batch, "_admit_pinned", fake_admit)
-    instance = SimpleNamespace(strategy=Strategy(), uses_selector=True, demands={})
     config = SimpleNamespace(
         start=date(2025, 1, 3),
         end=date(2025, 1, 3),
         filters=None,
         dal=SimpleNamespace(
-            revisions={"future-contract-catalog": ["catalog"], "future-bar-minute": ["bars"]}
+            sources={name: ["local"] for name in capability_sources},
+            revisions=revisions,
+            replay_manifests={},
+            expected_records={},
+            providers={},
+            corporate_actions=None,
         ),
     )
-    cache = SimpleNamespace(authority=None, pinned={})
-    _prepare_pinned_admissions(
-        config, [instance], {}, {"futures": plugin}, cache, work_dir=tmp_path, base_dir=tmp_path
+    state = AdmissionState(
+        config=config,
+        providers={"local": SimpleNamespace(transports=("file",))},
+        base_dir=tmp_path,
+        cache_dir=tmp_path,
+        manifests={},
     )
+    if authority:
+        state.authority = SimpleNamespace(revision=object(), expected_record=None)
+    return state
+
+
+def test_pinned_catalog_contains_all_selector_demands(monkeypatch, tmp_path):
+    import joseph_dal
+    import joseph_dal.universe_filter as uf
+
+    from joseph_mini.batch_admission import prepare_pinned_admissions
+
+    plugin = Plugin()
+    monkeypatch.setattr(uf, "require_filter", lambda plugins, selector: plugin)
+    captured = []
+    monkeypatch.setattr(
+        joseph_dal,
+        "admit_capabilities",
+        lambda request: captured.append(request) or SimpleNamespace(windows={}),
+    )
+    instance = SimpleNamespace(strategy=Strategy(), uses_selector=True, demands={})
+    state = _state(
+        tmp_path,
+        (FUTURE_CONTRACT_CATALOG, FUTURE_BAR_MINUTE),
+        {FUTURE_CONTRACT_CATALOG: ["catalog"], FUTURE_BAR_MINUTE: ["bars"]},
+    )
+    prepare_pinned_admissions(state, [instance], {"futures": plugin}, work_dir=tmp_path)
     assert [call[0] for call in plugin.calls] == [["CFFEX.IF*1"], ["CFFEX.IF*2"]]
-    assert {cell.symbol for cell in calls["future-contract-catalog"]} == {
+    assert len(captured) == 1
+    assert {cell.symbol for cell in captured[0].demands[FUTURE_CONTRACT_CATALOG]} == {
         "CFFEX.IF*1",
         "CFFEX.IF*2",
     }
-    assert calls["future-bar-minute"] == {
-        CoverageCell("future-bar-minute", date(2025, 1, 3), "IF", 5)
+    assert set(captured[0].demands[FUTURE_BAR_MINUTE]) == {
+        CoverageCell(FUTURE_BAR_MINUTE, date(2025, 1, 3), "IF", 5)
     }
 
 
 def test_window_catalog_contains_all_selector_demands(monkeypatch, tmp_path):
+    import joseph_dal
     import joseph_dal.universe_filter as uf
 
-    from joseph_mini import batch
+    from joseph_mini.batch_admission import prepare_window_admissions
 
     plugin = Plugin()
     monkeypatch.setattr(uf, "require_filter", lambda plugins, selector: plugin)
-    monkeypatch.setattr(batch, "_catalog_observation_superset", lambda catalog: set())
-    monkeypatch.setattr(batch, "_validate_window_authority", lambda *a, **k: None)
-    captured = {}
-
-    class Window:
-        def __init__(self, capability, cells, *args, **kwargs):
-            captured[capability] = cells
-            self.candidates = []
-
-    monkeypatch.setattr(batch, "_WindowAdmission", Window)
+    captured = []
+    monkeypatch.setattr(
+        joseph_dal,
+        "admit_capabilities",
+        lambda request: captured.append(request) or SimpleNamespace(windows={}),
+    )
     instance = SimpleNamespace(strategy=Strategy(), uses_selector=True, demands={})
-    dal = SimpleNamespace(
-        providers={}, sources={"future-contract-catalog": ["local"], "future-bar-minute": ["local"]}
+    state = _state(
+        tmp_path,
+        (FUTURE_CONTRACT_CATALOG, FUTURE_BAR_MINUTE),
+        {},
+        authority=True,
     )
-    config = SimpleNamespace(filters=None, dal=dal)
-    authority = SimpleNamespace(revision=object(), provenance=lambda: {"kind": "fixture"})
-    cache = SimpleNamespace(authority=authority, windows={}, window_mode=False)
-    result = batch._prepare_window_admissions(
-        config,
-        [instance],
-        {"local": SimpleNamespace(transports=("file",))},
-        {"futures": plugin},
-        cache,
-        work_dir=tmp_path,
-        cache_dir=tmp_path,
-    )
-    assert result == {"kind": "fixture"} and cache.window_mode
-    assert {cell.symbol for cell in captured["future-contract-catalog"]} == {
+    prepare_window_admissions(state, [instance], {"futures": plugin}, work_dir=tmp_path)
+    assert state.window_mode
+    assert len(captured) == 1
+    request = captured[0]
+    assert {cell.symbol for cell in request.demands[FUTURE_CONTRACT_CATALOG]} == {
         "CFFEX.IF*1",
         "CFFEX.IF*2",
     }
-    assert captured["future-bar-minute"] == {
-        CoverageCell("future-bar-minute", date(2025, 1, 3), "IF", 5)
+    assert set(request.demands[FUTURE_BAR_MINUTE]) == {
+        CoverageCell(FUTURE_BAR_MINUTE, date(2025, 1, 3), "IF", 5)
     }
+    assert request.context.project_catalog_to_observation is True
