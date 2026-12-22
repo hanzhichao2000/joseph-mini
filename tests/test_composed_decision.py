@@ -305,9 +305,9 @@ def bar(index, symbol):
 
 def window_view(rows, index, lookback=2):
     return AsOfView(
-        {"daily_bars": rows},
-        capabilities={"daily_bars"},
-        dated_capabilities={"daily_bars"},
+        {"spot-bar": rows},
+        capabilities={"spot-bar"},
+        dated_capabilities={"spot-bar"},
         as_of=stamp(index),
         day=SESSIONS[index],
         calendar=SESSIONS,
@@ -376,7 +376,7 @@ def document(**overrides):
             }
         ],
         "universe": [{"symbol": s, "name": s} for s in (*SYMBOLS, EXTRA)],
-        "dal": {"sources": {"daily_bars": ["fixture"], "trading_calendar": ["fixture"]}},
+        "dal": {"sources": {"spot-bar": ["fixture"], "trading-calendar": ["fixture"]}},
         "trading_gateway": {
             "klass": "NaiveBarGateway",
             "params": {"participation": 1.0, "commission_bp": 0},
@@ -614,7 +614,7 @@ def test_once_when_ready_fires_once_at_the_first_qualified_review(roles):
 
 
 def test_demands_filter_listing_and_suspension_like_the_executor(roles):
-    from joseph_mini.daily_securities import DailySecurity
+    from joseph_mini.daily_securities import daily_demands, plan_daily_source
 
     pool = (*SYMBOLS, EXTRA)
     built = host(roles)
@@ -623,7 +623,7 @@ def test_demands_filter_listing_and_suspension_like_the_executor(roles):
     # 9 sessions x 4 symbols, less 3 pre-listing cells of the late listing, 1 of the
     # second late listing and 1 suspended cell: the raw grid the executor must match.
     expected = {
-        CoverageCell("daily_bars", day, symbol)
+        CoverageCell("spot-bar", day, symbol)
         for day in SESSIONS
         for symbol in pool
         if day >= listings.get(symbol, date.min) and (day, symbol) not in suspended
@@ -634,13 +634,14 @@ def test_demands_filter_listing_and_suspension_like_the_executor(roles):
     # The full dated event map stays with the executor; the host holds no such attribute.
     assert not hasattr(built, "security_events") and not hasattr(built, "listings")
     # The executor derives its own grid from the same terms and cross-checks the host.
-    executor = DailySecurity(
-        built,
-        pool,
-        (dict(listings), {(day, symbol): {"tradable": False} for day, symbol in suspended}),
+    events = {(day, symbol): {"tradable": False} for day, symbol in suspended}
+    plan_daily_source(
+        built, SESSIONS[FIRST_REPLAY:], SESSIONS[:FIRST_REPLAY], listings, events, None
     )
-    executor.plan(list(SESSIONS[FIRST_REPLAY:]), list(SESSIONS[:FIRST_REPLAY]))
-    assert executor.demands(SESSIONS[0], SESSIONS[-1]) == expected
+    assert (
+        daily_demands(built, SESSIONS, pool, listings, events, SESSIONS[0], SESSIONS[-1])
+        == expected
+    )
     for bad in (
         ({SYMBOLS[0]: datetime(2024, 11, 25)}, frozenset()),
         ({SYMBOLS[0]: "2024-11-25"}, frozenset()),
@@ -678,7 +679,7 @@ def test_every_instance_demands_the_full_configured_pool(roles):
         ),
     )
     full = {
-        CoverageCell("daily_bars", day, symbol) for day in SESSIONS for symbol in (*SYMBOLS, EXTRA)
+        CoverageCell("spot-bar", day, symbol) for day in SESSIONS for symbol in (*SYMBOLS, EXTRA)
     }
     assert (
         single.demands(SESSIONS[0], SESSIONS[-1])
@@ -687,7 +688,7 @@ def test_every_instance_demands_the_full_configured_pool(roles):
     )
     single.bind_daily_eligibility({EXTRA: SESSIONS[3]}, frozenset())
     assert single.demands(SESSIONS[0], SESSIONS[-1]) == full - {
-        CoverageCell("daily_bars", day, EXTRA) for day in SESSIONS[:3]
+        CoverageCell("spot-bar", day, EXTRA) for day in SESSIONS[:3]
     }
     assert single.primary_instrument == SYMBOLS[2] and len(single._instruments) == 1
 
@@ -748,7 +749,7 @@ def test_clock_demands_and_warmup_follow_the_declared_roles(roles):
     assert built.lookback_sessions == 2 and built.warmup_sessions == 3
     assert built.lot_size == 100 and built.primary_instrument == SYMBOLS[0]
     assert (built.clock, built.target_kind, built.decision_timing) == (
-        "daily_bars",
+        "spot-bar",
         "weights",
         "next_close",
     )
@@ -756,7 +757,7 @@ def test_clock_demands_and_warmup_follow_the_declared_roles(roles):
     assert built.review_days == SESSIONS[2:8]
     assert [day for day in SESSIONS if built.needs_review(day)] == list(SESSIONS[2:8])
     assert built.demands(SESSIONS[FIRST_REPLAY], SESSIONS[-1]) == {
-        CoverageCell("daily_bars", day, symbol) for day in SESSIONS for symbol in (*SYMBOLS, EXTRA)
+        CoverageCell("spot-bar", day, symbol) for day in SESSIONS for symbol in (*SYMBOLS, EXTRA)
     }
     sparse = host(
         roles,
@@ -1402,7 +1403,7 @@ def _cli_config(tmp_path, monkeypatch, doc):
         (
             *provider.capabilities,
             CapabilityDeclaration(
-                capability_id="daily_bars",
+                capability_id="spot-bar",
                 schema_version="1",
                 source="fixture",
                 history_mode="by_date",
@@ -1447,8 +1448,8 @@ def _cli_config(tmp_path, monkeypatch, doc):
     ]
     assert all("adj_close" not in row for row in raw)
     data = {
-        "trading_calendar": calendar,
-        "daily_bars": [
+        "trading-calendar": calendar,
+        "spot-bar": [
             {**row, "asset_type": "ETF", "tradable": True, "split": 1, "dividend": 0} for row in raw
         ],
     }
@@ -2165,14 +2166,14 @@ def test_separate_daily_and_calendar_provider_names_are_not_rewritten():
     doc = document(
         plugins=["joseph_dal_cnequity"],
         dal={
-            "sources": {"daily_bars": ["cnequity_daily"], "trading_calendar": ["cnequity_calendar"]}
+            "sources": {"spot-bar": ["cnequity_daily"], "trading-calendar": ["cnequity_calendar"]}
         },
     )
     parsed = validate_batch_config(doc)
     assert parsed.plugins == ["joseph_dal_cnequity"]
     assert parsed.dal.sources == {
-        "daily_bars": ["cnequity_daily"],
-        "trading_calendar": ["cnequity_calendar"],
+        "spot-bar": ["cnequity_daily"],
+        "trading-calendar": ["cnequity_calendar"],
     }
 
 
@@ -2290,7 +2291,7 @@ def test_cli_full_paths_and_schedule_use_registered_candidate(candidate, tmp_pat
         plugins=["joseph_dal_cnequity"],
         universe=[{"symbol": symbol, "name": symbol} for symbol in SYMBOLS],
         dal={
-            "sources": {"daily_bars": ["cnequity_daily"], "trading_calendar": ["cnequity_calendar"]}
+            "sources": {"spot-bar": ["cnequity_daily"], "trading-calendar": ["cnequity_calendar"]}
         },
         factors=[
             {key: value for key, value in factor.items() if key != "subscriptions"}

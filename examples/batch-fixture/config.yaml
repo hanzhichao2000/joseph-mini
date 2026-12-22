@@ -19,4 +19,4 @@ dal:
   sources:
     example-bars: [fixture]
     execution-costs: [fixture]
-    trading_calendar: [fixture]
+    trading-calendar: [fixture]

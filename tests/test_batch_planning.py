@@ -38,7 +38,7 @@ def test_calendar_planning_and_run_metadata(tmp_path, fixture_config):
     assert run["configuration"]["trading_gateway"]["klass"] == "NaiveBarGateway"
     assert run["strategies"][0]["sessions"] == ["2025-01-02", "2025-01-03"]
     assert len(run["strategies"][0]["warmup_dates"]) == 2
-    assert manifest["instances"][0]["provenance"][0]["capability"] == "trading_calendar"
+    assert manifest["instances"][0]["provenance"][0]["capability"] == "trading-calendar"
     results = read_results(output)
     for instance in results.instances.values():
         ledger = instance.tables["ledger"].to_pylist()
@@ -51,16 +51,16 @@ def test_calendar_failures_name_the_gap_and_publish_nothing(tmp_path, fixture_co
     import batch_fixture
 
     output = tmp_path / "missing-source"
-    fixture_config.dal.sources.pop("trading_calendar")
-    with pytest.raises(Exception, match="configure a source for trading_calendar"):
+    fixture_config.dal.sources.pop("trading-calendar")
+    with pytest.raises(Exception, match="configure a source for trading-calendar"):
         run_batch(fixture_config, base_dir=tmp_path, output=output)
     assert not output.exists()
 
     output = tmp_path / "short-warmup"
-    fixture_config.dal.sources["trading_calendar"] = ["fixture"]
+    fixture_config.dal.sources["trading-calendar"] = ["fixture"]
     monkeypatch.setattr(batch_fixture.FixtureStrategy, "warmup_sessions", 30)
     with pytest.raises(
-        Exception, match=r"insufficient coverage for trading_calendar: \d+ missing cells on 2024-"
+        Exception, match=r"insufficient coverage for trading-calendar: \d+ missing cells on 2024-"
     ):
         run_batch(fixture_config, base_dir=tmp_path, output=output)
     assert not output.exists()
@@ -118,7 +118,7 @@ def test_strategy_without_opt_in_makes_no_calendar_demand(tmp_path, fixture_conf
     run_batch(fixture_config, base_dir=tmp_path, output=output, date_source="config")
     result = read_results(output)
     for instance in result.manifest["instances"]:
-        assert "trading_calendar" not in [entry["capability"] for entry in instance["provenance"]]
+        assert "trading-calendar" not in [entry["capability"] for entry in instance["provenance"]]
         assert instance["decisions_recorded"] is False
     assert result.run["date_source"] == "config"
     assert set(result.instances["strategy-1"].tables) == {

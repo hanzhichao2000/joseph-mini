@@ -29,7 +29,9 @@ class Plugin:
 
     def expand(self, selectors, days, options):
         self.calls.append((selectors, tuple(days)))
-        return SimpleNamespace(items={CoverageCell("contract-catalog", days[0], selectors[0])})
+        return SimpleNamespace(
+            items={CoverageCell("future-contract-catalog", days[0], selectors[0])}
+        )
 
 
 def test_declared_instruments_are_ordered_and_unique():
@@ -71,7 +73,7 @@ def test_pinned_catalog_contains_all_selector_demands(monkeypatch, tmp_path):
         end=date(2025, 1, 3),
         filters=None,
         dal=SimpleNamespace(
-            revisions={"contract-catalog": ["catalog"], "contract-bars-5m": ["bars"]}
+            revisions={"future-contract-catalog": ["catalog"], "future-bar-minute": ["bars"]}
         ),
     )
     cache = SimpleNamespace(authority=None, pinned={})
@@ -79,8 +81,13 @@ def test_pinned_catalog_contains_all_selector_demands(monkeypatch, tmp_path):
         config, [instance], {}, {"futures": plugin}, cache, work_dir=tmp_path, base_dir=tmp_path
     )
     assert [call[0] for call in plugin.calls] == [["CFFEX.IF*1"], ["CFFEX.IF*2"]]
-    assert {cell.symbol for cell in calls["contract-catalog"]} == {"CFFEX.IF*1", "CFFEX.IF*2"}
-    assert calls["contract-bars-5m"] == {CoverageCell("contract-bars-5m", date(2025, 1, 3), "IF")}
+    assert {cell.symbol for cell in calls["future-contract-catalog"]} == {
+        "CFFEX.IF*1",
+        "CFFEX.IF*2",
+    }
+    assert calls["future-bar-minute"] == {
+        CoverageCell("future-bar-minute", date(2025, 1, 3), "IF", 5)
+    }
 
 
 def test_window_catalog_contains_all_selector_demands(monkeypatch, tmp_path):
@@ -102,7 +109,7 @@ def test_window_catalog_contains_all_selector_demands(monkeypatch, tmp_path):
     monkeypatch.setattr(batch, "_WindowAdmission", Window)
     instance = SimpleNamespace(strategy=Strategy(), uses_selector=True, demands={})
     dal = SimpleNamespace(
-        providers={}, sources={"contract-catalog": ["local"], "contract-bars-5m": ["local"]}
+        providers={}, sources={"future-contract-catalog": ["local"], "future-bar-minute": ["local"]}
     )
     config = SimpleNamespace(filters=None, dal=dal)
     authority = SimpleNamespace(revision=object(), provenance=lambda: {"kind": "fixture"})
@@ -117,7 +124,10 @@ def test_window_catalog_contains_all_selector_demands(monkeypatch, tmp_path):
         cache_dir=tmp_path,
     )
     assert result == {"kind": "fixture"} and cache.window_mode
-    assert {cell.symbol for cell in captured["contract-catalog"]} == {"CFFEX.IF*1", "CFFEX.IF*2"}
-    assert captured["contract-bars-5m"] == {
-        CoverageCell("contract-bars-5m", date(2025, 1, 3), "IF")
+    assert {cell.symbol for cell in captured["future-contract-catalog"]} == {
+        "CFFEX.IF*1",
+        "CFFEX.IF*2",
+    }
+    assert captured["future-bar-minute"] == {
+        CoverageCell("future-bar-minute", date(2025, 1, 3), "IF", 5)
     }

@@ -35,8 +35,8 @@ def build_case(tmp_path, monkeypatch, mode, missing):
     _activate_selector_fixture(monkeypatch)
     data = _selector_data_with_null_on(None)
     if missing:
-        data["contract-bars-5m"] = [
-            row for row in data["contract-bars-5m"] if row["symbol"] != "CFFEX.IF2503"
+        data["future-bar-minute"] = [
+            row for row in data["future-bar-minute"] if row["symbol"] != "CFFEX.IF2503"
         ]
     config_path = _selector_config(env_builder(tmp_path, monkeypatch), data)
     initial = WeightStub.__init__
@@ -57,9 +57,9 @@ def build_case(tmp_path, monkeypatch, mode, missing):
         if cap in batch._GOVERNED:
             records.append(revision.record)
     assert {
-        "contract-catalog",
+        "future-contract-catalog",
         "contract-observation",
-        "contract-bars-5m",
+        "future-bar-minute",
     } <= roots.keys()
 
     fixture = batch_fixture.FixtureProvider
@@ -78,7 +78,7 @@ def build_case(tmp_path, monkeypatch, mode, missing):
         published_only = True
         capabilities = (
             CapabilityDeclaration(
-                capability_id="contract-authority",
+                capability_id="future-contract-authority",
                 schema_version="1",
                 source="authority",
                 history_mode="by_date",
@@ -99,7 +99,7 @@ def build_case(tmp_path, monkeypatch, mode, missing):
                 "authority",
                 "1",
                 frozenset(
-                    CoverageCell("contract-authority", date.fromisoformat(day), None)
+                    CoverageCell("future-contract-authority", date.fromisoformat(day), None)
                     for day in ("2024-12-31", "2025-01-02", "2025-01-03")
                 ),
                 True,
@@ -117,13 +117,13 @@ def build_case(tmp_path, monkeypatch, mode, missing):
     cfg = yaml.safe_load(config_path.read_text())
     cfg["plugins"].append(module.__name__)
     cfg["strategies"][0]["params"]["additional_instruments"] = ["CFFEX.IF%2"]
-    cfg["dal"]["sources"]["contract-authority"] = ["authority"]
+    cfg["dal"]["sources"]["future-contract-authority"] = ["authority"]
     if mode == "window":
         cfg["dal"]["cache_dir"] = str(cache)
         monkeypatch.setenv("JOSEPH_DAL_AUTHORITY", str(root.relative_to(cache)))
     elif mode == "pinned":
         cfg["dal"].pop("cache_dir", None)
-        roots["contract-authority"] = [str(root)]
+        roots["future-contract-authority"] = [str(root)]
         cfg["dal"]["revisions"] = roots
         monkeypatch.delenv("JOSEPH_DAL_AUTHORITY", raising=False)
     else:
@@ -203,7 +203,7 @@ def test_two_selectors_trade_with_verified_mode_receipts(tmp_path, monkeypatch, 
 @pytest.mark.parametrize("mode", ["window", "pinned"])
 def test_second_contract_missing_bar_fails_without_published_output(tmp_path, monkeypatch, mode):
     path, calls, entered = build_case(tmp_path, monkeypatch, mode, True)
-    with pytest.raises(batch.BatchError, match=r"(contract-bars-5m|contract bar)"):
+    with pytest.raises(batch.BatchError, match=r"(future-bar-minute|contract bar)"):
         run(tmp_path, path, "target")
     assert (
         "_prepare_window_admissions" if mode == "window" else "_prepare_pinned_admissions"

@@ -10,50 +10,13 @@ from joseph_dal.verify import admit_receipt_file
 from joseph_mini._clock_admission import _admit_incremental_clock
 
 
-def test_research_clock_is_verified_before_strategy_decision(monkeypatch):
-    from types import SimpleNamespace
-
-    from joseph_mini import batch
-    from joseph_mini.as_of import _WeightDecisionDeclaration
-    from joseph_mini.weights import WeightDecision
-
-    day = date(2022, 3, 4)
-    next_day = date(2022, 3, 7)
-    stamp = datetime.fromisoformat("2022-03-04T10:00:00+00:00")
-    clock = "research-decision-clock"
-    cell = CoverageCell(clock, day, None)
-    row = {
-        "day": str(day),
-        "subject": None,
-        "timestamp": stamp.isoformat(),
-        "known_at": stamp.isoformat(),
-        "next_trading_day": str(next_day),
-        "is_decision_day": True,
-    }
-    seen = []
-    monkeypatch.setattr(batch, "_weight_events", lambda *a, **k: (item for item in ((stamp, row),)))
-    monkeypatch.setattr(
-        batch,
-        "_weight_decisions",
-        lambda *args: seen.append(args[7]) or WeightDecision(stamp, ()),
-    )
-    inputs = batch._WeightInputs({}, {clock: {cell}}, {}, ())
-    ordered = batch._ordered_weight_days(
-        SimpleNamespace(), _WeightDecisionDeclaration(clock, 0), inputs, (day,), (day, next_day)
-    )
-    assert next(ordered) == stamp
-    decisions, _ = next(ordered)
-    assert len(decisions) == 1
-    assert seen == [clock]
-
-
 @pytest.fixture
 def clock_data(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples/batch-fixture"))
     from batch_fixture import FixtureProvider, _Rows
 
     days = (date(2025, 1, 2), date(2025, 1, 3))
-    cells = [CoverageCell("index-bars-5m", day, "IF") for day in days]
+    cells = [CoverageCell("spot-bar-minute", day, "IF", 5) for day in days]
     rows = [
         {
             "day": str(day),
@@ -94,7 +57,7 @@ def test_coalesce_scoped_revisions_merges_disjoint_same_revision_and_preserves_d
 
     _, grid, provider, revision = clock_data
     first, second = sorted(grid, key=lambda cell: cell.day)
-    third = CoverageCell(first.capability_id, date(2025, 1, 4), first.symbol)
+    third = CoverageCell(first.capability_id, date(2025, 1, 4), first.symbol, first.interval)
     other_revision, other_provider = object(), object()
     scopes = (
         ScopedRevision(revision, frozenset({first}), provider),
@@ -157,7 +120,7 @@ def test_window_clock_admission_coalesces_per_day_streams_for_single_revision(
 
 def test_admits_complete_grid_and_binds_real_revision(clock_data):
     admitted, grid, _, revision = clock_data
-    evidence = _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
+    evidence = _admit_incremental_clock("spot-bar-minute", admitted, grid, {"close"})
     assert evidence.revisions[0][1:3] == (
         revision.record.revision_id,
         revision.record.content_digest,
@@ -169,7 +132,7 @@ def test_admits_complete_grid_and_binds_real_revision(clock_data):
 def test_verified_history_matches_visibility_and_bounds(clock_data):
     admitted, grid, _, _ = clock_data
     evidence = _admit_incremental_clock(
-        "index-bars-5m", admitted, grid, {"close"}, keep_history=True
+        "spot-bar-minute", admitted, grid, {"close"}, keep_history=True
     )
     history = evidence.history
     assert history is not None
@@ -200,17 +163,17 @@ def test_ordered_incremental_decisions_keep_strategy_views(clock_data, monkeypat
         decide=lambda stamp, view: seen.append(view) or (),
     )
     days = tuple(sorted(cell.day for cell in grid))
-    inputs = _WeightInputs({}, {"index-bars-5m": set(grid)}, {}, ())
-    inputs.admitted["index-bars-5m"] = admitted
+    inputs = _WeightInputs({}, {"spot-bar-minute": set(grid)}, {}, ())
+    inputs.admitted["spot-bar-minute"] = admitted
     ordered = _ordered_weight_days(
-        strategy, _WeightDecisionDeclaration("index-bars-5m", 1), inputs, days, days, True
+        strategy, _WeightDecisionDeclaration("spot-bar-minute", 1), inputs, days, days, True
     )
     for index, day in enumerate(days):
         assert next(ordered) == next(iter(grid[next(cell for cell in grid if cell.day == day)]))
         decisions, views = next(ordered)
         assert len(decisions) == 1
         assert views[decisions[0].as_of] is seen[index]
-        assert [row["day"] for row in seen[index].rows("index-bars-5m")] == [
+        assert [row["day"] for row in seen[index].rows("spot-bar-minute")] == [
             str(d) for d in days[: index + 1]
         ]
 
@@ -227,7 +190,7 @@ def test_optional_late_field_keeps_the_general_visibility_path(clock_data):
         ]
     )
     evidence = _admit_incremental_clock(
-        "index-bars-5m", admitted, grid, {"close"}, keep_history=True
+        "spot-bar-minute", admitted, grid, {"close"}, keep_history=True
     )
     assert evidence.history is None
 
@@ -250,25 +213,25 @@ def test_rejects_invalid_or_incomplete_rows(clock_data, mutation):
     admitted, grid, provider, _ = clock_data
     provider.mutate = staticmethod(mutation)
     with pytest.raises(ValueError):
-        _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
+        _admit_incremental_clock("spot-bar-minute", admitted, grid, {"close"})
 
 
 def test_rejects_overlapping_revision_coordinates(clock_data):
     admitted, grid, _, _ = clock_data
     overlapping = PreflightResult(admitted.revisions * 2, [], {})
     with pytest.raises(ValueError, match="duplicate"):
-        _admit_incremental_clock("index-bars-5m", overlapping, grid, {"close"})
+        _admit_incremental_clock("spot-bar-minute", overlapping, grid, {"close"})
 
 
 def test_admits_proven_empty_prefix_and_ignores_other_revision_cells(clock_data):
     admitted, grid, provider, revision = clock_data
     first, _ = sorted(grid, key=lambda cell: cell.day)
-    outside = CoverageCell(first.capability_id, date(2024, 12, 31), first.symbol)
+    outside = CoverageCell(first.capability_id, date(2024, 12, 31), first.symbol, first.interval)
     provider.covered_empty = staticmethod(
         lambda actual: frozenset({first, outside}) if actual is revision else frozenset()
     )
     provider.mutate = staticmethod(lambda row: [] if row["day"] == str(first.day) else [row])
-    evidence = _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
+    evidence = _admit_incremental_clock("spot-bar-minute", admitted, grid, {"close"})
     assert evidence.revisions[0][3] == frozenset(grid)
 
 
@@ -276,7 +239,7 @@ def test_admits_wholly_proven_empty_clock(clock_data):
     admitted, grid, provider, _ = clock_data
     provider.covered_empty = staticmethod(lambda revision: frozenset(grid))
     provider.mutate = staticmethod(lambda row: [])
-    _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
+    _admit_incremental_clock("spot-bar-minute", admitted, grid, {"close"})
 
 
 def test_rejects_empty_proof_for_populated_cell(clock_data):
@@ -284,7 +247,7 @@ def test_rejects_empty_proof_for_populated_cell(clock_data):
     first = min(grid, key=lambda cell: cell.day)
     provider.covered_empty = staticmethod(lambda revision: frozenset({first}))
     with pytest.raises(ValueError, match="contains an event"):
-        _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
+        _admit_incremental_clock("spot-bar-minute", admitted, grid, {"close"})
 
 
 def test_rejects_empty_proof_after_first_observed_session(clock_data):
@@ -293,7 +256,7 @@ def test_rejects_empty_proof_after_first_observed_session(clock_data):
     provider.covered_empty = staticmethod(lambda revision: frozenset({last}))
     provider.mutate = staticmethod(lambda row: [] if row["day"] == str(last.day) else [row])
     with pytest.raises(ValueError, match="initial prefix"):
-        _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
+        _admit_incremental_clock("spot-bar-minute", admitted, grid, {"close"})
 
 
 def test_rejects_missing_slot_after_proven_empty_prefix(clock_data):
@@ -305,7 +268,7 @@ def test_rejects_missing_slot_after_proven_empty_prefix(clock_data):
     provider.mutate = staticmethod(lambda row: [] if row["day"] == str(first.day) else [row])
     grid[second].add(next(iter(grid[second])) + timedelta(minutes=5))
     with pytest.raises(ValueError, match="incomplete"):
-        _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
+        _admit_incremental_clock("spot-bar-minute", admitted, grid, {"close"})
 
 
 def _window_clock_fixture(clock_data, monkeypatch, tmp_path):
@@ -316,7 +279,7 @@ def _window_clock_fixture(clock_data, monkeypatch, tmp_path):
     from joseph_mini import batch
 
     admitted, grid, provider, _ = clock_data
-    capability = "index-bars-5m"
+    capability = "spot-bar-minute"
     monkeypatch.setattr(batch, "select_preflight", lambda *args, **kwargs: ("fixture", admitted))
     monkeypatch.setattr(verify, "replay_verification_covers", lambda revisions: True)
     window = batch._WindowAdmission(
@@ -348,23 +311,23 @@ def test_ordered_weight_days_uses_window_history_and_records_clock_provenance_on
     monkeypatch.setattr(batch, "_weight_events", events)
     days = tuple(sorted(cell.day for cell in grid))
     ordered = batch._ordered_weight_days(
-        strategy, _WeightDecisionDeclaration("index-bars-5m", 1), inputs, days, days, True
+        strategy, _WeightDecisionDeclaration("spot-bar-minute", 1), inputs, days, days, True
     )
     for index, day in enumerate(days):
         assert next(ordered) == next(iter(grid[next(cell for cell in grid if cell.day == day)]))
         decisions, views = next(ordered)
         assert len(decisions) == 1
         assert views[decisions[0].as_of] is seen[index]
-        assert [row["day"] for row in seen[index].rows("index-bars-5m")] == [
+        assert [row["day"] for row in seen[index].rows("spot-bar-minute")] == [
             str(d) for d in days[: index + 1]
         ]
     assert not calls
     assert len(inputs.provenance) == 2
     receipts = []
     for day, item in zip(days, inputs.provenance):
-        assert item["capability"] == "index-bars-5m"
+        assert item["capability"] == "spot-bar-minute"
         assert item["revisions"][0]["scope"] == [
-            {"capability_id": "index-bars-5m", "day": str(day), "symbol": "IF"}
+            {"capability_id": "spot-bar-minute", "day": str(day), "symbol": "IF", "interval": 5}
         ]
         receipts.append(item["revisions"][0]["receipt"])
     assert isinstance(receipts[0], batch._WindowReceipt)
@@ -400,7 +363,7 @@ def test_ordered_weight_days_window_fallback_does_not_duplicate_provenance(
     days = tuple(sorted(cell.day for cell in grid))
     values = list(
         batch._ordered_weight_days(
-            strategy, _WeightDecisionDeclaration("index-bars-5m", 1), inputs, days, days, True
+            strategy, _WeightDecisionDeclaration("spot-bar-minute", 1), inputs, days, days, True
         )
     )
     assert len(values) == 4 and len(seen) == 2
@@ -428,7 +391,7 @@ def test_ordered_weight_days_multi_capability_window_stays_on_parsed_window(
     days = tuple(sorted(cell.day for cell in grid))
     list(
         batch._ordered_weight_days(
-            strategy, _WeightDecisionDeclaration("index-bars-5m", 1), inputs, days, days
+            strategy, _WeightDecisionDeclaration("spot-bar-minute", 1), inputs, days, days
         )
     )
     assert observed == [False]
@@ -443,7 +406,7 @@ def test_required_field_needs_explicit_clock_when_availability_present(
     provider.mutate = staticmethod(lambda row: [dict(row, availability=availability)])
     with pytest.raises(ValueError, match="required signal field"):
         _admit_incremental_clock(
-            "index-bars-5m", admitted, grid, {"close"}, keep_history=keep_history
+            "spot-bar-minute", admitted, grid, {"close"}, keep_history=keep_history
         )
 
 
@@ -467,16 +430,16 @@ def test_ordered_null_availability_fails_required_incremental_or_hides_values(
     if incremental:
         strategy.incremental_clock_request = lambda: (grid, {"close"})
     days = tuple(sorted(cell.day for cell in grid))
-    inputs = _WeightInputs({"index-bars-5m": admitted}, {"index-bars-5m": set(grid)}, {}, ())
+    inputs = _WeightInputs({"spot-bar-minute": admitted}, {"spot-bar-minute": set(grid)}, {}, ())
     ordered = _ordered_weight_days(
-        strategy, _WeightDecisionDeclaration("index-bars-5m", 1), inputs, days, days
+        strategy, _WeightDecisionDeclaration("spot-bar-minute", 1), inputs, days, days
     )
     if incremental:
         with pytest.raises(BatchError, match="required signal field"):
             list(ordered)
     else:
         list(ordered)
-        assert all("close" not in row for view in seen for row in view.rows("index-bars-5m"))
+        assert all("close" not in row for view in seen for row in view.rows("spot-bar-minute"))
 
 
 @pytest.mark.parametrize("keep_history", [False, True])
@@ -499,13 +462,13 @@ def test_subject_identity_survives_decision_view(clock_data, monkeypatch, keep_h
         decide=lambda stamp, view: seen.append(view) or (),
     )
     days = tuple(sorted(cell.day for cell in grid))
-    inputs = _WeightInputs({"index-bars-5m": admitted}, {"index-bars-5m": set(grid)}, {}, ())
+    inputs = _WeightInputs({"spot-bar-minute": admitted}, {"spot-bar-minute": set(grid)}, {}, ())
     list(
         _ordered_weight_days(
-            strategy, _WeightDecisionDeclaration("index-bars-5m", 1), inputs, days, days
+            strategy, _WeightDecisionDeclaration("spot-bar-minute", 1), inputs, days, days
         )
     )
-    assert all(row["subject"] == "IF" for view in seen for row in view.rows("index-bars-5m"))
+    assert all(row["subject"] == "IF" for view in seen for row in view.rows("spot-bar-minute"))
 
 
 @pytest.mark.parametrize("incremental", [False, True])
@@ -527,11 +490,213 @@ def test_mismatched_unclocked_subject_cannot_reach_strategy(clock_data, monkeypa
     if incremental:
         strategy.incremental_clock_request = lambda: (grid, {"close"})
     days = tuple(sorted(cell.day for cell in grid))
-    inputs = _WeightInputs({"index-bars-5m": admitted}, {"index-bars-5m": set(grid)}, {}, ())
+    inputs = _WeightInputs({"spot-bar-minute": admitted}, {"spot-bar-minute": set(grid)}, {}, ())
     with pytest.raises(ValueError):
         list(
             _ordered_weight_days(
-                strategy, _WeightDecisionDeclaration("index-bars-5m", 1), inputs, days, days
+                strategy, _WeightDecisionDeclaration("spot-bar-minute", 1), inputs, days, days
             )
         )
     assert not seen
+
+
+def test_native_common_clock_calls_shared_decision_once_at_admitted_tick(monkeypatch):
+    from joseph_mini import batch
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+    from joseph_mini.futures_host import FuturesHost
+    from joseph_mini.weights import WeightDecision
+
+    day = date(2025, 1, 2)
+    stamp = datetime.fromisoformat("2025-01-02T09:00:00+00:00")
+    clock = "contract-day"
+    cells = {CoverageCell(clock, day, "SHFE.ag"), CoverageCell(clock, day, "SHFE.au")}
+    rows = [
+        {
+            "day": str(day),
+            "subject": cell.symbol,
+            "timestamp": stamp.isoformat(),
+            "known_at": stamp.isoformat(),
+        }
+        for cell in cells
+    ]
+    monkeypatch.setattr(batch, "_weight_events", lambda *a, **k: iter((stamp, row) for row in rows))
+    seen = []
+    monkeypatch.setattr(
+        batch, "_weight_decisions", lambda *args: seen.append(args[7]) or WeightDecision(stamp, ())
+    )
+    strategy = object.__new__(FuturesHost)
+    monkeypatch.setattr(strategy, "incremental_clock_request", lambda: None)
+    inputs = batch._WeightInputs({}, {clock: cells}, {}, ())
+    ordered = batch._ordered_weight_days(
+        strategy, _WeightDecisionDeclaration(clock, 0), inputs, (day,), (day,)
+    )
+    assert next(ordered) == stamp
+    decisions, _ = next(ordered)
+    assert len(decisions) == 1
+    assert seen == [clock]
+
+
+def test_bare_weight_evidence_uses_same_decision_view(monkeypatch):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+
+    day = date(2025, 1, 3)
+    stamp = datetime.fromisoformat("2025-01-03T09:00:00+00:00")
+    seen = []
+    strategy = SimpleNamespace(
+        decide=lambda as_of, view: seen.append(view) or (("SHFE.ag", 0.2),),
+        selection_evidence=lambda as_of, view: {"same_view": view is seen[0]},
+    )
+    inputs = batch._WeightInputs({}, {"contract-day": set()}, {}, ())
+    monkeypatch.setattr(batch, "_weight_events", lambda *args: (row for row in ()))
+    batch._weight_decisions(
+        strategy, _WeightDecisionDeclaration("contract-day", 0), inputs, day, (day,), stamp, {}
+    )
+    assert inputs.selector_evidence[stamp] == {"same_view": True}
+
+
+def test_native_decision_tick_uses_known_at_not_earlier_market_close(monkeypatch):
+    from joseph_mini import batch
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+    from joseph_mini.futures_host import FuturesHost
+    from joseph_mini.weights import WeightDecision
+
+    day = date(2025, 1, 2)
+    stamp = datetime.fromisoformat("2025-01-02T09:00:00+00:00")
+    close = datetime.fromisoformat("2025-01-02T07:00:00+00:00")
+    clock = "contract-day"
+    cells = {CoverageCell(clock, day, "SHFE.ag")}
+    row = {
+        "day": str(day),
+        "subject": "SHFE.ag",
+        "timestamp": close.isoformat(),
+        "known_at": stamp.isoformat(),
+    }
+    monkeypatch.setattr(batch, "_weight_events", lambda *args: ((stamp, row) for _ in range(1)))
+    monkeypatch.setattr(batch, "_weight_decisions", lambda *args: WeightDecision(stamp, ()))
+    strategy = object.__new__(FuturesHost)
+    monkeypatch.setattr(strategy, "incremental_clock_request", lambda: None)
+    inputs = batch._WeightInputs({}, {clock: cells}, {}, ())
+    ordered = batch._ordered_weight_days(
+        strategy, _WeightDecisionDeclaration(clock, 0), inputs, (day,), (day,)
+    )
+    assert next(ordered) == stamp
+    assert len(next(ordered)[0]) == 1
+
+
+def test_incremental_bare_weight_evidence_uses_same_view(clock_data, monkeypatch):
+    from types import SimpleNamespace
+
+    from joseph_dal import verify
+
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+    from joseph_mini.batch import _ordered_weight_days, _WeightInputs
+
+    admitted, grid, _, _ = clock_data
+    monkeypatch.setattr(verify, "replay_verification_covers", lambda revisions: True)
+    seen = []
+    strategy = SimpleNamespace(
+        incremental_clock_request=lambda: (grid, {"close"}),
+        decide=lambda stamp, view: seen.append(view) or (),
+        selection_evidence=lambda stamp, view: {"same_view": view is seen[-1]},
+    )
+    inputs = _WeightInputs({"spot-bar-minute": admitted}, {"spot-bar-minute": set(grid)}, {}, ())
+    days = tuple(sorted(cell.day for cell in grid))
+    list(
+        _ordered_weight_days(
+            strategy, _WeightDecisionDeclaration("spot-bar-minute", 1), inputs, days, days
+        )
+    )
+    assert len(inputs.selector_evidence) == len(days)
+    assert all(item["same_view"] for item in inputs.selector_evidence.values())
+
+
+def test_bare_weight_evidence_cannot_mutate_strategy(monkeypatch):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+
+    day = date(2025, 1, 3)
+    stamp = datetime.fromisoformat("2025-01-03T09:00:00+00:00")
+    strategy = SimpleNamespace(counter=0, decide=lambda as_of, view: ())
+
+    def evidence(as_of, view):
+        strategy.counter += 1
+        return {}
+
+    strategy.selection_evidence = evidence
+    inputs = batch._WeightInputs({}, {"contract-day": set()}, {}, ())
+    monkeypatch.setattr(batch, "_weight_events", lambda *args: (row for row in ()))
+    with pytest.raises(ValueError, match="mutat"):
+        batch._weight_decisions(
+            strategy, _WeightDecisionDeclaration("contract-day", 0), inputs, day, (day,), stamp, {}
+        )
+    assert strategy.counter == 0
+
+
+@pytest.mark.parametrize("field", ["timestamp", "known_at"])
+def test_native_clock_rejects_late_fields_before_decision(monkeypatch, field):
+    from joseph_mini import batch
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+    from joseph_mini.futures_host import FuturesHost
+
+    day = date(2025, 1, 2)
+    stamp = datetime.fromisoformat("2025-01-02T09:00:00+00:00")
+    clock = "contract-day"
+    cells = {CoverageCell(clock, day, "SHFE.ag")}
+    row = {
+        "day": str(day),
+        "subject": "SHFE.ag",
+        "timestamp": stamp.isoformat(),
+        "known_at": stamp.isoformat(),
+    }
+    row[field] = "2025-01-02T10:00:00+00:00"
+    monkeypatch.setattr(batch, "_weight_events", lambda *args: ((stamp, row) for _ in range(1)))
+    called = []
+    monkeypatch.setattr(batch, "_weight_decisions", lambda *args: called.append(True))
+    strategy = object.__new__(FuturesHost)
+    monkeypatch.setattr(strategy, "incremental_clock_request", lambda: None)
+    inputs = batch._WeightInputs({}, {clock: cells}, {}, ())
+    ordered = batch._ordered_weight_days(
+        strategy, _WeightDecisionDeclaration(clock, 0), inputs, (day,), (day,)
+    )
+    assert next(ordered) == stamp
+    with pytest.raises(batch.BatchError, match="invalid admitted clock"):
+        next(ordered)
+    assert called == []
+
+
+def test_optional_bare_evidence_preserves_decision_and_order(monkeypatch):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch
+    from joseph_mini.as_of import _WeightDecisionDeclaration
+
+    day = date(2025, 1, 3)
+    stamp = datetime.fromisoformat("2025-01-03T09:00:00+00:00")
+    weights = (("SHFE.ag", 0.2), ("SHFE.au", 0.3))
+    no_hook = SimpleNamespace(decide=lambda as_of, view: weights)
+    with_hook = SimpleNamespace(
+        decide=lambda as_of, view: weights,
+        selection_evidence=lambda as_of, view: {"verified": True},
+    )
+    monkeypatch.setattr(batch, "_weight_events", lambda *args: (row for row in ()))
+    result = []
+    for strategy in (no_hook, with_hook):
+        inputs = batch._WeightInputs({}, {"contract-day": set()}, {}, ())
+        result.append(
+            batch._weight_decisions(
+                strategy,
+                _WeightDecisionDeclaration("contract-day", 0),
+                inputs,
+                day,
+                (day,),
+                stamp,
+                {},
+            )
+        )
+    assert result[0] == result[1]
+    assert result[1].weights == weights

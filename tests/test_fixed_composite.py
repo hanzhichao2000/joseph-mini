@@ -68,23 +68,23 @@ def test_fixed_requires_current_unambiguous_catalog_evidence(tmp_path, monkeypat
 
     data = _selector_data_with_null_on(None)
     if case == "missing":
-        data["contract-catalog"] = [
-            r for r in data["contract-catalog"] if r["symbol"] != "CFFEX.IF2503"
+        data["future-contract-catalog"] = [
+            r for r in data["future-contract-catalog"] if r["symbol"] != "CFFEX.IF2503"
         ]
         data["contract-observation"] = [
             r for r in data["contract-observation"] if r["symbol"] != "CFFEX.IF2503"
         ]
     elif case == "expired":
-        for row in data["contract-catalog"]:
+        for row in data["future-contract-catalog"]:
             if row["symbol"] == "CFFEX.IF2503":
                 row["maturity_date"] = "2025-01-01"
     elif case == "late":
-        for row in data["contract-catalog"]:
+        for row in data["future-contract-catalog"]:
             if row["symbol"] == "CFFEX.IF2503":
                 row["field_known_at"]["product"] = "2025-01-02T02:00:00+00:00"
     else:
-        row = next(r for r in data["contract-catalog"] if r["symbol"] == "CFFEX.IF2503")
-        data["contract-catalog"].append({**row, "product": "CFFEX.OTHER"})
+        row = next(r for r in data["future-contract-catalog"] if r["symbol"] == "CFFEX.IF2503")
+        data["future-contract-catalog"].append({**row, "product": "CFFEX.OTHER"})
     with pytest.raises(BatchError):
         run(tmp_path, configure(tmp_path, monkeypatch, "CFFEX.IF2503", data))
     assert not (tmp_path / "out" / "run.json").exists()
@@ -110,7 +110,7 @@ def test_fixed_and_resolved_contract_products_must_agree(tmp_path, monkeypatch):
     from joseph_mini.batch import BatchError
 
     data = _selector_data_with_null_on(None)
-    for row in data["contract-day"]:
+    for row in data["future-bar"]:
         if row["symbol"] == "CFFEX.IF2503":
             row["product"] = "OTHER"
     with pytest.raises(BatchError):
@@ -207,7 +207,7 @@ def test_complete_strategy_products_provide_catalog_scope_without_extra_declarat
     path.write_text(yaml.safe_dump(config))
     data_path = tmp_path / "rows.json"
     data = json.loads(data_path.read_text())
-    for capability in ("example-bars", "contract-bars-5m", "contract-day"):
+    for capability in ("example-bars", "future-bar-minute", "future-bar"):
         for row in data[capability]:
             if row.get("subject") == "IF":
                 row["subject"] = "CFFEX.IF"

@@ -122,7 +122,14 @@ def _admit_incremental_clock(
             subject = row.get("subject")
             if not isinstance(subject, str) or not subject:
                 raise ValueError("clock row requires a cell subject")
-            coordinate = (CoverageCell(capability, day, subject), clock)
+            candidates = [
+                cell
+                for cell, stamps in grid.items()
+                if cell.day == day and cell.symbol == subject and clock in stamps
+            ]
+            if len(candidates) != 1:
+                raise ValueError("unexpected or duplicate clock coordinate")
+            coordinate = (candidates[0], clock)
             if coordinate[0] in empty:
                 raise ValueError("empty clock cell contains an event")
             if coordinate not in expected or coordinate in seen:

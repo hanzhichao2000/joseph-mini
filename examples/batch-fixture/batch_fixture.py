@@ -22,12 +22,18 @@ def _count(event):
 
 
 def _cell(capability, row):
-    return CoverageCell(capability, date.fromisoformat(row["day"]), row["subject"])
+    return CoverageCell(
+        capability,
+        date.fromisoformat(row["day"]),
+        row["subject"],
+        5 if capability in {"spot-bar-minute", "future-bar-minute"} else None,
+    )
 
 
 class FixtureProvider:
     provider_id = "fixture"
     transports = ("live",)
+    supported_intervals = (5,)
     auth = AuthDeclaration("fixture", ("marker",))
     capabilities = tuple(
         CapabilityDeclaration(
@@ -35,10 +41,10 @@ class FixtureProvider:
         )
         for name in (
             "example-bars",
-            "index-bars-5m",
-            "contract-bars-5m",
-            "contract-day",
-            "trading_calendar",
+            "spot-bar-minute",
+            "future-bar-minute",
+            "future-bar",
+            "trading-calendar",
             "execution-costs",
         )
     )

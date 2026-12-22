@@ -15,17 +15,92 @@ from joseph_mini.portfolio import EpisodeSizing
 from joseph_mini.weights import WeightDecision, WeightReplay
 
 
-def test_research_host_composes_one_cross_product_snapshot():
+@pytest.mark.parametrize("same_product", [True, False])
+def test_ordinary_host_composes_one_cross_product_snapshot(same_product):
     from joseph_alpha.components import EqualWeight
-    from joseph_alpha.composition import Contribution, LogicalTarget, PortfolioDecision
     from joseph_alpha.signals import StrategyIntent, StrategySnapshot
+    from joseph_dal import CoverageCell
 
-    class Research(WeightStrategy):
+    class Strategy(WeightStrategy):
         products = ("SHFE.ag", "SHFE.au")
         primary_instrument = "SHFE.ag%1"
         additional_instruments = ("SHFE.au%1",)
         timezone = "Asia/Shanghai"
-        clock = "research-decision-clock"
+        clock = "daily_ticks"
+        planning = "calendar"
+        decision_timing = "next_close"
+
+        def demands(self, start, end):
+            return [CoverageCell("daily_ticks", start, product) for product in self.products]
+
+        def decide(self, as_of, view):
+            raise AssertionError
+
+        def publish(self, as_of, view, *, strategy_id):
+            return StrategySnapshot(
+                strategy_id,
+                as_of,
+                (
+                    StrategyIntent(strategy_id, self.primary_instrument, 1, 1, 1, as_of),
+                    StrategyIntent(strategy_id, self.additional_instruments[0], 2, -1, 1, as_of),
+                ),
+            )
+
+    from joseph_mini.batch_config import BatchConfig
+    from joseph_mini.futures_host import bind_futures
+
+    config = BatchConfig.model_validate(
+        {
+            "start": "2025-01-02",
+            "end": "2025-01-03",
+            "portfolios": [{"id": "p", "klass": "joseph_alpha.components.EqualWeight"}],
+            "accounts": [{"id": "main", "initial_capital": 3_000_000}],
+            "strategies": [
+                {"id": "s", "portfolio": "p", "accounts": ["main"], "klass": "Strategy"}
+            ],
+            "dal": {"cache_dir": "cache", "sources": {"daily_ticks": ["fixture"]}},
+        }
+    )
+    second = "SHFE.ag*1" if same_product else "SHFE.au%1"
+    if same_product:
+        config = BatchConfig.model_validate(
+            {
+                **config.model_dump(exclude_unset=True),
+                "universe": {
+                    "symbols": [{"symbol": "SHFE.ag%1"}, {"symbol": second}],
+                    "allow_duplicate_products": True,
+                },
+            }
+        )
+    bound, hosts = bind_futures(config, [], {"Strategy": Strategy})
+    host = hosts["p"]
+    assert bound.strategies[0].klass == "joseph_mini.futures_host.FuturesHost"
+    assert isinstance(host.portfolio, EqualWeight)
+    assert {cell.capability_id for cell in host.demands(DAY, DAY)} == {"daily_ticks"}
+    host.plan([DAY], [])
+    view = SimpleNamespace(verified_clock=host.clock, rows=lambda clock: [])
+    assert [(item["selector"], item["weight"]) for item in host.decide_composite(STAMP, view)] == [
+        ("SHFE.ag%1", 0.5),
+        (second, -0.5),
+    ]
+    assert [record["inputs"]["rank"] for record in host.decisions] == [1, 2]
+    assert [record["inputs"]["contributions"][0]["source"] for record in host.decisions] == [
+        "s",
+        "s",
+    ]
+
+
+def test_native_host_composes_one_cross_product_snapshot():
+    from joseph_alpha.components import EqualWeight
+    from joseph_alpha.composition import Contribution, LogicalTarget, PortfolioDecision
+    from joseph_alpha.signals import StrategyIntent, StrategySnapshot
+
+    class NativeRole(WeightStrategy):
+        products = ("SHFE.ag", "SHFE.au")
+        primary_instrument = "SHFE.ag%1"
+        additional_instruments = ("SHFE.au%1",)
+        timezone = "Asia/Shanghai"
+        clock = "future-bar"
         planning = "calendar"
         decision_timing = "next_close"
 
@@ -39,8 +114,7 @@ def test_research_host_composes_one_cross_product_snapshot():
             }
 
         def publish(self, as_of, view, *, strategy_id):
-            assert {r["subject"] for r in view.rows("research-futures-day")} == set(self.products)
-            assert view.rows(self.clock)[0]["subject"] is None
+            assert {r["subject"] for r in view.rows("future-bar")} == set(self.products)
             if getattr(self, "mode", "positions") == "no_update":
                 return None
             if getattr(self, "mode", "positions") == "exit":
@@ -54,34 +128,19 @@ def test_research_host_composes_one_cross_product_snapshot():
                 ),
             )
 
-    strategy = Research()
-    host = FuturesHost({"research": strategy}, EqualWeight(gross=1))
+    strategy = NativeRole()
+    host = FuturesHost({"native": strategy}, EqualWeight(gross=1))
     host.plan([DAY], [])
     view = SimpleNamespace(
         verified_clock=host.clock,
-        rows=lambda clock: (
-            [
-                {
-                    "subject": None,
-                    "day": DAY.isoformat(),
-                    "next_trading_day": "2025-01-03",
-                    "is_decision_day": True,
-                }
-            ]
-            if clock == host.clock
-            else [{"subject": "SHFE.ag"}, {"subject": "SHFE.au"}, {"subject": "DCE.i"}]
-        ),
+        rows=lambda clock: [{"subject": "SHFE.ag"}, {"subject": "SHFE.au"}, {"subject": "DCE.i"}],
     )
     result = host.decide_composite(STAMP, view)
     assert [(item["selector"], item["weight"]) for item in result] == [
         ("SHFE.ag%1", 0.5),
         ("SHFE.au%1", -0.5),
     ]
-    assert set(host.research_evidence) == set(host.universe)
-    assert [record["execution_date"].isoformat() for record in host.decisions] == [
-        "2025-01-03",
-        "2025-01-03",
-    ]
+    assert set(host.selector_evidence) == set(host.universe)
     valid_portfolio = host.portfolio
     latest, decisions = host.latest.copy(), host.decisions.copy()
 
@@ -101,12 +160,12 @@ def test_research_host_composes_one_cross_product_snapshot():
     strategy.mode = "no_update"
     assert host.decide_composite(STAMP, view) == []
     strategy.mode = "exit"
-    host.research_held_selectors = set(host.universe)
+    host.held_selectors = set(host.universe)
     assert [item["weight"] for item in host.decide_composite(STAMP, view)] == [0, 0]
     assert host.incremental_clock_request() is None
-    dated = Research()
+    dated = NativeRole()
     dated.budget_from = DAY
-    listed = FuturesHost({"research": dated}, EqualWeight(gross=1))
+    listed = FuturesHost({"native": dated}, EqualWeight(gross=1))
     listed.plan([DAY], [])
     assert listed.has_listing_budget
     assert listed._budget_from == {selector: DAY for selector in listed.universe}
@@ -114,19 +173,19 @@ def test_research_host_composes_one_cross_product_snapshot():
         listed.decide_composite(STAMP, view)
 
 
-def test_research_failed_decision_preserves_all_host_state_and_retry():
+def test_native_failed_decision_preserves_all_host_state_and_retry():
     from copy import deepcopy
 
     from joseph_alpha.components import EqualWeight
     from joseph_alpha.composition import LogicalTarget
     from joseph_alpha.signals import StrategyIntent, StrategySnapshot
 
-    class Research(WeightStrategy):
+    class NativeRole(WeightStrategy):
         products = ("SHFE.ag", "SHFE.au")
         primary_instrument = "SHFE.ag%1"
         additional_instruments = ("SHFE.au%1",)
         timezone = "UTC"
-        clock = "research-decision-clock"
+        clock = "future-bar"
         planning = "calendar"
         decision_timing = "next_close"
         include_held = False
@@ -147,8 +206,8 @@ def test_research_failed_decision_preserves_all_host_state_and_retry():
             return evidence
 
     first, second = date(2025, 1, 3), date(2025, 1, 10)
-    strategy = Research()
-    host = FuturesHost({"research": strategy}, EqualWeight(gross=1))
+    strategy = NativeRole()
+    host = FuturesHost({"native": strategy}, EqualWeight(gross=1))
     host.plan([first, second], [])
 
     def view(day, valid=True):
@@ -165,29 +224,26 @@ def test_research_failed_decision_preserves_all_host_state_and_retry():
         )
 
     host.decide_composite(datetime(2025, 1, 3, 18, tzinfo=UTC), view(first))
-    host.research_held_selectors = {strategy.additional_instruments[0]}
-    before = deepcopy((host.latest, host.research_evidence, host.decisions, host._day, host._index))
+    host.held_selectors = {strategy.additional_instruments[0]}
+    before = deepcopy((host.latest, host.selector_evidence, host.decisions, host._day, host._index))
     stamp = datetime(2025, 1, 10, 18, tzinfo=UTC)
-    with pytest.raises(ValueError, match="admitted decision session"):
-        host.decide_composite(stamp, view(second, False))
-    assert (host.latest, host.research_evidence, host.decisions, host._day, host._index) == before
-    with pytest.raises(ValueError, match="missing research evidence"):
+    with pytest.raises(ValueError, match="missing selection evidence"):
         host.decide_composite(stamp, view(second))
-    assert (host.latest, host.research_evidence, host.decisions, host._day, host._index) == before
+    assert (host.latest, host.selector_evidence, host.decisions, host._day, host._index) == before
     valid_portfolio = host.portfolio
-    host.research_held_selectors = set()
+    host.held_selectors = set()
     host.portfolio = SimpleNamespace(
         compose=lambda snapshots, *, as_of, universe: SimpleNamespace(
             as_of=as_of, targets=(LogicalTarget(1, "SHFE.au%1", 0, ()),)
         )
     )
-    with pytest.raises(ValueError, match="missing research evidence"):
+    with pytest.raises(ValueError, match="missing selection evidence"):
         host.decide_composite(stamp, view(second))
-    assert (host.latest, host.research_evidence, host.decisions, host._day, host._index) == before
+    assert (host.latest, host.selector_evidence, host.decisions, host._day, host._index) == before
     host.portfolio = valid_portfolio
-    host.research_held_selectors = {strategy.additional_instruments[0]}
+    host.held_selectors = {strategy.additional_instruments[0]}
     strategy.include_held = True
-    targets = host.decide_composite(stamp, view(second))
+    targets = host.decide_composite(stamp, view(second, False))
     assert [(target["selector"], target["weight"]) for target in targets] == [
         ("SHFE.ag%1", 1.0),
         ("SHFE.au%1", 0.0),
@@ -198,7 +254,7 @@ def test_research_failed_decision_preserves_all_host_state_and_retry():
     ]
 
 
-def test_research_mixed_updates_are_rejected_before_evidence_or_composition():
+def test_native_mixed_updates_are_rejected_before_evidence_or_composition():
     from joseph_alpha.components import EqualWeight
     from joseph_alpha.signals import StrategyIntent, StrategySnapshot
 
@@ -210,7 +266,7 @@ def test_research_mixed_updates_are_rejected_before_evidence_or_composition():
         item = SimpleNamespace(
             products=(f"SHFE.{product}",),
             primary_instrument=selector,
-            clock="research-decision-clock",
+            clock="future-bar",
             timezone="UTC",
             decision_timing="next_close",
             lookback_sessions=0,
@@ -259,7 +315,7 @@ def test_research_mixed_updates_are_rejected_before_evidence_or_composition():
     with pytest.raises(ValueError, match="synchronized updates"):
         host.decide_composite(as_of, view)
     assert not evidence_calls and portfolio.compose.call_count == 0
-    assert host.latest == {} and host.research_evidence == {} and host.decisions == []
+    assert host.latest == {} and host.selector_evidence == {} and host.decisions == []
     assert host._day is None and host._index == 0
     a.update = False
     assert host.decide_composite(as_of, view) == []
@@ -270,7 +326,7 @@ def test_research_mixed_updates_are_rejected_before_evidence_or_composition():
     from copy import deepcopy
     from datetime import timedelta
 
-    before = deepcopy((host.latest, host.research_evidence, host.decisions, host._day, host._index))
+    before = deepcopy((host.latest, host.selector_evidence, host.decisions, host._day, host._index))
     b.update = False
     next_view = SimpleNamespace(
         verified_clock=host.clock,
@@ -285,7 +341,7 @@ def test_research_mixed_updates_are_rejected_before_evidence_or_composition():
     )
     with pytest.raises(ValueError, match="synchronized updates"):
         host.decide_composite(as_of + timedelta(days=7), next_view)
-    assert (host.latest, host.research_evidence, host.decisions, host._day, host._index) == before
+    assert (host.latest, host.selector_evidence, host.decisions, host._day, host._index) == before
     assert len(evidence_calls) == 2 and portfolio.compose.call_count == 1
     b.update = True
     assert len(host.decide_composite(as_of + timedelta(days=7), next_view)) == 2
@@ -354,11 +410,11 @@ def test_shared_portfolio_sizes_both_legs_once_and_releases_the_short(policy, we
     assert not host.decisions[3]["inputs"]["contributions"]
 
     events = rows()
-    for capability in ("contract-bars-5m", "contract-day"):
+    for capability in ("future-bar-minute", "future-bar"):
         for row in events[capability]:
             if row["symbol"] == "CFFEX.IF2503":
                 row.update(symbol="CFFEX.IH2503", subject="IH")
-                if capability == "contract-day":
+                if capability == "future-bar":
                     row["product"] = "IH"
     replay = WeightReplay(
         host.products,
@@ -648,3 +704,451 @@ def test_unranked_member_reserves_cash_without_claiming_a_listed_contract(monkey
 
     with pytest.raises(BatchError, match="missing composite instrument resolution"):
         host.bind_members(snapshots, {"CFFEX.IM*1": (object(), (cell,))})
+
+
+def test_native_snapshot_evidence_uses_published_decision_view():
+    from joseph_alpha.components import EqualWeight
+    from joseph_alpha.signals import StrategyIntent, StrategySnapshot
+
+    class Native(WeightStrategy):
+        products = ("SHFE.ag",)
+        primary_instrument = "SHFE.ag%1"
+        timezone = "Asia/Shanghai"
+        clock = "future-bar"
+        planning = "calendar"
+        decision_timing = "next_close"
+
+        def decide(self, as_of, view):
+            raise AssertionError
+
+        def publish(self, as_of, view, *, strategy_id):
+            self.view = view
+            self.snapshot = StrategySnapshot(
+                strategy_id,
+                as_of,
+                (StrategyIntent(strategy_id, self.primary_instrument, 1, 1, 1, as_of),),
+            )
+            return self.snapshot
+
+        def selection_evidence(self, as_of, view):
+            assert view is self.view
+            return {
+                self.primary_instrument: {
+                    "selector": self.primary_instrument,
+                    "product": self.products[0],
+                    "physical_symbol": "SHFE.ag2502",
+                }
+            }
+
+    strategy = Native()
+    host = FuturesHost({"native": strategy}, EqualWeight(gross=1))
+    host.plan([DAY], [])
+    view = SimpleNamespace(verified_clock=host.clock, rows=lambda clock: [])
+    host.decide_composite(STAMP, view)
+    assert host.latest["native"] is strategy.snapshot
+    assert host.selector_evidence[strategy.primary_instrument]["physical_symbol"] == "SHFE.ag2502"
+    assert host.decisions[0]["inputs"]["contributions"][0]["source"] == "native"
+
+
+def test_snapshot_evidence_cannot_mutate_the_published_snapshot():
+    from joseph_alpha.components import EqualWeight
+    from joseph_alpha.signals import StrategyIntent, StrategySnapshot
+
+    class Native(WeightStrategy):
+        products = ("SHFE.ag",)
+        primary_instrument = "SHFE.ag%1"
+        timezone = "Asia/Shanghai"
+        clock = "future-bar"
+        planning = "calendar"
+        decision_timing = "next_close"
+
+        def decide(self, as_of, view):
+            raise AssertionError
+
+        def publish(self, as_of, view, *, strategy_id):
+            self.snapshot = StrategySnapshot(
+                strategy_id,
+                as_of,
+                (StrategyIntent(strategy_id, self.primary_instrument, 1, 1, 1, as_of),),
+            )
+            return self.snapshot
+
+        def selection_evidence(self, as_of, view):
+            object.__setattr__(self.snapshot, "intents", ())
+            return {self.primary_instrument: {"selector": self.primary_instrument}}
+
+    host = FuturesHost({"native": Native()}, EqualWeight(gross=1))
+    host.plan([DAY], [])
+    with pytest.raises(ValueError, match="mutat"):
+        host.decide_composite(
+            STAMP, SimpleNamespace(verified_clock=host.clock, rows=lambda clock: [])
+        )
+    assert host.latest == {} and host.decisions == []
+
+
+def test_native_host_without_incremental_clock_uses_common_admission():
+    from joseph_alpha.components import EqualWeight
+
+    class Native(WeightStrategy):
+        products = ("SHFE.ag",)
+        primary_instrument = "SHFE.ag%1"
+        timezone = "Asia/Shanghai"
+        clock = "future-bar"
+        planning = "calendar"
+        decision_timing = "next_close"
+
+        def decide(self, as_of, view):
+            raise AssertionError
+
+        def publish(self, as_of, view, *, strategy_id):
+            return None
+
+    host = FuturesHost({"native": Native()}, EqualWeight(gross=1))
+    host.plan([DAY], [])
+    assert host.incremental_clock_request() is None
+
+
+def test_snapshot_evidence_cannot_mutate_strategy_state():
+    from joseph_alpha.components import EqualWeight
+    from joseph_alpha.signals import StrategyIntent, StrategySnapshot
+
+    class Native(WeightStrategy):
+        products = ("SHFE.ag",)
+        primary_instrument = "SHFE.ag%1"
+        timezone = "Asia/Shanghai"
+        clock = "future-bar"
+        planning = "calendar"
+        decision_timing = "next_close"
+
+        def __init__(self):
+            super().__init__()
+            self.counter = 0
+
+        def decide(self, as_of, view):
+            raise AssertionError
+
+        def publish(self, as_of, view, *, strategy_id):
+            return StrategySnapshot(
+                strategy_id,
+                as_of,
+                (StrategyIntent(strategy_id, self.primary_instrument, 1, 1, 1, as_of),),
+            )
+
+        def selection_evidence(self, as_of, view):
+            self.counter += 1
+            return {self.primary_instrument: {"selector": self.primary_instrument}}
+
+    strategy = Native()
+    host = FuturesHost({"native": strategy}, EqualWeight(gross=1))
+    host.plan([DAY], [])
+    with pytest.raises(ValueError, match="mutat"):
+        host.decide_composite(
+            STAMP, SimpleNamespace(verified_clock=host.clock, rows=lambda clock: [])
+        )
+    assert strategy.counter == 0
+    assert host.latest == {} and host.decisions == []
+
+
+def test_missing_selector_evidence_error_names_selector_through_batch():
+    from joseph_alpha.components import EqualWeight
+    from joseph_alpha.signals import StrategyIntent, StrategySnapshot
+
+    from joseph_mini.batch import BatchError, _call_weight_decision
+
+    class Native(WeightStrategy):
+        products = ("SHFE.ag",)
+        primary_instrument = "SHFE.ag%1"
+        timezone = "Asia/Shanghai"
+        clock = "future-bar"
+        planning = "calendar"
+        decision_timing = "next_close"
+
+        def decide(self, as_of, view):
+            raise AssertionError
+
+        def publish(self, as_of, view, *, strategy_id):
+            return StrategySnapshot(
+                strategy_id,
+                as_of,
+                (StrategyIntent(strategy_id, self.primary_instrument, 1, 1, 1, as_of),),
+            )
+
+        def selection_evidence(self, as_of, view):
+            return {}
+
+    host = FuturesHost({"native": Native()}, EqualWeight(gross=1))
+    host.plan([DAY], [])
+    with pytest.raises(BatchError, match=r"SHFE\.ag%1"):
+        _call_weight_decision(
+            host, STAMP, SimpleNamespace(verified_clock=host.clock, rows=lambda clock: [])
+        )
+
+
+def test_native_two_roles_keep_contributions_with_matching_selector_evidence():
+    from joseph_alpha.components import EqualWeight
+    from joseph_alpha.signals import StrategyIntent, StrategySnapshot
+
+    class Role(WeightStrategy):
+        products = ("SHFE.ag",)
+        primary_instrument = "SHFE.ag%1"
+        timezone = "Asia/Shanghai"
+        clock = "future-bar"
+        planning = "calendar"
+        decision_timing = "next_close"
+
+        def __init__(self, rank):
+            super().__init__()
+            self.rank = rank
+
+        def decide(self, as_of, view):
+            raise AssertionError
+
+        def publish(self, as_of, view, *, strategy_id):
+            self._published_view = view
+            return StrategySnapshot(
+                strategy_id,
+                as_of,
+                (StrategyIntent(strategy_id, self.primary_instrument, self.rank, 1, 1, as_of),),
+            )
+
+        def selection_evidence(self, as_of, view):
+            assert view is self._published_view
+            return {
+                self.primary_instrument: {
+                    "selector": self.primary_instrument,
+                    "product": self.products[0],
+                    "physical_symbol": "SHFE.ag2502",
+                }
+            }
+
+    host = FuturesHost({"a": Role(1), "b": Role(1)}, EqualWeight(gross=1))
+    host.plan([DAY], [])
+    result = host.decide_composite(
+        STAMP, SimpleNamespace(verified_clock=host.clock, rows=lambda capability: [])
+    )
+    assert len(result) == 1 and result[0]["weight"] > 0
+    contributions = host.decisions[0]["inputs"]["contributions"]
+    assert [(item["source"], item["rank"]) for item in contributions] == [("a", 1), ("b", 1)]
+
+
+def test_daily_product_weight_cannot_choose_between_selectors():
+    from joseph_mini.daily_futures import selection_day_decisions
+
+    strategy = SimpleNamespace(universe=("SHFE.ag%1", "SHFE.ag*1"), products=("SHFE.ag", "SHFE.ag"))
+    decision = SimpleNamespace(composite=None, weights=(("SHFE.ag", 1.0),))
+    with pytest.raises(ValueError, match="ambiguous product SHFE.ag"):
+        selection_day_decisions(DAY, (DAY,), STAMP, strategy, None, ([decision], None), set(), {})
+
+
+def run_contribution_roll(omit_exit_evidence=False, unfinished_exit=False, empty_day=False):
+    from joseph_alpha import WeightStrategy
+    from joseph_alpha.components import EqualWeight
+    from joseph_alpha.signals import StrategyIntent, StrategySnapshot
+
+    from joseph_mini.daily_futures import reconcile_held_selectors, selection_day_decisions
+    from joseph_mini.weights import WeightDecision
+
+    first, second = "CFFEX.IF%1", "CFFEX.IF*1"
+    active_days = {date(2025, 1, 2), date(2025, 1, 3)}
+    all_days = (*sorted(active_days), date(2025, 1, 6), date(2025, 1, 7))
+    evidence_calls = []
+
+    class Role(WeightStrategy):
+        products = ("CFFEX.IF",)
+        timezone = "UTC"
+        clock = "future-bar"
+        planning = "calendar"
+        decision_timing = "next_close"
+
+        def __init__(self, selector, active):
+            super().__init__()
+            self.primary_instrument = selector
+            self.additional_instruments = ()
+            self.active = active
+
+        def decide(self, as_of, view):
+            raise AssertionError("native strategy uses publish")
+
+        def publish(self, as_of, view, *, strategy_id):
+            if empty_day and as_of.date() == date(2025, 1, 7):
+                return None
+            intents = ()
+            if self.active or as_of.date() in active_days:
+                intents = (StrategyIntent(strategy_id, self.primary_instrument, 1, 1, 1, as_of),)
+            return StrategySnapshot(strategy_id, as_of, intents)
+
+        def selection_evidence(self, as_of, view):
+            evidence_calls.append((self.primary_instrument, as_of.date()))
+            if not self.active and as_of.date() > date(2025, 1, 6):
+                return {}
+            if not self.active and as_of.date() == date(2025, 1, 6) and omit_exit_evidence:
+                return {}
+            return {
+                self.primary_instrument: {
+                    "selector": self.primary_instrument,
+                    "product": self.products[0],
+                    "physical_symbol": "CFFEX.IF2502"
+                    if as_of.date() < date(2025, 1, 6)
+                    else "CFFEX.IF2503",
+                }
+            }
+
+    first_role = Role(first, active=False)
+    second_role = Role(second, active=True)
+    host = FuturesHost(
+        {"a": first_role, "b": second_role}, EqualWeight(gross=1), allow_duplicate_products=True
+    )
+    host.plan(list(all_days), [date(2024, 12, 31)])
+    replay = SimpleNamespace(_selector_snapshots={}, _daily_snapshots={})
+    snapshots = {}
+    calendar = (date(2024, 12, 31), *all_days)
+    for day in all_days:
+        cutoff = datetime.fromisoformat(f"{day.isoformat()}T07:00:00+00:00")
+        view = SimpleNamespace(verified_clock=host.clock, rows=lambda clock: [])
+        rows = host.decide_composite(cutoff, view)
+        carried = set()
+        if day > date(2025, 1, 2):
+            carried = {"CFFEX.IF2502" if day < date(2025, 1, 7) else "CFFEX.IF2503"}
+            if unfinished_exit and day == date(2025, 1, 7):
+                carried.add("CFFEX.IF2502")
+        decisions = [WeightDecision(cutoff, (), tuple(rows))]
+        selection_day_decisions(
+            day,
+            calendar,
+            cutoff,
+            host,
+            replay,
+            (decisions, {}),
+            carried,
+            snapshots,
+        )
+        contract = "CFFEX.IF2502" if day < date(2025, 1, 6) else "CFFEX.IF2503"
+        positions = (SimpleNamespace(symbol=contract, direction="LONG", quantity=1.0),)
+        opportunities = [] if empty_day and day == date(2025, 1, 7) else [(contract, 1.0)]
+        unfinished = set()
+        if unfinished_exit and day == date(2025, 1, 6):
+            positions = (SimpleNamespace(symbol="CFFEX.IF2502", direction="LONG", quantity=1.0),)
+            unfinished.add("CFFEX.IF2502")
+        reconcile_held_selectors(
+            host,
+            decisions,
+            positions,
+            unfinished,
+            opportunities,
+            snapshot_history=replay._selector_snapshots,
+            day=day,
+        )
+    return host, evidence_calls, replay
+
+
+def test_contribution_roll_drops_only_exited_selector_from_held_evidence():
+    host, evidence_calls, replay = run_contribution_roll()
+    assert host.held_selectors == {"CFFEX.IF*1"}
+    assert [day for selector, day in evidence_calls if selector == "CFFEX.IF%1"] == [
+        date(2025, 1, 2),
+        date(2025, 1, 3),
+        date(2025, 1, 6),
+        date(2025, 1, 7),
+    ]
+    assert replay._selector_snapshots[(date(2025, 1, 7), "CFFEX.IF*1")].contract == "CFFEX.IF2503"
+
+
+def test_contribution_roll_still_requires_exit_day_evidence():
+    with pytest.raises(ValueError, match=r"CFFEX\.IF%1"):
+        run_contribution_roll(omit_exit_evidence=True)
+
+
+def test_contribution_roll_keeps_unfinished_exit_evidence():
+    with pytest.raises(ValueError, match=r"CFFEX\.IF%1"):
+        run_contribution_roll(unfinished_exit=True)
+
+
+def test_contribution_roll_empty_decision_reads_current_held_evidence():
+    host, evidence_calls, replay = run_contribution_roll(empty_day=True)
+    assert host.held_selectors == {"CFFEX.IF*1"}
+    assert ("CFFEX.IF*1", date(2025, 1, 7)) in evidence_calls
+    assert replay._selector_snapshots[(date(2025, 1, 7), "CFFEX.IF*1")].contract == "CFFEX.IF2503"
+
+
+def test_reconciliation_uses_signed_short_targets():
+    from joseph_mini.daily_futures import reconcile_held_selectors
+    from joseph_mini.trading.models import Position
+
+    selector = "CFFEX.IF*1"
+    cutoff = datetime.fromisoformat("2025-01-07T07:00:00+00:00")
+    decisions = [WeightDecision(cutoff, (), ({"selector": selector, "weight": -0.2},))]
+    position = Position(
+        symbol="CFFEX.IF2503",
+        direction="SHORT",
+        quantity=2,
+        yd_quantity=2,
+        avg_price=3000,
+        open_trading_date=date(2025, 1, 7),
+        margin=0,
+        unrealized_pnl=0,
+    )
+    strategy = SimpleNamespace(held_selectors={"CFFEX.IF%1"})
+    reconcile_held_selectors(
+        strategy,
+        decisions,
+        (position,),
+        frozenset(),
+        [("CFFEX.IF2503", -2.0)],
+        snapshot_history={
+            (date(2025, 1, 6), "CFFEX.IF%1"): SimpleNamespace(contract="CFFEX.IF2503"),
+            (date(2025, 1, 7), selector): SimpleNamespace(contract="CFFEX.IF2503"),
+        },
+        day=date(2025, 1, 7),
+    )
+    assert strategy.held_selectors == {selector}
+
+
+def test_reconciliation_uses_final_selector_weight_and_zero_target():
+    from joseph_mini.daily_futures import reconcile_held_selectors
+
+    selector = "CFFEX.IF%1"
+    cutoff = datetime.fromisoformat("2025-01-07T07:00:00+00:00")
+    decisions = [
+        WeightDecision(cutoff, (), ({"selector": selector, "weight": 0.2},)),
+        WeightDecision(cutoff, (), ({"selector": selector, "weight": 0.0},)),
+    ]
+    strategy = SimpleNamespace(held_selectors={selector})
+    reconcile_held_selectors(
+        strategy,
+        decisions,
+        (),
+        frozenset(),
+        [("CFFEX.IF2503", 2.0), ("CFFEX.IF2503", 0.0)],
+        snapshot_history={(date(2025, 1, 7), selector): SimpleNamespace(contract="CFFEX.IF2503")},
+        day=date(2025, 1, 7),
+    )
+    assert strategy.held_selectors == set()
+
+
+def test_reconciliation_retains_only_selectors_with_unfinished_contracts():
+    from joseph_mini.daily_futures import reconcile_held_selectors
+
+    first, second = "CFFEX.IF%1", "CFFEX.IF*1"
+    cutoff = datetime.fromisoformat("2025-01-07T07:00:00+00:00")
+    decisions = [
+        WeightDecision(
+            cutoff,
+            (),
+            ({"selector": first, "weight": 0.0}, {"selector": second, "weight": 0.2}),
+        )
+    ]
+    strategy = SimpleNamespace(held_selectors={first, second})
+    reconcile_held_selectors(
+        strategy,
+        decisions,
+        (SimpleNamespace(symbol="CFFEX.IF2503", direction="LONG", quantity=1.0),),
+        frozenset({"CFFEX.IF2503"}),
+        [("CFFEX.IF2502", 0.0), ("CFFEX.IF2503", 1.0)],
+        snapshot_history={
+            (date(2025, 1, 6), first): SimpleNamespace(contract="CFFEX.IF2502"),
+            (date(2025, 1, 7), first): SimpleNamespace(contract="CFFEX.IF2502"),
+            (date(2025, 1, 7), second): SimpleNamespace(contract="CFFEX.IF2503"),
+        },
+        day=date(2025, 1, 7),
+    )
+    assert strategy.held_selectors == {second}

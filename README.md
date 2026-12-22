@@ -4,35 +4,27 @@ Trading core for the joseph-* family: runtime, portfolio, account, OMS, hard-ris
 loop; orders travel through a trading gateway. **One real account has one active JO execution
 authority at a time**, and Runtime alone owns the account HALT latch.
 
-Route A (dismantle-and-adopt), Project `joseph-build` #6:
-
-- Receive mature modules from the dismantle line (#862), one unit at a time. Each handover names
-  ownership, the exact commit, how existing entry points migrate, and what ran in isolation.
-- A unit counts as adopted only when the clean-environment proof passes: install and start without
-  the package, then install it and verify every supported entry point and must-run test.
-- Strategy-specific replay and experimentation remain in the private sandbox; mini owns only
-  reusable execution and the gateway seam.
+Mini owns reusable execution and the gateway seam; strategy-specific replay and experimentation
+are outside Mini.
 
 Boundaries:
 
 - `joseph-api` supplies the shared data model; `joseph-dal` supplies pinned revisions;
   `joseph-alpha` supplies factor/strategy definitions and the pure-Python backend.
-- The trading gateway protocol is public and lives in `joseph-trading-gw`; bar fills are its
-  `NaiveBarGateway` plugin, and tick fills are the private tick kernel, a plugin of the same protocol.
+- The trading gateway protocol lives in `joseph-trading-gw`; bar fills are its `NaiveBarGateway`
+  plugin, and tick fills use a plugin of the same protocol.
 - A live venue is a gateway plugin; none ships yet, and a plugin never owns JO orders.
-- Evidence attaches to GitHub Issues as run manifests; no report trees in this repository.
 
 ## Local hooks
 
 Run `uv sync --locked --extra dev`, then `.venv/bin/pre-commit install && .venv/bin/pre-commit install --hook-type pre-push`.
-The `keywords/public-boundary.txt` file holds publishable markers only; private-term scanning runs in the private hub on the PR head.
+The `keywords/public-boundary.txt` file holds publishable markers only.
 
 ## Reproduce the public boundary check
 
-Run the private dev CLI with `check-keywords keywords/public-boundary.txt .`.
-Run the checker from a clean checkout to reproduce CI. It reads paths from the
-Git index and content from the working tree. A run with local changes cannot
-verify the staged snapshot.
+Include every intended path in the Git index, then run `python3 -I .github/check_public.py`.
+The checker reads both paths and blob content from the index; unstaged and untracked content is not
+covered.
 
 ## Run a configured batch
 
@@ -159,7 +151,9 @@ How orders travel:
   a weight strategy's declared `decision_timing`, is held by the gateway and filled at the open of
   the contract's next bar: the next bar of the day, or the first bar of the next trading day
   across a session boundary, on the admission of its decision. An order still held when the
-  window ends is cancelled with the reason `window end`. Finalization orders use `same_close`.
+  window ends is cancelled with the reason `window end`. `next_close` holds each intent until the
+  following trading session's close and fills it from that instrument's admitted daily row.
+  Finalization orders use `same_close`.
 - The legs of a roll leave together, the closing legs first and the opening leg waiting for them;
   an opening leg whose closing leg did not fill is cancelled with `dependency unfilled`.
 - A cancelled order's published reason is the owner's when the risk re-check asked for the
@@ -179,8 +173,9 @@ revision directories) or `dal.replay_manifests` (capability to DAL manifest file
 for each capability with one selected provider each. For a provider requiring a caller
 expected record, set `dal.expected_records` to a trusted JSON RevisionRecord file for
 that capability, independently of the revision receipt. The record is passed to DAL
-when admitting the corresponding `dal.revisions` entry. Do not set an expected record for
-`contract-authority`; its separate authority receipt is verified instead.
+when admitting the corresponding `dal.revisions` entry. A historical authority receipt
+requires an independent expected record keyed by `future-contract-authority`; its original
+receipt identity is preserved.
 
 With `dal.revisions`, Mini admits each capability's pinned revisions once for the
 whole run before the first session, strictly and from that one provider, and scopes every
@@ -198,15 +193,20 @@ request; the run provenance retains the original admission. This constrains supp
 not direct filesystem access by in-process plugins.
 
 Published-only providers of contract days, contract or index five-minute bars, contract
-catalogs or observations require one file provider in `dal.sources.contract-authority`.
+catalogs or observations require one file provider in `dal.sources.future-contract-authority`.
 The authority receipt identifies the allowed source revisions. Mini verifies its files,
 checks coverage including warmup days, and validates the admitted market revisions against
 its lineage. Other providers can omit the authority unless they opt into this path.
+A selected historical index-minute adapter also requires authority; standalone spot-minute
+sources do not. In a governed futures window, an ambiguous published-only spot-minute source
+is rejected unless an independently verified original record identifies an index source.
 
-- To pin the authority, set `dal.revisions.contract-authority: [revisions/authority]`
+- To pin the authority, set `dal.revisions.future-contract-authority: [revisions/authority]`
   to one revision directory relative to the configuration file or an absolute path.
-  This works alongside automatic market lookup or fully pinned replay. An invalid pin
-  fails even if the environment points to a valid receipt.
+  This works alongside automatic market lookup or fully pinned replay. For a historical
+  `contract-authority` receipt, also supply its independent original record under
+  `dal.expected_records.future-contract-authority`. An invalid pin fails even if the
+  environment points to a valid receipt.
 - Without this pin, set `JOSEPH_DAL_AUTHORITY` to a revision directory under the DAL
   cache root. Relative environment paths start at that root. Mini records this choice
   as unpinned. Missing or invalid authority inputs stop the run before market replay.
@@ -217,7 +217,7 @@ receipt and `pinned` flag. Before comparing two published batches, pass both res
 from `read_results` to `joseph_mini.comparison.require_pinned_authorities(baseline, candidate)`.
 Both sides must have verifiable pin records.
 
-When automatic sources include `contract-authority`, Mini admits the configured
+When automatic sources include `future-contract-authority`, Mini admits the configured
 file-only market inputs for the window. Session reads
 use the first provider that covers the requested scope; an optional missing cell
 becomes an error when a session requires it. Before replay, Mini reads each admitted
@@ -240,14 +240,14 @@ capital over the number of instances) before planning or data admission, and the
 against that share. A weight strategy is never bound, and no strategy is handed the account or
 the commission schedule. A strategy declares neither capital nor commission itself; the account and gateway own those settings. It declares DAL coverage cells and prepares day
 plans from validated data. A strategy with `planning = "calendar"` and an integer
-`warmup_sessions` has its sessions derived from an admitted `trading_calendar` before
+`warmup_sessions` has its sessions derived from an admitted `trading-calendar` before
 its data demands. Mini owns date ordering, day replay, finalization and result
 publication; a result records its run metadata and the orders, decisions and
 allocations behind each fill. The `actions` trace table records risk cancellations with
 `trading_date`, `timestamp`, `order_id`, `decision_id`, `action`, `reason`,
 `required_margin`, and `available_margin`. The precomputed target path runs through the day
-engine with the configured lot policy; a weight strategy's `decision_timing` selects `same_close` or
-`next_open` as described under Gateway setting. Use `joseph-mini runtime-check` for the existing runtime
+engine with the configured lot policy; a weight strategy's `decision_timing` selects `same_close`,
+`next_open`, or `next_close` as described under Gateway setting. Use `joseph-mini runtime-check` for the existing runtime
 diagnostic.
 
 A direct-quantity strategy can implement a synchronous `on_opportunity(context)`
@@ -295,6 +295,39 @@ strategy out of that session's allocation and requires no framework bars. Carrie
 and unfinished orders still require their execution and settlement data. Strategy-declared
 inputs remain subject to preflight. Missing catalog evidence or sessions without bars for a
 selected contract produce a batch error.
+
+For supported futures weight strategies, `universe.symbols` can declare the instruments once:
+
+```yaml
+universe:
+  symbols:
+    - symbol: SHFE.rb@1
+  filters:
+    futures:
+      min_volume: 0
+```
+
+By default, use one symbol per exchange-qualified product. A composite strategy
+can opt into distinct selectors or fixed contracts for the same product:
+
+```yaml
+universe:
+  allow_duplicate_products: true
+  symbols:
+    - symbol: SHFE.ag%1
+    - symbol: SHFE.ag*1
+```
+
+Symbols must still be unique. Decisions must identify each leg by its full symbol.
+A product alone cannot identify a leg when the product repeats. Each selection
+keeps its own evidence. Weights resolving to the same physical contract combine
+before sizing, while different contracts trade separately.
+
+Mini supplies the instruments and products from this list; do not repeat
+`primary_instrument`, `additional_instruments`, or `products` in strategy parameters.
+The futures filter uses the existing DAL selector. This object form currently supports the
+futures entry path; use the existing daily universe list for spot ETF strategies. Nonempty
+`filters.spot` is rejected because spot filtering is not implemented.
 
 With `min_sessions_before_expiry`, supply the published trading calendar
 beyond the replay end for the requested expiry test. Every required day,
@@ -367,7 +400,7 @@ same account budget. An unchanged weight keeps that contract's original
 quantity even if another leg changes or closes. A missing or conflicting
 mapping fails before sizing.
 A fixed physical leg requires a verified catalog scope containing that exact
-contract and a visible contract-day product at the same cutoff. Dynamic
+contract and a visible `future-bar` product at the same cutoff. Dynamic
 selectors provide their catalog scopes; an all-fixed strategy may declare a
 unique `catalog_products` tuple of catalog IDs, or use its `products` tuple
 when those IDs already match the catalog. Catalog scopes select data only;
@@ -438,15 +471,23 @@ per-side rate. Use 0 for zero commission. Without a fixed rate, declare a
 DAL execution-costs source. Futures still require their contract terms.
 Declare the ETFs
 in the universe and a separate whole-share account per daily strategy. A calendar strategy with
-`clock = "daily_bars"` and `decision_timing = "next_close"` supplies
+`clock = "spot-bar"` and `decision_timing = "next_close"` supplies
 long-only weights totaling at most one each session. It may declare warmup sessions
 and a lookback window; its daily bar demands must cover every admitted symbol for
 each warmup and replay session. All symbols must have the same daily close time.
 Use `EqualNotional`, the reference owner, immediate execution and
 `NaiveBarGateway` with explicit participation in (0, 1].
 
-Each daily bar and its fields must arrive by the close. Missing sessions fail validation. Each target uses marked equity
-at the decision close. The owner reserves cash including estimated fees.
+Daily execution requires the provider to supply an explicit `asset_type` of `ETF` for
+trading targets. An explicitly identified `INDEX` can be declared as a read-only auxiliary
+signal; it cannot be traded, and contradictory tradability or asset identity is rejected.
+Missing asset identity is rejected rather than inferred from a symbol.
+
+Each daily bar and its fields must arrive by the close. Missing sessions fail validation. ETF
+weight reviews set targets at the decision close; their existing adapter sizes the basket from
+marked equity and visible prices at the following close. Direct `DailySecurity` cash strategies
+with `next_close` are unsupported and rejected before replay. The owner reserves cash including
+estimated fees.
 A gap that makes the outstanding purchase unaffordable cancels it before
 matching. A fresh decision uses actual holdings. Suspended sessions have no
 capacity. Fills debit or credit trade value and debit the reported fee once.
@@ -467,7 +508,7 @@ the strategy can use the proceeds to buy more. A cancelled purchase leaves
 that opportunity open. A subsequent buy fill restores the usual holding
 rule, as does reaching the target. A zero weight still requests an exit.
 
-An optional `dal.corporate_actions: {source: daily_bars}` selects terms from
+An optional `dal.corporate_actions: {source: spot-bar}` selects terms from
 the same pinned daily revision and requires an independent expected record and
 a provider implementing `verified_daily_terms(config)`. The returned listings
 must cover the universe, events must be in scope and the admitted record must
@@ -475,6 +516,8 @@ match the external pin and cover both warm-up and replay. The notebook reports
 counts across the selected source revision separately from effects on accounts.
 The provider must validate its
 revision and event coverage; missing evidence must not be represented as zero events.
+Without this option, provider listing and suspension terms still apply; unverified
+corporate-action terms are not applied.
 
 ### Composed daily decisions
 
@@ -591,43 +634,24 @@ quote does not establish an exit. Plugin modules exporting `SIGNAL_GENERATORS` o
 `PORTFOLIOS` load only on the composed path; an ordinary plugin that also exports
 them still loads by its ordinary roles.
 
-### Fixed daily futures at the next close
+### Daily futures at the next close
 
-A weight strategy can declare `clock = "futures_bars"` and
-`decision_timing = "next_close"` for one fixed physical contract and product.
-Use whole lots, `NaiveBarGateway` and explicit participation in (0, 1].
-Require a native daily bar for that contract on each planned session.
-Dynamic selection is unsupported. No independent opening observation is needed.
+A weight strategy can declare `decision_timing = "next_close"` for fixed contracts or selectors.
+It declares its native data demands, and common pre-flight admits them before replay. Native
+commodity strategies use the admitted daily observation time and calendar for their decisions;
+they do not require a separate decision-clock source. Use whole lots, `NaiveBarGateway`, and
+explicit participation in (0, 1]. Execution uses each physical contract's admitted `future-bar`
+row; no independent opening observation is needed.
 
-The shared futures host also supports a multi-product strategy with a
-`research-decision-clock` and `next_close`. Its registered data providers must
-offer pinned, admitted research observations, a daily clock and a physical
-contract mapping. The host checks the selection evidence against those inputs
-and freezes the selected contract before submitting an order. A strategy may
-return no update on a session or publish an empty snapshot to exit its holdings;
-missing evidence is an error, not an exit signal. The research path uses the
-declared Asia/Shanghai clock and requires explicit gateway participation and
-`post_close_time` in that local time zone.
-When a research portfolio has multiple child strategies, they must all publish
-an update at the same decision or all return no update. Mixed updates are
-rejected before composition; earlier selection evidence is not reused.
+A selector-based snapshot strategy supplies its selector-to-contract mappings through
+`selection_evidence(as_of, view)` after publishing. The hook receives the same decision view;
+Mini checks selector identity, declared product, and physical contract shape before ordering.
+Missing or inconsistent target or held mappings stop the replay. The strategy owns selection;
+Mini does not rerank its contracts. Snapshots and their contributions remain unchanged. A
+strategy may return no update on a session or publish an empty snapshot to exit holdings.
 
-The day engine's optional `post_settlement_decision_times` settles before these
-decisions while retaining the original observation timestamps. Orders may fill
-only on the next session's actual close and volume. The gateway must explicitly
-support post-close orders; the locked gateway provides this capability through
-its explicit `post_close_time` setting.
-The path rejects missing prices, mappings, costs and known margin inputs. Its
-data and any assumed availability times remain research inputs, not evidence
-of historical order execution.
-For an admitted daily bar, an optional timezone-aware
-`extra.visibility_assumption` sets when its close becomes available to a
-decision; it must not precede the actual close timestamp.
-Research decision records carry the next trading session from the admitted clock
-as their planned execution date, including targets rounded to zero lots. Actual
-fills retain their own times. Research sizing uses a settlement-equity callback;
-its requested and admitted quantities appear in allocations, while the sizing
-table is reserved for actual position-sizer calls.
+For an admitted daily bar, an optional timezone-aware `extra.visibility_assumption` sets when
+its close becomes available to a decision; it must not precede the actual close timestamp.
 
 A decision at the end of a bar is eligible only at the next trading session's
 close. The gateway uses that close and the session volume times participation,
@@ -640,8 +664,9 @@ positions stay in the results without a forced liquidation.
 
 ### Daily futures at the next open
 
-A weight strategy with a `futures_bars` clock and `next_open` uses native daily
-bars keyed by trading date and physical contract. Their fields
+A weight strategy with `next_open` can use native daily bars keyed by trading date
+and physical contract. Its declared clock may use any source identifier; Mini uses the
+admitted event's daily granularity to select the daily-bar adapter. Their fields
 become visible at the supplied bar end. For mainland Chinese futures, the
 exchange must match the contract prefix and the close must fall on the
 declared trading date in Asia/Shanghai. CFFEX bars must also start on that
@@ -657,8 +682,8 @@ The daily high, low, close, and total volume never supply opening liquidity.
 Declare one physical contract or one registered Universe selector as
 `primary_instrument`, one product, and an integer-lot account. A selector resolves
 from the previous session's admitted catalog and observations at the decision
-clock. The strategy still declares its own physical `futures_bars` signal-clock
-cells through `demands`; a selector is not a physical daily-bar cell. The strategy
+clock. The strategy still declares its own physical daily signal-clock cells through
+`demands`; a selector is not a physical daily-bar cell. The strategy
 must provide a suitable signal series across the entire replay. For execution,
 Batch separately admits daily bars and opening observations for the selected
 contract, held contracts, and contracts with unfinished orders. A target decided
@@ -670,17 +695,17 @@ subject to opening capacity and account admission, and fees apply to actual fill
 Configure sources for both capabilities and the selector's catalog and observation
 capabilities when used, and explicitly set the bar gateway's `participation` to a
 value in `(0, 1]`. For example, a test plugin can provide
-`dal.sources.futures_bars: [fixture]`, `dal.sources.futures_open: [fixture]`,
+`dal.sources.daily-signal: [fixture]`, `dal.sources.futures_open: [fixture]`,
 `strategies[].accounts: [simulation]`, and
 `trading_gateway: {klass: NaiveBarGateway, params: {participation: 1.0}}` alongside the
-usual calendar, contract-day and execution-cost sources. The names are plugin
+usual calendar, `future-bar` and execution-cost sources. The names are plugin
 examples, not ready-to-use market data. At the final settlement, an open
 position requires an eligible closing observation; this opening-only path fails
 closed instead of fabricating a closing fill.
 
 A daily selector strategy may opt into history with `selection_history = True` and
 set `lookback_sessions` to the number of return segments. Its `demands()` must
-include exactly one physical `futures_bars` clock cell for each warm-up and replay
+include exactly one physical daily clock cell for each warm-up and replay
 session, including the first session used as the initial price endpoint. In
 `decide(as_of, view)`, `view.selection_history()` returns an immutable tuple of
 rows limited to that lookback. Each row contains `day`, `previous_day`, `selector`,
@@ -746,7 +771,7 @@ Python environment.
 ### Daily research in memory
 
 Use trusted configuration and plugins only. For in-process runs, declare both
-`daily_bars` and `trading_calendar` under `dal.sources` and configure both
+`spot-bar` and `trading-calendar` under `dal.sources` and configure both
 registrations under `dal.providers` with the same exchange calendar.
 Move the old `dal.memory.providers` mapping directly to `dal.providers`.
 Each provider receives its own settings. DAL resolves `cache` from the provider

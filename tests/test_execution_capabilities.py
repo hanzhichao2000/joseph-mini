@@ -49,8 +49,8 @@ def test_unadmitted_execution_capability_stops_before_market_data(tmp_path, monk
     config = load_config(path, start="2025-01-02", end="2025-01-03")
     with pytest.raises(BatchError, match="sample.*missing-bars.*WeightStub"):
         run_batch(config, base_dir=tmp_path / "work", output=tmp_path / "out")
-    assert accessed == ["trading_calendar"]
-    assert provider_calls and set(provider_calls) == {"trading_calendar"}
+    assert accessed == ["trading-calendar"]
+    assert provider_calls and set(provider_calls) == {"trading-calendar"}
     assert len(calls) == 1
 
 
@@ -126,5 +126,5 @@ def test_later_unadmitted_strategy_prevents_all_market_acquisition(tmp_path, mon
     with pytest.raises(BatchError, match="missing.*missing-bars.*WeightStub"):
         run_batch(config, base_dir=tmp_path / "work", output=tmp_path / "out")
     assert len(created) == 2
-    assert admissions == ["trading_calendar", "trading_calendar"]
-    assert acquisitions and set(acquisitions) == {"trading_calendar"}
+    assert admissions == ["trading-calendar", "trading-calendar"]
+    assert acquisitions and set(acquisitions) == {"trading-calendar"}

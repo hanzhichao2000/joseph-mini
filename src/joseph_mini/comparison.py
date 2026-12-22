@@ -10,7 +10,7 @@ def _require_pin(result: PublishedBatch, side: str) -> None:
     marker = (result.run or {}).get("contract_authority")
     if (
         not isinstance(marker, dict)
-        or marker.get("capability") != "contract-authority"
+        or marker.get("capability") not in {"contract-authority", "future-contract-authority"}
         or marker.get("pinned") is not True
     ):
         raise ValueError(error)
@@ -20,7 +20,11 @@ def _require_pin(result: PublishedBatch, side: str) -> None:
     except ValueError as exc:
         raise ValueError(error) from exc
     if (
-        receipt.capability_id != "contract-authority"
+        receipt.capability_id not in {"contract-authority", "future-contract-authority"}
+        or (
+            marker["capability"] == "contract-authority"
+            and receipt.capability_id != "contract-authority"
+        )
         or not receipt.revision_id
         or not receipt.files
         or receipt.content_digest
@@ -34,7 +38,7 @@ def _require_pin(result: PublishedBatch, side: str) -> None:
         authorities = [
             source
             for source in instance["provenance"]
-            if source.get("capability") == "contract-authority"
+            if source.get("capability") == marker["capability"]
         ]
         if (
             len(authorities) != 1

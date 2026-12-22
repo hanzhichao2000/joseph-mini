@@ -356,7 +356,7 @@ class ComposedDecision:
     """Weight strategy whose every review is one Factor, Signal, Strategy and Portfolio pass."""
 
     target_kind = "weights"
-    clock = "daily_bars"
+    clock = "spot-bar"
     decision_timing = "next_close"
     planning = "calendar"
     session_admission = False

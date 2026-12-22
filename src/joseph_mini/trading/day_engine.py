@@ -1827,7 +1827,7 @@ class TradingDayEngine:
             or on_opportunity is not None
             or len(post_settlement_decision_times) != len(opportunities)
             or any(
-                stamp.date() != trading_date or stamp <= settlement_timestamp
+                stamp.date() != trading_date or stamp < settlement_timestamp
                 for stamp in post_settlement_decision_times
             )
         ):

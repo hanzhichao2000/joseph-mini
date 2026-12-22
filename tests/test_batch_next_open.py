@@ -73,7 +73,7 @@ def test_open_change_does_not_change_submission_or_prior_ledger(tmp_path, env, n
     )
     for symbol in ("CFFEX.IF2502", "CFFEX.IF2503"):
         for clock in ("09:55", "10:05"):
-            data["contract-bars-5m"].append(
+            data["future-bar-minute"].append(
                 {
                     "day": "2025-01-02",
                     "subject": "IF",
@@ -87,7 +87,7 @@ def test_open_change_does_not_change_submission_or_prior_ledger(tmp_path, env, n
                 }
             )
     altered = deepcopy(data)
-    for row in altered["contract-bars-5m"]:
+    for row in altered["future-bar-minute"]:
         if row["symbol"] == "CFFEX.IF2502" and row["timestamp"] == shanghai("2025-01-02", "10:05"):
             row["open"] = 3100.0
     left = run(tmp_path, env(data), output="base")
@@ -114,7 +114,7 @@ def test_open_change_does_not_change_submission_or_prior_ledger(tmp_path, env, n
 def with_ih(data):
     ih = "CFFEX.IH2502"
     for day in trading_days():
-        data["contract-day"].append(
+        data["future-bar"].append(
             {
                 "day": day,
                 "subject": "IH",
@@ -137,7 +137,7 @@ def with_ih(data):
             data["example-bars"].append(
                 {"day": day, "subject": "IH", "symbol": "IH", "timestamp": stamp, "close": 3000.0}
             )
-            data["contract-bars-5m"].append(
+            data["future-bar-minute"].append(
                 {
                     "day": day,
                     "subject": "IH",
@@ -232,9 +232,9 @@ def test_a_builder_cannot_suppress_a_resolvable_target(tmp_path, env, next_open,
 def sparse(data, symbol, day, keep):
     """Drop a contract's bars of one day except the given Shanghai clocks."""
     kept = {shanghai(day, clock) for clock in keep}
-    data["contract-bars-5m"] = [
+    data["future-bar-minute"] = [
         row
-        for row in data["contract-bars-5m"]
+        for row in data["future-bar-minute"]
         if not (row["day"] == day and row["symbol"] == symbol) or row["timestamp"] in kept
     ]
 
@@ -256,7 +256,7 @@ def test_a_fill_whose_bar_is_later_waits_for_the_earlier_decision(tmp_path, env,
             }
         )
     for symbol in ("CFFEX.IF2503", "CFFEX.IH2502"):
-        data["contract-bars-5m"].append(
+        data["future-bar-minute"].append(
             {
                 "day": "2025-01-02",
                 "subject": symbol[6:8],
@@ -269,7 +269,7 @@ def test_a_fill_whose_bar_is_later_waits_for_the_earlier_decision(tmp_path, env,
                 "volume": 100.0,
             }
         )
-    data["contract-bars-5m"].append(
+    data["future-bar-minute"].append(
         {
             "day": "2025-01-02",
             "subject": "IF",

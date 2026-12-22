@@ -1,14 +1,14 @@
 """Weight strategies: framework data, daily universe snapshots and portfolio sizing."""
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from itertools import groupby
 from math import isclose, isfinite
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from zoneinfo import ZoneInfo
 
 from joseph_dal import CoverageCell
@@ -20,8 +20,8 @@ if TYPE_CHECKING:
     from joseph_mini.batch import ReplayDay, TargetBuilder
 from joseph_mini.trading.models import Bar, Position
 
-CONTRACT_BARS = "contract-bars-5m"
-CONTRACT_DAY = "contract-day"
+CONTRACT_BARS = "future-bar-minute"
+CONTRACT_DAY = "future-bar"
 
 
 def framework_cells(
@@ -29,7 +29,7 @@ def framework_cells(
 ) -> list[CoverageCell]:
     """Contract-day history and replay-session bars for a product."""
     cells = [CoverageCell(CONTRACT_DAY, day, product) for day in history]
-    cells.extend(CoverageCell(CONTRACT_BARS, day, product) for day in sessions)
+    cells.extend(CoverageCell(CONTRACT_BARS, day, product, 5) for day in sessions)
     return cells
 
 
@@ -57,6 +57,7 @@ class DailySnapshot:
     contract: str | None
     reason: str | None = None
     receipt: Any = None
+    declared_product: str | None = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,17 @@ class WeightDecision:
     as_of: datetime
     weights: tuple[tuple[str, float], ...]
     composite: tuple[Mapping[str, Any], ...] | None = None
+
+
+@dataclass(frozen=True)
+class CashDayPlan:
+    """Engine inputs for one funded cash session, before portfolio funding."""
+
+    day: "ReplayDay"
+    security_actions: Mapping[str, Mapping[str, Any]]
+    lot_size: int
+    suspended: tuple[str, ...]
+    recorded_targets: tuple[tuple[str, float], ...]
 
 
 def _prepare_composite(
@@ -164,7 +176,7 @@ def _fixed_catalog_receipt(
     try:
         for cell, result in catalogs:
             if (
-                getattr(cell, "capability_id", None) != "contract-catalog"
+                getattr(cell, "capability_id", None) != "future-contract-catalog"
                 or getattr(cell, "day", None) != previous_day
                 or not isinstance(getattr(cell, "symbol", None), str)
             ):
@@ -300,6 +312,7 @@ class WeightReplay:
     )
     universe: list[dict[str, Any]] = field(default_factory=list, init=False)
     context: dict[tuple[date, int], dict[str, Any]] = field(default_factory=dict, init=False)
+    cash_decisions: list[dict[str, Any]] = field(default_factory=list, init=False)
     target_counts: dict[date, int] = field(default_factory=dict, init=False)
     gaps: list[dict[str, Any]] = field(default_factory=list, init=False)
     opportunity_sizing: dict[tuple[date, int], tuple[str, float, float, float]] = field(
@@ -315,90 +328,156 @@ class WeightReplay:
         except Exception as exc:
             raise WeightStrategyError("invalid strategy timezone") from exc
 
+    def plan_cash_day(
+        self,
+        day: date,
+        rows: Iterable[Mapping[str, Any]],
+        weights: Sequence[tuple[str, float]] | None,
+        positions: Sequence[Position],
+        *,
+        lot_size: int,
+        auxiliary: Iterable[str] = (),
+    ) -> CashDayPlan:
+        """Convert admitted, normalized cash rows into one funded engine day.
+
+        Suspended rows must already carry their admitted valuation mark; this
+        method never manufactures a price or sizes against an unknown budget.
+        """
+        from joseph_mini.batch import ReplayDay
+
+        if type(lot_size) is not int or lot_size <= 0:
+            raise WeightStrategyError("cash lot size must be a positive integer")
+        excluded = frozenset(auxiliary)
+        bars: dict[str, Bar] = {}
+        actions: dict[str, Mapping[str, Any]] = {}
+        tradable: dict[str, bool] = {}
+        stamps: set[datetime] = set()
+        seen: set[str] = set()
+        for row in rows:
+            symbol = row.get("symbol")
+            if not isinstance(symbol, str) or not symbol or symbol in seen:
+                raise WeightStrategyError("invalid or duplicate cash symbol")
+            seen.add(symbol)
+            if row.get("asset_type") == "INDEX":
+                if symbol not in excluded or row.get("tradable", False) is not False:
+                    raise WeightStrategyError("index cannot be a trading target")
+                continue
+            if row.get("asset_type") != "ETF":
+                raise WeightStrategyError("cash observation requires an explicit ETF identity")
+            stamp = self._clock(row.get("timestamp"))
+            known = self._clock(row.get("known_at"))
+            price, volume = row.get("close"), row.get("volume")
+            split, dividend = row.get("split", 1.0), row.get("dividend", 0.0)
+            trading = row.get("tradable", True)
+            if any(
+                type(v) not in (int, float) or not isfinite(cast(float, v))
+                for v in (price, volume, split, dividend)
+            ):
+                raise WeightStrategyError(f"invalid cash observation for {symbol} on {day}")
+            price, volume = cast(float, price), cast(float, volume)
+            split, dividend = cast(float, split), cast(float, dividend)
+            if (
+                self._row_day(row) != day
+                or stamp is None
+                or known is None
+                or known > stamp
+                or stamp.astimezone(self.zone).date() != day
+                or row.get("subject", symbol) != symbol
+                or type(trading) is not bool
+                or price <= 0
+                or volume < 0
+                or split <= 0
+                or dividend < 0
+            ):
+                raise WeightStrategyError(f"invalid cash observation for {symbol} on {day}")
+            payment = row.get("payment")
+            if dividend:
+                try:
+                    if not isinstance(payment, str) or date.fromisoformat(payment) < day:
+                        raise ValueError
+                except ValueError:
+                    raise WeightStrategyError(f"invalid dividend for {symbol} on {day}") from None
+            if split != 1 and symbol not in excluded and type(row.get("round_up")) is not bool:
+                raise WeightStrategyError(f"missing split rounding for {symbol} on {day}")
+            local = self._local(stamp)
+            stamps.add(local)
+            if symbol in excluded:
+                continue
+            tradable[symbol] = trading
+            bars[symbol] = Bar(
+                symbol=symbol,
+                trading_date=day,
+                share_split=split != 1,
+                timestamp=local,
+                open_time=local,
+                open=price,
+                high=price,
+                low=price,
+                close=price,
+                volume=volume if trading else 0,
+                limit_up=row.get("limit_up"),
+                limit_down=row.get("limit_down"),
+            )
+            if dividend or split != 1:
+                actions[symbol] = {
+                    "dividend": dividend,
+                    "payment": payment,
+                    "split": split,
+                    "round_up": row.get("round_up", False),
+                }
+        if len(stamps) != 1 or not bars:
+            raise WeightStrategyError(f"cash session {day} needs aligned price observations")
+        pairs = tuple(weights) if weights is not None else ()
+        targets = dict(pairs)
+        if (
+            len(targets) != len(pairs)
+            or any(not isinstance(s, str) or not s or s in excluded for s in targets)
+            or any(
+                type(w) not in (int, float) or not isfinite(w) or w < 0 for w in targets.values()
+            )
+            or sum(targets.values()) > 1
+        ):
+            raise WeightStrategyError("invalid funded target")
+        held = {p.symbol for p in positions if p.quantity}
+        required = held | {s for s, weight in pairs if weight > 0}
+        missing = sorted(required - bars.keys())
+        if missing:
+            raise WeightStrategyError(f"missing cash price for {missing[0]} on {day}")
+        suspended = (
+            tuple(sorted(s for s in required if not tradable[s])) if weights is not None else ()
+        )
+        members = [(s, weight) for s, weight in pairs if weight > 0]
+        named = {s for s, _ in members}
+        recorded = (
+            tuple(members + [(s, 0.0) for s in bars if s not in named])
+            if weights is not None
+            else ()
+        )
+        opportunities = (
+            [(s, weight, {s}, bars) for s, weight in recorded]
+            if weights is not None and not suspended
+            else []
+        )
+        local = next(iter(stamps))
+        return CashDayPlan(
+            ReplayDay(
+                opportunities,
+                {symbol: bar.close for symbol, bar in bars.items()},
+                dict.fromkeys(bars, 0.0),
+                dict.fromkeys(bars, 1.0),
+                local,
+                [bars],
+            ),
+            actions,
+            lot_size,
+            suspended,
+            recorded,
+        )
+
     _daily_snapshots: dict[date, DailySnapshot] = field(default_factory=dict, init=False)
     _selector_snapshots: dict[tuple[date, str], DailySnapshot] = field(
         default_factory=dict, init=False
     )
-
-    def prepare_research_snapshots(
-        self,
-        *,
-        day: date,
-        previous_day: date,
-        cutoff: datetime,
-        calendar: Sequence[date],
-        rows: Sequence[Mapping[str, Any]],
-        evidence: Mapping[str, Any],
-        symbol_maps: Mapping[str, Any],
-    ) -> tuple[DailySnapshot, ...]:
-        """Verify all research claims before binding physical identities for a decision."""
-        import json
-        from hashlib import sha256
-        from importlib.metadata import version
-
-        from joseph_dal.universe_filter import Receipt
-
-        from joseph_mini.daily_futures import verify_research_evidence
-
-        if previous_day >= day or cutoff.utcoffset() is None:
-            raise WeightStrategyError("invalid research snapshot clock")
-        lookback = getattr(self.builder, "lookback_sessions", None)
-        expected_sessions = None
-        if lookback is not None:
-            if type(lookback) is not int or lookback < 0 or day not in calendar:
-                raise WeightStrategyError("invalid research lookback")
-            end = calendar.index(day) + 1
-            if end <= lookback:
-                raise WeightStrategyError("insufficient research warmup")
-            expected_sessions = tuple(d.isoformat() for d in calendar[end - lookback - 1 : end])
-        prepared = []
-        for selector, claim in sorted(evidence.items()):
-            if (
-                not isinstance(claim, Mapping)
-                or selector != claim.get("selector")
-                or claim.get("product") not in self.products
-                or (
-                    expected_sessions is not None
-                    and (
-                        not isinstance(claim.get("sessions"), (list, tuple))
-                        or tuple(claim["sessions"]) != expected_sessions
-                    )
-                )
-            ):
-                raise WeightStrategyError("invalid research snapshot identity")
-            try:
-                physical = verify_research_evidence(
-                    evidence=claim,
-                    calendar=calendar,
-                    as_of=cutoff,
-                    rows=rows,
-                    symbol_maps=symbol_maps,
-                )
-                digest = sha256(
-                    json.dumps(claim, sort_keys=True, separators=(",", ":")).encode()
-                ).hexdigest()
-            except (KeyError, TypeError, ValueError) as exc:
-                raise WeightStrategyError("invalid research selection evidence") from exc
-            receipt = Receipt(
-                "research",
-                "point_in_time_window",
-                selector,
-                self.instance or self.identity,
-                (("evidence_sha256", digest),),
-                (f"sha256:{digest}",),
-                day,
-                previous_day,
-                cutoff,
-                version("joseph-dal"),
-            )
-            prepared.append(
-                DailySnapshot(day, previous_day, selector, cutoff, physical, receipt=receipt)
-            )
-        for snapshot in prepared:
-            self._selector_snapshots[(day, snapshot.selector)] = snapshot
-        if prepared:
-            self._daily_snapshots[day] = prepared[0]
-        return tuple(prepared)
 
     def prepare_snapshot(
         self,
@@ -644,8 +723,8 @@ class WeightReplay:
         unfinished_contracts: Iterable[str] = (),
     ) -> "ReplayDay":
         """Build the engine's day using its prepared daily snapshot."""
-        research = getattr(self.builder, "clock", None) == "research-decision-clock"
-        if research:
+        post_close = getattr(self.builder, "decision_timing", None) == "next_close"
+        if post_close:
             decisions = tuple(d for d in decisions if d.weights or d.composite)
         self.target_counts[day] = sum(
             len(decision.composite) if decision.composite is not None else len(decision.weights)
@@ -974,7 +1053,7 @@ class WeightReplay:
             )
             if final_bar != session_end and not (final_bar is None and empty_universe):
                 raise WeightStrategyError(f"incomplete session close bars for {day}")
-            checked_stamps = stamps - decision_stamps if research else stamps | decision_stamps
+            checked_stamps = stamps - decision_stamps if post_close else stamps | decision_stamps
             if settlement_timestamp.date() != day or any(
                 stamp >= settlement_timestamp for stamp in checked_stamps
             ):
@@ -989,20 +1068,21 @@ class WeightReplay:
         settlement_prices = self._settlement_prices(day_rows, required, day, settlement_cutoff)
         fill_cutoff = self._aware(min(stamps, default=settlement_timestamp))
         post_rates: dict[str, float] = {}
-        if research and opportunity_times:
+        if post_close and opportunity_times:
             index = self.calendar.index(day)
-            if index + 1 >= len(self.calendar):
-                raise WeightStrategyError("research decision requires the next trading session")
-            next_day = self.calendar[index + 1]
-            decision_cutoff = self._aware(min(opportunity_times))
-            post_rates = {
-                name: float(self._economic_field(next_day, name, "margin_rate", decision_cutoff))
-                for name in required
-            }
+            if index + 1 < len(self.calendar):
+                next_day = self.calendar[index + 1]
+                decision_cutoff = self._aware(min(opportunity_times))
+                post_rates = {
+                    name: float(
+                        self._economic_field(next_day, name, "margin_rate", decision_cutoff)
+                    )
+                    for name in required
+                }
         rates = {
             name: (
                 post_rates[name]
-                if research and name not in carried and name in post_rates
+                if post_close and name not in carried and name in post_rates
                 else float(self._economic_field(day, name, "margin_rate", settlement_cutoff))
             )
             for name in required
@@ -1016,7 +1096,7 @@ class WeightReplay:
                 )
                 for name in required
             }
-            if research
+            if post_close
             else rates
         )
         replay = ReplayDay(
@@ -1032,13 +1112,13 @@ class WeightReplay:
             economic_updates=economic_updates,
             fill_margin_rates=(
                 initial_rates
-                if research
+                if post_close
                 else {
                     name: float(self._economic_field(day, name, "margin_rate", fill_cutoff))
                     for name in required
                 }
             ),
-            decision_times=opportunity_times if research else (),
+            decision_times=opportunity_times if post_close else (),
             post_settlement_margin_rates=post_rates,
         )
         return replay
@@ -1046,7 +1126,7 @@ class WeightReplay:
     def _opportunity(self, day: date, timestamp: datetime, managed: set[str]) -> dict[str, Bar]:
         as_of = (
             self._aware(timestamp)
-            if getattr(self.builder, "clock", None) == "research-decision-clock"
+            if getattr(self.builder, "decision_timing", None) == "next_close"
             else None
         )
         return {name: self._bar(day, timestamp, name, as_of) for name in sorted(managed)}
@@ -1162,7 +1242,7 @@ class WeightReplay:
         if (
             key not in self.bars
             and as_of is not None
-            and getattr(self.builder, "clock", None) == "research-decision-clock"
+            and getattr(self.builder, "decision_timing", None) == "next_close"
         ):
             candidates = [
                 bar.timestamp
@@ -1230,6 +1310,8 @@ class _Context:
 
     def main(self, product: str, as_of: datetime) -> str | None:
         self._require_cutoff(as_of)
+        if self._replay.products.count(product) > 1:
+            raise WeightStrategyError(f"ambiguous product {product} requires explicit selectors")
         if self._snapshot is not None:
             selector = self._snapshot.selector
             instrument = selector.rsplit(".", 1)[-1]
@@ -1259,7 +1341,7 @@ class _Context:
                         continue
                     if selector == product:
                         matches.append((contract, product))
-            if len(set(matches)) == 1:
+            if len(matches) == 1 and self._replay.products.count(selector) == 1:
                 return matches[0]
         if snapshot is None or snapshot.contract is None:
             raise WeightStrategyError("composite selector has no authoritative mapping")
@@ -1314,9 +1396,9 @@ class _Context:
         if snapshot.contract is None or snapshot.cutoff > as_of:
             raise WeightStrategyError("composite selector is not yet available")
         receipt = snapshot.receipt
-        if receipt is None:
+        if receipt is None and snapshot.declared_product is None:
             raise WeightStrategyError("composite selector lacks authority receipt")
-        if (
+        if receipt is not None and (
             receipt.day != snapshot.day
             or receipt.previous_day != snapshot.previous_day
             or receipt.selector != snapshot.selector
@@ -1327,7 +1409,13 @@ class _Context:
         # Reuse only validated product evidence from the same immutable input window.
         key = (snapshot.contract, snapshot.cutoff)
         if self._visible_products is not None and key in self._visible_products:
-            return self._visible_products[key]
+            cached_product = self._visible_products[key]
+            if (
+                snapshot.declared_product is not None
+                and cached_product != snapshot.declared_product
+            ):
+                raise WeightStrategyError("invalid contract product evidence")
+            return cached_product
         rows = [
             visible
             for day, index in self._replay._contract_indices.get(snapshot.contract, ())
@@ -1343,7 +1431,11 @@ class _Context:
         if len(products) != 1:
             raise WeightStrategyError("missing or conflicting contract product evidence")
         product = next(iter(products))
-        if not isinstance(product, str) or product not in self._replay.products:
+        if (
+            not isinstance(product, str)
+            or product not in self._replay.products
+            or (snapshot.declared_product is not None and product != snapshot.declared_product)
+        ):
             raise WeightStrategyError("invalid contract product evidence")
         if self._visible_products is not None:
             self._visible_products[key] = product
@@ -1362,6 +1454,160 @@ class _Context:
     @property
     def allocation(self) -> _InstanceAllocation:
         return _InstanceAllocation(self._replay)
+
+
+def _ordered_weight_days(
+    strategy: Any,
+    declaration: Any,
+    inputs: Any,
+    days: tuple[date, ...],
+    calendar: tuple[date, ...],
+    keep_views: bool = False,
+    selection_history: list[Any] | None = None,
+) -> Generator[datetime | tuple[list[WeightDecision], dict[datetime, Any]] | None, None, None]:
+    """Deliver each trading day's decisions to the settled-day engine in session order."""
+    from contextlib import closing
+    from itertools import chain
+
+    from joseph_dal.preflight import PreflightResult
+
+    from joseph_mini import batch as batch_module
+
+    host: Any = batch_module
+
+    clock = declaration.clock
+    cells = inputs.strategy_cells[clock]
+    admitted = inputs.admitted.get(clock)
+    shared = isinstance(strategy, host.FuturesHost)
+    verified_clock = None
+    history = None
+    window_clock_provenance: list[dict[str, Any]] = []
+    clock_request = getattr(strategy, "incremental_clock_request", None)
+    if clock_request is not None and selection_history is None:
+        from joseph_mini._clock_admission import _admit_incremental_clock
+
+        try:
+            request = clock_request()
+            if request is not None:
+                grid, fields = request
+                if set(grid) != cells:
+                    raise ValueError("incremental clock grid must cover all declared clock cells")
+                if admitted is None:
+                    window = inputs.windows[clock]
+                    revisions = []
+                    for day in sorted({cell.day for cell in cells}, key=str):
+                        provider, result = window.select(
+                            {cell for cell in cells if cell.day == day}
+                        )
+                        revisions.extend(result.revisions)
+                        window_clock_provenance.append(
+                            host._window_provenance(clock, provider, result, window)
+                        )
+                    admitted = PreflightResult(
+                        host._coalesce_scoped_revisions(revisions), [], {"revisions": []}
+                    )
+                from joseph_dal import verify as dal_verify
+
+                covers = getattr(dal_verify, "replay_verification_covers", None)
+                keep_history = (
+                    set(inputs.strategy_cells) == {clock}
+                    and covers is not None
+                    and covers(scoped.revision for scoped in admitted.revisions)
+                )
+                proof = _admit_incremental_clock(
+                    clock, admitted, grid, fields, keep_history=keep_history
+                )
+                verified_clock, history = proof.capability, proof.history
+                if history is not None and window_clock_provenance:
+                    inputs.provenance.extend(window_clock_provenance)
+                del request, grid
+        except (TypeError, ValueError) as exc:
+            raise host.BatchError(f"incremental clock admission failed: {exc}") from exc
+    if history is not None:
+        for day in days:
+            first_day = host._window_days(day, calendar, declaration.lookback_sessions)[0]
+            start, _ = history.window(first_day, day)
+            first_index, stop = history.window(day, day)
+            yield history.timestamps[first_index] if first_index < stop else None
+            day_decisions: list[WeightDecision] = []
+            day_views: dict[datetime, Any] = {}
+            view = None
+            try:
+                for index in range(first_index, stop):
+                    stamp = history.timestamps[index]
+                    if (
+                        index > first_index
+                        and history.timestamps[index - 1] == stamp
+                        and (shared or host._has_selector_evidence(strategy))
+                    ):
+                        continue
+                    view = host._decision_view(history.view(clock, stamp, start, stop))
+                    recorded = len(getattr(strategy, "decisions", ()))
+                    decision = host._call_weight_decision(strategy, stamp, view)
+                    evidence_hook = getattr(strategy, "selection_evidence", None)
+                    if callable(evidence_hook):
+                        inputs.selector_evidence[stamp] = host._read_selection_evidence(
+                            strategy, stamp, view
+                        )
+                        host._record_selection_evidence(
+                            strategy, recorded, inputs.selector_evidence[stamp]
+                        )
+                    if keep_views:
+                        if stamp in day_views:
+                            raise host.BatchError(f"duplicate decision view at {stamp}")
+                        day_views[stamp] = view
+                    day_decisions.append(decision)
+            except BaseException:
+                day_views.clear()
+                view = None
+                raise
+            view = None
+            yield day_decisions, day_views
+        return
+
+    cache: dict[date, Any] = {}
+    for day in days:
+        decisions: list[WeightDecision] = []
+        day_views = {}
+        with closing(stream := host._weight_events(inputs, clock, host._cells_on(cells, (day,)))):
+            day_events = (
+                (stamp, row)
+                for stamp, row in stream
+                if host._trading_day(row.get("day"), clock) == day
+            )
+            first = next(day_events, None)
+            yield first[0] if first is not None else None
+            try:
+                for stamp, row in chain((first,) if first is not None else (), day_events):
+                    if shared:
+                        known = host._instant(row.get("known_at"))
+                        observed = host._instant(row.get("timestamp"))
+                        if observed is None or observed > stamp or known is None or known > stamp:
+                            raise host.BatchError(f"invalid admitted clock event on {day}")
+                    if (
+                        (shared or host._has_selector_evidence(strategy))
+                        and decisions
+                        and decisions[-1].as_of == stamp
+                    ):
+                        continue
+                    decisions.append(
+                        host._weight_decisions(
+                            strategy,
+                            declaration,
+                            inputs,
+                            day,
+                            calendar,
+                            stamp,
+                            cache,
+                            clock if shared else verified_clock,
+                            day_views if keep_views else None,
+                            selection_history,
+                        )
+                    )
+            except BaseException:
+                day_views.clear()
+                raise
+        yield decisions, day_views
 
 
 def _bars_of_the_day(day_bars: Mapping[str, Sequence[Bar]]) -> dict[datetime, dict[str, Bar]]:

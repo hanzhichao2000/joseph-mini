@@ -3,13 +3,43 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
+from copy import deepcopy
 from datetime import date, datetime
 from types import ModuleType
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from joseph_mini.batch_config import BatchConfig, ConfigError
+from joseph_mini.batch_config import (
+    BatchConfig,
+    ConfigError,
+    UniverseSymbolsConfig,
+    bind_universe_symbols,
+)
 from joseph_mini.decision_host import decision_registries, registered_factory
+
+
+def _read_selection_evidence(strategy: Any, stamp: datetime, view: Any) -> Any:
+    """Call the optional hook without allowing it to change strategy state."""
+    state = deepcopy(vars(strategy), {id(view): view})
+    result = strategy.selection_evidence(stamp, view)
+    if vars(strategy) != state:
+        vars(strategy).clear()
+        vars(strategy).update(state)
+        raise ValueError("selection evidence mutated the strategy")
+    return result
+
+
+def _record_selection_evidence(strategy: Any, start: int, evidence: Any) -> None:
+    for record in getattr(strategy, "decisions", ())[start:]:
+        inputs = record.get("inputs") or {}
+        if not isinstance(inputs, Mapping):
+            raise TypeError("invalid recorded decision inputs")
+        record["inputs"] = dict(inputs, selection_evidence=deepcopy(evidence))
+
+
+class SelectorEvidenceError(ValueError):
+    """A published selector has no usable mapping evidence."""
 
 
 class _Subject:
@@ -19,20 +49,10 @@ class _Subject:
         self.verified_clock = view.verified_clock
 
     def rows(self, clock: str) -> tuple[Any, ...]:
-        return tuple(
-            r
-            for r in self.view.rows(clock)
-            if r["subject"] in self.products
-            or (clock == "research-decision-clock" and r["subject"] is None)
-        )
+        return tuple(r for r in self.view.rows(clock) if r["subject"] in self.products)
 
     def rows_after(self, clock: str, after: datetime) -> tuple[Any, ...]:
-        return tuple(
-            r
-            for r in self.view.rows_after(clock, after)
-            if r["subject"] in self.products
-            or (clock == "research-decision-clock" and r["subject"] is None)
-        )
+        return tuple(r for r in self.view.rows_after(clock, after) if r["subject"] in self.products)
 
 
 class FuturesHost:
@@ -40,7 +60,9 @@ class FuturesHost:
     planning = "calendar"
     session_admission = False
 
-    def __init__(self, children: dict[str, Any], portfolio: Any):
+    def __init__(
+        self, children: dict[str, Any], portfolio: Any, *, allow_duplicate_products: bool = False
+    ):
         self.children = children
         self.portfolio = portfolio
         first = next(iter(children.values()))
@@ -57,7 +79,6 @@ class FuturesHost:
             if (
                 not child.products
                 or len(child.products) != len(instruments)
-                or (len(child.products) != 1 and child.clock != "research-decision-clock")
                 or hasattr(child, "initial_capital")
                 or hasattr(child, "commission_config")
                 or not callable(getattr(child, "publish", None))
@@ -76,15 +97,14 @@ class FuturesHost:
                 )
             ):
                 raise ConfigError(
-                    "shared futures strategies require one synchronous clock and one product each"
+                    "shared futures strategies require one synchronous clock and matched products"
                 )
             for product, instrument in zip(child.products, instruments, strict=True):
-                if product in pairs and pairs[product] != instrument:
+                if pairs.setdefault(instrument, product) != product:
                     raise ConfigError("ambiguous futures product mapping")
-                pairs[product] = instrument
-        self.products = tuple(pairs)
-        self.universe = tuple(pairs.values())
-        if len(set(self.universe)) != len(self.universe):
+        self.universe = tuple(pairs)
+        self.products = tuple(pairs.values())
+        if not allow_duplicate_products and len(set(self.products)) != len(self.products):
             raise ConfigError("ambiguous futures product mapping")
         self.primary_instrument = self.universe[0]
         self.additional_instruments = self.universe[1:]
@@ -104,8 +124,8 @@ class FuturesHost:
         self.decisions: list[dict[str, Any]] = []
         self.latest: dict[str, Any] = {}
         # Strategy claims are retained for the replay to verify against admitted inputs.
-        self.research_evidence: dict[str, Any] = {}
-        self.research_held_selectors: set[str] = set()
+        self.selector_evidence: dict[str, Any] = {}
+        self.held_selectors: set[str] = set()
 
     @property
     def has_listing_budget(self) -> bool:
@@ -126,8 +146,8 @@ class FuturesHost:
         self.latest.clear()
         self._bound_day = None
         self._tradable = self._budget = self.universe
-        self.research_evidence.clear()
-        self.research_held_selectors.clear()
+        self.selector_evidence.clear()
+        self.held_selectors.clear()
         for c in self.children.values():
             c.plan(sessions, warmup_sessions)
 
@@ -215,7 +235,10 @@ class FuturesHost:
         )
 
     def incremental_clock_request(self) -> tuple[dict[Any, Any], set[str]] | None:
-        if self.clock == "research-decision-clock":
+        if any(
+            not callable(getattr(child, "incremental_clock_request", None))
+            for child in self.children.values()
+        ):
             return None
         grid: dict[Any, Any] = {}
         fields: set[str] = set()
@@ -249,48 +272,95 @@ class FuturesHost:
         updates = {}
         evidence: dict[str, Any] = {}
 
+        def merge_evidence(supplied: Any) -> None:
+            for selector in evidence.keys() & supplied.keys():
+                old, new = evidence[selector], supplied[selector]
+                if (
+                    not isinstance(old, dict)
+                    or not isinstance(new, dict)
+                    or any(
+                        old.get(field) != new.get(field)
+                        for field in ("selector", "product", "physical_symbol")
+                    )
+                ):
+                    raise SelectorEvidenceError(
+                        f"conflicting selection evidence for selector {selector}"
+                    )
+            evidence.update(supplied)
+
+        def read_evidence(c: Any, subject: Any, snap: Any) -> Any:
+            get_evidence = getattr(c, "selection_evidence", None)
+            if not callable(get_evidence):
+                raise ValueError("selector strategy requires selection evidence")  # noqa: TRY004
+            original = deepcopy(snap)
+            state = deepcopy(vars(c), {id(subject): subject, id(view): view})
+            supplied = get_evidence(as_of, subject)
+            if snap != original or vars(c) != state:
+                vars(c).clear()
+                vars(c).update(state)
+                raise ValueError("selection evidence mutated the published snapshot or strategy")
+            if not isinstance(supplied, dict):
+                selector = (
+                    snap.intents[0].asset
+                    if snap is not None and snap.intents
+                    else c.primary_instrument
+                )
+                raise SelectorEvidenceError(f"missing selection evidence for selector {selector}")
+            missing_intents = (
+                [item.asset for item in snap.intents if item.asset not in supplied]
+                if snap is not None
+                else []
+            )
+            if missing_intents:
+                raise SelectorEvidenceError(
+                    f"missing selection evidence for selector {missing_intents[0]}"
+                )
+            return supplied
+
         def publications() -> Any:
             for key, child in self.children.items():
                 subject = _Subject(view, child.products)
                 yield key, child, subject, child.publish(as_of, subject, strategy_id=key)
 
         published = publications()
-        if self.clock == "research-decision-clock":
+        has_evidence = any(
+            callable(getattr(child, "selection_evidence", None)) for child in self.children.values()
+        )
+        if has_evidence:
             entries = list(published)
             if any(item[3] is None for item in entries) and any(
                 item[3] is not None for item in entries
             ):
-                raise ValueError("research strategies require synchronized updates")
+                raise ValueError("selector strategies require synchronized updates")
             published = iter(entries)
         for key, c, subject, snap in published:
+            instruments = (c.primary_instrument, *getattr(c, "additional_instruments", ()))
             if snap is None:
+                if has_evidence and self.held_selectors.intersection(instruments):
+                    merge_evidence(read_evidence(c, subject, snap))
                 continue
             if (
                 snap.source != key
                 or snap.as_of != as_of
-                or any(
-                    i.asset not in (c.primary_instrument, *getattr(c, "additional_instruments", ()))
-                    for i in snap.intents
-                )
+                or any(i.asset not in instruments for i in snap.intents)
             ):
                 raise ValueError("invalid strategy snapshot")
             # Keep each index stream warm before its first executable contract.
             if c.primary_instrument not in self._tradable:
                 continue
-            if self.clock == "research-decision-clock":
-                get_evidence = getattr(c, "selection_evidence", None)
-                if not callable(get_evidence):
-                    raise ValueError("research strategy requires selection evidence")
-                supplied = get_evidence(as_of, subject)
-                if not isinstance(supplied, dict) or any(
-                    item.asset not in supplied for item in snap.intents
-                ):
-                    raise ValueError("research strategy omitted selection evidence")
-                if evidence.keys() & supplied.keys():
-                    raise ValueError("conflicting research selection evidence")
-                evidence.update(supplied)
+            if has_evidence:
+                merge_evidence(read_evidence(c, subject, snap))
             updates[key] = snap
         if not updates:
+            if has_evidence:
+                if not self.held_selectors <= set(self._tradable):
+                    raise ValueError("held selector is not tradable")
+                missing = self.held_selectors - evidence.keys()
+                if missing:
+                    raise SelectorEvidenceError(
+                        f"missing selection evidence for selector {min(missing)}"
+                    )
+            self.selector_evidence = evidence
             return []
         current = self.latest | updates
         result = self.portfolio.compose(current, as_of=as_of, universe=self._budget)
@@ -317,30 +387,19 @@ class FuturesHost:
             raise ValueError("invalid portfolio output")
         rows = []
         records = []
-        execution_day = None
-        if self.clock == "research-decision-clock":
-            clocks = [row for row in view.rows(self.clock) if row["day"] == day.isoformat()]
-            if len(clocks) != 1 or clocks[0].get("is_decision_day") is not True:
-                raise ValueError("research update requires an admitted decision session")
-            try:
-                execution_day = date.fromisoformat(clocks[0]["next_trading_day"])
-            except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError("research update requires the next trading session") from exc
-            if execution_day <= day:
-                raise ValueError("research execution session must follow the decision")
-            if not self.research_held_selectors <= set(self._tradable):
-                raise ValueError("held research product is not tradable")
-            if not (set(targets) | self.research_held_selectors) <= evidence.keys():
-                raise ValueError("missing research evidence for a target or held product")
+        if has_evidence:
+            if not self.held_selectors <= set(self._tradable):
+                raise ValueError("held selector is not tradable")
+            missing = (set(targets) | self.held_selectors) - evidence.keys()
+            if missing:
+                raise SelectorEvidenceError(
+                    f"missing selection evidence for selector {min(missing)}"
+                )
         index = self._index if getattr(self, "_day", None) == day else 0
         for product, selector in zip(self.products, self.universe, strict=True):
             if selector not in self._tradable:
                 continue
-            if (
-                self.clock == "research-decision-clock"
-                and selector not in targets
-                and selector not in self.research_held_selectors
-            ):
+            if has_evidence and selector not in targets and selector not in self.held_selectors:
                 continue
             target = targets.get(selector)
             sources = [
@@ -354,7 +413,6 @@ class FuturesHost:
                     "decision_id": f"{day}#{index}",
                     "trading_date": day,
                     "timestamp": local,
-                    **({"execution_date": execution_day} if execution_day is not None else {}),
                     "symbol": product,
                     "weight": weight,
                     "inputs": {
@@ -375,7 +433,7 @@ class FuturesHost:
                 }
             )
         self.latest = current
-        self.research_evidence = evidence
+        self.selector_evidence = evidence
         self.decisions.extend(records)
         self._day = day
         self._index = index
@@ -404,8 +462,15 @@ def bind_futures(
             strategy = registered_factory(registrations, s.klass)
             if strategy is None:
                 raise ConfigError("unregistered strategy class")
-            children[s.id] = strategy(**s.params)
-        hosts[p.id] = FuturesHost(children, factory(**p.params))
+            strategy = strategy(**s.params)
+            bind_universe_symbols(strategy, config)
+            children[s.id] = strategy
+        hosts[p.id] = FuturesHost(
+            children,
+            factory(**p.params),
+            allow_duplicate_products=isinstance(config.universe, UniverseSymbolsConfig)
+            and config.universe.allow_duplicate_products,
+        )
         entries.append(
             group[0].model_copy(
                 update={

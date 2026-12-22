@@ -45,6 +45,15 @@ def test_same_product_instances_lock_independently():
     assert policy.target("IF", "IF1", 0.3, 3000, 300, instance="second") == 1.5
 
 
+def test_share_uses_settled_equity_after_wins_and_losses():
+    policy = EpisodeSizing(1000)
+    assert policy.share(2) == 500
+    policy.at_equity(800)
+    assert policy.share(2) == 400
+    policy.at_equity(1200)
+    assert policy.share(2) == 600
+
+
 def test_negative_weight():
     policy = EpisodeSizing(9_000_000)
     policy.share(3)

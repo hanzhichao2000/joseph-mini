@@ -13,7 +13,7 @@ import sys
 import tempfile
 from datetime import date, datetime, timedelta
 from importlib.util import find_spec
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from typing import ClassVar
 
 import pytest
@@ -26,7 +26,7 @@ from joseph_mini.batch import BatchError, run_batch, runtime_context
 from joseph_mini.batch_cli import main
 from joseph_mini.batch_config import ConfigError, validate_batch_config
 from joseph_mini.batch_results import PublishedBatch
-from joseph_mini.daily_securities import DailySecurity
+from joseph_mini.daily_securities import normalize_daily_rows
 
 SYMBOLS = ("NYSE_ARCA.A", "NYSE_ARCA.B", "NYSE_ARCA.C", "NYSE_ARCA.H")
 TRADED = SYMBOLS[:3]
@@ -48,13 +48,13 @@ EX_DATE = SESSIONS[5]
 DIVIDEND = {SYMBOLS[0]: 1.0}
 
 DAILY_DECLARATION = CapabilityDeclaration(
-    capability_id="daily_bars",
+    capability_id="spot-bar",
     source="memory_fixture",
     schema_version="memory-v1",
     history_mode="by_date",
 )
 CALENDAR_DECLARATION = CapabilityDeclaration(
-    capability_id="trading_calendar",
+    capability_id="trading-calendar",
     source="memory_fixture",
     schema_version="memory-v1",
     history_mode="by_date",
@@ -123,7 +123,7 @@ class MemoryCalendar:
         type(self).constructed += 1
 
     def memory_sources(self, capability, settings):
-        if capability != "trading_calendar" or settings.get("calendar") != "XNYS":
+        if capability != "trading-calendar" or settings.get("calendar") != "XNYS":
             raise ValueError("calendar settings do not match")
         return MemoryCalendarSource()
 
@@ -164,7 +164,7 @@ class MemoryDaily:
         }
 
     def memory_sources(self, capability, settings):
-        if capability != "daily_bars":
+        if capability != "spot-bar":
             raise ValueError("daily only")
         source = MemoryDailySource(
             {item["symbol"]: item["ticker"] for item in settings["mappings"]}
@@ -237,7 +237,7 @@ def document(**overrides):
         ],
         "universe": [{"symbol": symbol, "name": symbol} for symbol in SYMBOLS],
         "dal": {
-            "sources": {"daily_bars": ["memory_daily"], "trading_calendar": ["memory_calendar"]},
+            "sources": {"spot-bar": ["memory_daily"], "trading-calendar": ["memory_calendar"]},
             "providers": {
                 "memory_daily": {"calendar": "XNYS", "mappings": mappings()},
                 "memory_calendar": {"calendar": "XNYS"},
@@ -343,8 +343,8 @@ def test_composed_batch_runs_in_memory_without_any_file(plugin, tmp_path, monkey
     assert [
         (entry["capability"], entry["mode"], entry["availability"]) for entry in provenance
     ] == [
-        ("trading_calendar", "memory", "scheduled_calendar"),
-        ("daily_bars", "memory", "assumed_session_close"),
+        ("trading-calendar", "memory", "scheduled_calendar"),
+        ("spot-bar", "memory", "assumed_session_close"),
     ]
     assert all(entry["cache"] == {"effective": False, "source": "provider"} for entry in provenance)
     assert provenance[1]["rows"] == 4 * len(SESSIONS)
@@ -382,7 +382,7 @@ def test_notebook_memory_failure_keeps_no_diagnostic(plugin, tmp_path, monkeypat
     before = set(tmp_path.rglob("*"))
     with pytest.raises(
         notebook.NotebookRunError,
-        match="insufficient coverage for daily_bars: 1 missing cells on 2024-11-29",
+        match="insufficient coverage for spot-bar: 1 missing cells on 2024-11-29",
     ):
         notebook.run(notebook.load(path))
     assert set(tmp_path.rglob("*")) == before
@@ -430,7 +430,7 @@ def test_gap_is_reported_like_file_preflight(plugin, tmp_path, monkeypatch):
     monkeypatch.setattr(MemoryDailySource, "rows", without_cell(SESSIONS[4], SYMBOLS[2]))
     write(tmp_path, document())
     with pytest.raises(
-        BatchError, match="insufficient coverage for daily_bars: 1 missing cells on 2024-11-29"
+        BatchError, match="insufficient coverage for spot-bar: 1 missing cells on 2024-11-29"
     ):
         memory_run(tmp_path, document())
     assert not (tmp_path / "xdg-cache").exists()
@@ -441,7 +441,7 @@ def test_memory_provider_without_declared_settings_fails_before_data(plugin, tmp
     doc = document()
     del doc["dal"]["providers"]["memory_calendar"]
     write(tmp_path, doc)
-    with pytest.raises(BatchError, match="trading_calendar"):
+    with pytest.raises(BatchError, match="trading-calendar"):
         memory_run(tmp_path, doc)
     assert MemoryDaily.sources == []
 
@@ -469,22 +469,16 @@ def test_source_errors_surface_as_data_access_failures(plugin, tmp_path, monkeyp
     write(tmp_path, document())
     with pytest.raises(BatchError) as caught:
         memory_run(tmp_path, document())
-    assert "data access failed for daily_bars" in str(caught.value)
+    assert "data access failed for spot-bar" in str(caught.value)
     assert "vendor returned" not in str(caught.value)
 
 
 def test_memory_adapter_uses_vendor_adjustment_without_rebuilding_it():
-    strategy = SimpleNamespace(
-        primary_instrument=SYMBOLS[0],
-        warmup_sessions=3,
-        lookback_sessions=2,
-        lot_size=1,
-        timezone="America/New_York",
-    )
-    executor = DailySecurity(strategy, SYMBOLS, None, memory_rows=True)
-    executor.calendar = SESSIONS
     rows = [daily_row(symbol, index) for index in range(len(SESSIONS)) for symbol in SYMBOLS]
-    rebuilt = {(row["day"], row["symbol"]): row for row in executor._security_rows(rows)}
+    rebuilt = {
+        (row["day"], row["symbol"]): row
+        for row in normalize_daily_rows(rows, SESSIONS, SYMBOLS, {}, {}, True, frozenset())
+    }
     ex = rebuilt[(EX_DATE.isoformat(), SYMBOLS[0])]
     assert ex["adj_close_basis"] == "vendor"
     assert ex["payment"] == EX_DATE.isoformat() and ex["dividend"] == 1.0

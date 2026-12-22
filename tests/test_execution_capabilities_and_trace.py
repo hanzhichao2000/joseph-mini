@@ -437,7 +437,7 @@ def test_opened_instance_declaration_rejected_before_market_data(tmp_path, monke
     config = load_config(path, start="2025-01-02", end="2025-01-03")
     with pytest.raises(BatchError, match="mutable.*stepping"):
         run_batch(config, base_dir=tmp_path / "work", output=tmp_path / "out")
-    assert admissions == ["trading_calendar"]
+    assert admissions == ["trading-calendar"]
 
 
 def test_external_split_owner_stepped_trace_round_trip(tmp_path, monkeypatch, results_instance):  # noqa: F811

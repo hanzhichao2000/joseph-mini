@@ -84,9 +84,14 @@ def _insufficient_coverage(capability: str, gaps: Iterable[CoverageCell]) -> Bat
     dates = ", ".join(missing_days[:5])
     if len(missing_days) > 5:
         dates += ", …"
+    cells = sorted((str(cell.symbol), str(cell.day)) for cell in missing)
+    detail = ", ".join(f"{symbol} on {day}" for symbol, day in cells[:5])
+    if len(cells) > 5:
+        detail += ", …"
     return BatchError(
         f"insufficient coverage for {capability}: {len(missing)} missing cells"
         + (f" on {dates}" if dates else "")
+        + (f" ({detail})" if detail else "")
     )
 
 
@@ -139,9 +144,9 @@ def has_uncached_source(config: BatchConfig, providers: dict[str, Any]) -> bool:
                     expected_record=dal.expected_records.get(capability),
                     pinned_revisions=capability in dal.revisions
                     or capability in dal.replay_manifests,
-                    corporate_actions=capability == "daily_bars"
+                    corporate_actions=capability == "spot-bar"
                     and dal.corporate_actions is not None,
-                    contract_authority=capability == "contract-authority",
+                    contract_authority=capability == "future-contract-authority",
                 )
                 if policy.effective and getattr(providers[name], "memory_batch", False):
                     raise BatchError(f"provider {name!r} serves data in memory only")

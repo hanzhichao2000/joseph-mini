@@ -203,9 +203,7 @@ def _instance_without_contract_rows_for(day):
     previous = date(2024, 12, 31)
     cutoff = datetime(2025, 1, 2, 1, tzinfo=UTC)
     events = rows()
-    events["contract-day"] = [
-        row for row in events["contract-day"] if row["day"] != day.isoformat()
-    ]
+    events["future-bar"] = [row for row in events["future-bar"] if row["day"] != day.isoformat()]
     bars = instance.load(events, [previous, day])
     instance.retain_bar_window(day, 0, [previous, day], bars)
     null_receipt = Receipt(
@@ -347,7 +345,7 @@ def test_empty_clock_prefix_composes_with_null_then_resolved_planning(request):
     first, second = sorted(grid, key=lambda cell: cell.day)
     provider.covered_empty = staticmethod(lambda revision: frozenset({first}))
     provider.mutate = staticmethod(lambda row: [] if row["day"] == str(first.day) else [row])
-    evidence = _admit_incremental_clock("index-bars-5m", admitted, grid, {"close"})
+    evidence = _admit_incremental_clock("spot-bar-minute", admitted, grid, {"close"})
     assert first in evidence.revisions[0][3]
 
     first_day, second_day = first.day, second.day
@@ -357,9 +355,7 @@ def test_empty_clock_prefix_composes_with_null_then_resolved_planning(request):
     instance.allocation.share(1)
     instance.share = 3_000_000
     events = rows()
-    events["contract-day"] = [
-        row for row in events["contract-day"] if row["day"] == str(second_day)
-    ]
+    events["future-bar"] = [row for row in events["future-bar"] if row["day"] == str(second_day)]
     bars = instance.load(events, [first_day, second_day])
     cutoff1 = datetime(2025, 1, 2, 1, 35, tzinfo=UTC)
     cutoff2 = datetime(2025, 1, 3, 1, 35, tzinfo=UTC)
@@ -381,7 +377,7 @@ def test_empty_clock_prefix_composes_with_null_then_resolved_planning(request):
     assert first_plan.opportunities == []
     assert instance.universe[-1]["status"] == "null"
 
-    bars = instance.load_bars(events["contract-bars-5m"])
+    bars = instance.load_bars(events["future-bar-minute"])
     instance.retain_bar_window(second_day, 0, [first_day, second_day], bars)
     instance.prepare_snapshot(second_day, first_day, cutoff2, "CFFEX.IF%1", Plugin(), {}, {})
     second_plan = instance.plan(second_day, [WeightDecision(cutoff2, (("CFFEX.IF", 0.6),))], ())

@@ -702,3 +702,32 @@ def test_funded_sale_checks_multiplier_before_submission():
     assert (host._session_counter.calls, host._session_counter.reports_seen) == (calls, reports)
     assert host._ledger.entries() == entries
     assert host.order_owner.held_positions()[0].quantity == 5
+
+
+def test_post_close_decision_at_settlement_tick_uses_settled_equity():
+    host = gateway_engine(
+        initial_capital=1000,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=Costs(multiplier=1),
+        integer_lots=True,
+        gateway_inputs={"bar_class": "daily", "participation": 1, "post_close_time": "15:00"},
+    )
+    first = engine_bar(2, "15:00", SYMBOL, 100)
+    seen = []
+    host.replay_batch_day(
+        trading_date=first.trading_date,
+        opportunities=[(SYMBOL, 1, {SYMBOL}, {SYMBOL: first})],
+        contract_bars=[{SYMBOL: first}],
+        settlement_price={SYMBOL: 100},
+        margin_rates={SYMBOL: 0.1},
+        settlement_timestamp=datetime(2025, 1, 2, 17),
+        next_open=False,
+        next_close=True,
+        decision_bars_to_feed=False,
+        post_settlement_decision_times=[datetime(2025, 1, 2, 17)],
+        post_settlement_resize_target=lambda index, symbol, quantity, active, pending, equity: (
+            seen.append(equity) or quantity
+        ),
+    )
+    assert seen == [1000]

@@ -15,10 +15,10 @@ def manifest_case(tmp_path, monkeypatch, missing=False):
     path, calls, _entered = build_case(tmp_path, monkeypatch, "pinned", False)
     config = yaml.safe_load(path.read_text())
     roots = config["dal"].pop("revisions")
-    config["dal"]["revisions"] = {"contract-authority": roots["contract-authority"]}
+    config["dal"]["revisions"] = {"future-contract-authority": roots["future-contract-authority"]}
     manifest_paths = {}
     for capability, directories in roots.items():
-        if capability == "contract-authority":
+        if capability == "future-contract-authority":
             continue
         manifest = {
             "status": "success",
@@ -38,6 +38,7 @@ def manifest_case(tmp_path, monkeypatch, missing=False):
                     "capability_id": capability,
                     "day": row["day"],
                     "symbol": row["subject"],
+                    **({"interval": 5} if capability == "future-bar-minute" else {}),
                 }
                 for row in rows
             }
@@ -86,7 +87,7 @@ def test_manifest_missing_observation_fails_without_publish(tmp_path, monkeypatc
 def test_manifest_identity_and_missing_catalog_fail_closed(tmp_path, monkeypatch, damage):
     path, _ = manifest_case(tmp_path, monkeypatch)
     cfg = yaml.safe_load(path.read_text())
-    f = Path(cfg["dal"]["replay_manifests"]["contract-catalog"])
+    f = Path(cfg["dal"]["replay_manifests"]["future-contract-catalog"])
     manifest = json.loads(f.read_text())
     if damage == "wrong-source":
         manifest["source"] = "not-the-declared-source"
@@ -99,6 +100,6 @@ def test_manifest_identity_and_missing_catalog_fail_closed(tmp_path, monkeypatch
     else:
         manifest["revisions"][-1]["record"]["content_digest"] = "0" * 64
     f.write_text(json.dumps(manifest))
-    with pytest.raises(batch.BatchError, match="contract-catalog"):
+    with pytest.raises(batch.BatchError, match="future-contract-catalog"):
         run(tmp_path, path, "invalid-manifest")
     assert not (tmp_path / "invalid-manifest" / "manifest.json").exists()
