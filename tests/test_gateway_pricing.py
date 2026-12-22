@@ -729,7 +729,7 @@ def test_funded_recheck_cancels_only_unaffordable_order(held_order):
     cancelled = []
     session = SimpleNamespace(cancel=cancelled.append)
     session.snapshot_estimates = BarGateway(
-        object(), cost_inputs=Costs(multiplier=1)
+        object(), cost_inputs=Costs(multiplier=1), fill_timing="same_close"
     ).snapshot_estimates
     owner = MiniReferenceOrderOwner(session=session, hard_risk=DefaultHardRiskPolicy())
     orders = {}

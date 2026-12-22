@@ -456,7 +456,7 @@ def test_economics_snapshot_detaches_unseen_parameters_and_refreshes():
             return CostRecord(symbol, trading_day, at, 0, self.fixed, 1)
 
     costs = ChangingCosts()
-    gateway = BarGateway(object(), cost_inputs=costs)
+    gateway = BarGateway(object(), cost_inputs=costs, fill_timing="same_close")
     owner = SimpleNamespace(session=SimpleNamespace(snapshot_estimates=gateway.snapshot_estimates))
     day = SimpleNamespace(
         trading_date=AT.date(),
@@ -549,7 +549,6 @@ def test_invalid_custom_opening_records_fail_before_order_or_accounting(change):
             "offset": "OPEN",
             "type": "MARKET",
             "quantity": 1,
-            "timing": "same_close",
             "as_of": AT,
         }
     )
@@ -625,7 +624,7 @@ def _recording_session_with_estimates(costs):
     from joseph_trading_gw_bar import BarGateway
 
     session = _RecordingSession()
-    gateway = BarGateway(object(), cost_inputs=costs)
+    gateway = BarGateway(object(), cost_inputs=costs, fill_timing="same_close")
     session.snapshot_estimates = gateway.snapshot_estimates
     return session
 
@@ -663,7 +662,7 @@ def _snapshot_owner(costs):
 
     from joseph_trading_gw_bar import BarGateway
 
-    gateway = BarGateway(object(), cost_inputs=costs)
+    gateway = BarGateway(object(), cost_inputs=costs, fill_timing="same_close")
     owner = SimpleNamespace(session=SimpleNamespace(snapshot_estimates=gateway.snapshot_estimates))
     day = SimpleNamespace(
         trading_date=AT.date(),
