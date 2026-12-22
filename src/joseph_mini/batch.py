@@ -18,7 +18,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType, ModuleType
 from typing import Any, Protocol, cast, runtime_checkable
-from zoneinfo import ZoneInfo
 
 import joseph_exec
 import joseph_trading_gw
@@ -76,18 +75,21 @@ from joseph_mini.batch_pin import _provenance
 from joseph_mini.batch_progress import Progress, ReplayProgress, report
 from joseph_mini.batch_providers import BatchError as BatchError  # noqa: PLC0414
 from joseph_mini.batch_providers import (
+    _CombinedExecutionCostInputs,
+    _execution_cost_cells,
+    _ZonedCostInputs,
+    has_uncached_source,
+    offline_settings,
+)
+from joseph_mini.batch_providers import (
     coalesce_scoped_revisions as _coalesce_scoped_revisions,  # noqa: F401
 )
-from joseph_mini.batch_providers import has_uncached_source, offline_settings
 from joseph_mini.batch_results import (
     BatchInstanceResult,
     PublishedBatch,
     build_results,
     reserve_output,
     write_results,
-)
-from joseph_mini.batch_universe import (
-    execution_cost_cells as _execution_cost_cells,
 )
 from joseph_mini.batch_universe import (
     fixed_catalog_products as _fixed_catalog_products,
@@ -104,9 +106,6 @@ from joseph_mini.batch_universe import (
 from joseph_mini.batch_universe import (
     is_selector as _is_selector,
 )
-from joseph_mini.batch_universe import (
-    weight_products as _weight_products,
-)
 from joseph_mini.capabilities import (
     CONTRACT_OBSERVATION,
     EXECUTION_COSTS,
@@ -120,18 +119,22 @@ from joseph_mini.daily_futures import (
     _stamped_events,
 )
 from joseph_mini.daily_securities import (
-    DailySecurity,
+    SecurityMarket,
     _run_direct_days,
-    adapt_daily,
-    admit_daily,
-    cash_admission_inputs,
-    cash_demand_cells,
-    cash_load_rows,
-    cash_plan_source,
-    daily_at_close,
-    daily_replay_calendar,
-    daily_result_fields,
-    replay_cash_days,
+    account_products,
+    admit_security_strategy,
+    daily_at_close_rows,
+    declaration_with_lookback,
+    demand_cells,
+    planning_scope,
+    prepare_security_reviews,
+    replay_calendar,
+    replay_security_day,
+    result_fields,
+    security_commission,
+    security_day_stamp,
+    session_capital,
+    strategy_sessions,
 )
 from joseph_mini.decision_host import build_decision_hosts, decision_registries, registered_factory
 from joseph_mini.futures_host import (
@@ -187,6 +190,10 @@ class ReplayDay:
     fill_margin_rates: Mapping[str, float] = field(default_factory=dict)
     decision_times: Sequence[datetime] = ()
     post_settlement_margin_rates: Mapping[str, float] = field(default_factory=dict)
+    security_actions: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    lot_size: int | None = None
+    suspended: tuple[str, ...] = ()
+    recorded_targets: tuple[tuple[str, float], ...] = ()
 
 
 @runtime_checkable
@@ -265,7 +272,7 @@ class _PlannedStrategy:
     settings: _DecisionSettings
     expiry_schedule: dict[date, tuple[bool, datetime | None]]
     daily_clock: bool = False
-    cash: dict[str, Any] | None = None
+    security: SecurityMarket | None = None
 
 
 @dataclass
@@ -278,7 +285,7 @@ class _WeightInputs:
     provenance: list[dict[str, Any]] = field(default_factory=list)
     selector_evidence: dict[datetime, Any] = field(default_factory=dict)
     daily_clock: bool = False
-    cash: dict[str, Any] | None = None
+    security: SecurityMarket | None = None
 
 
 def _merged_events(
@@ -494,48 +501,6 @@ def _prepare_pinned_calendar(
     )
 
 
-class _CombinedExecutionCostInputs:
-    def __init__(self, inputs: tuple[Any, ...]) -> None:
-        self._inputs = inputs
-
-    @property
-    def receipt(self) -> Any:
-        return self._inputs[0].receipt
-
-    def cost(self, symbol: str, trading_day: date, at: datetime) -> Any:
-        records = []
-        for inputs in self._inputs:
-            try:
-                records.append(inputs.cost(symbol, trading_day, at))
-            except ValueError:
-                continue
-        if not records:
-            raise ValueError("missing or unavailable execution costs")
-        latest = max(record.known_at for record in records)
-        matches = {record for record in records if record.known_at == latest}
-        if len(matches) != 1:
-            raise ValueError("conflicting execution costs")
-        return matches.pop()
-
-
-class _ZonedCostInputs:
-    def __init__(self, inputs: CostInputs, timezone: str):
-        self._inputs: Any = inputs
-        self._zone = ZoneInfo(timezone)
-
-    @property
-    def receipt(self) -> Any:
-        return self._inputs.receipt
-
-    def cost(self, symbol: str, trading_day: date, at: datetime) -> Any:
-        if at.utcoffset() is None:
-            at = at.replace(tzinfo=self._zone)
-        record = self._inputs.cost(symbol, trading_day, at)
-        # The gateway compares a naive venue clock in the time zone of known_at.
-        # Preserve the instant while expressing it in the strategy's market zone.
-        return replace(record, known_at=record.known_at.astimezone(self._zone))
-
-
 def _execution_cost_inputs(
     config: BatchConfig,
     strategy: Strategy,
@@ -549,14 +514,12 @@ def _execution_cost_inputs(
     manifests: Mapping[str, Mapping[str, Any]],
     base_dir: Path,
     provenance: list[dict[str, Any]],
-    cash: bool = False,
+    security: bool = False,
 ) -> CostInputs:
     from joseph_dal.execution_costs import ExecutionCostInputs
 
-    if cash and not config.dal.sources.get(EXECUTION_COSTS):
-        from joseph_mini.daily_securities import DailyCommission
-
-        return DailyCommission(float(config.trading_gateway.params["commission_bp"]))
+    if security and (commission := security_commission(config)) is not None:
+        return commission
     provider, admitted = admission_cache.admit_cached(
         EXECUTION_COSTS,
         _execution_cost_cells(strategy, start, end),
@@ -651,7 +614,7 @@ def _plan(
     revisions: tuple[Path, ...],
     admission_cache: AdmissionState,
     expiry_schedule: dict[date, tuple[bool, datetime | None]],
-    cash: dict[str, Any] | None = None,
+    security: SecurityMarket | None = None,
 ) -> list[dict[str, Any]]:
     """Derive sessions and warm-up from the admitted calendar before data demands exist."""
     count = _warmup_sessions(strategy)
@@ -715,8 +678,8 @@ def _plan(
                 f"(earliest admitted calendar date {earliest})"
             )
     plan = getattr(strategy, "plan", None)
-    if cash is not None:
-        cash_plan_source(strategy, cash, sessions, warmup)
+    if security is not None:
+        security.plan_source(strategy, sessions, warmup)
     elif callable(plan):
         plan(sessions, warmup)
     else:
@@ -805,7 +768,7 @@ def run_batch(
     ):
         raise BatchError("cache and output directories must be disjoint")
 
-    cash_admissions: dict[int, dict[str, Any]] = {}
+    security_admissions: dict[int, SecurityMarket] = {}
     validated: list[tuple[str, Strategy, _WeightDecisionDeclaration | None, _DecisionSettings]] = []
     for entry in config.strategies:
         factory = registered_factory(registrations, entry.klass) if not hosts else None
@@ -820,12 +783,9 @@ def run_batch(
             if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
                 raise TypeError("strategy must not declare capital or commission")
             _reject_retired_capability(getattr(strategy, "clock", None))
-            if isinstance(strategy, DailySecurity) and strategy.decision_timing == "next_close":
-                raise BatchError("unsupported timing next_close for direct DailySecurity")
-            strategy = adapt_daily(strategy, config, providers)
-            admission = admit_daily(strategy, config, providers, base_dir=base_dir)
-            if admission is not None:
-                cash_admissions[id(strategy)] = cash_admission_inputs(strategy, admission)
+            security = admit_security_strategy(strategy, config, providers, base_dir=base_dir)
+            if security is not None:
+                security_admissions[id(strategy)] = security
             weights = getattr(strategy, "target_kind", None) == "weights"
             intraday = hasattr(strategy, "on_opportunity")
             callback = getattr(strategy, "on_opportunity", None)
@@ -923,9 +883,8 @@ def run_batch(
                 continue
             if declaration is None:
                 raise BatchError("shared physical simulation requires disjoint declared products")
-            declared_products = {
-                product.rsplit(".", 1)[-1].upper() for product in _weight_products(strategy, config)
-            }
+            security = security_admissions.get(id(strategy))
+            declared_products = account_products(strategy, security, config)
             if occupied.intersection(declared_products):
                 raise BatchError("overlapping products in a simulated physical account")
             occupied.update(declared_products)
@@ -973,6 +932,7 @@ def run_batch(
                 base_dir=base_dir,
             )
         for klass, strategy, declaration, settings in validated:
+            security = security_admissions.get(id(strategy))
             planning: list[dict[str, Any]] = []
             expiry_schedule: dict[date, tuple[bool, datetime | None]] = {}
             if getattr(strategy, "planning", "none") == "calendar":
@@ -989,20 +949,16 @@ def run_batch(
                         ),
                         admission_cache=admission_cache,
                         expiry_schedule=expiry_schedule,
-                        cash=cash_admissions.get(id(strategy)),
+                        security=security,
                     )
                 except BatchError:
                     raise
                 except Exception as exc:
                     raise BatchError(f"calendar planning failed for {klass}") from exc
+            declaration = declaration_with_lookback(declaration, security)
             try:
                 demands: dict[str, set[CoverageCell]] = {}
-                cash = cash_admissions.get(id(strategy))
-                cells = (
-                    cash_demand_cells(strategy, cash, start, end)
-                    if cash is not None
-                    else strategy.demands(start, end)
-                )
+                cells = demand_cells(strategy, security, start, end)
                 for cell in cells:
                     if not isinstance(cell, CoverageCell) or cell.day is None:
                         raise ValueError("expected dated coverage cells")
@@ -1012,7 +968,7 @@ def run_batch(
                 strategy_cells = {capability: set(cells) for capability, cells in demands.items()}
                 uses_selector = (
                     declaration is not None
-                    and cash is None
+                    and security is None
                     and (
                         any(map(_is_selector, _instruments(strategy)))
                         or bool(_fixed_catalog_products(strategy))
@@ -1058,9 +1014,7 @@ def run_batch(
                             f"algorithm {safe(execution.algo_id)} has unadmitted capabilities "
                             f"{', '.join(map(safe, missing))} for strategy {safe(klass)}"
                         ) from None
-                    products = _weight_products(strategy, config) if cash is None else ()
-                    sessions = tuple(getattr(strategy, "sessions", ()))
-                    history = (*getattr(strategy, "warmup_dates", ()), *sessions)
+                    products, sessions, history = planning_scope(strategy, security, config)
                     if settings.timing == "next_open":
                         _, clock_admission = admission_cache.admit_cached(
                             declaration.clock,
@@ -1069,7 +1023,7 @@ def run_batch(
                             cache_dir=cache,
                         )
                         daily_clock = _is_daily_clock_stream(clock_admission, declaration.clock)
-                    if cash is None and (daily_clock or settings.timing == "next_close"):
+                    if security is None and (daily_clock or settings.timing == "next_close"):
                         from joseph_mini.daily_futures import plan_execution_inputs
 
                         plan_execution_inputs(
@@ -1105,7 +1059,7 @@ def run_batch(
                     settings,
                     expiry_schedule,
                     daily_clock,
-                    cash,
+                    security,
                 )
             )
 
@@ -1113,13 +1067,7 @@ def run_batch(
         for account_id, instance in zip(bindings, instances, strict=True):
             if instance.declaration is not None:
                 sessions = tuple(
-                    sorted(
-                        set(
-                            instance.cash["sessions"]
-                            if instance.cash
-                            else getattr(instance.strategy, "sessions", ())
-                        )
-                    )
+                    sorted(set(strategy_sessions(instance.strategy, instance.security)))
                 )
                 if weight_sessions.setdefault(account_id, sessions) != sessions:
                     raise BatchError(
@@ -1183,15 +1131,13 @@ def run_batch(
                     allow_manifest_subset=instance.uses_selector,
                 )
                 if (
-                    instance.cash is not None
+                    instance.security is not None
                     and declaration is not None
                     and capability == declaration.clock
                 ):
                     source = _provenance(capability, provider, admitted)
                     with closing(stream := _merged_events(capability, admitted)):
-                        events[capability] = [
-                            daily_at_close(arrival, row) for arrival, row in stream
-                        ]
+                        events[capability] = daily_at_close_rows(stream)
                 elif declaration is None:
                     decoded, source = _decode(capability, provider, admitted)
                     with closing(decoded):
@@ -1212,7 +1158,7 @@ def run_batch(
                 manifests=manifests,
                 base_dir=base_dir,
                 provenance=provenance,
-                cash=instance.cash is not None,
+                security=instance.security is not None,
             )
             report(progress, "admission", index, len(instances))
             prepared.append(
@@ -1230,7 +1176,7 @@ def run_batch(
                 ),
             )
 
-        # Only active allocation can redistribute idle cash, and only among the
+        # Only active allocation can redistribute idle balance, and only among the
         # weight strategies bound to that account. Direct quantities keep fixed budgets.
         policies = {p.id: p.klass for p in config.portfolios}
         active = {
@@ -1248,10 +1194,7 @@ def run_batch(
         funding = {key: SessionFunding(shares[i] * pool_sizes[key]) for i, key in pools.items()}
         replay = ReplayProgress(
             progress,
-            (
-                len(i.cash["sessions"] if i.cash else getattr(i.strategy, "sessions", ()))
-                for i in instances
-            ),
+            (len(strategy_sessions(i.strategy, i.security)) for i in instances),
         )
         for instance_id, instance, events, admitted_inputs, provenance, cost_inputs in prepared:
             index = len(published)
@@ -1271,10 +1214,10 @@ def run_batch(
                         admission_cache.windows,
                         provenance,
                         daily_clock=instance.daily_clock,
-                        cash=instance.cash,
+                        security=instance.security,
                     )
-                    if instance.cash is not None:
-                        cash_load_rows(strategy, instance.cash, events, declaration.clock)
+                    if instance.security is not None:
+                        instance.security.load(strategy, events, declaration.clock)
                     if CONTRACT_DAY in instance.demands:
                         stream = (
                             _weight_events(
@@ -1341,7 +1284,7 @@ def run_batch(
                     provenance,
                     instance.settings.timing,
                     planning=instance.planning,
-                    **daily_result_fields(strategy, instance.cash),
+                    **result_fields(strategy, instance.security),
                     decisions=list(strategy.decisions) if hasattr(strategy, "decisions") else [],
                     split_trace=instance.execution is not None
                     and "split" in instance.execution.features,
@@ -1382,8 +1325,8 @@ def run_batch(
                         "clock": declaration.clock,
                         "lookback_sessions": declaration.lookback_sessions,
                     },
-                    decisions=replay.cash_decisions
-                    if instances[index].cash
+                    decisions=replay.recorded_decisions
+                    if instances[index].security is not None
                     else list(strategy.decisions)
                     if hasattr(strategy, "decisions")
                     else [],
@@ -1701,7 +1644,8 @@ def _replay_weights(
 ]:
     """Replay a weight strategy: targets become engine days resolved as of each decision time."""
     start, end = _window(config)
-    days, calendar = daily_replay_calendar(strategy, inputs.cash)
+    security = inputs.security
+    days, calendar = replay_calendar(strategy, security)
     if not days or days[0] < start or days[-1] > end:
         raise BatchError(
             "a weight strategy needs planned replay days within the configured interval"
@@ -1720,7 +1664,7 @@ def _replay_weights(
         for revision in entry.get("revisions", ())
     )
     replay = WeightReplay(
-        inputs.cash["symbols"] if inputs.cash else strategy.products,
+        security.symbols if security is not None else strategy.products,
         strategy.timezone,
         policy,
         share,
@@ -1756,16 +1700,6 @@ def _replay_weights(
     results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()
     current_snapshots: dict[date, tuple[DailySnapshot, ...]] = {}
-
-    if inputs.cash is not None:
-        return cast(
-            tuple[tuple[tuple[date, DayResult], ...], WeightReplay],
-            (
-                yield from replay_cash_days(
-                    strategy, inputs.cash, days, calendar, replay, engine, multiplier, margin_rates
-                )
-            ),
-        )
 
     def before_day(day: date, cutoff: datetime) -> DailySnapshot:
         instruments = _instruments(strategy)
@@ -1987,31 +1921,60 @@ def _replay_weights(
             names = ", ".join(sorted(missing))
             raise BatchError(f"missing {CONTRACT_BARS} for {names} on {day}")
 
-    requested_history = getattr(strategy, "selection_history", False)
-    if type(requested_history) is not bool or (
-        requested_history and not (daily_open and uses_selector)
-    ):
-        raise BatchError("selection history requires a daily selector strategy")
-    history_view: list[Any] | None = [] if requested_history else None
-    history_records: dict[date, list[Any]] = {}
-    if requested_history:
-        from joseph_mini.daily_futures import validate_history_clock
-
-        validate_history_clock(inputs.strategy_cells[declaration.clock], calendar)
-    ordered = _ordered_weight_days(
-        strategy,
-        declaration,
-        inputs,
-        days,
-        calendar,
-        keep_views=selection_hooks or bool(execution.capabilities),
-        selection_history=history_view,
+    security_reviews, execution_reviews = prepare_security_reviews(
+        strategy, security, days, calendar
     )
+    history_view: list[Any] | None = None
+    history_records: dict[date, list[Any]] = {}
+    ordered: Any = None
+    if security is None:
+        requested_history = getattr(strategy, "selection_history", False)
+        if type(requested_history) is not bool or (
+            requested_history and not (daily_open and uses_selector)
+        ):
+            raise BatchError("selection history requires a daily selector strategy")
+        history_view = [] if requested_history else None
+        if requested_history:
+            from joseph_mini.daily_futures import validate_history_clock
+
+            validate_history_clock(inputs.strategy_cells[declaration.clock], calendar)
+        ordered = _ordered_weight_days(
+            strategy,
+            declaration,
+            inputs,
+            days,
+            calendar,
+            keep_views=selection_hooks or bool(execution.capabilities),
+            selection_history=history_view,
+        )
     previous_window: set[date] = set()
     replay._incremental_bars = True
     try:
         for day in days:
             yield day
+            if security is not None:
+                yield security_day_stamp(security, day)
+                allocation = yield session_capital(
+                    results, positions, bool(engine.unfinished_contracts)
+                )
+                assert isinstance(allocation, tuple)
+                _, transfer = allocation
+                result = replay_security_day(
+                    security,
+                    day,
+                    execution_reviews.get(day),
+                    security_reviews,
+                    positions,
+                    replay,
+                    engine,
+                    multiplier,
+                    margin_rates,
+                    finalize=day == days[-1],
+                    transfer=transfer,
+                )
+                results.append((day, result))
+                positions = result.positions
+                continue
             cutoff = next(ordered)
             assert cutoff is None or isinstance(cutoff, datetime)
             window = _window_days(day, calendar, declaration.lookback_sessions)
@@ -2277,8 +2240,9 @@ def _replay_weights(
                 replay._sizing_inputs.clear()
             positions = result.positions
     finally:
-        ordered.close()
-    if hasattr(strategy, "decisions"):
+        if ordered is not None:
+            ordered.close()
+    if security is None and hasattr(strategy, "decisions"):
         records = list(strategy.decisions)
         recorded = Counter(_record_date(record["trading_date"]) for record in records)
         for day, _ in results:

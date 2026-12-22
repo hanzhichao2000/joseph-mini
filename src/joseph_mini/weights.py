@@ -62,17 +62,6 @@ class WeightDecision:
     composite: tuple[Mapping[str, Any], ...] | None = None
 
 
-@dataclass(frozen=True)
-class CashDayPlan:
-    """Engine inputs for one funded cash session, before portfolio funding."""
-
-    day: "ReplayDay"
-    security_actions: Mapping[str, Mapping[str, Any]]
-    lot_size: int
-    suspended: tuple[str, ...]
-    recorded_targets: tuple[tuple[str, float], ...]
-
-
 def _prepare_composite(
     builder: Any,
     as_of: datetime,
@@ -307,7 +296,7 @@ class WeightReplay:
     )
     universe: list[dict[str, Any]] = field(default_factory=list, init=False)
     context: dict[tuple[date, int], dict[str, Any]] = field(default_factory=dict, init=False)
-    cash_decisions: list[dict[str, Any]] = field(default_factory=list, init=False)
+    recorded_decisions: list[dict[str, Any]] = field(default_factory=list, init=False)
     target_counts: dict[date, int] = field(default_factory=dict, init=False)
     gaps: list[dict[str, Any]] = field(default_factory=list, init=False)
     opportunity_sizing: dict[tuple[date, int], tuple[str, float, float, float]] = field(
@@ -323,7 +312,7 @@ class WeightReplay:
         except Exception as exc:
             raise WeightStrategyError("invalid strategy timezone") from exc
 
-    def plan_cash_day(
+    def plan_security_day(
         self,
         day: date,
         rows: Iterable[Mapping[str, Any]],
@@ -332,8 +321,8 @@ class WeightReplay:
         *,
         lot_size: int,
         auxiliary: Iterable[str] = (),
-    ) -> CashDayPlan:
-        """Convert admitted, normalized cash rows into one funded engine day.
+    ) -> "ReplayDay":
+        """Convert admitted, normalized security rows into one funded engine day.
 
         Suspended rows must already carry their admitted valuation mark; this
         method never manufactures a price or sizes against an unknown budget.
@@ -341,7 +330,7 @@ class WeightReplay:
         from joseph_mini.batch import ReplayDay
 
         if type(lot_size) is not int or lot_size <= 0:
-            raise WeightStrategyError("cash lot size must be a positive integer")
+            raise WeightStrategyError("security lot size must be a positive integer")
         excluded = frozenset(auxiliary)
         bars: dict[str, Bar] = {}
         actions: dict[str, Mapping[str, Any]] = {}
@@ -351,14 +340,14 @@ class WeightReplay:
         for row in rows:
             symbol = row.get("symbol")
             if not isinstance(symbol, str) or not symbol or symbol in seen:
-                raise WeightStrategyError("invalid or duplicate cash symbol")
+                raise WeightStrategyError("invalid or duplicate security symbol")
             seen.add(symbol)
             if row.get("asset_type") == "INDEX":
                 if symbol not in excluded or row.get("tradable", False) is not False:
                     raise WeightStrategyError("index cannot be a trading target")
                 continue
             if row.get("asset_type") != "ETF":
-                raise WeightStrategyError("cash observation requires an explicit ETF identity")
+                raise WeightStrategyError("security observation requires an explicit ETF identity")
             stamp = self._clock(row.get("timestamp"))
             known = self._clock(row.get("known_at"))
             price, volume = row.get("close"), row.get("volume")
@@ -368,7 +357,7 @@ class WeightReplay:
                 type(v) not in (int, float) or not isfinite(cast(float, v))
                 for v in (price, volume, split, dividend)
             ):
-                raise WeightStrategyError(f"invalid cash observation for {symbol} on {day}")
+                raise WeightStrategyError(f"invalid security observation for {symbol} on {day}")
             price, volume = cast(float, price), cast(float, volume)
             split, dividend = cast(float, split), cast(float, dividend)
             if (
@@ -384,7 +373,7 @@ class WeightReplay:
                 or split <= 0
                 or dividend < 0
             ):
-                raise WeightStrategyError(f"invalid cash observation for {symbol} on {day}")
+                raise WeightStrategyError(f"invalid security observation for {symbol} on {day}")
             payment = row.get("payment")
             if dividend:
                 try:
@@ -421,7 +410,7 @@ class WeightReplay:
                     "round_up": row.get("round_up", False),
                 }
         if len(stamps) != 1 or not bars:
-            raise WeightStrategyError(f"cash session {day} needs aligned price observations")
+            raise WeightStrategyError(f"security session {day} needs aligned price observations")
         pairs = tuple(weights) if weights is not None else ()
         targets = dict(pairs)
         if (
@@ -437,7 +426,7 @@ class WeightReplay:
         required = held | {s for s, weight in pairs if weight > 0}
         missing = sorted(required - bars.keys())
         if missing:
-            raise WeightStrategyError(f"missing cash price for {missing[0]} on {day}")
+            raise WeightStrategyError(f"missing security price for {missing[0]} on {day}")
         suspended = (
             tuple(sorted(s for s in required if not tradable[s])) if weights is not None else ()
         )
@@ -454,19 +443,17 @@ class WeightReplay:
             else []
         )
         local = next(iter(stamps))
-        return CashDayPlan(
-            ReplayDay(
-                opportunities,
-                {symbol: bar.close for symbol, bar in bars.items()},
-                dict.fromkeys(bars, 0.0),
-                dict.fromkeys(bars, 1.0),
-                local,
-                [bars],
-            ),
-            actions,
-            lot_size,
-            suspended,
-            recorded,
+        return ReplayDay(
+            opportunities,
+            {symbol: bar.close for symbol, bar in bars.items()},
+            dict.fromkeys(bars, 0.0),
+            dict.fromkeys(bars, 1.0),
+            local,
+            [bars],
+            security_actions=actions,
+            lot_size=lot_size,
+            suspended=suspended,
+            recorded_targets=recorded,
         )
 
     _daily_snapshots: dict[date, DailySnapshot] = field(default_factory=dict, init=False)

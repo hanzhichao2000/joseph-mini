@@ -682,6 +682,71 @@ def test_funded_trims_the_increment_to_the_declared_unit_in_upstream_order():
     assert [(f.symbol, f.fill_quantity) for f in result.fills] == [(first, 5000), (second, 4900)]
 
 
+@pytest.mark.parametrize("held_order", [(A, B), (B, A)])
+def test_funded_recheck_cancels_only_unaffordable_order(held_order):
+    from types import SimpleNamespace
+
+    from joseph_mini.trading.day_context import OrderAction
+    from joseph_mini.trading.reference_owner import MiniReferenceOrderOwner
+
+    decision_day, trading_day = date(2025, 1, 2), date(2025, 1, 3)
+    cancelled = []
+    owner = MiniReferenceOrderOwner(session=SimpleNamespace(cancel=cancelled.append))
+    orders = {}
+    for symbol in (A, B):
+        order = Order(
+            order_id=f"{symbol}-buy",
+            timestamp=datetime(2025, 1, 2, 15),
+            symbol=symbol,
+            side="BUY",
+            offset="OPEN",
+            order_type="MARKET",
+            quantity=4,
+        )
+        owner._oms.submit(order)
+        owner._oms.accept(order.order_id)
+        owner._known_orders[order.order_id] = order
+        owner._cash_holds[order.order_id] = 40.0
+        orders[symbol] = order
+    owner._held_orders = {
+        orders[symbol].order_id: (
+            orders[symbol],
+            engine_bar(2, "15:00", symbol, 10),
+            (decision_day, position),
+        )
+        for position, symbol in enumerate(held_order)
+    }
+    day = SimpleNamespace(
+        trading_date=trading_day,
+        ledger=SimpleNamespace(balance=lambda: 100.0),
+        latest_bars={
+            A: engine_bar(3, "15:00", A, 10),
+            B: engine_bar(3, "15:00", B, 30),
+        },
+        multipliers={A: 1.0, B: 1.0},
+        fill_rates={A: 0.0, B: 0.0},
+        cost_inputs=Costs(multiplier=1),
+        actions=[],
+    )
+    owner._recheck_funded_orders(day)
+    unaffordable, affordable = orders[B], orders[A]
+    assert cancelled == [unaffordable.order_id]
+    assert owner._cancel_reasons == {unaffordable.order_id: "insufficient cash at execution"}
+    assert owner._cash_holds[affordable.order_id] == 40.0
+    assert day.actions == [
+        OrderAction(
+            decision_day,
+            day.latest_bars[B].timestamp,
+            unaffordable.order_id,
+            f"{decision_day.isoformat()}#{held_order.index(B)}",
+            "cancel",
+            "insufficient cash at execution",
+            0.0,
+            0.0,
+        )
+    ]
+
+
 def test_funded_sale_checks_multiplier_before_submission():
     class NewMultiplier(Costs):
         def cost(self, symbol, trading_day, at):
