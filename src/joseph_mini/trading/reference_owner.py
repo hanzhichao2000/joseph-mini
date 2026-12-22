@@ -1,9 +1,12 @@
+from __future__ import annotations
+
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime
-from decimal import Decimal
-from math import floor, fsum, isfinite, nextafter
-from typing import Any, cast
+from decimal import Decimal, getcontext, localcontext
+from math import fsum, isfinite
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, cast
 
 from joseph_api.execution import (
     ExecutionReport,
@@ -14,6 +17,7 @@ from joseph_api.execution import (
     OrderSide,
     PhysicalOrder,
 )
+from joseph_dal.execution_costs import CostRecord as FrozenCostRecord
 
 from joseph_mini.oms import OrderOwnerError
 from joseph_mini.oms.protocols import (
@@ -37,7 +41,6 @@ from joseph_mini.trading.day_context import (
     OrderAction,
     opening_margin,
 )
-from joseph_mini.trading.hard_risk import SimpleMarginChecker
 from joseph_mini.trading.models import (
     Bar,
     Fill,
@@ -48,6 +51,9 @@ from joseph_mini.trading.models import (
 )
 from joseph_mini.trading.oms import OrderManager, OrderSnapshot
 from joseph_mini.trading.position import PositionManager
+
+if TYPE_CHECKING:
+    from joseph_mini.experimental.hard_risk import HardRiskPolicy
 
 
 class PartialTargetError(ValueError):
@@ -85,6 +91,113 @@ class _Physical:
         )
 
 
+def _has_live_estimation(session: Any) -> bool:
+    target = getattr(session, "_session", session)
+    return callable(getattr(target, "estimate_execution_price", None)) or callable(
+        getattr(target, "estimate_opening_fee", None)
+    )
+
+
+class _RawEstimationSnapshot:
+    def __init__(self, day: MiniDayContext, at: datetime) -> None:
+        self.trading_day = day.trading_date
+        self.at = at
+        context = getcontext()
+        self.precision = context.prec
+        self.rounding = context.rounding
+        self.traps = MappingProxyType(dict(context.traps))
+        self.emin = context.Emin
+        self.emax = context.Emax
+        self.clamp = context.clamp
+        records = {}
+        for symbol in day.multipliers:
+            record = day.cost(symbol, at)
+            if record is None or record.symbol != symbol or record.trading_date != day.trading_date:
+                raise ValueError("missing or mismatched cost input")
+            records[symbol] = FrozenCostRecord(
+                symbol=record.symbol,
+                trading_date=record.trading_date,
+                known_at=record.known_at,
+                rate=record.rate,
+                fixed_per_lot=record.fixed_per_lot,
+                multiplier=record.multiplier,
+                close_rate=record.close_rate,
+                close_today_rate=record.close_today_rate,
+                close_fixed_per_lot=record.close_fixed_per_lot,
+                close_today_fixed_per_lot=record.close_today_fixed_per_lot,
+            )
+        self._costs = MappingProxyType(records)
+
+    def estimate_price(self, side: str, mark: float) -> float:
+        return mark
+
+    def cost(self, symbol: str, at: datetime) -> Any:
+        record = self._costs.get(symbol)
+        if record is None or at != self.at or record.trading_date != self.trading_day:
+            raise ValueError("requested cost is outside the estimation snapshot scope")
+        return record
+
+    def estimate_fee(self, config: Any, at: datetime, price: float, quantity: float) -> float:
+        record = self._costs.get(config.symbol)
+        if record is None or at != self.at or config != record:
+            raise ValueError("requested cost is outside the estimation snapshot scope")
+        value = price * quantity * record.multiplier * record.rate + quantity * record.fixed_per_lot
+        if not isfinite(value) or value < 0:
+            raise ValueError("fee estimate requires finite non-negative economics")
+        return float(value)
+
+
+class _OwnerRiskEconomics:
+    def __init__(self, owner: MiniReferenceOrderOwner, day: MiniDayContext, at: datetime) -> None:
+        self.integer_lots = day.integer_lots
+        self.leverage_limit = day.leverage_limit
+        self.margin_basis = day.margin_basis
+        self._multipliers = MappingProxyType(dict(day.multipliers))
+        self._fill_rates = MappingProxyType(dict(day.fill_rates))
+        snapshot = getattr(owner.session, "snapshot_estimates", None)
+        if not callable(snapshot):
+            if _has_live_estimation(owner.session):
+                raise OrderOwnerError("custom live estimates require an estimation snapshot")
+            self._snapshot = _RawEstimationSnapshot(day, at)
+            return
+        detached = snapshot(symbols=frozenset(day.multipliers), trading_day=day.trading_date, at=at)
+        if detached is None:
+            if _has_live_estimation(owner.session):
+                raise OrderOwnerError("custom live estimates require an estimation snapshot")
+            self._snapshot = _RawEstimationSnapshot(day, at)
+        else:
+            self._snapshot = detached
+
+    def multiplier(self, symbol: str) -> float:
+        return self._multipliers[symbol]
+
+    def margin_rate(self, symbol: str) -> float:
+        return self._fill_rates[symbol]
+
+    def estimate_price(self, side: str, mark: float) -> float:
+        return float(self._snapshot.estimate_price(side, mark))
+
+    def cost(self, symbol: str, at: datetime) -> Any:
+        return self._snapshot.cost(symbol, at)
+
+    def estimate_fee(self, config: Any, at: datetime, price: float, quantity: float) -> float:
+        return float(self._snapshot.estimate_fee(config, at, price, quantity))
+
+    def purchase_cost(self, symbol: str, mark: float, quantity: float, at: datetime) -> float:
+        with localcontext() as context:
+            snapshot = self._snapshot
+            context.prec = snapshot.precision
+            context.rounding = snapshot.rounding
+            context.Emin = snapshot.emin
+            context.Emax = snapshot.emax
+            context.clamp = snapshot.clamp
+            for signal, enabled in snapshot.traps.items():
+                context.traps[signal] = enabled
+            price = self.estimate_price("BUY", mark)
+            fee = self.estimate_fee(self.cost(symbol, at), at, price, quantity)
+            return float(Decimal(str(price)) * Decimal(str(quantity)) + Decimal(str(fee)))
+
+
 class MiniReferenceOrderOwner:
     owner_id = "mini-reference"
     features = ("bar",)
@@ -96,10 +209,12 @@ class MiniReferenceOrderOwner:
         session: CheckedSessionPort,
         planner: PlanningPort | None = None,
         policy: Mapping[str, Any] | None = None,
+        hard_risk: HardRiskPolicy,
     ) -> None:
         self.session = session
         self.planner = planner
         self.policy = dict(policy or {})
+        self._hard_risk = hard_risk
         self.positions: dict[str, dict[str, float]] = {
             symbol: dict(position)
             for symbol, position in self.policy.get("initial_positions", {}).items()
@@ -259,57 +374,52 @@ class MiniReferenceOrderOwner:
         held, long_hold, short_hold, long_margin, short_margin = self.margin_state(
             exclude, pending_released=pending_released
         )
-        mark = price
-        price = self.estimate_price(order.side, mark)
-        risk_price = max(mark, price)
-        decision_price = max(decision_price, self.estimate_price(order.side, decision_price))
+        estimated_price = self.estimate_price(order.side, price)
+        estimated_decision_price = self.estimate_price(order.side, decision_price)
         equity, headroom = self._opening_capacity(
             day, held, order.timestamp, exclude, pending_released
-        )
-        checker = SimpleMarginChecker(
-            margin_basis=day.margin_basis,
-            reserved_open_long_margin=long_hold if day.margin_basis != "gross" else 0,
-            reserved_open_short_margin=short_hold if day.margin_basis != "gross" else 0,
         )
         account = PhysicalAccount(
             balance=equity,
             frozen_margin=day.collateral(long_margin, short_margin),
             frozen_cash=0.0,
         )
-        if record is None:
-            record = opening_margin(
-                order,
-                decision_price,
-                risk_price,
-                day.multipliers[order.symbol],
-                day.fill_rates[order.symbol],
-                account,
-            )
-        decision = checker.check_margin(
-            order.model_copy(update={"price": risk_price}),
-            account,
-            day.multipliers[order.symbol],
-            day.fill_rates[order.symbol],
-            held,
-        )
         config = day.cost(order.symbol, order.timestamp)
-        fee = self.estimate_fee(config, order.timestamp, price, order.quantity)
-        scale = order.quantity * day.multipliers[order.symbol]
-        adverse_cost = fee + abs(price - mark) * scale
-        if day.leverage_limit is not None and (
-            risk_price * scale + adverse_cost * day.leverage_limit > headroom
+        fee = self.estimate_fee(config, order.timestamp, estimated_price, order.quantity)
+        reason, decision_record = self._hard_risk.admit_opening(
+            order.model_copy(deep=True),
+            decision_price,
+            price,
+            estimated_price=estimated_price,
+            estimated_decision_price=estimated_decision_price,
+            account=account,
+            headroom=headroom,
+            positions=tuple(position.model_copy(deep=True) for position in held),
+            long_hold=long_hold,
+            short_hold=short_hold,
+            multiplier=day.multipliers[order.symbol],
+            margin_rate=day.fill_rates[order.symbol],
+            margin_basis=day.margin_basis,
+            leverage_limit=day.leverage_limit,
+            fee=fee,
+            record=record,
+        )
+        if not isinstance(decision_record, OpeningMargin):
+            raise OrderOwnerError("hard-risk opening returned an invalid margin record")
+        if decision_record.order_id != order.order_id:
+            raise OrderOwnerError("hard-risk opening margin record has a mismatched order")
+        if not all(
+            isfinite(value)
+            for value in (
+                decision_record.required_margin,
+                decision_record.reserved_margin,
+                decision_record.available_margin,
+            )
         ):
-            return "gross leverage limit", record
-        collateral_after = account.frozen_margin + decision.required_margin
-        if not isfinite(fee) or not isfinite(collateral_after):
-            raise ValueError("opening requires finite economics")
-        if (
-            not decision.approved
-            or record.available_margin < decision.required_margin
-            or account.balance - adverse_cost < collateral_after
-        ):
-            return decision.reason or "Insufficient funds for opening fee", record
-        return None, record
+            raise OrderOwnerError("hard-risk opening margin record requires finite economics")
+        if decision_record.required_margin < 0 or decision_record.reserved_margin < 0:
+            raise OrderOwnerError("hard-risk opening margin record requires nonnegative margins")
+        return reason, decision_record
 
     def reserved_cash(self) -> float:
         """Unspent purchase commitments, separate from margin and ledger debits."""
@@ -337,6 +447,27 @@ class MiniReferenceOrderOwner:
         fee = self.estimate_fee(config, at, price, quantity)
         return float(Decimal(str(price)) * Decimal(str(quantity)) + Decimal(str(fee)))
 
+    @staticmethod
+    def _validated_admissions(
+        targets: tuple[WeightTarget, ...], admitted: tuple[WeightAdmission, ...]
+    ) -> tuple[WeightAdmission, ...]:
+        if len(admitted) != len(targets):
+            raise OrderOwnerError("hard-risk admission must answer every target")
+        for target, decision in zip(targets, admitted, strict=True):
+            if not isinstance(decision, WeightAdmission):
+                raise OrderOwnerError("hard-risk admission returned an invalid decision")
+            quantity = decision.admitted_quantity
+            if decision.opportunity_index != target.opportunity_index or (
+                quantity is not None and not isfinite(quantity)
+            ):
+                raise OrderOwnerError("hard-risk admission returned an invalid target or quantity")
+            if quantity is not None and (
+                (target.quantity >= 0 and not 0 <= quantity <= target.quantity)
+                or (target.quantity < 0 and not target.quantity <= quantity <= 0)
+            ):
+                raise OrderOwnerError("hard-risk admission exceeds the requested target")
+        return admitted
+
     def _funded_targets(
         self,
         day: MiniDayContext,
@@ -344,42 +475,27 @@ class MiniReferenceOrderOwner:
         marks: Mapping[str, float],
         at: datetime,
     ) -> tuple[WeightAdmission, ...]:
-        cash = day.ledger.balance() - self.reserved_cash()
         waiting = self.open_symbols()
-        lot = day.lot_size
-        if isinstance(lot, bool) or type(lot) is not int or lot <= 0:
-            raise ValueError("funded admission requires a declared positive integer trading unit")
-        admitted = []
+        admitted = self._validated_admissions(
+            targets,
+            self._hard_risk.admit_targets(
+                targets,
+                funded=True,
+                cash=day.ledger.balance() - self.reserved_cash(),
+                positions=tuple(
+                    position.model_copy(deep=True) for position in self.held_positions()
+                ),
+                waiting_symbols=waiting,
+                marks=MappingProxyType(dict(marks)),
+                lot_size=day.lot_size,
+                economics=_OwnerRiskEconomics(self, day, at),
+                at=at,
+            ),
+        )
         for target in targets:
-            index, symbol = target.opportunity_index, target.symbol
-            if waiting.intersection(target.managed_symbols):
-                admitted.append(WeightAdmission(index, None, "order pending"))
-                continue
-            if target.quantity < 0:
-                admitted.append(WeightAdmission(index, None, "short selling is not funded"))
-                continue
-            held = fsum(p.quantity for p in self.held_positions() if p.symbol == symbol)
-            requested = floor(target.quantity / lot) * lot
-            wanted = max(0, floor((requested - held) / lot))
-            units, affordable = 0, wanted
-            debit = 0.0
-            # Reserve the estimated fee for whole units, never per share.
-            while units < affordable:
-                candidate = (units + affordable + 1) // 2
-                cost = self._purchase_cost(day, symbol, marks[symbol], candidate * lot, at)
-                if cost <= cash:
-                    units, debit = candidate, cost
-                else:
-                    affordable = candidate - 1
-            cash -= debit
-            quantity = min(requested, held + units * lot)
-            if quantity == target.quantity:
-                reason = None
-            else:
-                reason = "insufficient cash" if units < wanted else "whole lots"
-            self._sized[symbol] = target.quantity
-            admitted.append(WeightAdmission(index, float(quantity), reason))
-        return tuple(admitted)
+            if not waiting.intersection(target.managed_symbols) and target.quantity >= 0:
+                self._sized[target.symbol] = target.quantity
+        return admitted
 
     def sized_targets(self) -> Mapping[str, float]:
         """The last sized request per symbol; a holding below it still needs sizing."""
@@ -415,10 +531,19 @@ class MiniReferenceOrderOwner:
                 continue
             state = self._oms.snapshot(order_id)
             remaining = state.quantity - state.filled_quantity
-            cost = self._purchase_cost(day, order.symbol, bar.close, remaining, bar.timestamp)
-            if cost > cash:
-                reason = "insufficient cash at execution"
-                self.cancel_order(order_id, reason=reason, at=bar.timestamp)
+            review = self._hard_risk.review_execution(
+                order.model_copy(deep=True),
+                funded=True,
+                cash=cash,
+                remaining=remaining,
+                latest_price=bar.close,
+                economics=_OwnerRiskEconomics(self, day, bar.timestamp),
+                at=bar.timestamp,
+            )
+            if review.action == "cancel":
+                if review.reason is None:
+                    raise OrderOwnerError("hard-risk cancellation requires a reason")
+                self.cancel_order(order_id, reason=review.reason, at=bar.timestamp)
                 day.actions.append(
                     OrderAction(
                         decision_day,
@@ -426,14 +551,22 @@ class MiniReferenceOrderOwner:
                         order_id,
                         f"{decision_day.isoformat()}#{index}",
                         "cancel",
-                        reason,
-                        0.0,
-                        0.0,
+                        review.reason,
+                        review.required_margin or 0.0,
+                        review.available_margin or 0.0,
                     )
                 )
+            elif review.action == "keep":
+                if (
+                    review.cash_hold is None
+                    or not isfinite(review.cash_hold)
+                    or review.cash_hold < 0
+                ):
+                    raise OrderOwnerError("hard-risk retention requires a finite cash reservation")
+                self._cash_holds[order_id] = review.cash_hold
+                cash -= review.cash_hold
             else:
-                self._cash_holds[order_id] = cost
-                cash -= cost
+                raise OrderOwnerError("hard-risk execution review returned an invalid action")
 
     def admit_weight_targets(
         self, targets: tuple[WeightTarget, ...], *, marks: Mapping[str, float], at: datetime
@@ -443,124 +576,27 @@ class MiniReferenceOrderOwner:
             raise OrderOwnerError("no Mini day is bound")
         if day.funded:
             return self._funded_targets(day, targets, marks, at)
-        waiting_symbols = {order.symbol for order, _, _ in self._held_orders.values()}
+        waiting_symbols = frozenset(order.symbol for order, _, _ in self._held_orders.values())
         held, _, _, long_margin, short_margin = self.margin_state()
         balance, headroom = self._opening_capacity(day, held, at)
-        capital = max(0.0, balance - day.collateral(long_margin, short_margin))
-        margin = capital
-        admitted: list[WeightAdmission] = []
-        for request in targets:
-            index, symbol, quantity = request.opportunity_index, request.symbol, request.quantity
-            requested = quantity
-            if waiting_symbols.intersection(request.managed_symbols):
-                admitted.append(WeightAdmission(index, None, "order pending"))
-                continue
-            direction = "LONG" if quantity > 0 else "SHORT"
-            covered = fsum(
-                p.quantity for p in held if p.symbol == symbol and p.direction == direction
-            )
-            mark = marks[symbol]
-            price = self.estimate_price("BUY" if quantity > 0 else "SELL", mark)
-            unit_notional = max(price, mark) * day.multipliers[symbol]
-            unit_margin = unit_notional * day.fill_rates[symbol]
-            slip = abs(price - mark) * day.multipliers[symbol]
-            limit = day.leverage_limit or 0.0
-            config = day.cost(symbol, at)
-            unit_fee = self.estimate_fee(config, at, price, 1) + slip
-            if not all(
-                isfinite(value) for value in (unit_margin, unit_fee, unit_margin + unit_fee)
-            ):
-                raise ValueError("allocation requires finite economics")
-            same, opposite = (
-                (long_margin, short_margin) if quantity > 0 else (short_margin, long_margin)
-            )
-            offset = 0.0 if day.margin_basis == "gross" else max(0.0, opposite - same)
-            if quantity and unit_margin <= 0:
-                raise ValueError("allocation requires positive opening margin")
-            reason = "capital, fee or margin allocation"
-            if quantity and day.integer_lots:
-                # Exact fee rounding applies per fill. Repricing the candidate lots
-                # avoids multiplying a rounded one-lot fee by the contract count.
-                low, high = 0, max(0, floor(abs(quantity) - covered))
-                while low < high:
-                    lots = (low + high + 1) // 2
-                    expense = self.estimate_fee(config, at, price, lots) + lots * slip
-                    debit = max(0.0, lots * unit_margin - offset)
-                    if lots * unit_notional + limit * expense > headroom:
-                        reason = "gross leverage limit"
-                        high = lots - 1
-                    elif debit + expense > capital:
-                        reason = "capital, fee or margin allocation"
-                        high = lots - 1
-                    else:
-                        low = lots
-                accepted = min(floor(abs(quantity)), covered + low)
-                if accepted == floor(abs(quantity)) and accepted != abs(quantity):
-                    reason = "whole lots"
-                if low:
-                    expense = self.estimate_fee(config, at, price, low) + low * slip
-                    capital -= max(0.0, low * unit_margin - offset) + expense
-                    headroom -= low * unit_notional + limit * expense
-                    if quantity > 0:
-                        long_margin += low * unit_margin
-                    else:
-                        short_margin += low * unit_margin
-                quantity = float(accepted if quantity > 0 else -accepted)
-            elif quantity:
-                free = offset / unit_margin
-                opening = (
-                    capital / unit_fee
-                    if unit_fee > 0 and capital < free * unit_fee
-                    else (capital + offset) / (unit_margin + unit_fee)
-                )
-                opening = min(opening, (margin + offset) / unit_margin)
-                if opening > 0:
-                    opening = min(opening, headroom / (unit_notional + limit * unit_fee))
-                    opening_fee = self.estimate_fee(config, at, price, opening) + slip * opening
-                    opening = min(opening, max(0.0, (capital + offset - opening_fee) / unit_margin))
-                if balance < max(same, opposite):
-                    opening = 0.0
-                target = min(abs(quantity), covered + opening)
-                for _ in range(8):
-                    if target <= covered:
-                        break
-                    new = target - covered
-                    debit = max(0.0, new * unit_margin - offset)
-                    gross = max(price, mark) * new * day.multipliers[symbol]
-                    gross_margin = gross * day.fill_rates[symbol]
-                    fee = self.estimate_fee(config, at, price, new) + slip * new
-                    side_after = fsum((same, gross_margin))
-                    collateral_after = max(side_after, opposite)
-                    if (
-                        debit + new * unit_fee <= capital
-                        and debit <= margin
-                        and balance - fee >= collateral_after
-                        and gross + limit * fee <= headroom
-                    ):
-                        break
-                    target = nextafter(target, 0.0)
-                else:
-                    raise ValueError("allocation cannot safely represent finite economics")
-                new = max(0.0, target - covered)
-                fee = self.estimate_fee(config, at, price, new) + slip * new
-                headroom = max(0.0, headroom - new * unit_notional - limit * fee)
-                debit = max(0.0, new * unit_margin - offset)
-                balance -= fee
-                capital = max(0.0, capital - debit - fee)
-                margin = max(0.0, margin - debit)
-                if quantity > 0:
-                    long_margin = fsum((long_margin, new * unit_margin))
-                else:
-                    short_margin = fsum((short_margin, new * unit_margin))
-                quantity = target if quantity > 0 else -target
-            admitted.append(
-                WeightAdmission(
-                    index,
-                    quantity,
-                    None if quantity == requested else reason,
-                )
-            )
-        return tuple(admitted)
+        return self._validated_admissions(
+            targets,
+            self._hard_risk.admit_targets(
+                targets,
+                funded=False,
+                cash=0.0,
+                balance=balance,
+                headroom=headroom,
+                long_margin=long_margin,
+                short_margin=short_margin,
+                positions=tuple(position.model_copy(deep=True) for position in held),
+                waiting_symbols=waiting_symbols,
+                marks=MappingProxyType(dict(marks)),
+                lot_size=day.lot_size,
+                economics=_OwnerRiskEconomics(self, day, at),
+                at=at,
+            ),
+        )
 
     def available_to_close(
         self, symbol: str, side: str, offset: str, *, ignore_reservations: bool = False
@@ -642,7 +678,7 @@ class MiniReferenceOrderOwner:
             remaining = order.model_copy(
                 update={"quantity": state.quantity - state.filled_quantity, "timestamp": stamp}
             )
-            reason, _ = self.admit_opening(
+            reason, record = self.admit_opening(
                 remaining,
                 bar.close,
                 day.latest_bars.get(order.symbol, bar).close,
@@ -650,7 +686,26 @@ class MiniReferenceOrderOwner:
                 record=record,
                 pending_released=True,
             )
-            if reason is not None:
+            review = self._hard_risk.review_execution(
+                remaining,
+                funded=False,
+                cash=day.ledger.balance(),
+                remaining=remaining.quantity,
+                latest_price=day.latest_bars.get(order.symbol, bar).close,
+                economics=_OwnerRiskEconomics(self, day, stamp),
+                at=stamp,
+                opening_reason=reason,
+                record=record,
+            )
+            for value in (review.required_margin, review.available_margin):
+                if value is not None and not isfinite(value):
+                    raise OrderOwnerError("hard-risk review requires finite margin evidence")
+            if review.required_margin is not None and review.required_margin < 0:
+                raise OrderOwnerError("hard-risk review requires nonnegative required margin")
+            if review.action == "cancel":
+                if review.reason is None:
+                    raise OrderOwnerError("hard-risk cancellation requires a reason")
+                reason = review.reason
                 self.session.cancel(order_id)
                 self._cancel_reasons[order_id] = reason
                 self.refresh_margins(stamp)
@@ -664,10 +719,20 @@ class MiniReferenceOrderOwner:
                         f"{decision_day.isoformat()}#{index}",
                         "cancel",
                         reason,
-                        record.required_margin,
-                        record.available_margin,
+                        (
+                            review.required_margin
+                            if review.required_margin is not None
+                            else record.required_margin
+                        ),
+                        (
+                            review.available_margin
+                            if review.available_margin is not None
+                            else record.available_margin
+                        ),
                     )
                 )
+            elif review.action != "keep":
+                raise OrderOwnerError("hard-risk execution review returned an invalid action")
         return cancelled
 
     def drain(self) -> bool:
@@ -993,7 +1058,6 @@ class MiniReferenceOrderOwner:
             quantity=quantity,
             price=order.price,
         )
-        self._oms.submit(mini)
         reason = None
         record = None
         purchase = None
@@ -1018,9 +1082,11 @@ class MiniReferenceOrderOwner:
         if reason is not None:
             if not day.has_target and order.offset != "OPEN":
                 raise ValueError(reason)
+            self._oms.submit(mini)
             day.published.add(order.order_id)
             day.snapshots.append(self._oms.reject(order.order_id, reason))
             return AdmissionResult(refused=(PhysicalRefusal(order.order_id, reason),))
+        self._oms.submit(mini)
         self._oms.accept(order.order_id)
         self._known_orders[order.order_id] = mini
         if day.funded and day.has_target:

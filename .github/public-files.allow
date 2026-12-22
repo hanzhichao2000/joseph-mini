@@ -42,6 +42,7 @@ src/joseph_mini/experimental/__init__.py
 src/joseph_mini/experimental/_canonical.py
 src/joseph_mini/experimental/_ledger.py
 src/joseph_mini/experimental/analytics.py
+src/joseph_mini/experimental/hard_risk.py
 src/joseph_mini/experimental/holdout.py
 src/joseph_mini/experimental/hypothesis.py
 src/joseph_mini/experimental/paired.py
@@ -71,7 +72,6 @@ src/joseph_mini/trading/day_context.py
 src/joseph_mini/trading/day_engine.py
 src/joseph_mini/trading/economics.py
 src/joseph_mini/trading/gateway_feed.py
-src/joseph_mini/trading/hard_risk.py
 src/joseph_mini/trading/ledger.py
 src/joseph_mini/trading/models.py
 src/joseph_mini/trading/oms.py
@@ -147,6 +147,7 @@ tests/test_experimental_analytics.py
 tests/test_experimental_blocker_trials.py
 tests/test_experimental_boundary.py
 tests/test_experimental_checkpoint.py
+tests/test_experimental_hard_risk.py
 tests/test_experimental_holdout.py
 tests/test_experimental_hypothesis.py
 tests/test_experimental_ledger_integrity.py

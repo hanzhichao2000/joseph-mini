@@ -31,7 +31,7 @@ dev = [
 ux = ["rich>=14.3.3"]
 
 [project.entry-points."joseph_oms.owners"]
-mini-reference = "joseph_mini.trading.reference_owner:MiniReferenceOrderOwner"
+mini-reference = "joseph_mini.experimental.hard_risk:ExperimentalMiniReferenceOrderOwner"
 
 [project.scripts]
 joseph = "joseph_mini.batch_cli:main"

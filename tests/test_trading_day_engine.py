@@ -323,7 +323,7 @@ def test_target_roll_uses_old_bar_and_stops_on_unfilled_close(blocked: bool) -> 
 
 
 def test_target_rejected_open_does_not_retry_forever(monkeypatch: pytest.MonkeyPatch) -> None:
-    from joseph_mini.trading.hard_risk import MarginCheckResult, SimpleMarginChecker
+    from joseph_mini.experimental.hard_risk import MarginCheckResult, SimpleMarginChecker
 
     monkeypatch.setattr(
         SimpleMarginChecker,

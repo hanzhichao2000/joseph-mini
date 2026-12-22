@@ -974,6 +974,7 @@ def test_delayed_partial_target_books_once_then_stops(side, offset, cancelled):
 
     from joseph_api.execution import ExecutionReportKind
 
+    from joseph_mini.experimental.hard_risk import DefaultHardRiskPolicy
     from joseph_mini.trading.models import Order
     from joseph_mini.trading.reference_owner import MiniReferenceOrderOwner
 
@@ -1005,7 +1006,7 @@ def test_delayed_partial_target_books_once_then_stops(side, offset, cancelled):
         reason="participation",
     )
     session = SimpleNamespace(reports=lambda: [fill, fill, *([cancel] if cancelled else [])])
-    owner = MiniReferenceOrderOwner(session=session)
+    owner = MiniReferenceOrderOwner(session=session, hard_risk=DefaultHardRiskPolicy())
     owner._oms.submit(order)
     owner._oms.accept(order.order_id)
     owner._known_orders[order.order_id] = order

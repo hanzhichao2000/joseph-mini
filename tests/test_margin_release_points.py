@@ -3,6 +3,7 @@ from cost_stub import Costs
 from gateway_stub import gateway_engine
 from test_batch_next_open import engine_bar
 
+from joseph_mini.experimental import hard_risk as experimental_hard_risk
 from joseph_mini.trading import day_engine, reference_owner
 
 A, B, C = "CFFEX.IF2502", "CFFEX.IH2502", "CFFEX.IC2502"
@@ -171,13 +172,13 @@ def test_waiting_margin_records_follow_order_lifecycle():
 
 def test_cancellation_refreshes_remaining_record(monkeypatch):
     checked = []
-    original = day_engine.SimpleMarginChecker.check_margin
+    original = experimental_hard_risk.SimpleMarginChecker.check_margin
 
     def check(self, order, account, *args):
         checked.append((order.order_id, order.price, account.available_cash))
         return original(self, order, account, *args)
 
-    monkeypatch.setattr(day_engine.SimpleMarginChecker, "check_margin", check)
+    monkeypatch.setattr(experimental_hard_risk.SimpleMarginChecker, "check_margin", check)
     a, b, c = (engine_bar(2, "09:30", symbol) for symbol in (A, B, C))
     result = engine_day(
         make_engine(300),

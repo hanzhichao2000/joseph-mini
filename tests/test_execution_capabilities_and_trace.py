@@ -12,6 +12,10 @@ from test_order_owner_config import config_path
 
 from joseph_mini.batch_config import ConfigError, load_config
 from joseph_mini.batch_results import read_results, reserve_output, write_results
+from joseph_mini.experimental.hard_risk import (
+    DefaultHardRiskPolicy,
+    ExperimentalMiniReferenceOrderOwner,
+)
 from joseph_mini.oms.protocols import LogicalOrderSummary, RemainderRecord
 
 
@@ -183,14 +187,13 @@ def test_split_same_close_rejected_before_market_data(tmp_path, monkeypatch):
 
     from joseph_mini import batch, batch_config
     from joseph_mini.batch import BatchError, run_batch
-    from joseph_mini.trading.reference_owner import MiniReferenceOrderOwner
 
     class Split(Immediate):
         algo_id = "split-test"
         features = ("split",)
         owner_needs = ("stepping",)
 
-    class CapableOwner(MiniReferenceOrderOwner):
+    class CapableOwner(ExperimentalMiniReferenceOrderOwner):
         features = ("bar", "stepping", "deadline-cancel")
         admitted_gateways = ("NaiveBarGateway",)
 
@@ -234,7 +237,6 @@ def test_split_views_refused_before_calendar_admission(tmp_path, monkeypatch, de
 
     from joseph_mini import batch, batch_config
     from joseph_mini.batch import BatchError, run_batch
-    from joseph_mini.trading.reference_owner import MiniReferenceOrderOwner
 
     monkeypatch.setattr(WeightStub, "decision_timing", "next_open")
 
@@ -244,9 +246,13 @@ def test_split_views_refused_before_calendar_admission(tmp_path, monkeypatch, de
         owner_needs = ("stepping",)
         capabilities = ("bars",)
 
-    class CapableOwner(MiniReferenceOrderOwner):
+    class CapableOwner(ExperimentalMiniReferenceOrderOwner):
         features = ("bar", "stepping", "deadline-cancel")
         admitted_gateways = ("NaiveBarGateway",)
+
+        def __init__(self, **kwargs):
+            kwargs.setdefault("hard_risk", DefaultHardRiskPolicy())
+            super().__init__(**kwargs)
 
     def factory():
         return Split()
@@ -305,13 +311,13 @@ def test_capable_split_owner_refuses_dependent_roll_before_submission(monkeypatc
     from test_execution_routing import CountingExecution, make_recording_engine, replay_target
 
     from joseph_mini.trading import day_engine
-    from joseph_mini.trading.reference_owner import MiniReferenceOrderOwner
 
-    class CapableOwner(MiniReferenceOrderOwner):
+    class CapableOwner(ExperimentalMiniReferenceOrderOwner):
         features = ("bar", "stepping", "deadline-cancel")
         admitted_gateways = ("NaiveBarGateway",)
 
         def __init__(self, **kwargs):
+            kwargs.setdefault("hard_risk", DefaultHardRiskPolicy())
             super().__init__(**kwargs)
             self.submissions = []
 
