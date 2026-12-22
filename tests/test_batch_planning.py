@@ -172,7 +172,7 @@ def test_recorded_decisions_must_match_opportunities(tmp_path, fixture_config, m
     decisions = {row["decision_id"] for row in tables["decisions"].to_pylist()}
     order_links = {row["decision_id"] for row in tables["orders"].to_pylist() if row["decision_id"]}
     assert decisions and order_links <= decisions
-    assert {row["kind"] for row in tables["orders"].to_pylist()} == {"decision", "finalization"}
+    assert {row["kind"] for row in tables["orders"].to_pylist()} == {"decision"}
     allocations = tables["allocations"].to_pylist()
     assert {row["decision_id"] for row in allocations} >= decisions
     assert result.manifest["instances"][0]["decisions_recorded"] is True
@@ -184,10 +184,10 @@ def test_recorded_decisions_must_match_opportunities(tmp_path, fixture_config, m
 
 @pytest.mark.parametrize(
     ("missing_final_bar", "expected_diagnostic"),
-    [(True, "missing final bar"), (False, "forced close returned no fill")],
+    [(True, "missing final bar"), (False, None)],
     ids=["missing-final-bar", "no-fill"],
 )
-def test_batch_does_not_publish_when_second_strategy_cannot_finalize(
+def test_batch_window_end_validates_or_retains_second_strategy(
     tmp_path, fixture_config, monkeypatch, missing_final_bar, expected_diagnostic
 ):
     import batch_fixture
@@ -217,6 +217,14 @@ def test_batch_does_not_publish_when_second_strategy_cannot_finalize(
 
     monkeypatch.setattr(batch_fixture, "STRATEGIES", {"FixtureStrategy": TerminalFailure})
     output = tmp_path / "out"
+    if expected_diagnostic is None:
+        run_batch(fixture_config, base_dir=tmp_path, output=output, date_source="cli")
+        from joseph_mini.batch_results import read_results
+
+        retained = read_results(output).instances["strategy-2"]
+        assert retained.summary["warnings"][0]["code"] == "window_end_open_positions"
+        assert {row["kind"] for row in retained.tables["orders"].to_pylist()} == {"decision"}
+        return
     with pytest.raises(BatchError, match=r"replay failed for strategy-2$") as error:
         run_batch(fixture_config, base_dir=tmp_path, output=output, date_source="cli")
 
@@ -228,7 +236,13 @@ def test_batch_does_not_publish_when_second_strategy_cannot_finalize(
 
 def test_a_batch_run_names_the_gateway_it_was_given(tmp_path, fixture_config):
     explicit = type(fixture_config).model_validate(
-        {**fixture_config.model_dump(), "trading_gateway": {"klass": "NaiveBarGateway"}}
+        {
+            **fixture_config.model_dump(),
+            "trading_gateway": {
+                "klass": "NaiveBarGateway",
+                "params": fixture_config.trading_gateway.params,
+            },
+        }
     )
     output = tmp_path / "out"
     run_batch(explicit, base_dir=tmp_path, output=output, date_source="cli")

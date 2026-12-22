@@ -18,7 +18,10 @@ def config(bar, calendar):
         "strategies": [{"id": "s", "klass": "Example", "portfolio": "p", "accounts": ["a"]}],
         "universe": [{"symbol": "NYSE_ARCA.SPY", "name": "ETF"}],
         "dal": {"sources": {bar: ["fixture"], calendar: ["fixture"]}},
-        "trading_gateway": {"klass": "NaiveBarGateway", "params": {"commission_bp": 5}},
+        "trading_gateway": {
+            "klass": "NaiveBarGateway",
+            "params": {"commission_bp": 5, "fill_timing": "same_close", "bar_class": "daily"},
+        },
     }
 
 

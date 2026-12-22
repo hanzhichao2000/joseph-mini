@@ -613,7 +613,6 @@ def _replay_weights(
         account=account,
         session_admission=strategy.session_admission,
         execution=execution,
-        bar_class="daily" if planner.daily_close else None,
     )
     scheduler = ReplayScheduler(engine, multiplier, margin_rates)
     results: list[tuple[date, DayResult]] = []

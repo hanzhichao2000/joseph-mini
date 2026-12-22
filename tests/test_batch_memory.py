@@ -245,7 +245,12 @@ def document(**overrides):
         },
         "trading_gateway": {
             "klass": "NaiveBarGateway",
-            "params": {"participation": 1.0, "commission_bp": 5},
+            "params": {
+                "participation": 1.0,
+                "commission_bp": 5,
+                "fill_timing": "same_close",
+                "bar_class": "daily",
+            },
         },
     }
     doc.update(overrides)

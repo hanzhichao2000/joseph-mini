@@ -131,15 +131,12 @@ def create_replay_engine(
     session_admission: bool,
     execution: Any | None = None,
     route: bool = True,
-    bar_class: str | None = None,
 ) -> tuple[TradingDayEngine, dict[str, float], dict[str, float]]:
     """Create the engine and the economics maps its scheduler updates per day."""
     multiplier: dict[str, float] = {}
     margin_rates: dict[str, float] = {}
     feed = GatewayFeed()
     params = dict(config.trading_gateway.params)
-    if bar_class is not None:
-        params["bar_class"] = bar_class
     engine = TradingDayEngine(
         initial_capital=initial_capital,
         multiplier=multiplier,

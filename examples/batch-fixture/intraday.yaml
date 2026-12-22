@@ -9,6 +9,9 @@ strategies:
     accounts: [main]
     klass: IntradayStrategy
     params: {quantity: 1}
+trading_gateway:
+  klass: NaiveBarGateway
+  params: {fill_timing: next_open}
 dal:
   cache_dir: cache
   sources:

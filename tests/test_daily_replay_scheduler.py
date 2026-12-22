@@ -329,7 +329,11 @@ def _security_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         accounts=[{"id": "main", "initial_capital": 1000}],
         trading_gateway={
             "klass": "NaiveBarGateway",
-            "params": {"participation": 1.0},
+            "params": {
+                "participation": 1.0,
+                "fill_timing": "same_close",
+                "bar_class": "daily",
+            },
         },
     )
     config["strategies"][0].update(klass="DailyETF", params={"weight": 1.0})

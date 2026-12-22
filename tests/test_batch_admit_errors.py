@@ -52,6 +52,7 @@ def _config(tmp_path, *, sources=None, revisions=None, expected_records=None, pl
                         else {}
                     ),
                 },
+                "trading_gateway": {"params": {"fill_timing": "same_close"}},
             }
         )
     )

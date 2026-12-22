@@ -386,7 +386,12 @@ def run_roll(
         "klass": "NaiveBarGateway",
         "params": {
             "participation": 1.0,
-            **({"post_close_time": "15:00"} if composite_selectors is not None else {}),
+            "fill_timing": "next_close" if composite_selectors is not None else "next_open",
+            **(
+                {"bar_class": "daily", "post_close_time": "15:00"}
+                if composite_selectors is not None
+                else {}
+            ),
         },
     }
     path.write_text(yaml.safe_dump(config))

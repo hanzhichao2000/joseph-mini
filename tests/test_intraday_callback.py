@@ -116,7 +116,12 @@ def test_frozen_strategy_defaults_to_next_open(example, tmp_path, monkeypatch):
 
 def engine():
     return TradingDayEngine(
-        initial_capital=50000, multiplier=10, margin_rate=0.1, cost_inputs=Costs(), route=False
+        initial_capital=50000,
+        multiplier=10,
+        margin_rate=0.1,
+        cost_inputs=Costs(),
+        route=False,
+        fill_timing="next_open",
     )
 
 
@@ -216,7 +221,9 @@ def test_scheduler_accepts_fake_engine():
     assert result[0][0] == day
 
 
-def test_callback_cannot_relabel_timing_after_validation(example, tmp_path, monkeypatch):
+def test_callback_cannot_relabel_decision_metadata_or_fill_policy_after_validation(
+    example, tmp_path, monkeypatch
+):
     import batch_fixture
 
     class ChangesTiming(batch_fixture.IntradayStrategy):
@@ -238,7 +245,7 @@ def test_callback_cannot_relabel_timing_after_validation(example, tmp_path, monk
     assert metadata["look_ahead_sensitive"] and metadata["decision_timing"] == "same_close"
     fills = output.instances["strategy-1"].tables["fills"].to_pylist()
     assert len({row["trading_date"] for row in fills}) == 2
-    assert all(row["submitted_at"] == row["filled_at"] for row in fills)
+    assert all(row["submitted_at"] < row["filled_at"] for row in fills)
 
 
 def test_callback_failure_publishes_no_partial_results(example, tmp_path, monkeypatch):

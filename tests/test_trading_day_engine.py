@@ -173,7 +173,11 @@ def test_partial_target_fill_fails_closed_and_rolls_back() -> None:
     limited = day_engine.TradingDayEngine(
         **economics,
         gateway=joseph_trading_gw.open_session(
-            "NaiveBarGateway", feed=feed, participation=0.1, cost_inputs=economics["cost_inputs"]
+            "NaiveBarGateway",
+            feed=feed,
+            participation=0.1,
+            cost_inputs=economics["cost_inputs"],
+            fill_timing="same_close",
         ),
         feed=feed,
     )
@@ -1469,7 +1473,7 @@ def test_session_admission_rejects_open_and_close_before_order_creation() -> Non
     assert len(result.orders) == 2
 
 
-def test_terminal_finalize_closes_at_final_bar_despite_session_gate() -> None:
+def test_terminal_finalize_values_and_retains_final_position() -> None:
     engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
@@ -1482,7 +1486,7 @@ def test_terminal_finalize_closes_at_final_bar_despite_session_gate() -> None:
         trading_date=DAY,
         opportunities=[
             (SYMBOL, 1, {SYMBOL}, {SYMBOL: bar(100)}),
-            (SYMBOL, 0, {SYMBOL}, {SYMBOL: final_bar}),
+            (SYMBOL, 1, {SYMBOL}, {SYMBOL: final_bar}),
         ],
         settlement_price=105,
         settlement_timestamp=final_bar.timestamp,
@@ -1491,9 +1495,8 @@ def test_terminal_finalize_closes_at_final_bar_despite_session_gate() -> None:
     )
     assert [(f.offset, f.fill_price, f.timestamp) for f in result.fills] == [
         ("OPEN", 100, bar(100).timestamp),
-        ("CLOSE", 105, final_bar.timestamp),
     ]
-    assert not result.positions
+    assert result.positions[0].quantity == 1
     assert result.capital == 10050
 
 
@@ -1520,7 +1523,7 @@ def test_terminal_finalize_without_final_bar_rolls_back_day() -> None:
     assert carried_state(engine) == before
 
 
-def test_terminal_finalize_no_fill_rolls_back_day() -> None:
+def test_terminal_finalize_no_fill_retains_position_without_extra_fee() -> None:
     engine = TradingDayEngine(
         initial_capital=10000,
         multiplier=10,
@@ -1529,33 +1532,20 @@ def test_terminal_finalize_no_fill_rolls_back_day() -> None:
         session_admission=True,
     )
     limited = bar(105, 15).model_copy(update={"limit_down": 105})
-    kwargs = {
-        "trading_date": DAY,
-        "settlement_price": 105,
-        "settlement_timestamp": limited.timestamp,
-        "margin_rates": {SYMBOL: 0.1},
-        "finalize": True,
-    }
-    opening = (SYMBOL, 1, {SYMBOL}, {SYMBOL: bar(100)})
-    before = carried_state(engine)
-    with pytest.raises(ValueError, match="forced close.*no fill"):
-        engine.replay_target_day(
-            **kwargs, opportunities=[opening, (SYMBOL, 0, {SYMBOL}, {SYMBOL: limited})]
-        )
-    assert carried_state(engine) == before
-    opportunities = [opening, (SYMBOL, 0, {SYMBOL}, {SYMBOL: bar(105, 15)})]
-    with pytest.raises(ValueError, match="open a new engine"):
-        engine.replay_target_day(**kwargs, opportunities=opportunities)
-    fresh = TradingDayEngine(
-        initial_capital=10000,
-        multiplier=10,
-        margin_rate=0.1,
-        cost_inputs=Costs(rate=0),
-        session_admission=True,
+    result = engine.replay_target_day(
+        trading_date=DAY,
+        opportunities=[
+            (SYMBOL, 1, {SYMBOL}, {SYMBOL: bar(100)}),
+            (SYMBOL, 0, {SYMBOL}, {SYMBOL: limited}),
+        ],
+        settlement_price=105,
+        settlement_timestamp=limited.timestamp,
+        margin_rates={SYMBOL: 0.1},
+        finalize=True,
     )
-    result = fresh.replay_target_day(**kwargs, opportunities=opportunities)
-    assert len(result.fills) == 2
-    assert not result.positions
+    assert [fill.offset for fill in result.fills] == ["OPEN"]
+    assert result.positions[0].quantity == 1
+    assert all(not order.order_id.startswith("backtest-finalize-") for order in result.orders)
 
 
 def differential_engine(*, session_admission=False, **settings):
@@ -1631,7 +1621,7 @@ def test_conflicting_multiplier_rejected_before_submission(bp):
     assert engine._session_counter.calls == 0
 
 
-def test_reverse_and_forced_close_charge_actual_offsets():
+def test_reverse_and_window_end_charge_actual_offsets():
     result = fee_day(differential_engine(), 2, [1, -1, 0])
     assert [(f.side, f.fee) for f in result.fills] == [
         ("BUY", 1),
@@ -1653,14 +1643,15 @@ def test_reverse_and_forced_close_charge_actual_offsets():
         margin_rates={SYMBOL: 0.1},
         finalize=True,
     )
-    assert not result.positions
-    assert result.capital == 9979
+    assert result.positions[0].quantity == 1
+    assert result.capital == 9999
+    assert [fill.fee for fill in result.fills] == [1]
 
 
 def test_pending_close_rebinds_to_rolled_inventory():
     from test_margin_release_points import A, engine_bar, engine_day
 
-    engine = differential_engine()
+    engine = differential_engine(fill_timing="next_open")
     first = engine_day(
         engine,
         2,

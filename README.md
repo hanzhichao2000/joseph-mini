@@ -147,20 +147,20 @@ How orders travel:
 
 - The engine admits an order once, at its decision, and submits it to the gateway; it never
   reschedules it or submits it again.
-- A strategy's `decision_timing` selects when its intent executes. `same_close` fills at the
-  decision bar's close and is marked look-ahead-sensitive. `next_open`, a weight strategy's
-  declared `decision_timing`, is held by the gateway and filled at the open of the contract's next
-  bar: the next bar of the day, or the first bar of the next trading day across a session
-  boundary, on the admission of its decision. An order still held when the window ends is
-  cancelled with the reason `window end`. `next_close` holds each intent until the following
-  trading session's close and fills it from that instrument's admitted daily row. The command's
-  internal `timing` field is relative to its `as_of` bar, not the strategy review bar: in the
-  funded daily-security (ETF and composed) `next_close` path the decision is recorded at review
-  session T close, and its order is materialized and submitted on execution session T+1 with
-  `as_of` at T+1 close and command `timing` `same_close`, so the gateway matches that same
-  execution bar.
-  Result metadata keeps `decision_timing` `next_close` and `look_ahead_sensitive` false; the
-  signal uses T close and the fill uses T+1 close. Finalization orders use `same_close`.
+- A strategy's `decision_timing` belongs to decision scheduling and determines its result's
+  look-ahead metadata. Gateway matching is configured independently with
+  `trading_gateway.params.fill_timing`: `same_close` fills at the order's `as_of` bar close,
+  `next_open` fills at the next eligible bar open (including across a session boundary), and
+  `next_close` fills at the following trading session's admitted daily close. Order commands carry
+  `as_of` and order intent, never a fill policy. A `same_close` decision is look-ahead-sensitive;
+  a `same_close` fill setting alone does not set that metadata.
+  In the funded daily-security (ETF and composed) `next_close` path the decision is recorded at
+  review session T close, and its order is materialized and submitted on execution session T+1 with
+  `as_of` at T+1 close. The explicitly configured execution-day `same_close` filler matches that
+  bar. Result metadata keeps `decision_timing` `next_close` and `look_ahead_sensitive` false.
+  At every window end, unresolved orders cancel with `window end`; open positions are valued and
+  retained without finalization orders, extra fills or fees. Each instance summary's deterministic
+  `warnings` list identifies retained positions with `window_end_open_positions`, or is empty.
 - The legs of a roll leave together, the closing legs first and the opening leg waiting for them;
   an opening leg whose closing leg did not fill is cancelled with `dependency unfilled`.
 - A cancelled order's published reason is the owner's when the risk re-check asked for the
@@ -258,7 +258,7 @@ against that share. A weight strategy is never bound, and no strategy is handed 
 the commission schedule. A strategy declares neither capital nor commission itself; the account and gateway own those settings. It declares DAL coverage cells and prepares day
 plans from validated data. A strategy with `planning = "calendar"` and an integer
 `warmup_sessions` has its sessions derived from an admitted `trading-calendar` before
-its data demands. Mini owns date ordering, day replay, finalization and result
+its data demands. Mini owns date ordering, day replay, window-end valuation, retained-position warnings and result
 publication; a result records its run metadata and the orders, decisions and
 allocations behind each fill. The `actions` trace table records risk cancellations with
 `trading_date`, `timestamp`, `order_id`, `decision_id`, `action`, `reason`,
@@ -508,8 +508,9 @@ dedicated generator, legacy module or compatibility wrapper remains, while the d
 terms and normalization path above is retained. The decision records the review close
 in `trading_date` and `timestamp` and the execution session in `execution_date`; the order is
 materialized and submitted at the execution session's close with `as_of` and `submitted_at`
-there and command `timing` `same_close`, so it matches that execution bar rather than the review
-bar. The result metadata remains `decision_timing` `next_close` with `look_ahead_sensitive`
+there and the execution-day session is explicitly configured with `fill_timing=same_close`, so its
+filler matches that execution bar rather than the review bar. The command carries no fill-policy
+field. The result metadata remains `decision_timing` `next_close` with `look_ahead_sensitive`
 false. Direct `DailySecurity` strategies with `next_close` are unsupported and rejected
 before replay. The owner reserves cash including estimated fees.
 Admission trims each target to affordable whole units. If an execution-day recheck finds a
@@ -522,7 +523,8 @@ matching. A fresh decision uses actual holdings. Suspended sessions have no
 capacity. Fills debit or credit trade value and debit the reported fee once.
 The ledger shows cash, daily equity includes marked shares, and account
 availability excludes open buy reservations. There is no futures margin or
-daily variation payment. Remaining shares stay in the account at window end.
+daily variation payment. Remaining shares stay in the account at window end and are identified by
+the instance summary's `window_end_open_positions` warning.
 For raw bars a strategy can declare dated `security_events` keyed by (date, symbol).
 An explicit suspension carries the prior mark with zero execution volume.
 Distributions enter equity on the ex-date and become spendable on payment.
@@ -689,7 +691,8 @@ rounded down to lots. A zero volume or an optional bar `extra` flag
 `extra.limit_up` and `extra.limit_down` constrain buys and sells respectively.
 Unfilled balances cancel at the attempted close. Settlement uses the admitted
 contract settlement price. At window end pending orders cancel and remaining
-positions stay in the results without a forced liquidation.
+positions stay in the results without a forced liquidation; the instance summary identifies them
+in its `window_end_open_positions` warning.
 
 ### Daily futures at the next open
 

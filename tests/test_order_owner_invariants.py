@@ -78,7 +78,11 @@ def test_engine_order_state_boundary_and_mutations():
         for method in ("submit", "cancel", "reports"):
             assert engine_violations(source + f"\n{obj}.{method}()\n")
     engine = TradingDayEngine(
-        initial_capital=10000, multiplier=1, margin_rate=0.1, cost_inputs=Costs(multiplier=1)
+        initial_capital=10000,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=Costs(multiplier=1),
+        fill_timing="next_open",
     )
     assert not FORBIDDEN.intersection(vars(engine))
 
@@ -198,7 +202,7 @@ def spy_engine(route=True):
     from joseph_mini.trading.day_engine import _CountingSession, _ExecutionPlanningPort
 
     costs = Costs(multiplier=1)
-    session, feed = bar_session(cost_inputs=costs)
+    session, feed = bar_session(cost_inputs=costs, fill_timing="next_open")
     counter = _CountingSession(session)
     planner = _ExecutionPlanningPort(joseph_exec.open_execution("immediate")) if route else None
     spy = OwnerSpy(open_order_owner("mini-reference", session=counter, planner=planner))
@@ -215,10 +219,10 @@ def spy_engine(route=True):
     return engine, spy
 
 
-def test_owner_receives_logical_decisions_and_physical_finalization():
+def test_owner_receives_logical_decisions_and_no_physical_finalization():
     from datetime import date, datetime
 
-    from joseph_api.execution import LogicalOrder, PhysicalOrder
+    from joseph_api.execution import LogicalOrder
     from test_batch_next_open import engine_bar
 
     engine, spy = spy_engine()
@@ -236,9 +240,7 @@ def test_owner_receives_logical_decisions_and_physical_finalization():
         finalize=True,
     )
     assert len(spy.logical) == 1 and isinstance(spy.logical[0], LogicalOrder)
-    assert len(spy.physical) == 1 and isinstance(spy.physical[0], PhysicalOrder)
-    assert spy.physical[0].order_id.startswith("backtest-finalize-")
-    assert spy.physical[0].logical_order_id is None
+    assert spy.physical == []
 
 
 def test_direct_and_unrouted_orders_are_physical():
@@ -349,7 +351,6 @@ def test_available_close_excludes_pending_openings():
                 "offset": "OPEN",
                 "type": "MARKET",
                 "quantity": 2,
-                "timing": "next_open",
                 "as_of": second.timestamp,
                 "decision_id": "2025-01-02#99",
                 "leg": 0,
@@ -367,7 +368,6 @@ def test_available_close_excludes_pending_openings():
                 "offset": "CLOSE",
                 "type": "MARKET",
                 "quantity": 2,
-                "timing": "next_open",
                 "as_of": second.timestamp,
                 "logical_order_id": None,
             }
@@ -539,7 +539,6 @@ def test_mini_day_logical_status_cancel_and_step_fills():
                 "offset": "OPEN",
                 "type": "MARKET",
                 "quantity": quantity,
-                "timing": "next_open",
                 "as_of": at,
                 "decision_id": "2025-01-02#1",
                 "leg": 0,
@@ -569,7 +568,6 @@ def test_mini_day_logical_status_cancel_and_step_fills():
             "offset": "OPEN",
             "type": "MARKET",
             "quantity": 1,
-            "timing": "same_close",
             "as_of": at,
             "decision_id": "2025-01-02#0",
             "leg": 0,
@@ -707,6 +705,7 @@ def test_contract_only_injected_owner_replays_target_day():
         margin_rate=0.1,
         cost_inputs=Costs(multiplier=1, fixed_per_lot=0.1),
         owner=owner,
+        fill_timing="next_open",
     )
     symbol = "CFFEX.IF2502"
     bar = engine_bar(2, "10:00", symbol)
@@ -946,6 +945,7 @@ def test_contract_owner_carries_overnight_open_and_full_close(vanish):
         margin_rate=0.1,
         cost_inputs=Costs(multiplier=1, fixed_per_lot=0.1),
         owner=owner,
+        fill_timing="next_open",
     )
 
     def replay(day, target):
@@ -973,54 +973,36 @@ def test_contract_owner_carries_overnight_open_and_full_close(vanish):
     assert not day3.positions and day3.capital == pytest.approx(99.8)
 
 
-def test_gateway_rejected_forced_finalization_raises():
+def test_window_end_does_not_submit_forced_finalization():
     from datetime import date, datetime
 
-    from joseph_api.execution import ExecutionReport
     from test_batch_next_open import engine_bar
 
     engine, spy = spy_engine()
     counter = spy.owner.session
-    submit, reports = counter.submit, counter.reports
-    queued = []
+    submit = counter.submit
+    commands = []
 
-    def reject_final(command):
-        if command.order_id.startswith("backtest-finalize-"):
-            queued.append(
-                ExecutionReport.model_validate(
-                    {
-                        "report_id": "forced-rejected",
-                        "order_id": command.order_id,
-                        "kind": "reject",
-                        "gateway_id": "NaiveBarGateway",
-                        "venue_clock": command.as_of,
-                        "reason": "rejected",
-                    }
-                )
-            )
-        else:
-            submit(command)
+    def record(command):
+        commands.append(command.order_id)
+        submit(command)
 
-    def drain():
-        yield from reports()
-        while queued:
-            yield queued.pop(0)
-
-    counter.submit, counter.reports = reject_final, drain
+    counter.submit = record
     symbol = "CFFEX.IF2502"
     bar = engine_bar(2, "15:00", symbol)
-    with pytest.raises(ValueError, match="forced close returned no fill for CFFEX.IF2502"):
-        engine.replay_target_day(
-            trading_date=date(2025, 1, 2),
-            symbol=symbol,
-            target_quantity=1,
-            managed_symbols={symbol},
-            bars=[{symbol: bar}],
-            settlement_price=100,
-            margin_rates={symbol: 0.1},
-            settlement_timestamp=datetime(2025, 1, 2, 15),
-            finalize=True,
-        )
+    engine.replay_target_day(
+        trading_date=date(2025, 1, 2),
+        symbol=symbol,
+        target_quantity=1,
+        managed_symbols={symbol},
+        bars=[{symbol: bar}],
+        settlement_price=100,
+        margin_rates={symbol: 0.1},
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        finalize=True,
+    )
+    assert commands == ["target-2025-01-02-0-0"]
+    assert spy.physical == []
 
 
 @pytest.mark.parametrize("description", ["present", "absent", "none", "single-ambiguous"])
@@ -1132,6 +1114,7 @@ def test_contract_owner_carries_multi_symbol_fill_batch(description):
         margin_rate=0.1,
         cost_inputs=Costs(multiplier=1, fixed_per_lot=0.1),
         owner=owner,
+        fill_timing="next_open",
     )
     bars = {symbol: engine_bar(1, "10:00", symbol) for symbol in symbols}
     common = {
@@ -1272,6 +1255,7 @@ def test_contract_owner_rejects_mixed_known_and_carried_fill_batch(monkeypatch):
         margin_rate=0.1,
         cost_inputs=Costs(multiplier=1),
         owner=owner,
+        fill_timing="next_open",
     )
     bar = engine_bar(2, "10:00", symbol)
     order = Order(
@@ -1332,7 +1316,6 @@ def test_logical_batch_preflight_refuses_all_before_gateway(case):
             "offset": "OPEN",
             "type": "MARKET",
             "quantity": 2,
-            "timing": "next_open",
             "as_of": at,
             "decision_id": "2025-01-02#0",
             "leg": 0,
@@ -1432,7 +1415,6 @@ def test_legacy_execution_rejects_invalid_children(case):
             "offset": "OPEN",
             "type": "MARKET",
             "quantity": 1,
-            "timing": "same_close",
             "as_of": at,
             "decision_id": "2025-01-02#0",
             "leg": 0,
@@ -1515,6 +1497,7 @@ def test_contract_owner_failure_safety(case):
         margin_rate=0.1,
         cost_inputs=Costs(multiplier=1),
         owner=owner,
+        fill_timing="next_open",
     )
     bar = engine_bar(2, "15:00", symbol)
     common = {
@@ -1524,15 +1507,17 @@ def test_contract_owner_failure_safety(case):
         "settlement_timestamp": datetime(2025, 1, 2, 15),
     }
     if case == "finalize":
-        with pytest.raises(ValueError, match="forced close returned no fill"):
-            engine.replay_target_day(
-                symbol=symbol,
-                target_quantity=1,
-                managed_symbols={symbol},
-                bars=[{symbol: bar}],
-                finalize=True,
-                **common,
-            )
+        result = engine.replay_target_day(
+            symbol=symbol,
+            target_quantity=1,
+            managed_symbols={symbol},
+            bars=[{symbol: bar}],
+            finalize=True,
+            **common,
+        )
+        assert result.positions[0].quantity == 1
+        assert owner.submissions == 1
+        assert all(not order.order_id.startswith("backtest-finalize-") for order in result.orders)
     else:
         order = Order(
             order_id="direct",
@@ -1574,7 +1559,6 @@ def test_physical_deadline_refused_before_submission(mini_day):
             "offset": "OPEN",
             "type": "MARKET",
             "quantity": 1,
-            "timing": "next_open",
             "as_of": at,
             "deadline": at,
         }
@@ -1622,7 +1606,6 @@ def test_standalone_deadline_preflight_refuses_entire_batch():
             "offset": "OPEN",
             "type": "MARKET",
             "quantity": 1,
-            "timing": "next_open",
             "as_of": at,
         }
     )

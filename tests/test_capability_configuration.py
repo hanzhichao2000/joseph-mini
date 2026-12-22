@@ -36,6 +36,7 @@ def _data(**dal):
             }
         ],
         "dal": dal or {"sources": {SPOT_BAR: ["fixture"]}},
+        "trading_gateway": {"params": {"fill_timing": "same_close"}},
     }
 
 

@@ -1112,7 +1112,6 @@ class MiniReferenceOrderOwner:
                         "type",
                         "quantity",
                         "price",
-                        "timing",
                         "as_of",
                         "after",
                     )

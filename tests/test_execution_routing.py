@@ -36,7 +36,7 @@ def test_target_order_is_routed_through_execution():
     order, data = execution.orders[0]
     assert order.decision_id == "2025-01-02#0"
     assert order.leg == 0
-    assert order.command.timing == "same_close"
+    assert not hasattr(order.command, "timing")
     assert data is None
 
 
@@ -89,9 +89,11 @@ import pytest
 
 
 @pytest.mark.parametrize("next_open", [False, True])
-def test_roll_commands_preserve_timing_and_dependencies(next_open):
+def test_roll_commands_preserve_intent_and_dependencies(next_open):
     execution = CountingExecution()
-    engine, gateway = make_recording_engine(execution)
+    engine, gateway = make_recording_engine(
+        execution, fill_timing="next_open" if next_open else "same_close"
+    )
     old, new = "CFFEX.IF2502", "CFFEX.IH2502"
     first = engine_bar(1, "10:00", old)
     if next_open:
@@ -119,7 +121,7 @@ def test_roll_commands_preserve_timing_and_dependencies(next_open):
     close, opening = gateway.commands
     assert close.order_id == "target-2025-01-02-0-0"
     assert opening.order_id == "target-2025-01-02-0-1"
-    assert close.timing == opening.timing == ("next_open" if next_open else "same_close")
+    assert not hasattr(close, "timing") and not hasattr(opening, "timing")
     assert opening.after == ((close.order_id,) if next_open else ())
 
 
@@ -158,7 +160,6 @@ def test_planning_selects_view_at_order_time_not_planning_time():
             "type": "MARKET",
             "quantity": 1,
             "price": None,
-            "timing": "same_close",
             "as_of": order_time,
             "decision_id": "2025-01-02#0",
             "leg": 0,
@@ -201,15 +202,18 @@ def test_margin_rejection_never_reaches_gateway(monkeypatch):
     assert result.orders[0].status == "REJECTED"
 
 
-def test_finalization_bypasses_execution():
+def test_window_end_retains_position_without_execution():
     execution = CountingExecution()
     engine, gateway = make_recording_engine(execution)
     symbol = "CFFEX.IF2502"
     bar = engine_bar(2, "15:00", symbol)
-    replay_target(engine, 2, symbol, 1, {symbol: bar}, finalize=True)
+    result = replay_target(engine, 2, symbol, 1, {symbol: bar}, finalize=True)
     assert len(execution.orders) == 1
-    assert len(gateway.commands) == 2
-    assert gateway.commands[-1].order_id.startswith("backtest-finalize-")
+    assert len(gateway.commands) == 1
+    assert result.positions[0].quantity == 1
+    assert not any(
+        command.order_id.startswith("backtest-finalize-") for command in gateway.commands
+    )
 
 
 def test_skipped_close_does_not_send_open_to_algorithm():

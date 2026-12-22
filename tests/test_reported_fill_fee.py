@@ -145,7 +145,9 @@ def test_missing_report_fee_fails_closed():
 
 def test_real_bar_gateway_books_rate_and_fixed_fee():
     feed = GatewayFeed()
-    gateway = joseph_trading_gw.open_session("NaiveBarGateway", feed=feed, cost_inputs=Costs())
+    gateway = joseph_trading_gw.open_session(
+        "NaiveBarGateway", feed=feed, cost_inputs=Costs(), fill_timing="same_close"
+    )
     result = run_session([], gateway, feed)
     assert [fill.fee for fill in result.fills] == [22.0]
     assert result.capital == 9978

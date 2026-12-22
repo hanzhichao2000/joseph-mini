@@ -158,6 +158,7 @@ tests/test_experimental_stats.py
 tests/test_experimental_trials.py
 tests/test_experimental_trials_fixture.py
 tests/test_field_clock_boundary.py
+tests/test_fill_policy_624.py
 tests/test_fixed_composite.py
 tests/test_fixed_replay_integration.py
 tests/test_frozen_capture.py
