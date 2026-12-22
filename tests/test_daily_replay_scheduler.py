@@ -1,0 +1,381 @@
+"""Daily replay scheduler guards and call trace for direct, security and weight routes."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE_ROOT = ROOT / "src" / "joseph_mini"
+REPLAY_ATTRS = {"replay_batch_day", "replay_target_day"}
+PURE_ADAPTER_MODULES = {"daily_securities.py", "weights.py", "batch_weight_decisions.py"}
+ADAPTER_MODULES = PURE_ADAPTER_MODULES | {"batch_weight_replay.py"}
+DAY_ENGINE_MODULE = "joseph_mini.trading.day_engine"
+ALLOWED_SCHEDULER_ATTRS = {"run_day", "unfinished_contracts"}
+
+
+def _replay_call_violations(source: str, module: str) -> list[str]:
+    if module in {"batch_replay.py", "trading/day_engine.py"}:
+        return []
+    tree = ast.parse(source, filename=module)
+    violations = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in REPLAY_ATTRS:
+                violations.append(f"{module}:{node.lineno}:{node.func.attr}")
+            elif isinstance(node.func, ast.Name) and node.func.id in REPLAY_ATTRS:
+                violations.append(f"{module}:{node.lineno}:{node.func.id}")
+    return violations
+
+
+def _adapter_engine_violations(source: str, module: str) -> list[str]:
+    if module not in ADAPTER_MODULES:
+        return []
+    tree = ast.parse(source, filename=module)
+    violations = []
+    engine_names = {"TradingDayEngine"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == DAY_ENGINE_MODULE or alias.name.startswith(
+                    f"{DAY_ENGINE_MODULE}."
+                ):
+                    violations.append(f"{module}:{node.lineno}:import {alias.name}")
+                    engine_names.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == DAY_ENGINE_MODULE:
+                for alias in node.names:
+                    if alias.name == "TradingDayEngine":
+                        violations.append(f"{module}:{node.lineno}:import TradingDayEngine")
+                        engine_names.add(alias.asname or alias.name)
+            elif node.module in {"joseph_mini.trading", "joseph_mini"}:
+                for alias in node.names:
+                    if alias.name == "day_engine":
+                        violations.append(f"{module}:{node.lineno}:import day_engine")
+                        engine_names.add(alias.asname or alias.name)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in engine_names:
+            violations.append(f"{module}:{node.lineno}:{node.id} reference")
+        elif isinstance(node, ast.Attribute) and node.attr in {"engine", "_engine"}:
+            violations.append(f"{module}:{node.lineno}:.{node.attr} access")
+        elif isinstance(node, ast.Attribute) and node.attr == "TradingDayEngine":
+            violations.append(f"{module}:{node.lineno}:TradingDayEngine reference")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+            if node.args.vararg is not None:
+                args.append(node.args.vararg)
+            if node.args.kwarg is not None:
+                args.append(node.args.kwarg)
+            for arg in args:
+                if arg.arg in {"engine", "scheduler"}:
+                    violations.append(f"{module}:{node.lineno}:{arg.arg} parameter")
+                if arg.annotation is not None:
+                    for name in ast.walk(arg.annotation):
+                        if isinstance(name, ast.Name) and name.id in {
+                            "TradingDayEngine",
+                            "ReplayScheduler",
+                            "Engine",
+                        }:
+                            violations.append(f"{module}:{node.lineno}:{name.id} parameter type")
+    return violations
+
+
+def _pure_adapter_scheduler_violations(source: str, module: str) -> list[str]:
+    if module not in PURE_ADAPTER_MODULES:
+        return []
+    tree = ast.parse(source, filename=module)
+    violations = []
+    scheduler_names = {"ReplayScheduler", "create_replay_engine", "run_day"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "joseph_mini.batch_replay":
+                    violations.append(f"{module}:{node.lineno}:import batch_replay")
+                    scheduler_names.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "joseph_mini.batch_replay":
+            for alias in node.names:
+                if alias.name in {"ReplayScheduler", "create_replay_engine"}:
+                    violations.append(f"{module}:{node.lineno}:import {alias.name}")
+                    scheduler_names.add(alias.asname or alias.name)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in scheduler_names:
+            violations.append(f"{module}:{node.lineno}:{node.id}")
+        elif isinstance(node, ast.Attribute) and node.attr == "run_day":
+            violations.append(f"{module}:{node.lineno}:.run_day")
+    return violations
+
+
+def _driver_scheduler_violations(source: str, module: str) -> list[str]:
+    if module != "batch_weight_replay.py":
+        return []
+    tree = ast.parse(source, filename=module)
+    violations = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "scheduler"
+            and node.attr not in ALLOWED_SCHEDULER_ATTRS
+        ):
+            violations.append(f"{module}:{node.lineno}:scheduler.{node.attr}")
+        if isinstance(node, ast.Attribute) and node.attr in {"engine", "_engine"}:
+            violations.append(f"{module}:{node.lineno}:.{node.attr} access")
+    for cls in (
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef) and node.name == "WeightReplayPlanner"
+    ):
+        for node in ast.walk(cls):
+            if isinstance(node, ast.Name) and node.id in {"scheduler", "engine"}:
+                violations.append(f"{module}:{node.lineno}:planner reference to {node.id}")
+            elif isinstance(node, ast.Attribute) and node.attr in {
+                "engine",
+                "_engine",
+                "run_day",
+                *REPLAY_ATTRS,
+            }:
+                violations.append(f"{module}:{node.lineno}:planner .{node.attr}")
+    return violations
+
+
+def test_only_the_daily_scheduler_calls_the_engine_day_replay():
+    for path in SOURCE_ROOT.rglob("*.py"):
+        module = path.relative_to(SOURCE_ROOT).as_posix()
+        assert not _replay_call_violations(path.read_text(), module), path
+
+
+def test_asset_adapters_do_not_import_or_construct_the_engine():
+    for path in SOURCE_ROOT.rglob("*.py"):
+        module = path.relative_to(SOURCE_ROOT).as_posix()
+        source = path.read_text()
+        assert not _adapter_engine_violations(source, module), path
+        assert not _pure_adapter_scheduler_violations(source, module), path
+        assert not _driver_scheduler_violations(source, module), path
+
+
+@pytest.mark.parametrize("method", sorted(REPLAY_ATTRS))
+def test_guard_detects_a_planted_parallel_replay_path(method: str):
+    source = f"def leaked(engine, day):\n    engine.{method}(trading_date=day)\n"
+    assert _replay_call_violations(source, "daily_securities.py")
+    assert _replay_call_violations(source, "weights.py")
+    assert not _replay_call_violations(source, "batch_replay.py")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        (
+            "from joseph_mini.trading.day_engine import TradingDayEngine as Book\n"
+            "def leak():\n    return Book\n"
+        ),
+        (
+            "from joseph_mini.trading import day_engine as de\n"
+            "def leak():\n    return de.TradingDayEngine\n"
+        ),
+        (
+            "import joseph_mini.trading.day_engine as de\n"
+            "def leak():\n    return de.TradingDayEngine\n"
+        ),
+        "from joseph_mini.batch_replay import ReplayScheduler as S\ndef leak():\n    return S\n",
+    ],
+)
+def test_guard_detects_aliased_engine_imports(source: str):
+    if "ReplayScheduler" in source:
+        assert _pure_adapter_scheduler_violations(source, "daily_securities.py")
+    else:
+        assert _adapter_engine_violations(source, "daily_securities.py")
+    assert not _adapter_engine_violations(source, "batch_replay.py")
+
+
+def test_guard_detects_engine_or_scheduler_parameters_in_adapters():
+    plain = "def leak(scheduler):\n    return scheduler.run_day(None)\n"
+    assert _adapter_engine_violations(plain, "daily_securities.py")
+    assert _pure_adapter_scheduler_violations(plain, "daily_securities.py")
+    typed = (
+        "from joseph_mini.batch_replay import ReplayScheduler\n"
+        "def leak(book: ReplayScheduler):\n    return book.run_day(None)\n"
+    )
+    assert _adapter_engine_violations(typed, "weights.py")
+    assert _pure_adapter_scheduler_violations(typed, "weights.py")
+
+
+def test_guard_detects_scheduler_engine_access_but_allows_read_only_state():
+    leaked = "def drive(scheduler):\n    return scheduler.engine.unfinished_contracts\n"
+    assert _driver_scheduler_violations(leaked, "batch_weight_replay.py")
+    allowed = (
+        "def drive(scheduler, request):\n"
+        "    state = scheduler.unfinished_contracts\n"
+        "    return scheduler.run_day(request), state\n"
+    )
+    assert not _driver_scheduler_violations(allowed, "batch_weight_replay.py")
+    planner_leak = (
+        "class WeightReplayPlanner:\n"
+        "    def plan(self, scheduler):\n"
+        "        return scheduler.run_day(None)\n"
+    )
+    assert _driver_scheduler_violations(planner_leak, "batch_weight_replay.py")
+    assert not _adapter_engine_violations(allowed, "batch_replay.py")
+
+
+def _direct_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from joseph_mini.batch import run_batch
+    from joseph_mini.batch_config import load_config
+
+    fixture = ROOT / "examples" / "batch-fixture"
+    monkeypatch.syspath_prepend(str(fixture))
+    monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_DATA", str(fixture / "rows.json"))
+    xdg = tmp_path / "xdg-direct"
+    marker = xdg / "joseph" / ".env"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("JOSEPH_FIXTURE_MARKER=local-sample\n")
+    marker.chmod(0o600)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    base = tmp_path / "direct-work"
+    base.mkdir()
+    config = load_config(fixture / "config.yaml", start="2025-01-02", end="2025-01-03")
+    run_batch(config, base_dir=base, output=tmp_path / "direct")
+
+
+def _weight_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_batch_weights import env_builder, rows
+
+    from joseph_mini.batch import run_batch
+    from joseph_mini.batch_config import load_config
+
+    work = tmp_path / "weight-env"
+    work.mkdir()
+    build = env_builder(work, monkeypatch)
+    config_path = build(rows())
+    base = tmp_path / "weight-work"
+    base.mkdir()
+    run_batch(
+        load_config(config_path, start="2025-01-02", end="2025-01-03"),
+        base_dir=base,
+        output=tmp_path / "weight",
+    )
+
+
+def _security_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from joseph_dal import CapabilityDeclaration
+    from test_batch_weights import env_builder, local, rows
+    from test_daily_securities import DAYS, SYMBOL, DailyETF
+
+    from joseph_mini.batch import run_batch
+    from joseph_mini.batch_config import load_config
+
+    work = tmp_path / "security-env"
+    work.mkdir()
+    build = env_builder(work, monkeypatch)
+    import batch_fixture
+
+    provider = batch_fixture.FixtureProvider
+    monkeypatch.setattr(
+        provider,
+        "capabilities",
+        (
+            *provider.capabilities,
+            CapabilityDeclaration(
+                capability_id="spot-bar",
+                schema_version="1",
+                source="fixture",
+                history_mode="by_date",
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        provider,
+        "validate_daily_universe",
+        staticmethod(lambda config: [item["symbol"] for item in config["universe"]] == [SYMBOL]),
+        raising=False,
+    )
+    monkeypatch.setitem(batch_fixture.STRATEGIES, "DailyETF", DailyETF)
+    sample = rows()
+    data = {
+        "trading-calendar": sample["trading-calendar"],
+        "execution-costs": [
+            {**row, "symbol": SYMBOL, "rate": 0.0, "multiplier": 1.0}
+            for row in sample["execution-costs"]
+            if row["symbol"] == "CFFEX.IF2502"
+        ],
+        "spot-bar": [
+            {
+                "day": day,
+                "subject": SYMBOL,
+                "symbol": SYMBOL,
+                "asset_type": "ETF",
+                "timestamp": local(day, "21:00"),
+                "known_at": local(day, "21:00"),
+                "close": price,
+                "volume": 1000,
+                "tradable": True,
+                "split": 1,
+                "dividend": 0,
+            }
+            for day, price in zip(DAYS, (10, 10, 10, 20), strict=True)
+        ],
+    }
+    inputs = dict(data)
+    path = build(inputs, sources={key: ["fixture"] for key in inputs})
+    config = yaml.safe_load(path.read_text())
+    config.update(
+        start=DAYS[0],
+        end=DAYS[-1],
+        plugins=["batch_fixture"],
+        universe=[{"symbol": SYMBOL, "name": "Synthetic ETF"}],
+        accounts=[{"id": "main", "initial_capital": 1000}],
+        trading_gateway={
+            "klass": "NaiveBarGateway",
+            "params": {"participation": 1.0},
+        },
+    )
+    config["strategies"][0].update(klass="DailyETF", params={"weight": 1.0})
+    config["portfolios"][0]["klass"] = "EqualNotional"
+    path.write_text(yaml.safe_dump(config))
+    base = tmp_path / "security-work"
+    base.mkdir()
+    run_batch(
+        load_config(path, start=DAYS[0], end=DAYS[-1]),
+        base_dir=base,
+        output=tmp_path / "security",
+    )
+
+
+@pytest.mark.parametrize(
+    ("route", "runner", "mode"),
+    [
+        ("direct", _direct_output, "direct"),
+        ("weight", _weight_output, "weight"),
+        ("security", _security_output, "security"),
+    ],
+)
+def test_all_daily_routes_use_the_same_scheduler_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    runner: Any,
+    mode: str,
+) -> None:
+    from joseph_mini.batch_replay import EngineDay, ReplayScheduler
+
+    seen: list[EngineDay] = []
+    original = ReplayScheduler.run_day
+
+    def spy(self: ReplayScheduler, day: EngineDay) -> Any:
+        seen.append(day)
+        return original(self, day)
+
+    monkeypatch.setattr(ReplayScheduler, "run_day", spy)
+    target = tmp_path / route
+    target.mkdir()
+    runner(target, monkeypatch)
+    assert seen, route
+    if mode == "security":
+        assert all(day.funded and day.next_close for day in seen)
+    elif mode == "weight":
+        assert all(not day.funded and day.decision_views is not None for day in seen)
+    else:
+        assert all(not day.funded and day.decision_views is None for day in seen)

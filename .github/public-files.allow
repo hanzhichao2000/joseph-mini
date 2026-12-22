@@ -25,9 +25,12 @@ src/joseph_mini/batch_config.py
 src/joseph_mini/batch_pin.py
 src/joseph_mini/batch_progress.py
 src/joseph_mini/batch_providers.py
+src/joseph_mini/batch_replay.py
 src/joseph_mini/batch_results.py
 src/joseph_mini/batch_signals.py
 src/joseph_mini/batch_universe.py
+src/joseph_mini/batch_weight_decisions.py
+src/joseph_mini/batch_weight_replay.py
 src/joseph_mini/capabilities.py
 src/joseph_mini/cli.py
 src/joseph_mini/comparison.py
@@ -127,6 +130,7 @@ tests/test_cross_day_external_fills.py
 tests/test_daily_futures_clock.py
 tests/test_daily_identity_guard.py
 tests/test_daily_native_cutover.py
+tests/test_daily_replay_scheduler.py
 tests/test_daily_securities.py
 tests/test_daily_dynamic_roll.py
 tests/test_direct_execution_bypass.py
