@@ -8,13 +8,14 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from joseph_api.env import Declaration
-from joseph_dal import CoverageCell
+from joseph_dal import CoverageCell, capability_descriptor
 from joseph_dal.cache_policy import check_uncached_features, resolve_cache_policy
 from joseph_dal.exceptions import DalHostError
 from joseph_dal.streaming import ScopedRevision
 from joseph_dal.verify import AdmittedRevision
 
 from joseph_mini.batch_config import BatchConfig
+from joseph_mini.capabilities import EXECUTION_COSTS, provider_declarations, provider_policy_flags
 
 
 class BatchError(ValueError):
@@ -68,7 +69,7 @@ def _execution_cost_cells(strategy: Any, start: date, end: date) -> set[Coverage
     days = tuple(getattr(strategy, "sessions", ())) or tuple(
         {cell.day for cell in strategy.demands(start, end) if cell.day is not None}
     )
-    return {CoverageCell("execution-costs", day, None) for day in days}
+    return {CoverageCell(EXECUTION_COSTS, day, None) for day in days}
 
 
 def coalesce_scoped_revisions(
@@ -186,29 +187,37 @@ def offline_settings(
 
 def has_uncached_source(config: BatchConfig, providers: dict[str, Any]) -> bool:
     dal = config.dal
+    declared = provider_declarations(providers)
     try:
         modes: set[bool] = set()
         for capability, priority in dal.sources.items():
+            descriptor = capability_descriptor(capability, declared=declared)
             for name in priority:
-                policy = resolve_cache_policy(providers[name], dal.providers)
+                registration = providers[name]
+                policy = resolve_cache_policy(registration, dal.providers)
+                flags = descriptor.provider_flags.merged(provider_policy_flags(registration))
+                corporate = bool(
+                    dal.corporate_actions is not None
+                    and flags.enabled("corporate_action_verification")
+                )
                 check_uncached_features(
                     name,
                     policy,
                     expected_record=dal.expected_records.get(capability),
                     pinned_revisions=capability in dal.revisions
                     or capability in dal.replay_manifests,
-                    corporate_actions=capability == "spot-bar"
-                    and dal.corporate_actions is not None,
-                    contract_authority=capability == "future-contract-authority",
+                    corporate_actions=corporate,
+                    contract_authority=flags.enabled("authority_receipt"),
                 )
-                if policy.effective and getattr(providers[name], "memory_batch", False):
+                if policy.effective and (
+                    getattr(registration, "memory_batch", False)
+                    or getattr(registration.provider, "memory_batch", False)
+                ):
                     raise BatchError(f"provider {name!r} serves data in memory only")
-                if not policy.effective and capability == "execution-costs":
-                    raise BatchError(
-                        f"source {name!r} requires a published execution-costs revision"
-                    )
+                if not policy.effective and flags.enabled("requires_published_revision"):
+                    raise BatchError(f"source {name!r} requires a published {capability} revision")
                 modes.add(policy.effective)
-    except DalHostError as exc:
+    except (DalHostError, ValueError) as exc:
         raise BatchError(str(exc)) from None
     if len(modes) > 1:
         raise BatchError("cannot mix cached and uncached sources in one batch")

@@ -1,3 +1,4 @@
+import joseph_dal
 import pytest
 from test_batch_weights import env_builder, rows
 
@@ -7,8 +8,6 @@ from joseph_mini.batch_config import load_config
 
 def test_unadmitted_execution_capability_stops_before_market_data(tmp_path, monkeypatch):
     import joseph_exec
-
-    from joseph_mini import batch
 
     class Algo:
         algo_id = "sample"
@@ -28,13 +27,13 @@ def test_unadmitted_execution_capability_stops_before_market_data(tmp_path, monk
 
     monkeypatch.setattr(joseph_exec, "open_execution", factory)
     accessed = []
-    original = batch._admit
+    original = joseph_dal.admit_capabilities
 
-    def admit(config, capability, *args, **kwargs):
-        accessed.append(capability)
-        return original(config, capability, *args, **kwargs)
+    def admit(request):
+        accessed.extend(request.demands)
+        return original(request)
 
-    monkeypatch.setattr(batch, "_admit", admit)
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", admit)
     path = env_builder(tmp_path, monkeypatch)(rows())
     import batch_fixture
 
@@ -86,8 +85,6 @@ def test_later_unadmitted_strategy_prevents_all_market_acquisition(tmp_path, mon
     import yaml
     from joseph_exec_immediate import Immediate
 
-    from joseph_mini import batch
-
     class Missing(Immediate):
         algo_id = "missing"
         capabilities = ("missing-bars",)
@@ -105,13 +102,13 @@ def test_later_unadmitted_strategy_prevents_all_market_acquisition(tmp_path, mon
     data["strategies"].append(dict(data["strategies"][0], id="strategy-2"))
     path.write_text(yaml.safe_dump(data))
     admissions = []
-    original = batch._admit
+    original = joseph_dal.admit_capabilities
 
-    def admit(config, capability, *args, **kwargs):
-        admissions.append(capability)
-        return original(config, capability, *args, **kwargs)
+    def admit(request):
+        admissions.extend(request.demands)
+        return original(request)
 
-    monkeypatch.setattr(batch, "_admit", admit)
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", admit)
     import batch_fixture
 
     acquisitions = []

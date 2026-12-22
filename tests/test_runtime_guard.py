@@ -70,7 +70,6 @@ def aliases_are_prefixed(source, *, path=None):
             not name.startswith("JOSEPH_")
             or name.startswith("JOSEPH_MINI_")
             or name == "JOSEPH_PROGRESS"
-            or (path == SRC / "joseph_mini/batch_authority.py" and name == "JOSEPH_DAL_AUTHORITY")
         )
 
     for node in ast.walk(tree):
@@ -193,14 +192,17 @@ def test_direct_environment_access_allows_approved_names(source):
     assert aliases_are_prefixed(source)
 
 
-def test_authority_location_is_scoped_to_the_authority_reader():
-    reader = SRC / "joseph_mini/batch_authority.py"
+def test_authority_location_is_dal_owned():
     location = "os.environ.get('JOSEPH_DAL_AUTHORITY')"
-    assert aliases_are_prefixed(location, path=reader)
+    assert not aliases_are_prefixed(location)
     assert not aliases_are_prefixed(location, path=SRC / "joseph_mini/batch.py")
-    assert not aliases_are_prefixed("os.environ.get('JOSEPH_DAL_OTHER')", path=reader)
-    assert not aliases_are_prefixed("os.environ.get(key)", path=reader)
-    assert not aliases_are_prefixed("Field(alias='JOSEPH_DAL_AUTHORITY')", path=reader)
+    assert not aliases_are_prefixed("os.environ.get('JOSEPH_DAL_OTHER')")
+    assert not aliases_are_prefixed("os.environ.get(key)")
+    assert not aliases_are_prefixed("Field(alias='JOSEPH_DAL_AUTHORITY')")
+    for path in SRC.rglob("*.py"):
+        source = path.read_text()
+        assert not aliases_are_prefixed(location, path=path), str(path)
+        assert "JOSEPH_DAL_AUTHORITY" not in source, str(path)
 
 
 def test_env_prefix_guard(tmp_path):

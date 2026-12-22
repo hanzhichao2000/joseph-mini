@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 from joseph_alpha import WeightStrategy
+from joseph_dal import FUTURE_BAR, FUTURE_CONTRACT_CATALOG, SPOT_BAR_MINUTE
 from test_batch_weights import rows
 from test_composite_multiselector import CUTOFF, DAY, PREVIOUS, STAMP, Plugin
 
@@ -26,12 +27,12 @@ def test_ordinary_host_composes_one_cross_product_snapshot(same_product):
         primary_instrument = "SHFE.ag%1"
         additional_instruments = ("SHFE.au%1",)
         timezone = "Asia/Shanghai"
-        clock = "daily_ticks"
+        clock = FUTURE_BAR
         planning = "calendar"
         decision_timing = "next_close"
 
         def demands(self, start, end):
-            return [CoverageCell("daily_ticks", start, product) for product in self.products]
+            return [CoverageCell(FUTURE_BAR, start, product) for product in self.products]
 
         def decide(self, as_of, view):
             raise AssertionError
@@ -58,7 +59,7 @@ def test_ordinary_host_composes_one_cross_product_snapshot(same_product):
             "strategies": [
                 {"id": "s", "portfolio": "p", "accounts": ["main"], "klass": "Strategy"}
             ],
-            "dal": {"cache_dir": "cache", "sources": {"daily_ticks": ["fixture"]}},
+            "dal": {"cache_dir": "cache", "sources": {FUTURE_BAR: ["fixture"]}},
         }
     )
     second = "SHFE.ag*1" if same_product else "SHFE.au%1"
@@ -76,7 +77,7 @@ def test_ordinary_host_composes_one_cross_product_snapshot(same_product):
     host = hosts["p"]
     assert bound.strategies[0].klass == "joseph_mini.futures_host.FuturesHost"
     assert isinstance(host.portfolio, EqualWeight)
-    assert {cell.capability_id for cell in host.demands(DAY, DAY)} == {"daily_ticks"}
+    assert {cell.capability_id for cell in host.demands(DAY, DAY)} == {FUTURE_BAR}
     host.plan([DAY], [])
     view = SimpleNamespace(verified_clock=host.clock, rows=lambda clock: [])
     assert [(item["selector"], item["weight"]) for item in host.decide_composite(STAMP, view)] == [
@@ -368,7 +369,7 @@ def test_shared_portfolio_sizes_both_legs_once_and_releases_the_short(policy, we
         name = "leg"
         products = ("IF",)
         timezone = "Asia/Shanghai"
-        clock = "index-bars-5m"
+        clock = SPOT_BAR_MINUTE
         planning = "calendar"
 
         def __init__(self, product):
@@ -482,7 +483,7 @@ def test_listed_budget_changes_weights_and_preserves_normal_exit(monkeypatch):
 
     class Leg(WeightStrategy):
         products = ("IF",)
-        clock = "index-bars-5m"
+        clock = SPOT_BAR_MINUTE
         timezone = "UTC"
         planning = "calendar"
 
@@ -546,7 +547,7 @@ def test_listed_budget_changes_weights_and_preserves_normal_exit(monkeypatch):
             for p in legs
         )
         cell = SimpleNamespace(
-            capability_id="contract-catalog", day=day - timedelta(days=1), symbol="CFFEX.IM"
+            capability_id=FUTURE_CONTRACT_CATALOG, day=day - timedelta(days=1), symbol="CFFEX.IM"
         )
         host.bind_members(snapshots, {"CFFEX.IM*1": (object(), (cell,))})
         return datetime(day.year, day.month, day.day, 1, tzinfo=UTC)
@@ -586,7 +587,7 @@ def test_listed_budget_rejects_invalid_dates_and_missing_evidence():
     class Leg(WeightStrategy):
         products = ("IF",)
         primary_instrument = "IF"
-        clock = "index-bars-5m"
+        clock = SPOT_BAR_MINUTE
         timezone = "UTC"
         planning = "calendar"
 
@@ -624,7 +625,7 @@ def test_unranked_member_reserves_cash_without_claiming_a_listed_contract(monkey
 
     class Leg(WeightStrategy):
         products = ("IF",)
-        clock = "index-bars-5m"
+        clock = SPOT_BAR_MINUTE
         timezone = "UTC"
         planning = "calendar"
 
@@ -681,7 +682,7 @@ def test_unranked_member_reserves_cash_without_claiming_a_listed_contract(monkey
         "joseph_dal.universe_filter.admitted_catalog",
         lambda *args: (catalog, ("catalog-id",)),
     )
-    cell = CoverageCell("contract-catalog", previous, "CFFEX.IM")
+    cell = CoverageCell(FUTURE_CONTRACT_CATALOG, previous, "CFFEX.IM")
     host.bind_members(snapshots, {"CFFEX.IM*1": (object(), (cell,))})
     decisions = host.decide_composite(cutoff, SimpleNamespace(verified_clock=host.clock))
     assert [item["selector"] for item in decisions] == ["CFFEX.IF*1", "CFFEX.IC*1"]
@@ -689,10 +690,15 @@ def test_unranked_member_reserves_cash_without_claiming_a_listed_contract(monkey
     assert host._budget == ("CFFEX.IF*1", "CFFEX.IC*1", "CFFEX.IM*1")
     assert "IM" not in host.latest
 
+    from joseph_mini.batch_providers import BatchError
+
+    legacy = CoverageCell("contract-catalog", previous, "CFFEX.IM")
+    with pytest.raises(BatchError, match="missing composite instrument resolution"):
+        host.bind_members(snapshots, {"CFFEX.IM*1": (object(), (legacy,))})
+    assert host._budget == ("CFFEX.IF*1", "CFFEX.IC*1", "CFFEX.IM*1")
+
     if catalog:
         catalog[0]["field_known_at"]["listing_date"] = datetime(2022, 7, 22, 9, tzinfo=UTC)
-        from joseph_mini.batch_providers import BatchError
-
         with pytest.raises(BatchError, match="missing composite instrument resolution"):
             host.bind_members(snapshots, {"CFFEX.IM*1": (object(), (cell,))})
 

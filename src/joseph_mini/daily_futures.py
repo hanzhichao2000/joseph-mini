@@ -8,7 +8,6 @@ from contextlib import ExitStack, closing
 from datetime import UTC, date, datetime, time, timedelta
 from heapq import merge
 from math import isclose
-from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -19,7 +18,7 @@ from joseph_dal.streaming import ScopedRevision, Stream, open_stream
 from joseph_dal.verify import AdmittedRevision
 
 from joseph_mini.as_of import _instant, _visible_row
-from joseph_mini.weights import CONTRACT_DAY
+from joseph_mini.capabilities import FUTURE_BAR, FUTURES_OPEN
 
 _MARKET_ZONE = ZoneInfo("Asia/Shanghai")
 _FUTURES_VENUES = {"CFFEX", "SHFE", "DCE", "CZCE", "INE", "GFEX"}
@@ -60,144 +59,6 @@ def _is_daily_clock_stream(result: PreflightResult, capability: str) -> bool:
         }
         <= row.keys()
     )
-
-
-def _prepare_pinned_admissions(
-    config: Any,
-    instances: Sequence[Any],
-    providers: Mapping[str, Any],
-    universe_plugins: Mapping[str, Any],
-    admission_cache: Any,
-    *,
-    work_dir: Path,
-    base_dir: Path,
-) -> None:
-    """Admit each remaining exact-pinned capability once, before the first replay session."""
-    from joseph_dal.universe_filter import require_filter
-
-    from joseph_mini.batch import (
-        _GOVERNED,
-        _admit_pinned,
-        _fixed_catalog_products,
-        _has_selector_evidence,
-        _instruments,
-        _is_selector,
-        _pinned_observation_superset,
-        _PinnedWindow,
-        _validate_window_authority,
-        _window,
-    )
-    from joseph_mini.batch_providers import BatchError, _execution_cost_cells
-    from joseph_mini.weights import CONTRACT_BARS, CONTRACT_DAY
-
-    start, end = _window(config)
-    declared: dict[str, set[CoverageCell]] = {}
-    sessions: dict[str, set[CoverageCell]] = {}
-    for instance in instances:
-        for capability, cells in instance.demands.items():
-            if capability in config.dal.revisions:
-                declared.setdefault(capability, set()).update(cells)
-        if instance.uses_selector and not _has_selector_evidence(instance.strategy):
-            strategy = instance.strategy
-            days = tuple(getattr(strategy, "sessions", ()))
-            history = (*getattr(strategy, "warmup_dates", ()), *days)
-            previous = [history[history.index(day) - 1] for day in days if history.index(day) > 0]
-            if "future-contract-catalog" in config.dal.revisions:
-                sessions.setdefault("future-contract-catalog", set()).update(
-                    CoverageCell("future-contract-catalog", day, product)
-                    for day in previous
-                    for product in _fixed_catalog_products(strategy)
-                )
-            for selector in filter(_is_selector, _instruments(strategy)):
-                try:
-                    plugin = require_filter(dict(universe_plugins), selector)
-                except ValueError:
-                    continue
-                name = next(key for key, value in universe_plugins.items() if value is plugin)
-                options = config.filters.filters.get(name, {}) if config.filters else {}
-                if "future-contract-catalog" in config.dal.revisions:
-                    sessions.setdefault("future-contract-catalog", set()).update(
-                        plugin.expand([selector], previous, options).items
-                    )
-            if CONTRACT_BARS in config.dal.revisions:
-                sessions.setdefault(CONTRACT_BARS, set()).update(
-                    CoverageCell(CONTRACT_BARS, day, product, 5)
-                    for day in days
-                    for product in strategy.products
-                )
-    if "execution-costs" in config.dal.revisions:
-        for instance in instances:
-            declared.setdefault("execution-costs", set()).update(
-                _execution_cost_cells(instance.strategy, start, end)
-            )
-
-    def admit(capability: str, cells: set[CoverageCell]) -> _PinnedWindow | None:
-        if not cells:
-            return None
-        window = _admit_pinned(
-            config,
-            capability,
-            cells,
-            required=declared.get(capability, ()),
-            providers=providers,
-            work_dir=work_dir / capability,
-            base_dir=base_dir,
-        )
-        if admission_cache.authority and capability in _GOVERNED and window.admitted.revisions:
-            _validate_window_authority(
-                admission_cache.authority.revision,
-                [window.admitted],
-                lineage_path="lineage.json",
-                expected_record=getattr(admission_cache.authority, "expected_record", None),
-            )
-        return window
-
-    # Observation cells are read from the admitted catalog, so they follow that admission.
-    for capability in sorted(
-        (declared.keys() | sessions.keys()) - {"contract-observation"},
-        key=lambda value: (value != "future-contract-catalog", value),
-    ):
-        cells = declared.get(capability, set()) | sessions.get(capability, set())
-        if capability == CONTRACT_DAY and (
-            catalog := admission_cache.pinned.get("future-contract-catalog")
-        ):
-            native_sessions = {
-                day
-                for instance in instances
-                if instance.uses_selector and _has_selector_evidence(instance.strategy)
-                for day in getattr(instance.strategy, "sessions", ())
-            }
-            if native_sessions:
-                cells = cells | {
-                    CoverageCell(CONTRACT_DAY, cell.day, cell.symbol)
-                    for cell in _pinned_observation_superset(catalog.admitted)
-                    if cell.day in native_sessions
-                }
-        if window := admit(capability, cells):
-            if capability == "spot-bar-minute":
-                from joseph_mini.batch_authority import _check_selected_spot_authority
-
-                _check_selected_spot_authority(
-                    config,
-                    providers,
-                    window.provider,
-                    window.admitted,
-                    admission_cache.authority,
-                    base_dir,
-                )
-            admission_cache.pinned[capability] = window
-    catalog = admission_cache.pinned.get("future-contract-catalog")
-    if catalog is None or "contract-observation" not in config.dal.revisions:
-        return
-    try:
-        observations = _pinned_observation_superset(catalog.admitted)
-    except BatchError:
-        # A row the projection cannot bind is left to the session that reads it.
-        return
-    if window := admit(
-        "contract-observation", observations | declared.get("contract-observation", set())
-    ):
-        admission_cache.pinned["contract-observation"] = window
 
 
 def contract_day_bar(row: Mapping[str, Any]) -> Bar:
@@ -288,7 +149,6 @@ def contract_day_execution_events(
     result: PreflightResult, cells: set[CoverageCell]
 ) -> Generator[tuple[datetime, Any], None, None]:
     from joseph_mini.batch_providers import BatchError
-    from joseph_mini.weights import CONTRACT_DAY
 
     for cell in cells:
         try:
@@ -301,20 +161,20 @@ def contract_day_execution_events(
     def events(scoped: Any, cell: CoverageCell) -> Generator[tuple[datetime, Any], None, None]:
         assert cell.day is not None
         revision = ScopedRevision(scoped.revision, frozenset({cell}), scoped.provider)
-        stream: Stream[AdmittedRevision, Any] = open_stream((revision,), CONTRACT_DAY)
+        stream: Stream[AdmittedRevision, Any] = open_stream((revision,), FUTURE_BAR)
         with closing(stream):
             if stream.peek() is None:
-                raise BatchError(f"missing {CONTRACT_DAY} for {cell.symbol} on {cell.day}")
+                raise BatchError(f"missing {FUTURE_BAR} for {cell.symbol} on {cell.day}")
             row = stream.next()
             if (
                 not isinstance(row, Mapping)
                 or row.get("symbol") != cell.symbol
                 or str(row.get("day")) != str(cell.day)
             ):
-                raise BatchError(f"invalid {CONTRACT_DAY} for {cell.symbol} on {cell.day}")
+                raise BatchError(f"invalid {FUTURE_BAR} for {cell.symbol} on {cell.day}")
             bar = contract_day_bar(row)
             if stream.peek() is not None:
-                raise BatchError(f"duplicate {CONTRACT_DAY} for {cell.symbol} on {cell.day}")
+                raise BatchError(f"duplicate {FUTURE_BAR} for {cell.symbol} on {cell.day}")
             yield (
                 bar.end,
                 {
@@ -342,7 +202,7 @@ def contract_day_execution_events(
     covered = set().union(*(scoped.scope for scoped in result.revisions))
     if missing := cells - covered:
         cell = min(missing, key=str)
-        raise BatchError(f"missing {CONTRACT_DAY} for {cell.symbol} on {cell.day}")
+        raise BatchError(f"missing {FUTURE_BAR} for {cell.symbol} on {cell.day}")
     with ExitStack() as stack:
         streams = [
             stack.enter_context(closing(events(scoped, cell)))
@@ -354,7 +214,7 @@ def contract_day_execution_events(
         yield from merge(*streams, key=lambda item: item[0])
 
 
-OPEN_CAPABILITY = "futures_open"
+OPEN_CAPABILITY = FUTURES_OPEN
 
 
 def execution_points(
@@ -511,7 +371,7 @@ def selection_day_decisions(
     evidence: Mapping[str, Any] | None = None,
 ) -> Any:
     """Resolve target and carried selector identities from the published evidence."""
-    from joseph_mini.batch import _instruments
+    from joseph_mini.batch_universe import instruments as _instruments
 
     decisions, _ = value
     universe = getattr(strategy, "universe", None) or _instruments(strategy)
@@ -629,7 +489,7 @@ def reconcile_held_selectors(
 
 
 def fixed_instrument_points(
-    inputs: Any, day: Any, instruments: Any, daily_close: bool, clock: str = CONTRACT_DAY
+    inputs: Any, day: Any, instruments: Any, daily_close: bool, clock: str = FUTURE_BAR
 ) -> list[Any]:
     return [
         point
@@ -639,7 +499,7 @@ def fixed_instrument_points(
 
 
 def _native_daily_points(rows: list[Any]) -> list[Any]:
-    """Adapt native contract-day rows to the existing daily-bar shape."""
+    """Adapt native future-bar rows to the existing daily-bar shape."""
     adapted = []
     for row in rows:
         if isinstance(row, Mapping) and {"settle", "maturity_date"} <= row.keys():
@@ -655,16 +515,16 @@ def _native_daily_points(rows: list[Any]) -> list[Any]:
 
 
 def fixed_execution_points(
-    inputs: Any, day: Any, symbol: str, daily_close: bool = False, clock: str = CONTRACT_DAY
+    inputs: Any, day: Any, symbol: str, daily_close: bool = False, clock: str = FUTURE_BAR
 ) -> list[tuple[datetime, Any]]:
     """Read the preplanned physical execution observations for a fixed instrument."""
     from joseph_mini.batch import BatchError, _weight_events, _window_provenance
 
-    capability = CONTRACT_DAY if daily_close else clock
+    capability = FUTURE_BAR if daily_close else clock
     cells = {CoverageCell(capability, day, symbol)}
-    if daily_close and not cells <= inputs.cells.get(CONTRACT_DAY, set()):
-        raise BatchError(f"missing {CONTRACT_DAY} for {symbol} on {day}")
-    if capability == CONTRACT_DAY:
+    if daily_close and not cells <= inputs.cells.get(FUTURE_BAR, set()):
+        raise BatchError(f"missing {FUTURE_BAR} for {symbol} on {day}")
+    if capability == FUTURE_BAR:
         window = inputs.windows.get(capability)
         if window is None:
             result = inputs.admitted[capability]
@@ -734,30 +594,24 @@ def dynamic_execution_points(
     *,
     daily_close: bool = False,
     contract_day: bool = False,
-    clock: str = CONTRACT_DAY,
+    clock: str = FUTURE_BAR,
 ) -> list[tuple[datetime, Any]]:
     """Admit each selected, held or pending physical contract independently."""
-    from joseph_mini.batch import BatchError, _admit_cached, _merged_events, _read_provenance
-    from joseph_mini.weights import CONTRACT_DAY
+    from joseph_mini.batch import BatchError, _merged_events, _read_provenance
 
     stamped: list[tuple[datetime, Any]] = []
     for symbol in sorted(contracts):
         rows: dict[str, list[Any]] = {}
-        daily_capability = CONTRACT_DAY if contract_day else clock
+        daily_capability = FUTURE_BAR if contract_day else clock
         capabilities = (daily_capability,) if daily_close else (clock, OPEN_CAPABILITY)
         for capability in capabilities:
             cells = {CoverageCell(capability, day, symbol)}
             try:
-                provider, admitted = _admit_cached(
-                    config,
+                provider, admitted = admission_cache.admit_cached(
                     capability,
                     cells,
-                    providers,
-                    admission_cache,
                     work_dir=work_dir / day.isoformat() / capability,
                     cache_dir=cache,
-                    manifests=manifests,
-                    revisions=tuple(base_dir / p for p in config.dal.revisions.get(capability, ())),
                     allow_manifest_subset=True,
                 )
             except BatchError as exc:
@@ -765,7 +619,7 @@ def dynamic_execution_points(
             provenance.append(_read_provenance(capability, provider, admitted, admission_cache))
             stream = (
                 contract_day_execution_events(admitted, cells)
-                if capability == CONTRACT_DAY
+                if capability == FUTURE_BAR
                 else _merged_events(capability, admitted, cells)
             )
             with closing(stream):
@@ -853,9 +707,10 @@ def plan_execution_inputs(
     """Validate the daily execution configuration before data admission."""
     from joseph_api.symbol_utils import extract_variety_and_date, validate_symbol_contract
 
-    from joseph_mini.batch import BatchError, _instruments, _is_selector
+    from joseph_mini.batch import BatchError
     from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
-    from joseph_mini.weights import CONTRACT_DAY
+    from joseph_mini.batch_universe import instruments as _instruments
+    from joseph_mini.batch_universe import is_selector as _is_selector
 
     timing = getattr(strategy, "decision_timing", "next_open")
     if config.gateway != DEFAULT_BAR_GATEWAY:
@@ -870,7 +725,7 @@ def plan_execution_inputs(
         raise BatchError(f"daily {timing} requires gateway participation in (0, 1]")
     instruments = _instruments(strategy)
     if uses_selector:
-        capability = CONTRACT_DAY if timing == "next_close" else OPEN_CAPABILITY
+        capability = FUTURE_BAR if timing == "next_close" else OPEN_CAPABILITY
         if not config.dal.sources.get(capability):
             raise BatchError(f"configure sources for {capability}")
     for instrument in instruments:
@@ -883,12 +738,12 @@ def plan_execution_inputs(
         if product not in products and variety not in products:
             raise BatchError(f"instrument {instrument} has undeclared product {product}")
         if timing == "next_close":
-            required = {CoverageCell(CONTRACT_DAY, day, instrument) for day in sessions}
-            missing = required - demands.get(CONTRACT_DAY, set())
+            required = {CoverageCell(FUTURE_BAR, day, instrument) for day in sessions}
+            missing = required - demands.get(FUTURE_BAR, set())
             if missing:
                 day = min(cell.day for cell in missing)
                 raise BatchError(
-                    f"daily {timing} requires a {CONTRACT_DAY} row for {instrument} on {day}"
+                    f"daily {timing} requires a {FUTURE_BAR} row for {instrument} on {day}"
                 )
         else:
             demands.setdefault(OPEN_CAPABILITY, set()).update(
@@ -933,7 +788,6 @@ def selection_history(
 
     from joseph_mini.batch import (
         BatchError,
-        _admit_cached,
         _merged_events,
         _read_provenance,
         _weight_events,
@@ -969,18 +823,11 @@ def selection_history(
                 for bar_day, field in ((previous, "previous_close"), (current, "close")):
                     cells = {CoverageCell(clock, bar_day, snapshot.contract)}
                     try:
-                        provider, admitted = _admit_cached(
-                            config,
+                        provider, admitted = admission_cache.admit_cached(
                             clock,
                             cells,
-                            providers,
-                            admission_cache,
                             work_dir=work_dir / current.isoformat() / "history",
                             cache_dir=cache,
-                            manifests=manifests,
-                            revisions=tuple(
-                                base_dir / p for p in config.dal.revisions.get(clock, ())
-                            ),
                             allow_manifest_subset=True,
                         )
                     except BatchError as exc:

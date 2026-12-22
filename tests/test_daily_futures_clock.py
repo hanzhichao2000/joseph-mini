@@ -1,7 +1,12 @@
 """Native daily decision clocks use admitted physical-contract cells."""
 
+import ast
+import re
 from datetime import date, datetime, timedelta
+from functools import lru_cache
+from pathlib import Path
 
+import joseph_dal
 import pytest
 from joseph_api import Bar
 from joseph_dal import CapabilityDeclaration, CoverageCell
@@ -380,22 +385,29 @@ def run_daily_batch(
             yield cell, stamp, row
 
     monkeypatch.setattr(batch_fixture.FixtureProvider, "iter_events", staticmethod(events))
-    declaration = CapabilityDeclaration(
-        capability_id=clock_capability, schema_version="1", source="fixture", history_mode="by_date"
-    )
-    monkeypatch.setattr(
-        batch_fixture.FixtureProvider,
-        "capabilities",
-        (
-            *batch_fixture.FixtureProvider.capabilities,
-            declaration,
+    from joseph_dal import RETIRED_CAPABILITY_IDS
+
+    additions = [
+        CapabilityDeclaration(
+            capability_id="futures_open",
+            schema_version="1",
+            source="fixture",
+            history_mode="by_date",
+        )
+    ]
+    if clock_capability not in RETIRED_CAPABILITY_IDS:
+        additions.append(
             CapabilityDeclaration(
-                capability_id="futures_open",
+                capability_id=clock_capability,
                 schema_version="1",
                 source="fixture",
                 history_mode="by_date",
-            ),
-        ),
+            )
+        )
+    monkeypatch.setattr(
+        batch_fixture.FixtureProvider,
+        "capabilities",
+        (*batch_fixture.FixtureProvider.capabilities, *additions),
     )
     monkeypatch.setattr(DailyStrategy, "decision_timing", timing)
     monkeypatch.setattr(DailyStrategy, "clock", clock_capability)
@@ -498,7 +510,7 @@ def run_daily_batch(
     sources = {
         cap: ["fixture"]
         for cap in (*CAPABILITIES, clock_capability, "futures_open")
-        if cap != "future-bar-minute"
+        if cap != "future-bar-minute" and cap not in RETIRED_CAPABILITY_IDS
     }
     if timing == "next_close":
         data.pop("futures_open")
@@ -886,10 +898,12 @@ def test_dynamic_close_admits_each_physical_contract_without_open(monkeypatch, t
     admitted = []
     stamp = datetime.fromisoformat("2025-01-06T07:00:00+00:00")
 
-    def admit(config, capability, cells, *args, **kwargs):
-        (cell,) = cells
-        admitted.append((capability, cell.symbol))
-        return "fixture", cell
+    class State:
+        @staticmethod
+        def admit_cached(capability, cells, **kwargs):
+            (cell,) = cells
+            admitted.append((capability, cell.symbol))
+            return "fixture", cell
 
     def events(cell, cells):
         yield (
@@ -902,12 +916,11 @@ def test_dynamic_close_admits_each_physical_contract_without_open(monkeypatch, t
             },
         )
 
-    monkeypatch.setattr(batch, "_admit_cached", admit)
     monkeypatch.setattr("joseph_mini.daily_futures.contract_day_execution_events", events)
     monkeypatch.setattr(batch, "_read_provenance", lambda *args: {})
     config = SimpleNamespace(dal=SimpleNamespace(revisions={}))
     points = dynamic_execution_points(
-        day, symbols, config, {}, {}, tmp_path, None, {}, tmp_path, [], daily_close=True
+        day, symbols, config, {}, State(), tmp_path, None, {}, tmp_path, [], daily_close=True
     )
     assert admitted == [("future-bar", symbol) for symbol in sorted(symbols)]
     assert [(row["symbol"], row["volume"]) for _, row in points] == [
@@ -1187,7 +1200,7 @@ def test_research_data_plane_entry_points_are_retired():
 def test_native_selector_window_admission_uses_only_declared_demands(monkeypatch, tmp_path):
     from types import SimpleNamespace
 
-    from joseph_mini import batch
+    from joseph_mini.batch_admission import AdmissionState, prepare_window_admissions
 
     day = date(2025, 1, 3)
     cells = {CoverageCell("future-bar", day, "SHFE.ag")}
@@ -1203,23 +1216,36 @@ def test_native_selector_window_admission_uses_only_declared_demands(monkeypatch
     instance = SimpleNamespace(strategy=strategy, uses_selector=True, demands={"future-bar": cells})
     provider = SimpleNamespace(transports=("file",))
     config = SimpleNamespace(
-        dal=SimpleNamespace(sources={"future-bar": ["fixture"]}, providers={}), filters=None
+        filters=None,
+        dal=SimpleNamespace(
+            sources={"future-bar": ["fixture"]},
+            revisions={},
+            replay_manifests={},
+            expected_records={},
+            providers={},
+            corporate_actions=None,
+        ),
     )
-    authority = SimpleNamespace(revision=object(), provenance=dict)
-    cache = SimpleNamespace(authority=authority, windows={}, window_mode=False)
-    observed = {}
-
-    class Window:
-        def __init__(self, capability, requested, *args, **kwargs):
-            observed[capability] = set(requested)
-            self.candidates = []
-
-    monkeypatch.setattr(batch, "_WindowAdmission", Window)
-    monkeypatch.setattr(batch, "_validate_window_authority", lambda *args, **kwargs: None)
-    batch._prepare_window_admissions(
-        config, [instance], {"fixture": provider}, {}, cache, work_dir=tmp_path, cache_dir=tmp_path
+    state = AdmissionState(
+        config=config,
+        providers={"fixture": provider},
+        base_dir=tmp_path,
+        cache_dir=tmp_path,
+        manifests={},
+        authority=SimpleNamespace(revision=object(), expected_record=None),
     )
-    assert observed == {"future-bar": cells}
+    captured = []
+
+    def capture(request):
+        captured.append(request)
+        return SimpleNamespace(windows={})
+
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", capture)
+    prepare_window_admissions(state, [instance], {}, work_dir=tmp_path)
+    assert len(captured) == 1
+    assert {key: set(value) for key, value in captured[0].demands.items()} == {"future-bar": cells}
+    assert captured[0].context.project_catalog_to_future_bar is False
+    assert state.window_mode
 
 
 def test_native_mapping_does_not_recompute_contract_ranking(monkeypatch):
@@ -1507,17 +1533,18 @@ def test_selected_contract_missing_execution_row_names_instrument_and_session(
     day = date(2025, 1, 3)
     symbol = "SHFE.ag2502"
 
-    def missing(*args, **kwargs):
-        raise BatchError("missing admitted coverage")
+    class State:
+        @staticmethod
+        def admit_cached(*args, **kwargs):
+            raise BatchError("missing admitted coverage")
 
-    monkeypatch.setattr("joseph_mini.batch._admit_cached", missing)
     with pytest.raises(BatchError, match=r"SHFE\.ag2502.*2025-01-03"):
         dynamic_execution_points(
             day,
             {symbol},
             SimpleNamespace(dal=SimpleNamespace(revisions={})),
             {},
-            {},
+            State(),
             tmp_path,
             None,
             {},
@@ -1709,12 +1736,11 @@ def test_daily_timing_routes_float_floor_only_for_next_close(
 def test_native_selector_pinned_admission_covers_catalog_physical_cells(monkeypatch, tmp_path):
     from types import SimpleNamespace
 
-    from joseph_mini import batch
+    from joseph_mini.batch_admission import AdmissionState, prepare_pinned_admissions
 
     day = date(2025, 1, 3)
     product_cell = CoverageCell("future-bar", day, "SHFE.ag")
     catalog_cell = CoverageCell("future-contract-catalog", day, "SHFE.ag")
-    physical = CoverageCell("future-bar", day, "SHFE.ag2502")
     strategy = SimpleNamespace(
         sessions=(day,),
         warmup_dates=(),
@@ -1730,38 +1756,128 @@ def test_native_selector_pinned_admission_covers_catalog_physical_cells(monkeypa
         end=day,
         filters=None,
         dal=SimpleNamespace(
-            revisions={"future-bar": ["day"], "future-contract-catalog": ["catalog"]}
+            sources={"future-bar": ["fixture"], "future-contract-catalog": ["fixture"]},
+            revisions={"future-bar": ["day"], "future-contract-catalog": ["catalog"]},
+            replay_manifests={},
+            expected_records={},
+            providers={},
+            corporate_actions=None,
         ),
     )
-    cache = SimpleNamespace(authority=None, pinned={})
-    admitted = SimpleNamespace(revisions=())
-    calls = {}
-
-    def fake_admit(config, capability, cells, **kwargs):
-        calls[capability] = set(cells)
-        return SimpleNamespace(admitted=admitted)
-
-    monkeypatch.setattr(batch, "_admit_pinned", fake_admit)
-    monkeypatch.setattr(
-        batch,
-        "_pinned_observation_superset",
-        lambda catalog: {CoverageCell("contract-observation", day, physical.symbol)},
+    state = AdmissionState(
+        config=config,
+        providers={"fixture": SimpleNamespace(transports=("file",))},
+        base_dir=tmp_path,
+        cache_dir=None,
+        manifests={},
     )
-    batch._prepare_pinned_admissions(
-        config, [instance], {}, {}, cache, work_dir=tmp_path, base_dir=tmp_path
+    captured = []
+
+    def capture(request):
+        captured.append(request)
+        return SimpleNamespace(windows={})
+
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", capture)
+    prepare_pinned_admissions(state, [instance], {}, work_dir=tmp_path)
+    assert len(captured) == 1
+    request = captured[0]
+    assert {key: set(value) for key, value in request.demands.items()} == {
+        "future-bar": {product_cell},
+        "future-contract-catalog": {catalog_cell},
+    }
+    assert request.context.project_catalog_to_future_bar is True
+    assert request.context.project_catalog_to_observation is False
+    assert request.context.session_days == frozenset({day})
+
+
+def test_mixed_selector_pinned_projection_uses_per_target_session_days(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from joseph_mini.batch_admission import AdmissionState, prepare_pinned_admissions
+
+    native_day = date(2025, 1, 2)
+    plugin_only_day = date(2025, 1, 3)
+    native_instance = SimpleNamespace(
+        strategy=SimpleNamespace(
+            sessions=(native_day,),
+            warmup_dates=(),
+            children={"s": SimpleNamespace(selection_evidence=lambda *args: {})},
+        ),
+        uses_selector=True,
+        demands={
+            "future-bar": {CoverageCell("future-bar", native_day, "SHFE.ag")},
+            "future-contract-catalog": {
+                CoverageCell("future-contract-catalog", native_day, "SHFE.ag")
+            },
+        },
     )
-    assert calls["future-bar"] == {product_cell, physical}
+    plugin_instance = SimpleNamespace(
+        strategy=SimpleNamespace(
+            primary_instrument="SHFE.ag%1",
+            sessions=(native_day, plugin_only_day),
+            warmup_dates=(),
+            children={},
+        ),
+        uses_selector=True,
+        demands={
+            "future-contract-catalog": {
+                CoverageCell("future-contract-catalog", native_day, "SHFE.ag"),
+                CoverageCell("future-contract-catalog", plugin_only_day, "SHFE.ag"),
+            }
+        },
+    )
+    config = SimpleNamespace(
+        start=native_day,
+        end=plugin_only_day,
+        filters=None,
+        dal=SimpleNamespace(
+            sources={
+                "future-bar": ["fixture"],
+                "future-contract-catalog": ["fixture"],
+                "contract-observation": ["fixture"],
+            },
+            revisions={
+                "future-bar": ["day"],
+                "future-contract-catalog": ["catalog"],
+                "contract-observation": ["observations"],
+            },
+            replay_manifests={},
+            expected_records={},
+            providers={},
+            corporate_actions=None,
+        ),
+    )
+    state = AdmissionState(
+        config=config,
+        providers={"fixture": SimpleNamespace(transports=("file",))},
+        base_dir=tmp_path,
+        cache_dir=None,
+        manifests={},
+    )
+    captured = []
+
+    def capture(request):
+        captured.append(request)
+        return SimpleNamespace(windows={})
+
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", capture)
+    prepare_pinned_admissions(state, [native_instance, plugin_instance], {}, work_dir=tmp_path)
+    assert len(captured) == 1
+    context = captured[0].context
+    assert context.project_catalog_to_observation is True
+    assert context.project_catalog_to_future_bar is True
+    assert context.session_days is None
+    assert context.derived_session_days == {"future-bar": frozenset({native_day})}
 
 
 def test_native_selector_window_admission_covers_catalog_physical_cells(monkeypatch, tmp_path):
     from types import SimpleNamespace
 
-    from joseph_mini import batch
+    from joseph_mini.batch_admission import AdmissionState, prepare_window_admissions
 
     day = date(2025, 1, 3)
     product_cell = CoverageCell("future-bar", day, "SHFE.ag")
     catalog_cell = CoverageCell("future-contract-catalog", day, "SHFE.ag")
-    physical = CoverageCell("future-bar", day, "SHFE.ag2502")
     strategy = SimpleNamespace(
         sessions=(day,),
         warmup_dates=(),
@@ -1776,31 +1892,38 @@ def test_native_selector_window_admission_covers_catalog_physical_cells(monkeypa
         filters=None,
         dal=SimpleNamespace(
             sources={"future-bar": ["fixture"], "future-contract-catalog": ["fixture"]},
+            revisions={},
+            replay_manifests={},
+            expected_records={},
             providers={},
+            corporate_actions=None,
         ),
     )
-    provider = SimpleNamespace(transports=("file",))
-    authority = SimpleNamespace(revision=object(), provenance=dict)
-    cache = SimpleNamespace(authority=authority, windows={}, window_mode=False)
-    calls = {}
-
-    class Window:
-        def __init__(self, capability, cells, *args, **kwargs):
-            calls[capability] = set(cells)
-            self.candidates = []
-
-    monkeypatch.setattr(batch, "_WindowAdmission", Window)
-    monkeypatch.setattr(
-        batch,
-        "_catalog_observation_superset",
-        lambda catalog: {CoverageCell("contract-observation", day, physical.symbol)},
+    state = AdmissionState(
+        config=config,
+        providers={"fixture": SimpleNamespace(transports=("file",))},
+        base_dir=tmp_path,
+        cache_dir=tmp_path,
+        manifests={},
+        authority=SimpleNamespace(revision=object(), expected_record=None),
     )
-    monkeypatch.setattr(batch, "_validate_window_authority", lambda *args, **kwargs: None)
-    batch._prepare_window_admissions(
-        config, [instance], {"fixture": provider}, {}, cache, work_dir=tmp_path, cache_dir=tmp_path
-    )
-    assert calls["future-bar"] == {product_cell, physical}
-    assert set(calls) == {"future-bar", "future-contract-catalog"}
+    captured = []
+
+    def capture(request):
+        captured.append(request)
+        return SimpleNamespace(windows={})
+
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", capture)
+    prepare_window_admissions(state, [instance], {}, work_dir=tmp_path)
+    assert len(captured) == 1
+    request = captured[0]
+    assert {key: set(value) for key, value in request.demands.items()} == {
+        "future-bar": {product_cell},
+        "future-contract-catalog": {catalog_cell},
+    }
+    assert request.context.project_catalog_to_future_bar is True
+    assert request.context.session_days == frozenset({day})
+    assert state.window_mode
 
 
 def test_next_close_futures_decision_uses_settled_equity_after_loss(tmp_path, monkeypatch):
@@ -1819,10 +1942,251 @@ def test_next_close_futures_decision_uses_settled_equity_after_loss(tmp_path, mo
     assert decision["share"] == daily["2025-01-03"]["equity"]
 
 
-def test_routing_rejects_capability_and_source_literal_comparisons():
-    import ast
-    from pathlib import Path
+def _dal_capability_vocabulary():
+    descriptors = joseph_dal.capability_descriptors()
+    canonical = {descriptor.capability_id for descriptor in descriptors}
+    retired = {
+        legacy
+        for descriptor in descriptors
+        for legacy in descriptor.legacy_capability_ids
+        if legacy not in canonical
+    }
+    retired.update(getattr(joseph_dal, "RETIRED_CAPABILITY_IDS", ()))
+    retired -= canonical
+    return canonical, retired
 
+
+def _capability_constant_values():
+    from joseph_mini import capabilities as mini_capabilities
+
+    canonical, retired = _dal_capability_vocabulary()
+    known = canonical | retired
+    values = {}
+    for module in (joseph_dal, mini_capabilities):
+        for name in dir(module):
+            value = getattr(module, name)
+            if isinstance(value, str) and value in known:
+                values[name] = value
+    return values
+
+
+def _direct_capability_modules():
+    from joseph_mini import capabilities as mini_capabilities
+
+    return {"joseph_dal": joseph_dal, "joseph_mini.capabilities": mini_capabilities}
+
+
+def _scan_imports(tree, values, known, exports):
+    direct = _direct_capability_modules()
+    local = {}
+    module_refs = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                target = alias.name
+                if target in direct or target in exports:
+                    if alias.asname:
+                        module_refs[alias.asname] = target
+                    elif "." not in target:
+                        module_refs[target] = target
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                continue
+            module = node.module or ""
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                name = alias.asname or alias.name
+                if module in direct:
+                    value = getattr(direct[module], alias.name, None)
+                    if isinstance(value, str) and value in known:
+                        local[name] = value
+                    continue
+                if module in exports:
+                    if alias.name in exports[module]:
+                        local[name] = exports[module][alias.name]
+                    continue
+                target = f"{module}.{alias.name}" if module else alias.name
+                if target in direct or target in exports:
+                    module_refs[name] = target
+    return local, module_refs
+
+
+def _resolve_capability_expr(node, local, module_refs, exports, values, known):
+    direct = _direct_capability_modules()
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value if node.value in known else None
+    if isinstance(node, ast.Name):
+        return local.get(node.id)
+    if isinstance(node, ast.Attribute):
+        if isinstance(node.value, ast.Name) and node.value.id in module_refs:
+            target = module_refs[node.value.id]
+            if target in direct:
+                value = getattr(direct[target], node.attr, None)
+                if isinstance(value, str) and value in known:
+                    return value
+                return None
+            if target in exports:
+                return exports[target].get(node.attr)
+        if node.attr in values:
+            return values[node.attr]
+    return None
+
+
+@lru_cache(maxsize=1)
+def _production_module_exports():
+    root = Path(__file__).resolve().parents[1] / "src" / "joseph_mini"
+    trees = {}
+    for path in sorted(root.rglob("*.py")):
+        relative = path.relative_to(root)
+        parts = relative.parts
+        if parts[-1] == "__init__.py":
+            module_parts = ("joseph_mini", *parts[:-1])
+        else:
+            module_parts = ("joseph_mini", *parts[:-1], parts[-1][:-3])
+        trees[".".join(module_parts)] = ast.parse(path.read_text(encoding="utf-8"))
+    values = _capability_constant_values()
+    canonical, retired = _dal_capability_vocabulary()
+    known = canonical | retired
+    exports = {module: {} for module in trees}
+    changed = True
+    while changed:
+        changed = False
+        for module, tree in trees.items():
+            local, module_refs = _scan_imports(tree, values, known, exports)
+            out = exports[module]
+            for name, value in local.items():
+                if out.get(name) != value:
+                    out[name] = value
+                    changed = True
+            for node in tree.body:
+                if isinstance(node, ast.Assign):
+                    value = _resolve_capability_expr(
+                        node.value, local, module_refs, exports, values, known
+                    )
+                    if value is None:
+                        continue
+                    for target in node.targets:
+                        if isinstance(target, ast.Name) and out.get(target.id) != value:
+                            out[target.id] = value
+                            local[target.id] = value
+                            changed = True
+                elif (
+                    isinstance(node, ast.AnnAssign)
+                    and node.value is not None
+                    and isinstance(node.target, ast.Name)
+                ):
+                    value = _resolve_capability_expr(
+                        node.value, local, module_refs, exports, values, known
+                    )
+                    if value is not None and out.get(node.target.id) != value:
+                        out[node.target.id] = value
+                        local[node.target.id] = value
+                        changed = True
+    return exports
+
+
+def _local_capability_constants(tree):
+    values = _capability_constant_values()
+    canonical, retired = _dal_capability_vocabulary()
+    known = canonical | retired
+    exports = _production_module_exports()
+    local, module_refs = _scan_imports(tree, values, known, exports)
+    changed = True
+    while changed:
+        changed = False
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                value = _resolve_capability_expr(
+                    node.value, local, module_refs, exports, values, known
+                )
+                if value is not None:
+                    for target in node.targets:
+                        if isinstance(target, ast.Name) and local.get(target.id) != value:
+                            local[target.id] = value
+                            changed = True
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                value = _resolve_capability_expr(
+                    node.value, local, module_refs, exports, values, known
+                )
+                if (
+                    value is not None
+                    and isinstance(node.target, ast.Name)
+                    and local.get(node.target.id) != value
+                ):
+                    local[node.target.id] = value
+                    changed = True
+    return local
+
+
+def _collection_capability_refs(node, local, module_refs, exports, values, known):
+    if isinstance(node, (ast.List, ast.Set, ast.Tuple)):
+        refs = []
+        for item in node.elts:
+            refs.extend(
+                _collection_capability_refs(item, local, module_refs, exports, values, known)
+            )
+        return refs
+    if isinstance(node, ast.Dict):
+        refs = []
+        for key in node.keys:
+            if key is not None:
+                refs.extend(
+                    _collection_capability_refs(key, local, module_refs, exports, values, known)
+                )
+        for value in node.values:
+            refs.extend(
+                _collection_capability_refs(value, local, module_refs, exports, values, known)
+            )
+        return refs
+    if isinstance(node, ast.Starred):
+        return _collection_capability_refs(node.value, local, module_refs, exports, values, known)
+    value = _resolve_capability_expr(node, local, module_refs, exports, values, known)
+    return [value] if value is not None else []
+
+
+def _vocabulary_violations(source, module):
+    canonical, retired = _dal_capability_vocabulary()
+    tree = ast.parse(source)
+    values = _capability_constant_values()
+    known = canonical | retired
+    exports = _production_module_exports()
+    local, module_refs = _scan_imports(tree, values, known, exports)
+    # Include aliases chained through local module-level assignments in this source.
+    for name, value in _local_capability_constants(tree).items():
+        local.setdefault(name, value)
+    found = []
+    retired_patterns = {
+        alias: re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(alias)}(?![A-Za-z0-9_-])")
+        for alias in retired
+    }
+
+    def check_text(value, line):
+        if value in retired:
+            found.append(f"{module}:{line}: retired capability ID {value!r}")
+        elif value in canonical:
+            found.append(f"{module}:{line}: raw capability literal {value!r}; use a DAL export")
+        for alias, pattern in retired_patterns.items():
+            if alias != value and pattern.search(value):
+                found.append(f"{module}:{line}: retired capability ID {alias!r} in string constant")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            check_text(node.value, node.lineno)
+        elif isinstance(node, ast.JoinedStr):
+            for part in node.values:
+                if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                    check_text(part.value, node.lineno)
+        if isinstance(node, (ast.Set, ast.List, ast.Tuple, ast.Dict)):
+            refs = _collection_capability_refs(node, local, module_refs, exports, values, known)
+            if len(refs) >= 2:
+                found.append(
+                    f"{module}:{node.lineno}: parallel capability collection {sorted(set(refs))!r}"
+                )
+    return found
+
+
+def _routing_violations(source, module, constants=frozenset()):
     fields = {"clock", "capability", "capability_id", "source", "source_id"}
     effects = {
         "route",
@@ -1845,6 +2209,14 @@ def test_routing_rejects_capability_and_source_literal_comparisons():
         "policy",
         "mode",
     }
+    tree = ast.parse(source)
+    canonical, retired = _dal_capability_vocabulary()
+    known = canonical | retired
+    values = _capability_constant_values()
+    exports = _production_module_exports()
+    local = _local_capability_constants(tree)
+    _, module_refs = _scan_imports(tree, values, known, exports)
+    capability_names = set(local) | set(constants) | set(values)
 
     def field(node, aliases=frozenset()):
         if isinstance(node, ast.Name):
@@ -1862,13 +2234,19 @@ def test_routing_rejects_capability_and_source_literal_comparisons():
             and node.args[1].value in fields
         )
 
-    def literal(node, constants):
+    def literal(node):
         if isinstance(node, ast.Constant):
             return isinstance(node.value, str)
         if isinstance(node, ast.Name):
-            return node.id in constants
+            return node.id in capability_names
+        if isinstance(node, ast.Attribute):
+            return (
+                _resolve_capability_expr(node, local, module_refs, exports, values, known)
+                is not None
+                or node.attr in capability_names
+            )
         return isinstance(node, (ast.Tuple, ast.List, ast.Set)) and any(
-            literal(item, constants) for item in node.elts
+            literal(item) for item in node.elts
         )
 
     def routes(statements, void=False):
@@ -1899,157 +2277,260 @@ def test_routing_rejects_capability_and_source_literal_comparisons():
                         return True
         return False
 
-    def violations(source, constants=frozenset()):
-        tree = ast.parse(source)
-        parents = {
-            child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.If, ast.IfExp)):
+            continue
+        branches = (
+            [node.body, node.orelse] if isinstance(node, ast.IfExp) else [*node.body, *node.orelse]
+        )
+        enclosing = node
+        while enclosing in parents and not isinstance(
+            enclosing, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            enclosing = parents[enclosing]
+        void = isinstance(enclosing, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+            isinstance(enclosing.returns, ast.Constant) and enclosing.returns.value is None
+        )
+        aliases = set()
+        for statement in ast.walk(enclosing):
+            if isinstance(statement, ast.Assign) and field(statement.value, aliases):
+                aliases.update(
+                    target.id for target in statement.targets if isinstance(target, ast.Name)
+                )
+        affected = {
+            target.id
+            for branch in branches
+            for statement in ast.walk(branch)
+            if isinstance(statement, ast.Assign)
+            for target in statement.targets
+            if isinstance(target, ast.Name)
         }
-        found = []
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.If, ast.IfExp)):
-                continue
-            branches = (
-                [node.body, node.orelse]
-                if isinstance(node, ast.IfExp)
-                else [*node.body, *node.orelse]
+        callback_candidates = {
+            target.id
+            for branch in branches
+            for statement in ast.walk(branch)
+            if isinstance(statement, ast.Assign)
+            and isinstance(statement.value, (ast.Name, ast.Attribute, ast.Lambda))
+            for target in statement.targets
+            if isinstance(target, ast.Name)
+        }
+        call_result_candidates = {
+            target.id
+            for branch in branches
+            for statement in ast.walk(branch)
+            if isinstance(statement, ast.Assign)
+            and isinstance(statement.value, ast.Call)
+            and not ast.unparse(statement.value.func).endswith("_events")
+            for target in statement.targets
+            if isinstance(target, ast.Name) and target.id not in fields
+        }
+        feeds_route = any(
+            isinstance(statement.func, ast.Name)
+            and statement.func.id in affected
+            or any(
+                isinstance(argument, ast.Name) and argument.id in callback_candidates
+                for argument in (
+                    *statement.args,
+                    *(keyword.value for keyword in statement.keywords),
+                )
             )
-            enclosing = node
-            while enclosing in parents and not isinstance(
-                enclosing, (ast.FunctionDef, ast.AsyncFunctionDef)
+            or statement.lineno > node.end_lineno
+            and any(
+                isinstance(argument, ast.Name) and argument.id in call_result_candidates
+                for argument in (
+                    *statement.args,
+                    *(keyword.value for keyword in statement.keywords),
+                )
+            )
+            or routes([statement], void)
+            and any(
+                isinstance(item, ast.Name) and item.id in affected for item in ast.walk(statement)
+            )
+            for statement in ast.walk(enclosing)
+            if isinstance(statement, ast.Call)
+        )
+        scalar_choice = isinstance(node, ast.IfExp) and any(
+            isinstance(branch, ast.Constant) for branch in branches
+        )
+        if not routes(branches, void) and not feeds_route and not scalar_choice:
+            continue
+        for compare in (n for n in ast.walk(node.test) if isinstance(n, ast.Compare)):
+            operands = [compare.left, *compare.comparators]
+            if any(field(value, aliases) for value in operands) and any(
+                literal(value) for value in operands
             ):
-                enclosing = parents[enclosing]
-            void = isinstance(enclosing, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
-                isinstance(enclosing.returns, ast.Constant) and enclosing.returns.value is None
-            )
-            aliases = set()
-            for statement in ast.walk(enclosing):
-                if isinstance(statement, ast.Assign) and field(statement.value, aliases):
-                    aliases.update(
-                        target.id for target in statement.targets if isinstance(target, ast.Name)
-                    )
-            affected = {
-                target.id
-                for branch in branches
-                for statement in ast.walk(branch)
-                if isinstance(statement, ast.Assign)
-                for target in statement.targets
-                if isinstance(target, ast.Name)
-            }
-            callback_candidates = {
-                target.id
-                for branch in branches
-                for statement in ast.walk(branch)
-                if isinstance(statement, ast.Assign)
-                and isinstance(statement.value, (ast.Name, ast.Attribute, ast.Lambda))
-                for target in statement.targets
-                if isinstance(target, ast.Name)
-            }
-            call_result_candidates = {
-                target.id
-                for branch in branches
-                for statement in ast.walk(branch)
-                if isinstance(statement, ast.Assign)
-                and isinstance(statement.value, ast.Call)
-                and not ast.unparse(statement.value.func).endswith("_events")
-                for target in statement.targets
-                if isinstance(target, ast.Name) and target.id not in fields
-            }
-            feeds_route = any(
-                isinstance(statement.func, ast.Name)
-                and statement.func.id in affected
-                or any(
-                    isinstance(argument, ast.Name) and argument.id in callback_candidates
-                    for argument in (
-                        *statement.args,
-                        *(keyword.value for keyword in statement.keywords),
-                    )
+                found.append(
+                    f"{module}:{compare.lineno}: capability/source literal selects routing behavior"
                 )
-                or statement.lineno > node.end_lineno
-                and any(
-                    isinstance(argument, ast.Name) and argument.id in call_result_candidates
-                    for argument in (
-                        *statement.args,
-                        *(keyword.value for keyword in statement.keywords),
-                    )
-                )
-                or routes([statement], void)
-                and any(
-                    isinstance(item, ast.Name) and item.id in affected
-                    for item in ast.walk(statement)
-                )
-                for statement in ast.walk(enclosing)
-                if isinstance(statement, ast.Call)
-            )
-            scalar_choice = isinstance(node, ast.IfExp) and any(
-                isinstance(branch, ast.Constant) for branch in branches
-            )
-            if not routes(branches, void) and not feeds_route and not scalar_choice:
-                continue
-            for compare in (n for n in ast.walk(node.test) if isinstance(n, ast.Compare)):
-                operands = [compare.left, *compare.comparators]
-                if any(field(value, aliases) for value in operands) and any(
-                    literal(value, constants) for value in operands
-                ):
-                    found.append(compare.lineno)
-        return found
+    return found
 
-    assert violations('if clock == "planted":\n    route()\n')
-    assert violations('if clock == "planted":\n    route_events()\n')
-    assert violations('if capability == "planted":\n    sizing = 1\n')
-    assert violations('if clock == "planted":\n    size = 1\n')
-    assert violations('def choose(clock):\n    if clock == "planted":\n        return True\n')
-    assert violations('mode = "close" if clock == "planted" else "open"\n')
-    assert violations('if source == "planted":\n    return_value = replay()\n')
-    assert violations('if getattr(strategy, "clock") == "planted":\n    return None\n')
-    assert violations("if capability == NATIVE:\n    route()\n", {"NATIVE"})
-    assert violations(
-        'tick = strategy.clock\nif tick == "planted":\n    chosen = True\nreplay(chosen)\n'
+
+def test_routing_rejects_capability_and_source_literal_comparisons():
+    canonical, retired = _dal_capability_vocabulary()
+    assert {"contract-catalog", "contract-day", "daily_bars", "trading_calendar"} <= retired
+    assert {"spot-bar", "future-bar", "future-contract-catalog"} <= canonical
+    if hasattr(joseph_dal, "RETIRED_CAPABILITY_IDS"):
+        assert joseph_dal.RETIRED_CAPABILITY_IDS <= retired
+        assert {
+            "futures_bars",
+            "research-decision-clock",
+            "research-futures-day",
+        } <= retired
+
+    assert _routing_violations('if capability == "planted":\n    route()\n', "planted.py") == [
+        "planted.py:1: capability/source literal selects routing behavior"
+    ]
+    routing_positives = [
+        'if clock == "planted":\n    route()\n',
+        'if clock == "planted":\n    route_events()\n',
+        'if capability == "planted":\n    sizing = 1\n',
+        'if clock == "planted":\n    size = 1\n',
+        'def choose(clock):\n    if clock == "planted":\n        return True\n',
+        'mode = "close" if clock == "planted" else "open"\n',
+        'if source == "planted":\n    return_value = replay()\n',
+        'if getattr(strategy, "clock") == "planted":\n    return None\n',
+        'tick = strategy.clock\nif tick == "planted":\n    chosen = True\nreplay(chosen)\n',
+        'if clock == "planted":\n    chosen = fast\nelse:\n    chosen = slow\nchosen()\n',
+        'if clock == "planted":\n    chosen = fast\nelse:\n    chosen = slow\nhelper(chosen)\n',
+        (
+            'if clock == "contract-day":\n    callback = make_next_close_sizer()\n'
+            "else:\n    callback = make_next_open_sizer()\nhelper(callback)\n"
+        ),
+        (
+            'if clock == "contract-day":\n    callback = factory_a()\n'
+            "else:\n    callback = factory_b()\nhelper(callback)\n"
+        ),
+        (
+            'callback = default\nif clock == "contract-day":\n'
+            "    callback = factory_a()\nhelper(callback=callback)\n"
+        ),
+        "from joseph_dal import FUTURE_BAR\nif capability == FUTURE_BAR:\n    route()\n",
+        (
+            "from joseph_mini.weights import CONTRACT_DAY\n"
+            "if capability == CONTRACT_DAY:\n    route()\n"
+        ),
+        (
+            "from joseph_mini.weights import CONTRACT_BARS\n"
+            "ALIAS = CONTRACT_BARS\n"
+            "if capability == ALIAS:\n    route()\n"
+        ),
+        (
+            "from joseph_mini import capabilities as caps\n"
+            "if capability == caps.FUTURE_BAR:\n    route()\n"
+        ),
+    ]
+    for source in routing_positives:
+        assert _routing_violations(source, "planted.py"), source
+    assert _routing_violations("if capability == NATIVE:\n    route()\n", "planted.py", {"NATIVE"})
+    for source in (
+        'if capability == "catalog":\n    raise ValueError()\n',
+        'if capability == "catalog":\n    validate(capability, rows)\n',
+        'if capability == "catalog":\n    admit_rows()\n',
+        (
+            "from joseph_dal import FUTURE_BAR\n"
+            "if capability == FUTURE_BAR:\n"
+            "    validate(capability, rows)\n"
+        ),
+        (
+            "from joseph_mini.weights import CONTRACT_DAY\n"
+            "if capability == CONTRACT_DAY:\n"
+            "    validate(capability, rows)\n"
+        ),
+        "from joseph_mini.capabilities import SPOT_BAR\nsources = {SPOT_BAR: ['fixture']}\n",
+    ):
+        assert not _routing_violations(source, "planted.py"), source
+
+    # Vocabulary self-tests: raw, retired and nested/parallel capability collections fail
+    # with module and line, while DAL-exported domain references pass.
+    cases = [
+        (
+            'if capability == "future-bar":\n    route()\n',
+            "raw capability literal",
+        ),
+        (
+            'message = "retired contract-catalog alias"\n',
+            "retired capability ID",
+        ),
+        (
+            'ALIAS = "daily_bars"\n',
+            "retired capability ID",
+        ),
+        (
+            'mode: Literal["daily_bars"]\n',
+            "retired capability ID",
+        ),
+        (
+            "from joseph_dal import SPOT_BAR, FUTURE_BAR\nIDS = (SPOT_BAR, FUTURE_BAR)\n",
+            "parallel capability collection",
+        ),
+        (
+            'IDS = frozenset({"spot-bar", "future-bar"})\n',
+            "parallel capability collection",
+        ),
+        (
+            (
+                "from joseph_mini.weights import CONTRACT_DAY, CONTRACT_BARS\n"
+                "IDS = [CONTRACT_DAY, (CONTRACT_BARS,)]\n"
+            ),
+            "parallel capability collection",
+        ),
+        (
+            (
+                "from joseph_dal import SPOT_BAR, FUTURE_BAR\n"
+                "IDS = {'a': [SPOT_BAR], 'b': (FUTURE_BAR,)}\n"
+            ),
+            "parallel capability collection",
+        ),
+        (
+            (
+                "from joseph_dal import SPOT_BAR, FUTURE_BAR\n"
+                "DAY = FUTURE_BAR\nIDS = [[DAY], [SPOT_BAR]]\n"
+            ),
+            "parallel capability collection",
+        ),
+        (
+            (
+                "from joseph_mini import capabilities as caps\n"
+                "IDS = (caps.SPOT_BAR, caps.FUTURE_BAR)\n"
+            ),
+            "parallel capability collection",
+        ),
+    ]
+    if hasattr(joseph_dal, "RETIRED_CAPABILITY_IDS"):
+        for retired_id in sorted(joseph_dal.RETIRED_CAPABILITY_IDS):
+            cases.append((f"ALIAS = {retired_id!r}\n", "retired capability ID"))
+    for source, expected in cases:
+        violations = _vocabulary_violations(source, "planted.py")
+        assert violations
+        assert any("planted.py:" in v and expected in v for v in violations), (source, violations)
+    assert not _vocabulary_violations(
+        "from joseph_dal import FUTURE_BAR, SPOT_BAR\n"
+        "if capability == FUTURE_BAR:\n"
+        "    validate(capability, rows)\n"
+        "sources = {SPOT_BAR: ['fixture']}\n",
+        "planted.py",
     )
-    assert violations(
-        'if clock == "planted":\n    chosen = fast\nelse:\n    chosen = slow\nchosen()\n'
-    )
-    assert violations(
-        'if clock == "planted":\n    chosen = fast\nelse:\n    chosen = slow\nhelper(chosen)\n'
-    )
-    assert violations(
-        'if clock == "contract-day":\n    callback = make_next_close_sizer()\n'
-        "else:\n    callback = make_next_open_sizer()\nhelper(callback)\n"
-    )
-    assert violations(
-        'if clock == "contract-day":\n    callback = factory_a()\n'
-        "else:\n    callback = factory_b()\nhelper(callback)\n"
-    )
-    assert violations(
-        'callback = default\nif clock == "contract-day":\n'
-        "    callback = factory_a()\nhelper(callback=callback)\n"
-    )
-    assert not violations('mode: Literal["daily_bars"]\n')
-    assert not violations('if capability == "catalog":\n    raise ValueError()\n')
-    assert not violations('if capability == "catalog":\n    admit_rows()\n')
 
     root = Path(__file__).resolve().parents[1] / "src" / "joseph_mini"
     paths = sorted(root.rglob("*.py"))
-    constants = set()
-    for path in paths:
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if (
-                isinstance(node, ast.Assign)
-                and isinstance(node.value, ast.Constant)
-                and isinstance(node.value.value, str)
-            ):
-                constants.update(
-                    target.id for target in node.targets if isinstance(target, ast.Name)
-                )
     found = {
-        str(path.relative_to(root)): lines
+        str(path.relative_to(root)): [
+            *_vocabulary_violations(path.read_text(encoding="utf-8"), str(path.relative_to(root))),
+            *_routing_violations(path.read_text(encoding="utf-8"), str(path.relative_to(root))),
+        ]
         for path in paths
-        if (lines := violations(path.read_text(encoding="utf-8"), constants))
     }
+    found = {name: hits for name, hits in found.items() if hits}
     assert not found, found
     for path in paths:
         source = path.read_text(encoding="utf-8")
+        module = str(path.relative_to(root))
         planted = source + '\nif clock == "planted":\n    route()\n'
-        assert violations(planted, constants), path
+        assert _routing_violations(planted, module), path
+        planted_retired = source + '\nALIAS = "contract-catalog"\n'
+        assert _vocabulary_violations(planted_retired, module), path
 
 
 def test_renamed_daily_clock_keeps_next_open_execution(tmp_path, monkeypatch):
@@ -2194,33 +2675,21 @@ def test_unknown_held_contract_fails_with_declared_selector_name():
         )
 
 
-def test_retired_capability_literals_only_remain_in_rejection_sets():
-    import ast
+def test_dal_registry_retired_ids_absent_from_production():
     from pathlib import Path
 
-    retired = {"futures_bars", "research-decision-clock", "research-futures-day"}
+    canonical, retired = _dal_capability_vocabulary()
+    assert canonical and {"contract-catalog", "daily_bars", "trading_calendar"} <= retired
+    if hasattr(joseph_dal, "RETIRED_CAPABILITY_IDS"):
+        assert joseph_dal.RETIRED_CAPABILITY_IDS <= retired
     root = Path(__file__).resolve().parents[1] / "src" / "joseph_mini"
-    found = []
+    hits = {}
     for path in sorted(root.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        parents = {
-            child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)
-        }
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Constant) or node.value not in retired:
-                continue
-            parent = parents.get(node)
-            assignment = parents.get(parent)
-            assert isinstance(parent, ast.Set), (path, node.lineno)
-            if isinstance(assignment, ast.BinOp):
-                assignment = parents.get(assignment)
-            assert isinstance(assignment, ast.Assign), (path, node.lineno)
-            assert any(
-                isinstance(target, ast.Name) and target.id in {"retired", "retired_demands"}
-                for target in assignment.targets
-            ), (path, node.lineno)
-            found.append(node.value)
-    assert set(found) == retired
+        module = str(path.relative_to(root))
+        violations = _vocabulary_violations(path.read_text(encoding="utf-8"), module)
+        if violations:
+            hits[module] = violations
+    assert not hits, hits
 
 
 @pytest.mark.parametrize("kind", ["fixed", "dynamic"])
@@ -2273,9 +2742,12 @@ def test_execution_capability_changes_only_decoder_not_open_points(monkeypatch, 
     monkeypatch.setattr(daily_futures, "execution_points", points)
     monkeypatch.setattr(batch, "_weight_events", weight_events)
     monkeypatch.setattr(batch, "_merged_events", admitted_events)
-    monkeypatch.setattr(
-        batch, "_admit_cached", lambda config, capability, *args, **kwargs: ("fixture", capability)
-    )
+
+    class State:
+        @staticmethod
+        def admit_cached(capability, cells, **kwargs):
+            return "fixture", capability
+
     monkeypatch.setattr(batch, "_read_provenance", lambda *args: {})
     outputs = []
     for clock in (CONTRACT_DAY, "renamed_daily"):
@@ -2290,7 +2762,7 @@ def test_execution_capability_changes_only_decoder_not_open_points(monkeypatch, 
                     {symbol},
                     config,
                     {},
-                    {},
+                    State(),
                     tmp_path,
                     None,
                     {},
@@ -2338,9 +2810,12 @@ def test_declared_next_close_keeps_contract_day_decoding_for_any_clock(monkeypat
 
     monkeypatch.setattr(daily_futures, "contract_day_execution_events", contract_events)
     monkeypatch.setattr(daily_futures, "execution_points", reject_open)
-    monkeypatch.setattr(
-        batch, "_admit_cached", lambda config, capability, *args, **kwargs: ("fixture", capability)
-    )
+
+    class State:
+        @staticmethod
+        def admit_cached(capability, cells, **kwargs):
+            return "fixture", capability
+
     monkeypatch.setattr(batch, "_read_provenance", lambda *args: {})
     cell = CoverageCell(CONTRACT_DAY, day, symbol)
     outputs = []
@@ -2358,7 +2833,7 @@ def test_declared_next_close_keeps_contract_day_decoding_for_any_clock(monkeypat
                     {symbol},
                     config,
                     {},
-                    {},
+                    State(),
                     tmp_path,
                     None,
                     {},
@@ -2392,7 +2867,7 @@ def read_history_row(monkeypatch, tmp_path, row):
     def events(*args):
         yield datetime.fromisoformat(row["timestamp"]), row
 
-    monkeypatch.setattr(batch, "_admit_cached", lambda *args, **kwargs: ("fixture", object()))
+    state = SimpleNamespace(admit_cached=lambda *args, **kwargs: ("fixture", object()))
     monkeypatch.setattr(batch, "_merged_events", events)
     monkeypatch.setattr(batch, "_read_provenance", lambda *args: {})
     return selection_history(
@@ -2405,7 +2880,7 @@ def read_history_row(monkeypatch, tmp_path, row):
         {},
         config,
         {},
-        {},
+        state,
         tmp_path,
         tmp_path,
         {},

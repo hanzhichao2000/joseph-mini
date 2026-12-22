@@ -11,26 +11,21 @@ from math import isclose, isfinite
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from zoneinfo import ZoneInfo
 
-from joseph_dal import CoverageCell
-
 from joseph_mini.as_of import _visible_row
+from joseph_mini.capabilities import (
+    FUTURE_BAR,
+    FUTURE_BAR_MINUTE,
+    FUTURE_BAR_MINUTE_INTERVAL,
+    FUTURE_CONTRACT_CATALOG,
+)
 from joseph_mini.portfolio import Allocation
 
 if TYPE_CHECKING:
     from joseph_mini.batch import ReplayDay, TargetBuilder
 from joseph_mini.trading.models import Bar, Position
 
-CONTRACT_BARS = "future-bar-minute"
-CONTRACT_DAY = "future-bar"
-
-
-def framework_cells(
-    history: Sequence[date], sessions: Sequence[date], product: str
-) -> list[CoverageCell]:
-    """Contract-day history and replay-session bars for a product."""
-    cells = [CoverageCell(CONTRACT_DAY, day, product) for day in history]
-    cells.extend(CoverageCell(CONTRACT_BARS, day, product, 5) for day in sessions)
-    return cells
+CONTRACT_BARS = FUTURE_BAR_MINUTE
+CONTRACT_DAY = FUTURE_BAR
 
 
 _SNAPSHOT_SCALARS = (type(None), bool, int, float, str, bytes, date, datetime, Decimal)
@@ -165,7 +160,7 @@ def _fixed_catalog_receipt(
     try:
         for cell, result in catalogs:
             if (
-                getattr(cell, "capability_id", None) != "future-contract-catalog"
+                getattr(cell, "capability_id", None) != FUTURE_CONTRACT_CATALOG
                 or getattr(cell, "day", None) != previous_day
                 or not isinstance(getattr(cell, "symbol", None), str)
             ):
@@ -536,7 +531,7 @@ class WeightReplay:
         calendar: Sequence[date],
         bar_arrivals: Mapping[tuple[date, datetime, str], datetime] | None = None,
     ) -> dict[date, list[_BarInput]]:
-        """Index contract-day rows and snapshot host bar inputs for replay."""
+        """Index future-bar rows and snapshot host bar inputs for replay."""
         self.calendar = tuple(calendar)
         bar_rows = self.load_bars(events.get(CONTRACT_BARS, ()), bar_arrivals)
         ordered_rows = sorted(events.get(CONTRACT_DAY, ()), key=self._row_day)
@@ -655,7 +650,11 @@ class WeightReplay:
             for row in rows_by_day.get(session, ()):
                 bar = Bar(
                     timestamp=row.timestamp,
-                    open_time=row.timestamp if row.point else row.timestamp - timedelta(minutes=5),
+                    open_time=(
+                        row.timestamp
+                        if row.point
+                        else row.timestamp - timedelta(minutes=FUTURE_BAR_MINUTE_INTERVAL)
+                    ),
                     trading_date=session,
                     symbol=row.symbol,
                     open=row.open,
@@ -687,10 +686,10 @@ class WeightReplay:
         return stamp.replace(tzinfo=self.zone)
 
     def _cutoff(self, rows: Iterable[Mapping[str, Any]]) -> datetime:
-        """The latest contract-day timestamp, naive in the strategy timezone."""
+        """The latest future-bar timestamp, naive in the strategy timezone."""
         stamps = [self._local(row["timestamp"]) for row in rows if row.get("timestamp")]
         if not stamps:
-            raise WeightStrategyError("contract-day rows carry no timestamp")
+            raise WeightStrategyError("future-bar rows carry no timestamp")
         return max(stamps)
 
     @staticmethod
@@ -726,7 +725,7 @@ class WeightReplay:
         if span is None and (
             snapshot is None or snapshot.contract is not None or positions or unfinished_contracts
         ):
-            raise WeightStrategyError(f"missing contract-day rows for {day}")
+            raise WeightStrategyError(f"missing future-bar rows for {day}")
         if snapshot is None and decisions:
             raise WeightStrategyError("missing daily snapshot")
         held = {position.symbol for position in positions}
@@ -1021,7 +1020,7 @@ class WeightReplay:
         }
         for name in held | {opportunity[0] for opportunity in opportunities}:
             if name not in economics:
-                raise WeightStrategyError(f"missing contract-day row for {name} on {day}")
+                raise WeightStrategyError(f"missing future-bar row for {name} on {day}")
         if self.settlement_cutoffs is not None:
             cutoff = self.settlement_cutoffs.get(day)
             if cutoff is None or cutoff.utcoffset() is None:

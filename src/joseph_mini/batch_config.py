@@ -3,6 +3,8 @@
 import json
 import os
 import re
+from collections.abc import Mapping
+from contextvars import ContextVar
 from datetime import date, datetime
 from math import isfinite
 from pathlib import Path
@@ -15,6 +17,7 @@ import joseph_trading_gw
 import yaml
 from joseph_api.enums import Exchange
 from joseph_api.symbol_utils import extract_variety_and_date, validate_symbol_contract
+from joseph_dal import validate_admission_config, validate_capability_id
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -26,6 +29,12 @@ from pydantic import (
     model_validator,
 )
 
+from joseph_mini.capabilities import (
+    EXECUTION_COSTS,
+    SPOT_BAR,
+    TRADING_CALENDAR,
+    plugin_declarations,
+)
 from joseph_mini.oms import (
     BATCH_OWNER_FEATURES,
     OrderOwnerError,
@@ -36,6 +45,9 @@ from joseph_mini.oms import (
 
 DEFAULT_BAR_GATEWAY = "NaiveBarGateway"
 PUBLIC_BAR_GATEWAY = "joseph_trading_gw_bar.BarGateway"
+_DECLARED_CAPABILITIES: ContextVar[dict[str, Any] | None] = ContextVar(
+    "joseph_mini_declared_capabilities", default=None
+)
 
 
 def _gateway_registration(name: str) -> str:
@@ -544,7 +556,15 @@ class UniverseSymbolsConfig(BaseModel):
 class CorporateActionsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    source: Literal["spot-bar"]
+    source: str = Field(min_length=1)
+
+    @field_validator("source")
+    @classmethod
+    def canonical_source(cls, value: str) -> str:
+        canonical = validate_capability_id(value)
+        if canonical != SPOT_BAR:
+            raise ValueError(f"corporate actions require {SPOT_BAR}")
+        return canonical
 
 
 class DalConfig(BaseModel):
@@ -569,46 +589,19 @@ class DalConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_sources(self) -> Self:
-        if "contract-authority" in self.expected_records:
-            raise ConfigError(
-                "retired contract-authority receipt key; use future-contract-authority for its independent record"
+        declared = _DECLARED_CAPABILITIES.get()
+        try:
+            validate_admission_config(
+                sources=self.sources,
+                revisions=self.revisions,
+                replay_manifests=self.replay_manifests,
+                expected_records=self.expected_records,
+                cache_dir=self.cache_dir,
+                corporate_actions=self.corporate_actions is not None,
+                declared=declared,
             )
-        if any(
-            capability not in self.revisions or len(self.revisions[capability]) != 1
-            for capability in self.expected_records
-        ):
-            raise ValueError("expected records require exactly one revision per capability")
-        if self.corporate_actions is not None and (
-            "spot-bar" not in self.sources
-            or len(self.sources["spot-bar"]) != 1
-            or len(self.revisions.get("spot-bar", [])) != 1
-            or "spot-bar" not in self.expected_records
-        ):
-            raise ValueError(
-                "corporate actions require one pinned spot-bar revision and expected record"
-            )
-        pinned = self.revisions.keys() | self.replay_manifests.keys()
-        if self.revisions.keys() & self.replay_manifests.keys():
-            raise ValueError("revisions and replay manifests are mutually exclusive")
-        authority = "future-contract-authority"
-        if authority in self.replay_manifests:
-            raise ValueError("use dal.revisions to pin contract-authority")
-        if authority in self.revisions and (
-            authority not in self.sources or len(self.revisions[authority]) != 1
-        ):
-            raise ValueError("contract-authority requires one source and one revision directory")
-        if authority in self.sources and len(self.sources[authority]) != 1:
-            raise ValueError("contract-authority requires one provider")
-        market_pins = pinned - {authority}
-        if market_pins and (
-            market_pins != self.sources.keys() - {authority} or self.cache_dir is not None
-        ):
-            raise ValueError("explicit replay requires pins for all sources and no cache_dir")
-        for capability, providers in self.sources.items():
-            if len(providers) != len(set(providers)):
-                raise ValueError("source priorities contain a duplicate")
-            if capability in pinned and len(providers) != 1:
-                raise ValueError("explicit replay requires one provider per demand")
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
         selected = {name for names in self.sources.values() for name in names}
         for name, settings in self.providers.items():
             if name not in selected:
@@ -668,6 +661,18 @@ class BatchConfig(BaseModel):
                     raise ConfigError(f"unsupported {key}, use {replacement}")
         return value
 
+    @model_validator(mode="wrap")
+    @classmethod
+    def declare_plugins(cls, data: Any, handler: Any) -> Self:
+        raw = data.get("plugins") if isinstance(data, Mapping) else None
+        names = [name for name in raw if isinstance(name, str)] if isinstance(raw, list) else []
+        declared = plugin_declarations(names)
+        token = _DECLARED_CAPABILITIES.set(declared)
+        try:
+            return cast(Self, handler(data))
+        finally:
+            _DECLARED_CAPABILITIES.reset(token)
+
     @field_validator("settlement_cutoffs", "session_close")
     @classmethod
     def check_settlement_cutoffs(
@@ -726,17 +731,20 @@ class BatchConfig(BaseModel):
         if self.gateway not in joseph_trading_gw.discover_gateways():
             raise ConfigError("unknown gateway")
         if isinstance(self.universe, list):
-            if not all(
-                self.dal.sources.get(key) for key in ("spot-bar", "trading-calendar")
-            ) or not (
-                self.dal.sources.get("execution-costs")
-                or (
-                    self.gateway == DEFAULT_BAR_GATEWAY
-                    and "commission_bp" in self.trading_gateway.params
+            if (
+                not self.dal.sources.get(SPOT_BAR)
+                or not self.dal.sources.get(TRADING_CALENDAR)
+                or not (
+                    self.dal.sources.get(EXECUTION_COSTS)
+                    or (
+                        self.gateway == DEFAULT_BAR_GATEWAY
+                        and "commission_bp" in self.trading_gateway.params
+                    )
                 )
             ):
                 raise ConfigError(
-                    "universe list requires spot-bar, trading-calendar and execution-costs or an explicit commission_bp"
+                    f"universe list requires {SPOT_BAR}, {TRADING_CALENDAR} and "
+                    f"{EXECUTION_COSTS} or an explicit commission_bp"
                 )
             symbols = [item.symbol for item in self.universe]
             if (

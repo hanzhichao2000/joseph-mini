@@ -24,6 +24,7 @@ from joseph_mini.batch_config import read_config
 from joseph_mini.batch_progress import progress_text
 from joseph_mini.batch_results import PublishedBatch, _ledger_owners
 from joseph_mini.batch_results import read_results as _read_results
+from joseph_mini.capabilities import SPOT_BAR
 
 _SAFE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
 _PARAMS = {"lookback", "k", "threshold", "gross", "rebalance_interval", "unit"}
@@ -127,7 +128,7 @@ def show_config(config: Config) -> None:
         groups["Universe"] = [", ".join(_public_symbol(item["symbol"]) for item in symbols)]
     dal = data.get("dal", {})
     actions = dal.get("corporate_actions") if isinstance(dal, dict) else None
-    daily_actions = actions in ({"source": "spot-bar"}, {"source": "daily_bars"})
+    daily_actions = actions == {"source": SPOT_BAR}
     if isinstance(dal, dict) and isinstance(dal.get("sources"), dict):
         groups["Data sources"] = [
             f"{_public_name(name)}: {', '.join(_public_name(item) for item in providers)}"

@@ -27,7 +27,7 @@ def test_daily_capability_cutover_requires_native_configuration():
     with pytest.raises(ProviderDiscoveryError, match="retired capability"):
         _check_capability_ids("fixture", ("daily_bars", "trading_calendar"))
     BatchConfig.model_validate(config("spot-bar", "trading-calendar"))
-    with pytest.raises(ValueError, match="universe list requires spot-bar, trading-calendar"):
+    with pytest.raises(ValueError, match="retired capability 'daily_bars'; use 'spot-bar'"):
         BatchConfig.model_validate(config("daily_bars", "trading_calendar"))
     assert CALENDAR == "trading-calendar"
     assert ComposedDecision.clock == "spot-bar"

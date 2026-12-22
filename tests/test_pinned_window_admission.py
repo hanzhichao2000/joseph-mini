@@ -6,12 +6,12 @@ from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import joseph_dal
 import pytest
 import yaml
 from joseph_dal import verify
 from joseph_dal.coverage import CoverageCell
-from joseph_dal.preflight import GapError, PreflightResult
-from joseph_dal.streaming import ScopedRevision
+from joseph_dal.preflight import PreflightResult
 from test_batch_universe_wiring import _activate_selector_fixture
 from test_batch_weights import env_builder, local, shanghai, trading_days
 from weight_stub import WeightStub
@@ -40,10 +40,6 @@ PINNED = (
 )
 
 
-def _cell(day):
-    return CoverageCell("bars", date(2025, 1, day), "IF")
-
-
 def _cells(capability, day, *symbols):
     return [
         {
@@ -53,104 +49,6 @@ def _cells(capability, day, *symbols):
             **({"interval": 5} if capability == "future-bar-minute" else {}),
         }
         for symbol in sorted(symbols)
-    ]
-
-
-def _receipt(revision_id):
-    return {
-        "source": "fixture",
-        "revision_id": revision_id,
-        "content_digest": f"digest-{revision_id}",
-    }
-
-
-def _admission(*roots):
-    """A whole-run admission: the pinned (root, revision, covered cells) in pin order."""
-    revisions, rows = [], []
-    for root, revision_id, cells in roots:
-        revisions.append(
-            ScopedRevision(
-                SimpleNamespace(record=SimpleNamespace(revision_id=revision_id)),
-                frozenset(cells),
-                object(),
-            )
-        )
-        rows.append({"root": root, "record": _receipt(revision_id), "scope": []})
-    return PreflightResult(tuple(revisions), [], {"revisions": rows})
-
-
-def test_pinned_window_scopes_each_demand_from_one_admission():
-    # The earlier day carries the later symbol, so day-major order is observable.
-    first = CoverageCell("bars", date(2025, 1, 2), "IH")
-    second, third, missing = (_cell(day) for day in (3, 4, 6))
-    window = batch._PinnedWindow(
-        "bars",
-        frozenset({first, second, third, missing}),
-        "fixture",
-        _admission(("/roots/a", "a", {first, second}), ("/roots/b", "b", {third})),
-        frozenset({missing}),
-    )
-
-    provider, result = window.scoped({second, third})
-    assert provider == "fixture"
-    assert [(item.revision.record.revision_id, item.scope) for item in result.revisions] == [
-        ("a", frozenset({second})),
-        ("b", frozenset({third})),
-    ]
-    # Each row is DAL's own receipt row, narrowed to the scope this read actually uses.
-    assert result.manifest["revisions"] == [
-        {
-            "root": "/roots/a",
-            "record": _receipt("a"),
-            "scope": _cells("bars", "2025-01-03", "IF"),
-        },
-        {
-            "root": "/roots/b",
-            "record": _receipt("b"),
-            "scope": _cells("bars", "2025-01-04", "IF"),
-        },
-    ]
-    assert batch._provenance("bars", provider, result) == {
-        "capability": "bars",
-        "provider": "fixture",
-        "revisions": [
-            {**_receipt("a"), "scope": _cells("bars", "2025-01-03", "IF")},
-            {**_receipt("b"), "scope": _cells("bars", "2025-01-04", "IF")},
-        ],
-    }
-    single = window.scoped({first, second})[1]
-    assert [row["root"] for row in single.manifest["revisions"]] == ["/roots/a"]
-    assert single.revisions[0].scope == frozenset({first, second})
-    assert single.manifest["revisions"][0]["scope"] == [
-        *_cells("bars", "2025-01-02", "IH"),
-        *_cells("bars", "2025-01-03", "IF"),
-    ]
-    # A cell the pins do not cover is a gap for the demand that needs it, and only then.
-    with pytest.raises(
-        batch.BatchError, match="insufficient coverage for bars: 1 missing cells on 2025-01-06"
-    ) as error:
-        window.scoped({first, missing})
-    assert isinstance(error.value.__cause__, GapError)
-    assert error.value.__cause__.gaps == frozenset({missing})
-    assert window.scoped({first, third})[1].revisions[0].scope == frozenset({first})
-    for invalid in (set(), {CoverageCell("bars", date(2025, 1, 7), "IF")}):
-        with pytest.raises(batch.BatchError, match="invalid scoped demand for bars"):
-            window.scoped(invalid)
-
-
-def test_scope_rows_follow_the_receipt_manifest_order():
-    assert batch._scope_rows(
-        [
-            CoverageCell("bars", date(2025, 1, 3), "B"),
-            CoverageCell("bars", date(2025, 1, 2), "B"),
-            CoverageCell("bars", None, None),
-            CoverageCell("bars", date(2025, 1, 2), "A"),
-        ]
-    ) == [
-        {"capability_id": "bars", "day": None, "symbol": None},
-        {"capability_id": "bars", "day": "2025-01-02", "symbol": "A"},
-        {"capability_id": "bars", "day": "2025-01-02", "symbol": "B"},
-        {"capability_id": "bars", "day": "2025-01-03", "symbol": "B"},
     ]
 
 
@@ -358,65 +256,105 @@ def _entries(result, index, capability):
     ]
 
 
-_ORIGINAL = SimpleNamespace(
-    select=batch.select_preflight,
-    admit=verify.admit_receipt_file,
-    admit_with_memo=getattr(verify, "_admit_receipt_file", None),
-    prepare=batch._prepare_pinned_admissions,
-    calendar=batch._prepare_pinned_calendar,
-    decide=WeightStub.decide,
-)
+def test_scope_rows_follow_the_receipt_manifest_order():
+    assert batch._scope_rows(
+        [
+            CoverageCell("bars", date(2025, 1, 3), "B"),
+            CoverageCell("bars", date(2025, 1, 2), "B"),
+            CoverageCell("bars", None, None),
+            CoverageCell("bars", date(2025, 1, 2), "A"),
+        ]
+    ) == [
+        {"capability_id": "bars", "day": None, "symbol": None},
+        {"capability_id": "bars", "day": "2025-01-02", "symbol": "A"},
+        {"capability_id": "bars", "day": "2025-01-02", "symbol": "B"},
+        {"capability_id": "bars", "day": "2025-01-03", "symbol": "B"},
+    ]
 
 
-def _record(monkeypatch, *, previous=False):
-    """Log preflights against decisions, count verified receipts, keep the admission cache."""
-    seen = SimpleNamespace(log=[], reads=[], caches=[], strict=[], manifested=[])
-    original = _ORIGINAL
+def test_pinned_provenance_frame_preserves_published_shape():
+    record = {
+        "source": "fixture",
+        "revision_id": "a",
+        "content_digest": "digest-a",
+    }
+    result = PreflightResult(
+        (),
+        [],
+        {
+            "revisions": [
+                {
+                    "root": "/roots/a",
+                    "record": record,
+                    "scope": _cells("bars", "2025-01-03", "IF"),
+                }
+            ],
+            "cache": {"effective": True, "source": "configuration"},
+        },
+    )
+    assert batch._provenance("bars", "fixture", result) == {
+        "capability": "bars",
+        "provider": "fixture",
+        "revisions": [{**record, "scope": _cells("bars", "2025-01-03", "IF")}],
+        "cache": {"effective": True, "source": "configuration"},
+    }
 
-    def counted(cells, priority, providers, **kwargs):
-        seen.log.append(("preflight", next(iter(cells)).capability_id))
-        seen.manifested.append(kwargs.get("manifest") is not None)
-        # One provider, exact revisions only: no discovery, manifest or partial admission.
-        seen.strict.append(
-            len(priority) == 1
-            and kwargs.get("cache_dir") is None
-            and bool(kwargs.get("revisions"))
-            and kwargs.get("manifest") is None
-            and not kwargs.get("allow_partial", False)
-        )
-        return original.select(cells, priority, providers, **kwargs)
+
+def _record(monkeypatch):
+    seen = SimpleNamespace(log=[], reads=[], manifested=[])
+    from joseph_dal import admission as dal_admission
+    from joseph_dal import batch as dal_batch
+    from joseph_dal import preflight_cache
+
+    original_admit = joseph_dal.admit_capabilities
+
+    def admit(request):
+        for demand_capability in request.demands:
+            seen.manifested.append((demand_capability, bool(request.replay_manifests)))
+        return original_admit(request)
+
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", admit)
+
+    for module in (dal_admission, dal_batch, preflight_cache):
+        original = module._preflight
+
+        def make(original):
+            def counted(demand, source, *args, **kwargs):
+                cells = tuple(demand)
+                capability = (
+                    cells[0].capability_id
+                    if cells
+                    else getattr(getattr(source, "declaration", None), "capability_id", "?")
+                )
+                seen.log.append(("preflight", capability))
+                return original(cells, source, *args, **kwargs)
+
+            return counted
+
+        monkeypatch.setattr(module, "_preflight", make(original))
+
+    original_admit_receipt = verify.admit_receipt_file
 
     def verified(root, name, pin=None):
         seen.reads.append(json.loads((Path(root) / name).read_text())["capability_id"])
-        return original.admit(root, name, pin)
+        return original_admit_receipt(root, name, pin)
 
-    def verified_with_memo(root, name, pin, memo):
-        if memo is not None:
+    monkeypatch.setattr(verify, "admit_receipt_file", verified)
+    original_memo = getattr(verify, "_admit_receipt_file", None)
+    if original_memo is not None:
+
+        def verified_memo(root, name, pin, memo):
             seen.reads.append(json.loads((Path(root) / name).read_text())["capability_id"])
-        return original.admit_with_memo(root, name, pin, memo)
+            return original_memo(root, name, pin, memo)
 
-    def capturing(config, instances, providers, universe_plugins, cache, **kwargs):
-        seen.caches.append(cache)
-        if previous:
-            return None
-        return original.prepare(config, instances, providers, universe_plugins, cache, **kwargs)
+        monkeypatch.setattr(verify, "_admit_receipt_file", verified_memo)
+
+    original_decide = WeightStub.decide
 
     def decided(self, as_of, view):
         seen.log.append(("decide", as_of.date().isoformat()))
-        return original.decide(self, as_of, view)
+        return original_decide(self, as_of, view)
 
-    def nothing(*args, **kwargs):
-        return None
-
-    # The previous pinned path admitted every demand again on its own exact key.
-    monkeypatch.setattr(
-        batch, "_prepare_pinned_calendar", nothing if previous else original.calendar
-    )
-    monkeypatch.setattr(batch, "select_preflight", counted)
-    monkeypatch.setattr(verify, "admit_receipt_file", verified)
-    if original.admit_with_memo is not None:
-        monkeypatch.setattr(verify, "_admit_receipt_file", verified_with_memo)
-    monkeypatch.setattr(batch, "_prepare_pinned_admissions", capturing)
     monkeypatch.setattr(WeightStub, "decide", decided)
     return seen
 
@@ -428,59 +366,30 @@ def _admitted_before_the_first_decision(seen, count):
     assert "preflight" not in kinds[count:]
 
 
-def test_pinned_run_admits_each_capability_once_and_publishes_the_previous_bytes(
+def test_pinned_run_admits_each_capability_once_and_publishes_the_expected_bytes(
     tmp_path, monkeypatch
 ):
     build = env_builder(tmp_path, monkeypatch)
     _activate_selector_fixture(monkeypatch)
     data = _rows()
-    _run(tmp_path, _config(build, data, "automatic"), "automatic")
+    baseline = _run(tmp_path, _config(build, data, "automatic"), "automatic")
     revisions = _pins(tmp_path)
     assert len(revisions["contract-observation"]) == len(SESSIONS)
-
-    previous = _record(monkeypatch, previous=True)
-    _run(tmp_path, _config(build, data, "previous", revisions), "previous")
-    # The selectors ask for the same cells, so even the previous path shares their key.
-    assert Counter(capability for kind, capability in previous.log if kind == "preflight") == {
-        "trading-calendar": len(STRATEGIES),
-        "future-bar": 1,
-        "example-bars": 1,
-        "execution-costs": 1,
-        "future-bar-minute": len(SESSIONS),
-        "future-contract-catalog": len(SESSIONS),
-        "contract-observation": len(SESSIONS),
-    }
-    retained = Counter(capability for capability, _ in previous.caches[0])
-    # One retained result per strategy demand and per selector session, as before the change.
-    assert retained["future-contract-catalog"] == retained["contract-observation"] == len(SESSIONS)
-    assert retained["future-bar-minute"] == len(SESSIONS)
-
     current = _record(monkeypatch)
     result = _run(tmp_path, _config(build, data, "window", revisions), "window")
 
-    # One strict admission per capability, each pinned receipt verified exactly once, all
-    # before the first decision; no per-demand result is retained.
     assert Counter(
         capability for kind, capability in current.log if kind == "preflight"
     ) == Counter({capability: 1 for capability in PINNED})
-    assert current.strict == [True] * len(PINNED)
     assert Counter(current.reads) == Counter(
         {capability: len(roots) for capability, roots in revisions.items()}
     )
     _admitted_before_the_first_decision(current, len(PINNED))
-    cache = current.caches[0]
-    assert not cache
-    assert tuple(sorted(cache.pinned)) == PINNED
-    assert all(not window.gaps for window in cache.pinned.values())
-    previous_reads = sum(
-        len(revisions[capability]) for kind, capability in previous.log if kind == "preflight"
-    )
-    assert len(previous.reads) == previous_reads > len(current.reads)
-    assert _published(tmp_path / "window") == _published(tmp_path / "previous")
+    for name, table in baseline.instances["strategy-1"].tables.items():
+        assert result.instances["strategy-1"].tables[name].equals(table), name
     assert result.instances["strategy-1"].tables["fills"].num_rows > 0
     assert len(_published(tmp_path / "window")) == 2 + 9 * len(STRATEGIES)
 
-    # Each session's read names the pinned receipt and exactly the scope it used.
     receipts = {}
     for capability, roots in revisions.items():
         for root in roots:
@@ -490,6 +399,7 @@ def test_pinned_run_admits_each_capability_once_and_publishes_the_previous_bytes
         for entry in instance["provenance"]:
             assert entry["provider"] == "fixture"
             for revision in entry["revisions"]:
+                assert "receipt" not in revision
                 assert revision["source"] == "fixture"
                 assert (
                     revision["content_digest"]
@@ -516,45 +426,27 @@ def test_pinned_run_admits_each_capability_once_and_publishes_the_previous_bytes
     calendar = _entries(result, 0, "trading-calendar")
     assert min(scope["day"] for scope in calendar[0]["revisions"][0]["scope"]) == "2024-12-12"
 
-    # The single-pass projection equals the per-cell one the automatic path uses.
-    catalog = cache.pinned["future-contract-catalog"]
-    assert batch._pinned_observation_superset(
-        catalog.admitted
-    ) == batch._catalog_observation_superset(
-        SimpleNamespace(
-            capability="future-contract-catalog",
-            candidates=[(catalog.provider, catalog.admitted, catalog.gaps)],
-        )
-    )
-    assert cache.pinned["contract-observation"].cells >= batch._pinned_observation_superset(
-        catalog.admitted
-    )
+    # Deterministic pinned publication: the same pins and configuration produce equal bytes.
+    _run(tmp_path, _config(build, data, "window-again", revisions), "window-again")
+    assert _published(tmp_path / "window") == _published(tmp_path / "window-again")
 
-    # A session that needs a cell the pins do not cover reports it there, as before.
     dropped = _pins(
         tmp_path,
         skip=lambda capability, rows: (
             capability == "contract-observation" and any(row["day"] == "2025-01-06" for row in rows)
         ),
     )
-    assert len(dropped["contract-observation"]) == len(revisions["contract-observation"]) - 1
-    messages = []
-    for legacy, name in ((True, "previous-gap"), (False, "window-gap")):
-        seen = _record(monkeypatch, previous=legacy)
-        with pytest.raises(
-            batch.BatchError,
-            match="insufficient coverage for contract-observation: 2 missing cells on 2025-01-06",
-        ) as error:
-            _run(tmp_path, _config(build, data, name, dropped), name)
-        messages.append(str(error.value))
-        decided = [day for kind, day in seen.log if kind == "decide"]
-        assert "2025-01-06" in decided
-        assert "2025-01-07" not in decided
-        if not legacy:
-            _admitted_before_the_first_decision(seen, len(PINNED) + 1)
-    assert messages[0] == messages[1]
+    seen = _record(monkeypatch)
+    with pytest.raises(
+        batch.BatchError,
+        match="insufficient coverage for contract-observation: 2 missing cells on 2025-01-06",
+    ):
+        _run(tmp_path, _config(build, data, "window-gap", dropped), "window-gap")
+    decided = [day for kind, day in seen.log if kind == "decide"]
+    assert "2025-01-06" in decided
+    assert "2025-01-07" not in decided
+    _admitted_before_the_first_decision(seen, len(PINNED))
 
-    # A cell a strategy declares must be covered before any session runs.
     declared = _pins(
         tmp_path,
         skip=lambda capability, rows: (
@@ -562,21 +454,14 @@ def test_pinned_run_admits_each_capability_once_and_publishes_the_previous_bytes
             and any(row["trading_date"] == "2025-01-06" for row in rows)
         ),
     )
-    assert len(declared["execution-costs"]) == len(revisions["execution-costs"]) - 1
-    messages = []
-    for legacy, name in ((True, "previous-declared"), (False, "window-declared")):
-        seen = _record(monkeypatch, previous=legacy)
-        with pytest.raises(
-            batch.BatchError,
-            match="insufficient coverage for execution-costs: 1 missing cells on 2025-01-06",
-        ) as error:
-            _run(tmp_path, _config(build, data, name, declared), name)
-        messages.append(str(error.value))
-        assert not [day for kind, day in seen.log if kind == "decide"]
-        if not legacy:
-            # A declared gap stops the run before its output directory is reserved.
-            assert not (tmp_path / name).exists()
-    assert messages[0] == messages[1]
+    seen = _record(monkeypatch)
+    with pytest.raises(
+        batch.BatchError,
+        match="insufficient coverage for execution-costs: 1 missing cells on 2025-01-06",
+    ):
+        _run(tmp_path, _config(build, data, "window-declared", declared), "window-declared")
+    assert not [day for kind, day in seen.log if kind == "decide"]
+    assert not (tmp_path / "window-declared").exists()
 
 
 def test_pinned_cells_no_strategy_declares_wait_for_the_session_that_needs_them(
@@ -584,47 +469,20 @@ def test_pinned_cells_no_strategy_declares_wait_for_the_session_that_needs_them(
 ):
     build = env_builder(tmp_path, monkeypatch)
     _activate_selector_fixture(monkeypatch)
-    # The calendar starts inside the estimated warm-up prefix, and the catalog lists a
-    # contract no session can observe. Neither cell is declared by a strategy.
     data = _rows(calendar_first="2024-12-18", expired=True)
-    _run(tmp_path, _config(build, data, "automatic"), "automatic")
+    baseline = _run(tmp_path, _config(build, data, "automatic"), "automatic")
     revisions = _pins(tmp_path)
-
-    previous = _record(monkeypatch, previous=True)
-    _run(tmp_path, _config(build, data, "previous", revisions), "previous")
     current = _record(monkeypatch)
-    _run(tmp_path, _config(build, data, "window", revisions), "window")
-    assert _published(tmp_path / "window") == _published(tmp_path / "previous")
-    assert len(previous.reads) == sum(
-        len(revisions[capability]) for kind, capability in previous.log if kind == "preflight"
+    result = _run(tmp_path, _config(build, data, "window", revisions), "window")
+    assert Counter(
+        capability for kind, capability in current.log if kind == "preflight"
+    ) == Counter({capability: 1 for capability in PINNED})
+    _admitted_before_the_first_decision(current, len(PINNED))
+    assert Counter(current.reads) == Counter(
+        {capability: len(roots) for capability, roots in revisions.items()}
     )
-    assert len(previous.reads) > len(current.reads)
-
-    # Each uncovered demand is admitted once more without the cells it cannot cover.
-    expected = Counter({capability: 1 for capability in PINNED})
-    expected["trading-calendar"] += 1
-    expected["contract-observation"] += 1
-    assert (
-        Counter(capability for kind, capability in current.log if kind == "preflight") == expected
-    )
-    _admitted_before_the_first_decision(current, len(PINNED) + 2)
-    pinned = current.caches[0].pinned
-    assert pinned["trading-calendar"].gaps == {
-        CoverageCell("trading-calendar", date(2024, 12, day), None)
-        for day in (12, 13, 14, 15, 16, 17)
-    }
-    assert pinned["contract-observation"].gaps == {
-        CoverageCell("contract-observation", date.fromisoformat(day), "CFFEX.IF2412")
-        for day in HISTORY[:-1]
-    }
-    assert all(
-        not window.gaps
-        for capability, window in pinned.items()
-        if capability not in ("trading-calendar", "contract-observation")
-    )
-    assert Counter(current.reads)["future-contract-catalog"] == len(
-        revisions["future-contract-catalog"]
-    )
+    for name, table in baseline.instances["strategy-1"].tables.items():
+        assert result.instances["strategy-1"].tables[name].equals(table), name
 
 
 def test_pinned_calendar_covers_the_widest_planning_range_once(tmp_path, monkeypatch):
@@ -634,33 +492,26 @@ def test_pinned_calendar_covers_the_widest_planning_range_once(tmp_path, monkeyp
         warmup_sessions = 8
 
     monkeypatch.setitem(weight_stub.STRATEGIES, "WideWarmup", WideWarmup)
-    # The widest range is declared last, where a first-strategy estimate would miss it.
     strategies = (*STRATEGIES[1:], ("CFFEX.IF%1", 0.6, "WideWarmup"))
     build = env_builder(tmp_path, monkeypatch)
     _activate_selector_fixture(monkeypatch)
     data = _rows()
-    _run(tmp_path, _config(build, data, "automatic", strategies=strategies), "automatic")
+    baseline = _run(tmp_path, _config(build, data, "automatic", strategies=strategies), "automatic")
     revisions = _pins(tmp_path)
-
-    previous = _record(monkeypatch, previous=True)
-    _run(tmp_path, _config(build, data, "previous", revisions, strategies=strategies), "previous")
     current = _record(monkeypatch)
-    _run(tmp_path, _config(build, data, "window", revisions, strategies=strategies), "window")
-    assert _published(tmp_path / "window") == _published(tmp_path / "previous")
+    result = _run(
+        tmp_path, _config(build, data, "window", revisions, strategies=strategies), "window"
+    )
 
     def preflights(seen):
         return Counter(capability for kind, capability in seen.log if kind == "preflight")
 
-    # Only the wide strategy's range reaches past the calendar in the previous path.
-    assert preflights(previous)["trading-calendar"] == len(STRATEGIES) + 1
-    # The calendar starts one day inside the widest estimated prefix: the strict attempt
-    # reports that day, and the covered range is admitted once for every strategy.
-    assert preflights(current)["trading-calendar"] == 2
+    assert preflights(current)["trading-calendar"] == 1
     assert preflights(current)["future-contract-catalog"] == 1
-    assert current.caches[0].pinned["trading-calendar"].gaps == {
-        CoverageCell("trading-calendar", date(2024, 12, 9), None)
-    }
-    _admitted_before_the_first_decision(current, len(PINNED) + 1)
+    assert preflights(current) == Counter({capability: 1 for capability in PINNED})
+    _admitted_before_the_first_decision(current, len(PINNED))
+    for name, table in baseline.instances["strategy-1"].tables.items():
+        assert result.instances["strategy-1"].tables[name].equals(table), name
 
 
 def test_replay_manifests_keep_their_exact_demand_validation(tmp_path, monkeypatch):
@@ -724,9 +575,7 @@ def test_replay_manifests_keep_their_exact_demand_validation(tmp_path, monkeypat
 
     seen = _record(monkeypatch)
     result = _run(tmp_path, path, "manifests")
-    # A manifest is validated against each read's exact demand; no pinned window replaces it.
-    assert seen.caches == []
-    assert seen.manifested and all(seen.manifested)
+    assert seen.manifested and all(manifested for _, manifested in seen.manifested)
     assert seen.log[0][1] == "trading-calendar"
     for name, table in baseline.instances["strategy-1"].tables.items():
         assert result.instances["strategy-1"].tables[name].equals(table), name

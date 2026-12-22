@@ -9,6 +9,8 @@ from decimal import Decimal
 from types import MappingProxyType
 from typing import TypeVar, cast
 
+from joseph_dal import FUTURE_BAR
+
 _Key = TypeVar("_Key")
 
 
@@ -313,7 +315,7 @@ def decision_view(view: AsOfView, validate: object) -> AsOfView:
             availability = row.get("availability")
             known = availability if isinstance(availability, Mapping) else {}
             identity = {"day", "timestamp", "known_at", "availability", "subject"}
-            if capability == "future-bar":
+            if capability == FUTURE_BAR:
                 validate(capability, (row,))
                 identity.update(("symbol", "product"))
             filtered.append(
@@ -332,24 +334,23 @@ def decision_view(view: AsOfView, validate: object) -> AsOfView:
 
 
 def validate_decision_rows(capability: str, rows: Iterable[Mapping[str, object]]) -> None:
-    if capability != "future-bar":
-        return
-    from joseph_api.symbol_utils import extract_variety_and_date, validate_symbol_contract
+    if capability == FUTURE_BAR:
+        from joseph_api.symbol_utils import extract_variety_and_date, validate_symbol_contract
 
-    for row in rows:
-        if "availability" not in row:
-            continue
-        symbol, product = row.get("symbol"), row.get("product")
-        if not isinstance(symbol, str) or not isinstance(product, str):
-            raise ValueError("invalid contract-day identity")  # noqa: TRY004
-        try:
-            exchange, exchange_symbol = validate_symbol_contract(symbol)
-            variety, month = extract_variety_and_date(exchange_symbol)
-            if not 1 <= int(month[-2:]) <= 12:
-                raise ValueError
-            if product not in (variety, f"{exchange.value}.{variety}"):
-                raise ValueError
-            if "subject" in row and row["subject"] != product:
-                raise ValueError
-        except ValueError:
-            raise ValueError("invalid contract-day identity") from None
+        for row in rows:
+            if "availability" not in row:
+                continue
+            symbol, product = row.get("symbol"), row.get("product")
+            if not isinstance(symbol, str) or not isinstance(product, str):
+                raise ValueError("invalid future-bar identity")  # noqa: TRY004
+            try:
+                exchange, exchange_symbol = validate_symbol_contract(symbol)
+                variety, month = extract_variety_and_date(exchange_symbol)
+                if not 1 <= int(month[-2:]) <= 12:
+                    raise ValueError
+                if product not in (variety, f"{exchange.value}.{variety}"):
+                    raise ValueError
+                if "subject" in row and row["subject"] != product:
+                    raise ValueError
+            except ValueError:
+                raise ValueError("invalid future-bar identity") from None

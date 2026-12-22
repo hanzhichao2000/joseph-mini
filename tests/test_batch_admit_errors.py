@@ -1,21 +1,35 @@
 import json
-from datetime import date
+import sys
+from datetime import UTC, date, datetime, time
+from hashlib import sha256
+from pathlib import Path
+from types import ModuleType
 
+import joseph_dal
 import pytest
-from joseph_dal.coverage import CoverageCell
+from joseph_api import RevisionFile, RevisionRecord
+from joseph_dal import (
+    SPOT_BAR,
+    TRADING_CALENDAR,
+    CapabilityDeclaration,
+    CoverageCell,
+    discover_batch_providers,
+)
+from joseph_dal.coverage import Coverage
 from joseph_dal.preflight import GapError
 
 from joseph_mini import batch
 from joseph_mini.batch import BatchError
+from joseph_mini.batch_admission import AdmissionState
 from joseph_mini.batch_config import load_config
 
 
-def _config(tmp_path):
+def _config(tmp_path, *, sources=None, revisions=None, expected_records=None, plugins=None):
     path = tmp_path / "config.json"
     path.write_text(
         json.dumps(
             {
-                "plugins": ["example_plugin"],
+                "plugins": list(plugins or []),
                 "start": "2025-01-02",
                 "end": "2025-01-03",
                 "portfolios": [{"id": "equal", "klass": "EqualNotional"}],
@@ -29,36 +43,34 @@ def _config(tmp_path):
                         "params": {"quantity": 2},
                     }
                 ],
-                "dal": {"sources": {"bars": ["example"]}},
+                "dal": {
+                    "sources": sources or {SPOT_BAR: ["example"]},
+                    **({"revisions": revisions} if revisions is not None else {}),
+                    **(
+                        {"expected_records": expected_records}
+                        if expected_records is not None
+                        else {}
+                    ),
+                },
             }
         )
     )
     return load_config(path)
 
 
-def _admit(config, tmp_path):
-    return batch._admit(
-        config,
-        "bars",
-        [CoverageCell("bars", date(2025, 1, 2), "X")],
-        {},
-        work_dir=tmp_path,
-        cache=None,
+def _state(config, providers=None, *, cache_dir=None, base_dir=None):
+    return AdmissionState(
+        config=config,
+        providers=providers or {},
+        base_dir=base_dir or Path("."),
+        cache_dir=cache_dir,
         manifests={},
     )
 
 
-def test_pinned_capabilities_use_independent_trusted_records_through_stream(tmp_path):
-    from datetime import UTC, datetime, time
-    from hashlib import sha256
-    from types import ModuleType
-
-    from joseph_api import RevisionFile, RevisionRecord
-    from joseph_dal import CapabilityDeclaration, discover_batch_providers
-    from joseph_dal.coverage import Coverage
-
+def test_pinned_capabilities_use_independent_trusted_records_through_stream(tmp_path, monkeypatch):
     day = date(2025, 1, 2)
-    capabilities = ("etf_daily_inputs", "trading-calendar")
+    capabilities = ("etf_daily_inputs", TRADING_CALENDAR)
     module = ModuleType("pinned_fixture")
     module.DAL_PROVIDERS = {}
     records = {}
@@ -113,94 +125,95 @@ def test_pinned_capabilities_use_independent_trusted_records_through_stream(tmp_
         (root / "receipt.json").write_text(record.to_json())
         (tmp_path / f"{capability}.pin.json").write_text(record.to_json())
 
+    monkeypatch.setitem(sys.modules, module.__name__, module)
     providers = discover_batch_providers([module])
-    data = _config(tmp_path).model_dump(mode="json")
+    data = _config(
+        tmp_path,
+        plugins=["pinned_fixture"],
+    ).model_dump(mode="json")
     data["dal"] = {
         "sources": {c: [c] for c in capabilities},
         "revisions": {c: [c] for c in capabilities},
         "expected_records": {c: f"{c}.pin.json" for c in capabilities},
     }
     config = batch.BatchConfig.model_validate(data)
-    invalid = json.loads(json.dumps(data))
-    invalid["dal"]["expected_records"]["unknown"] = "unknown.pin.json"
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="unknown capability 'unknown'"):
+        invalid = json.loads(json.dumps(data))
+        invalid["dal"]["expected_records"]["unknown"] = "unknown.pin.json"
         batch.BatchConfig.model_validate(invalid)
-    invalid = json.loads(json.dumps(data))
-    invalid["dal"]["revisions"]["etf_daily_inputs"].append("second")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="expected record for capability 'etf_daily_inputs'"):
+        invalid = json.loads(json.dumps(data))
+        invalid["dal"]["revisions"]["etf_daily_inputs"].append("second")
         batch.BatchConfig.model_validate(invalid)
 
-    def read(capability):
+    def read(capability, state):
         cell = CoverageCell(capability, day, None)
-        window = batch._admit_pinned(
-            config,
-            capability,
-            {cell},
-            required={cell},
-            providers=providers,
-            work_dir=tmp_path / "work",
-            base_dir=tmp_path,
-        )
-        _, result = window.scoped({cell})
+        window = state.pinned_one(capability, {cell}, {cell}, tmp_path / "work")
+        _, result = state.scope_pinned(capability, {cell})
+        assert window.capability_id == capability
         return [event for _, event in batch._merged_events(capability, result)]
 
     for capability in capabilities:
-        assert read(capability) == [{"capability": capability}]
-    (tmp_path / "trading-calendar.pin.json").write_text(records["etf_daily_inputs"].to_json())
-    with pytest.raises(batch.BatchError):
-        read("trading-calendar")
+        state = _state(config, providers, base_dir=tmp_path)
+        assert read(capability, state) == [{"capability": capability}]
+    (tmp_path / f"{TRADING_CALENDAR}.pin.json").write_text(records["etf_daily_inputs"].to_json())
+    state = _state(config, providers, base_dir=tmp_path)
+    with pytest.raises(batch.BatchError, match=TRADING_CALENDAR):
+        read(TRADING_CALENDAR, state)
     (tmp_path / "etf_daily_inputs.pin.json").unlink()
-    with pytest.raises(batch.BatchError):
-        read("etf_daily_inputs")
+    state = _state(config, providers, base_dir=tmp_path)
+    with pytest.raises(batch.BatchError, match="etf_daily_inputs"):
+        read("etf_daily_inputs", state)
     del config.dal.expected_records["etf_daily_inputs"]
-    with pytest.raises(batch.BatchError):
-        read("etf_daily_inputs")
+    state = _state(config, providers, base_dir=tmp_path)
+    with pytest.raises(batch.BatchError, match="etf_daily_inputs"):
+        read("etf_daily_inputs", state)
 
 
 def test_data_access_error_names_a_designed_dal_diagnostic(tmp_path, monkeypatch):
-    # A real DAL ValueError raised inside joseph_dal (builtins class, DAL frame):
-    # its message is designed for the command boundary and must reach the CLI.
     from joseph_dal.coverage import Coverage, coverage_gaps
 
     def conflict(*args, **kwargs):
         coverage_gaps(
-            {CoverageCell("bars", date(2025, 1, 2), "X")},
+            {CoverageCell(SPOT_BAR, date(2025, 1, 2), "X")},
             [Coverage("other", "1", frozenset(), True)],
             source="src",
             schema_version="1",
         )
 
-    monkeypatch.setattr(batch, "select_preflight", conflict)
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", conflict)
     with pytest.raises(
-        BatchError, match=r"data access failed for bars: .*coverage source or schema mismatch"
+        BatchError, match=r"data access failed for spot-bar: .*coverage source or schema mismatch"
     ):
-        _admit(_config(tmp_path), tmp_path)
+        _state(_config(tmp_path)).admit_single(
+            SPOT_BAR, [CoverageCell(SPOT_BAR, date(2025, 1, 2), "X")], tmp_path
+        )
 
 
 def test_builtin_value_error_outside_the_dal_layer_is_reduced_to_its_type(tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise ValueError("SENTINEL raised in test code, not a DAL diagnostic")
 
-    monkeypatch.setattr(batch, "select_preflight", fail)
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", fail)
     with pytest.raises(BatchError) as caught:
-        _admit(_config(tmp_path), tmp_path)
+        _state(_config(tmp_path)).admit_single(
+            SPOT_BAR, [CoverageCell(SPOT_BAR, date(2025, 1, 2), "X")], tmp_path
+        )
     assert "ValueError" in str(caught.value)
     assert "SENTINEL" not in str(caught.value)
 
 
 def test_first_party_dal_exception_messages_are_shown_as_designed(tmp_path, monkeypatch):
-    # DAL wraps filesystem errors into its own RevisionVerificationError whose
-    # message names the local file; that is the user's own path and is shown.
-    from pathlib import Path
-
     from joseph_dal.verify import admit_receipt_file
 
     def fail(*args, **kwargs):
         admit_receipt_file(Path(tmp_path / "missing-root"), "receipt.json")
 
-    monkeypatch.setattr(batch, "select_preflight", fail)
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", fail)
     with pytest.raises(BatchError) as caught:
-        _admit(_config(tmp_path), tmp_path)
+        _state(_config(tmp_path)).admit_single(
+            SPOT_BAR, [CoverageCell(SPOT_BAR, date(2025, 1, 2), "X")], tmp_path
+        )
     assert "cannot open revision receipt" in str(caught.value)
     assert str(tmp_path) in str(caught.value)
 
@@ -220,9 +233,11 @@ def test_exception_text_outside_the_dal_layer_is_hidden(tmp_path, monkeypatch, e
     def fail(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr(batch, "select_preflight", fail)
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", fail)
     with pytest.raises(BatchError) as caught:
-        _admit(_config(tmp_path), tmp_path)
+        _state(_config(tmp_path)).admit_single(
+            SPOT_BAR, [CoverageCell(SPOT_BAR, date(2025, 1, 2), "X")], tmp_path
+        )
     assert name in str(caught.value)
     assert secret not in str(caught.value)
     assert caught.value.__cause__ is error
@@ -230,10 +245,12 @@ def test_exception_text_outside_the_dal_layer_is_hidden(tmp_path, monkeypatch, e
 
 def test_gap_error_keeps_the_coverage_summary(tmp_path, monkeypatch):
     def gap(*args, **kwargs):
-        raise GapError(frozenset({CoverageCell("bars", date(2025, 1, 2), "X")}))
+        raise GapError(frozenset({CoverageCell(SPOT_BAR, date(2025, 1, 2), "X")}))
 
-    monkeypatch.setattr(batch, "select_preflight", gap)
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", gap)
     with pytest.raises(
-        BatchError, match=r"insufficient coverage for bars: 1 missing cells on 2025-01-02"
+        BatchError, match=r"insufficient coverage for spot-bar: 1 missing cells on 2025-01-02"
     ):
-        _admit(_config(tmp_path), tmp_path)
+        _state(_config(tmp_path)).admit_single(
+            SPOT_BAR, [CoverageCell(SPOT_BAR, date(2025, 1, 2), "X")], tmp_path
+        )

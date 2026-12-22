@@ -1,30 +1,45 @@
 """Authority checks for comparisons of published batches."""
 
+from typing import Any
+
 from joseph_api import RevisionRecord
+from joseph_dal import capability_descriptor_for_receipt
 
 from joseph_mini.batch_results import PublishedBatch, resolve_manifest_receipts
+
+
+def _authority_descriptor(capability: Any) -> Any:
+    if not isinstance(capability, str) or not capability:
+        raise ValueError("contract authority not established")
+    try:
+        descriptor = capability_descriptor_for_receipt(capability)
+    except ValueError:
+        raise ValueError("contract authority not established") from None
+    if not descriptor.policy.provider_flags.authority_receipt:
+        raise ValueError("contract authority not established")
+    return descriptor
 
 
 def _require_pin(result: PublishedBatch, side: str) -> None:
     error = f"{side} contract authority not established"
     marker = (result.run or {}).get("contract_authority")
-    if (
-        not isinstance(marker, dict)
-        or marker.get("capability") not in {"contract-authority", "future-contract-authority"}
-        or marker.get("pinned") is not True
-    ):
+    if not isinstance(marker, dict) or marker.get("pinned") is not True:
         raise ValueError(error)
+    marker_capability = marker.get("capability")
+    try:
+        descriptor = _authority_descriptor(marker_capability)
+        marker_policy = descriptor.policy.resolve(legacy_capability_id=marker_capability)
+    except ValueError as exc:
+        raise ValueError(error) from exc
     try:
         receipt = RevisionRecord.model_validate(marker.get("receipt"), strict=False)
         manifest = resolve_manifest_receipts(result.manifest)
+        receipt_descriptor = _authority_descriptor(receipt.capability_id)
     except ValueError as exc:
         raise ValueError(error) from exc
     if (
-        receipt.capability_id not in {"contract-authority", "future-contract-authority"}
-        or (
-            marker["capability"] == "contract-authority"
-            and receipt.capability_id != "contract-authority"
-        )
+        receipt_descriptor.capability_id != descriptor.capability_id
+        or (marker_policy.exact_expected_record and receipt.capability_id != marker_capability)
         or not receipt.revision_id
         or not receipt.files
         or receipt.content_digest

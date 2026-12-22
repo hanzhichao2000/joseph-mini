@@ -163,8 +163,8 @@ def test_daily_funded_targets(batch, tmp_path, monkeypatch, weight, target):
     adapted = []
     original = joseph_batch.admit_security_strategy
 
-    def capture(strategy, config, providers):
-        result = original(strategy, config, providers)
+    def capture(strategy, config, providers, **kwargs):
+        result = original(strategy, config, providers, **kwargs)
         adapted.append((strategy, result))
         return result
 

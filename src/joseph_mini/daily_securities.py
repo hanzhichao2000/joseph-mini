@@ -10,10 +10,11 @@ from math import isfinite
 from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo
 
-from joseph_dal import CoverageCell
+from joseph_dal import CoverageCell, capability_descriptor_for_receipt
 
 from joseph_mini.as_of import AsOfView, _instant, _visible_row
 from joseph_mini.batch_progress import ReplayProgress
+from joseph_mini.capabilities import EXECUTION_COSTS, SPOT_BAR
 from joseph_mini.portfolio import SessionCapital
 from joseph_mini.trading.day_engine import DayResult
 from joseph_mini.trading.models import Position
@@ -44,7 +45,7 @@ def _declared_unit(strategy: Any) -> int:
 
 
 def _daily_terms(
-    provider: Any, config: Any, expected: Any = None, capability: str = "spot-bar"
+    provider: Any, config: Any, expected: Any = None, capability: str = SPOT_BAR
 ) -> tuple[dict[str, date], dict[tuple[date, str], dict[str, Any]]] | None:
     """Validate the provider's dated listings and security events before any data loads."""
 
@@ -53,14 +54,20 @@ def _daily_terms(
         if not callable(verified):
             raise ValueError("provider cannot verify daily action coverage")
         listings, events, record = verified(config.model_dump())
-        from joseph_dal.capability_ids import CANONICAL_CAPABILITY_IDS
-
         legacy = getattr(provider, "legacy_capability_id", None)
         declarations = getattr(provider, "capabilities", ())
+        try:
+            resolved_legacy = (
+                capability_descriptor_for_receipt(legacy).capability_id == capability
+                if isinstance(legacy, str)
+                else False
+            )
+        except ValueError:
+            resolved_legacy = False
         adapted = (
             isinstance(legacy, str)
             and expected.capability_id == legacy
-            and CANONICAL_CAPABILITY_IDS.get(legacy) == capability
+            and resolved_legacy
             and any(item.capability_id == capability for item in declarations)
             and isinstance(getattr(provider, "legacy_adapter", None), dict)
         )
@@ -231,7 +238,9 @@ class SecurityMarket:
         return days, tuple(sorted({*self.warmup, *days}))
 
 
-def admit_security_market(strategy: Any, config: Any, providers: Any) -> SecurityMarket | None:
+def admit_security_market(
+    strategy: Any, config: Any, providers: Any, *, base_dir: Any = None
+) -> SecurityMarket | None:
     """Validate daily declarations and return admitted terms without wrapping the source."""
     if not isinstance(config.universe, list):
         return None
@@ -277,13 +286,15 @@ def admit_security_market(strategy: Any, config: Any, providers: Any) -> Securit
         raise ValueError("unsupported daily security execution settings")
     expected = None
     if getattr(config.dal, "corporate_actions", None) is not None:
-        from joseph_mini.batch_pin import read_expected_record
+        from joseph_dal import resolve_expected_record
 
-        expected = read_expected_record(
+        expected = resolve_expected_record(
+            clock,
             config.dal.expected_records[clock],
             config.dal.revisions[clock],
             sources,
             providers,
+            base_dir=base_dir,
         )
     from joseph_dal.cache_policy import resolve_cache_policy
 
@@ -378,7 +389,7 @@ def declaration_with_lookback(declaration: Any, security: SecurityMarket | None)
 
 
 def security_commission(config: Any) -> DailyCommission | None:
-    if config.dal.sources.get("execution-costs"):
+    if config.dal.sources.get(EXECUTION_COSTS):
         return None
     return DailyCommission(float(config.trading_gateway.params["commission_bp"]))
 
@@ -390,7 +401,7 @@ def daily_at_close_rows(stream: Any) -> list[dict[str, Any]]:
 def account_products(strategy: Any, security: SecurityMarket | None, config: Any) -> set[str]:
     if security is not None:
         return security.declared_products()
-    from joseph_mini.batch import _weight_products
+    from joseph_mini.batch_universe import weight_products as _weight_products
 
     return {product.rsplit(".", 1)[-1].upper() for product in _weight_products(strategy, config)}
 
@@ -401,7 +412,7 @@ def planning_scope(
     if security is not None:
         return security.planning_scope()
 
-    from joseph_mini.batch import _weight_products
+    from joseph_mini.batch_universe import weight_products as _weight_products
 
     sessions = tuple(getattr(strategy, "sessions", ()))
     return (
@@ -899,12 +910,14 @@ class DailySecurity:
         pass
 
 
-def admit_security_strategy(strategy: Any, config: Any, providers: Any) -> SecurityMarket | None:
+def admit_security_strategy(
+    strategy: Any, config: Any, providers: Any, *, base_dir: Any = None
+) -> SecurityMarket | None:
     if isinstance(strategy, DailySecurity) and strategy.decision_timing == "next_close":
         from joseph_mini.batch_providers import BatchError
 
         raise BatchError("unsupported timing next_close for direct DailySecurity")
-    return admit_security_market(strategy, config, providers)
+    return admit_security_market(strategy, config, providers, base_dir=base_dir)
 
 
 def _run_direct_days(

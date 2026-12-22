@@ -23,7 +23,7 @@ def config():
                 "params": {"primary_instrument": "CFFEX.IF*1"},
             }
         ],
-        "dal": {"sources": {"bars": ["example"]}},
+        "dal": {"sources": {"spot-bar": ["example"]}},
     }
 
 

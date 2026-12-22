@@ -1,6 +1,7 @@
 import json
 from types import ModuleType, SimpleNamespace
 
+import joseph_dal
 import pytest
 import yaml
 from pydantic import ValidationError
@@ -27,7 +28,7 @@ def config():
                 "params": {"quantity": 2},
             }
         ],
-        "dal": {"sources": {"bars": ["example"]}},
+        "dal": {"sources": {"spot-bar": ["example"]}},
     }
 
 
@@ -235,7 +236,7 @@ def test_cli_rejects_authority_expected_record(tmp_path, config, monkeypatch, ca
     )
     assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 1
     error = capsys.readouterr().err
-    assert "contract-authority" in error and "receipt" in error
+    assert "contract-authority" in error and "future-contract-authority" in error
     assert "Traceback" not in error
 
 
@@ -308,7 +309,7 @@ def test_invalid_batch_fails_before_data_access(tmp_path, monkeypatch, capsys, c
         "discover_batch_providers",
         lambda _, **kw: {"example": SimpleNamespace(provider_id="example", provider=object())},
     )
-    monkeypatch.setattr(batch, "select_preflight", _no_data)
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", _no_data)
     if invalid == "window":
         config["end"] = "2025-01-01"
     elif invalid == "collision":
@@ -350,7 +351,7 @@ def test_plugin_imports_source_package_without_distribution_metadata(tmp_path, m
     ],
 )
 def test_money_in_strategy_params_is_rejected_before_data(tmp_path, monkeypatch, config, key):
-    monkeypatch.setattr(batch, "select_preflight", _no_data)
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", _no_data)
     config["strategies"][0]["params"][key] = 1
     path = tmp_path / "config.json"
     path.write_text(json.dumps(config))

@@ -227,14 +227,21 @@ receipt and `pinned` flag. Before comparing two published batches, pass both res
 from `read_results` to `joseph_mini.comparison.require_pinned_authorities(baseline, candidate)`.
 Both sides must have verifiable pin records.
 
-When automatic sources include `future-contract-authority`, Mini admits the configured
-file-only market inputs for the window. Session reads
-use the first provider that covers the requested scope; an optional missing cell
-becomes an error when a session requires it. Before replay, Mini reads each admitted
-catalog revision once to prepare observation coverage. It uses the coverage cell supplied
-by DAL for each row. Scoped reads share the admitted receipt in memory. The published
-manifest continues to include the full receipt and the scope for each read. This path
-requires DAL and provider implementations supporting partial published-only admission.
+When automatic sources include `future-contract-authority`, Mini admits only the
+authority-governed market inputs for the window (contract days and five-minute bars,
+catalogs, and observations). Non-governed configured sources such as example bars,
+standalone spot-minute data, and `futures_open` stay on the normal cached/default
+admission path; their published provenance keeps the ordinary shape without a window
+receipt. Opt-in catalog projections to observations or future bars require a configured
+file-only provider and source for each projected target; a missing or non-file target
+fails closed before replay. For mixed native and plugin selectors, future-bar projection
+is limited to native selector session days while observations cover every projected
+catalog day. Governed window session reads use the first provider that covers the
+requested scope; an optional missing cell becomes an error when a session requires it.
+Before replay, Mini reads each admitted catalog revision once through DAL projection.
+Scoped reads share the admitted receipt in memory. The published manifest continues to
+include the full receipt and the scope for each read. This path requires DAL and provider
+implementations supporting partial published-only admission.
 
 For futures, each listed plugin module exports `STRATEGIES`, `DAL_PROVIDERS`, or both. Each
 mapping gives stable IDs and their classes. A package can expose these mappings

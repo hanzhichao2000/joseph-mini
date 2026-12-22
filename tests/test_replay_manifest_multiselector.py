@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from joseph_dal import FUTURE_CONTRACT_AUTHORITY
 from joseph_dal.universe_filter import Resolved
 from test_batch_weights import run
 from test_window_pinned_multi import build_case
@@ -15,10 +16,10 @@ def manifest_case(tmp_path, monkeypatch, missing=False):
     path, calls, _entered = build_case(tmp_path, monkeypatch, "pinned", False)
     config = yaml.safe_load(path.read_text())
     roots = config["dal"].pop("revisions")
-    config["dal"]["revisions"] = {"future-contract-authority": roots["future-contract-authority"]}
+    config["dal"]["revisions"] = {FUTURE_CONTRACT_AUTHORITY: roots[FUTURE_CONTRACT_AUTHORITY]}
     manifest_paths = {}
     for capability, directories in roots.items():
-        if capability == "future-contract-authority":
+        if capability == FUTURE_CONTRACT_AUTHORITY:
             continue
         manifest = {
             "status": "success",
