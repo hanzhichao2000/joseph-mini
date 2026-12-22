@@ -204,13 +204,16 @@ class AdmissionState:
     def _descriptor(self, capability: str) -> Any:
         return descriptor(capability, declared=self.declared)
 
-    def _default_context(self, sources: Any) -> AdmissionContext:
+    def _authority_binding(self, sources: Any = None) -> str | None:
+        configured = self.config.dal.sources if sources is None else sources
         governed = any(
-            self._descriptor(capability).policy.authority_governed for capability in sources
+            self._descriptor(capability).policy.authority_governed for capability in configured
         )
-        binding = "futures" if self.authority is not None and governed else None
+        return "futures" if self.authority is not None and governed else None
+
+    def _default_context(self, sources: Any) -> AdmissionContext:
         return AdmissionContext(
-            authority_binding=binding,
+            authority_binding=self._authority_binding(sources),
             corporate_actions=self.config.dal.corporate_actions is not None,
         )
 
@@ -501,7 +504,6 @@ def prepare_pinned_admissions(
                 sessions.setdefault(FUTURE_CONTRACT_CATALOG, set()).update(
                     selector_catalog_cells(
                         strategy,
-                        None,
                         config,
                         universe_plugins,
                         previous,
@@ -550,12 +552,14 @@ def prepare_pinned_admissions(
     session_days = (
         frozenset(native_sessions) if native_sessions and not needs_observations else None
     )
+    derived_session_days = {FUTURE_BAR: frozenset(native_sessions)} if native_sessions else None
     context = AdmissionContext(
         corporate_actions=config.dal.corporate_actions is not None,
-        authority_binding="futures" if state.authority is not None else None,
+        authority_binding=state._authority_binding(),
         project_catalog_to_observation=project_observations,
         project_catalog_to_future_bar=project_future,
         session_days=session_days,
+        derived_session_days=derived_session_days,
     )
     derived: set[str] = set()
     if project_observations:
@@ -604,20 +608,21 @@ def prepare_window_admissions(
         days = tuple(getattr(strategy, "sessions", ()))
         history = (*getattr(strategy, "warmup_dates", ()), *days)
         for capability, cells in instance.demands.items():
-            demands.setdefault(capability, set()).update(cells)
+            if state._descriptor(capability).policy.authority_governed:
+                demands.setdefault(capability, set()).update(cells)
         if instance.uses_selector and not has_selector_evidence(strategy):
             previous = [history[history.index(day) - 1] for day in days if history.index(day) > 0]
             demands.setdefault(FUTURE_CONTRACT_CATALOG, set()).update(
-                selector_catalog_cells(strategy, None, config, universe_plugins, previous)
+                selector_catalog_cells(strategy, config, universe_plugins, previous)
             )
             demands.setdefault(FUTURE_BAR_MINUTE, set()).update(
                 future_bar_minute_cells(strategy, days)
             )
-    for capability, cells in demands.items():
-        if not cells:
-            continue
-        if not state._descriptor(capability).policy.authority_governed:
-            continue
+    demands = {capability: cells for capability, cells in demands.items() if cells}
+    if not demands:
+        state.window_mode = True
+        return
+    for capability in demands:
         priority = config.dal.sources.get(capability)
         if not priority or any(
             getattr(state.providers[name], "transports", None) != ("file",) for name in priority
@@ -638,11 +643,14 @@ def prepare_window_admissions(
     project_future = bool(native_sessions) and catalog_present
     context = AdmissionContext(
         corporate_actions=config.dal.corporate_actions is not None,
-        authority_binding="futures",
+        authority_binding=state._authority_binding(),
         project_catalog_to_observation=project_observations,
         project_catalog_to_future_bar=project_future,
         session_days=(
             frozenset(native_sessions) if native_sessions and not needs_observations else None
+        ),
+        derived_session_days=(
+            {FUTURE_BAR: frozenset(native_sessions)} if native_sessions else None
         ),
     )
     derived: set[str] = set()
@@ -660,11 +668,26 @@ def prepare_window_admissions(
             expected_records=expected,
         )
     except Exception as exc:
+        detail = _safe_message(exc)
+        if "partial preflight requires one automatic local-first file provider" in detail:
+            if project_observations and CONTRACT_OBSERVATION in detail:
+                raise BatchError(
+                    f"window admission requires file-only providers for {CONTRACT_OBSERVATION}"
+                ) from exc
+            if project_future and FUTURE_BAR in detail:
+                raise BatchError(
+                    f"window admission requires file-only providers for {FUTURE_BAR}"
+                ) from exc
         gap = _gap_cause(exc)
         if gap is not None:
             capability = _gap_capability(gap.gaps)
             raise BatchError(_insufficient_coverage(capability, gap.gaps)) from exc
-        raise BatchError(_safe_message(exc)) from exc
+        raise BatchError(detail) from exc
+    unadmitted_derived = sorted(set(getattr(result, "derived_demands", {})) - set(result.windows))
+    if unadmitted_derived:
+        raise BatchError(
+            f"window admission requires file-only providers for {unadmitted_derived[0]}"
+        )
     for capability in result.windows:
         state.windows[capability] = TrackedWindow(state, capability, result.window(capability))
     state.window_mode = True
@@ -677,6 +700,12 @@ def resolve_authority_context(
     cache_dir: Path | None,
 ) -> AuthorityContext | None:
     """Resolve Mini's configured authority through DAL's generic entry."""
+    declared = provider_declarations(providers)
+    governed = frozenset(
+        capability
+        for capability in config.dal.sources
+        if descriptor(capability, declared=declared).policy.authority_governed
+    )
     try:
         return joseph_dal.resolve_authority(
             sources=config.dal.sources,
@@ -686,6 +715,7 @@ def resolve_authority_context(
             base_dir=base_dir,
             cache_dir=cache_dir,
             provider_settings=config.dal.providers,
+            governed_capabilities=governed,
         )
     except (DalHostError, ValueError, OSError, RuntimeError) as exc:
         detail = _admission_error_message(exc) if isinstance(exc, Exception) else str(exc)

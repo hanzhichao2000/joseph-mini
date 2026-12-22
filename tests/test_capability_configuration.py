@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import joseph_dal
 import pytest
 from joseph_dal import (
     FUTURE_CONTRACT_AUTHORITY,
@@ -96,6 +97,16 @@ def test_known_retired_aliases_fail_naming_the_canonical_replacement(dal, alias,
     message = str(caught.value)
     assert alias in message
     assert replacement in message
+
+
+@pytest.mark.parametrize("retired_id", sorted(joseph_dal.RETIRED_CAPABILITY_IDS))
+def test_retired_capability_without_replacement_is_rejected_without_a_replacement(retired_id):
+    with pytest.raises((ConfigError, ValidationError, ValueError)) as caught:
+        validate_batch_config(_data(sources={retired_id: ["fixture"]}))
+    message = str(caught.value)
+    assert retired_id in message
+    assert "retired capability" in message
+    assert "use " not in message
 
 
 def test_unknown_capability_fails_naming_the_rejected_value_only():

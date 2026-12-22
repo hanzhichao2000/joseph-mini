@@ -12,6 +12,7 @@ import pytest
 from joseph_api import RevisionFile, RevisionRecord
 from joseph_dal import (
     FUTURE_BAR_MINUTE,
+    FUTURE_CONTRACT_AUTHORITY,
     SPOT_BAR_MINUTE,
     AdmissionError,
     CapabilityDeclaration,
@@ -69,6 +70,7 @@ def _provider(
     requires_expected_record=False,
     legacy_id=None,
     legacy_marker=None,
+    published_only=False,
 ):
     reads = []
     _provider_id = provider_id
@@ -76,6 +78,7 @@ def _provider(
     _legacy_id = legacy_id
     _legacy_marker = legacy_marker
     _capability = capability
+    _published_only = published_only
 
     class Provider:
         provider_id = _provider_id
@@ -84,6 +87,7 @@ def _provider(
         requires_expected_record = _requires_expected_record
         legacy_capability_id = _legacy_id
         legacy_adapter = _legacy_marker
+        published_only = _published_only
         capabilities = (
             CapabilityDeclaration(
                 capability_id=_capability,
@@ -249,7 +253,7 @@ def test_wrong_minute_interval_fails_before_decode(tmp_path, interval):
     assert reads == []
 
 
-def test_legacy_five_minute_alias_rejects_interval_three(tmp_path):
+def _legacy_minute_state(tmp_path):
     root = tmp_path / "legacy"
     legacy_cell = CoverageCell("index-bars-5m", DAY, "X")
     payload = json.dumps(
@@ -265,7 +269,7 @@ def test_legacy_five_minute_alias_rejects_interval_three(tmp_path):
             }
         ]
     ).encode()
-    (root).mkdir(parents=True)
+    root.mkdir(parents=True)
     (root / "data").write_bytes(payload)
     files = (RevisionFile(path="data", size=len(payload), digest=sha256(payload).hexdigest()),)
     record = RevisionRecord(
@@ -284,17 +288,39 @@ def test_legacy_five_minute_alias_rejects_interval_three(tmp_path):
     registration, reads = _provider(
         "legacy", root, legacy_id="index-bars-5m", legacy_marker={"id": "trusted"}
     )
-    state = _state(tmp_path, root, expected, provider=registration)
+    return _state(tmp_path, root, expected, provider=registration), reads
+
+
+@pytest.mark.parametrize(
+    ("cell", "detail"),
+    [
+        (
+            CoverageCell("index-bars-5m", DAY, "X", None),
+            "got missing interval",
+        ),
+        (
+            CoverageCell("index-bars-5m", DAY, "X", 3),
+            "got 3",
+        ),
+        (
+            CoverageCell(SPOT_BAR_MINUTE, DAY, "X", 3),
+            "got [3]",
+        ),
+    ],
+)
+def test_legacy_five_minute_alias_rejects_missing_or_wrong_interval(tmp_path, cell, detail):
+    state, reads = _legacy_minute_state(tmp_path)
     with pytest.raises(batch.BatchError, match="interval") as caught:
         state.admit_cached(
             SPOT_BAR_MINUTE,
-            {CoverageCell(SPOT_BAR_MINUTE, DAY, "X", 3)},
+            {cell},
             work_dir=tmp_path / "work",
             cache_dir=None,
         )
     assert "legacy capability 'index-bars-5m' requires implied minute interval 5" in str(
         caught.value
     )
+    assert detail in str(caught.value)
     assert reads == []
 
 
@@ -338,7 +364,50 @@ def test_expected_record_context_fails_closed_without_base_dir_or_single_pin(tmp
     assert reads == []
 
 
-def test_minute_expected_record_failure_stops_batch_before_decisions(tmp_path, monkeypatch):
+def test_expected_record_relative_path_fails_closed_through_admission_state(tmp_path):
+    root, _record, expected, registration, reads = _valid_setup(tmp_path)
+    config = SimpleNamespace(
+        dal=SimpleNamespace(
+            sources={SPOT_BAR_MINUTE: ["minute"]},
+            revisions={SPOT_BAR_MINUTE: [str(root)]},
+            replay_manifests={},
+            expected_records={SPOT_BAR_MINUTE: expected.name},
+            providers={},
+            corporate_actions=None,
+        )
+    )
+    state = AdmissionState(
+        config=config,
+        providers={"minute": registration},
+        base_dir=None,
+        cache_dir=None,
+        manifests={},
+    )
+    with pytest.raises(batch.BatchError, match=SPOT_BAR_MINUTE) as caught:
+        state.admit_cached(SPOT_BAR_MINUTE, {CELL}, work_dir=tmp_path / "work", cache_dir=None)
+    assert "base directory is unavailable" in str(caught.value)
+    assert reads == []
+
+
+@pytest.mark.parametrize(
+    ("kind", "detail"),
+    [
+        ("malformed", "malformed expected record"),
+        ("missing", "missing or unreadable expected record"),
+        ("inside", "outside its revision"),
+        ("symlink", "outside its revision|independent of the receipt"),
+        ("hardlink", "independent of the receipt"),
+        ("wrong_source", "source mismatch"),
+        ("wrong_digest", "content_digest|revision pin mismatch|expected record"),
+        ("wrong_capability", "capability mismatch"),
+        ("interval", "interval"),
+    ],
+)
+def test_minute_expected_record_failure_stops_batch_before_decisions(
+    tmp_path, monkeypatch, kind, detail
+):
+    import re
+
     import weight_stub
     import yaml
     from test_batch_universe_wiring import _activate_selector_fixture
@@ -347,13 +416,16 @@ def test_minute_expected_record_failure_stops_batch_before_decisions(tmp_path, m
     from weight_stub import WeightStub
 
     called = []
+    demand_interval = [5]
 
     class MinuteOpen(WeightStub):
         clock = SPOT_BAR_MINUTE
         decision_timing = "next_open"
 
         def demands(self, start, end):
-            return [CoverageCell(SPOT_BAR_MINUTE, day, "X", 5) for day in self.sessions]
+            return [
+                CoverageCell(SPOT_BAR_MINUTE, day, "X", demand_interval[0]) for day in self.sessions
+            ]
 
         def decide(self, as_of, view):
             called.append(as_of)
@@ -392,11 +464,32 @@ def test_minute_expected_record_failure_stops_batch_before_decisions(tmp_path, m
         }:
             revisions.setdefault(capability, []).append(str(receipt.parent))
     assert len(revisions[SPOT_BAR_MINUTE]) == 1
-    record = RevisionRecord.model_validate_json(
-        (Path(revisions[SPOT_BAR_MINUTE][0]) / "receipt.json").read_text()
-    )
+    revision_root = Path(revisions[SPOT_BAR_MINUTE][0])
+    record = RevisionRecord.model_validate_json((revision_root / "receipt.json").read_text())
     pin = tmp_path / "minute.expected.json"
-    pin.write_text(record.to_json())
+    if kind == "missing":
+        pin = tmp_path / "missing-minute.expected.json"
+    elif kind == "inside":
+        pin = revision_root / "expected.json"
+        pin.write_text(record.to_json())
+    elif kind == "symlink":
+        pin.unlink(missing_ok=True)
+        pin.symlink_to(revision_root / "receipt.json")
+    elif kind == "hardlink":
+        pin.unlink(missing_ok=True)
+        os.link(revision_root / "receipt.json", pin)
+    elif kind == "malformed":
+        pin.write_text("{not json")
+    elif kind == "wrong_source":
+        pin.write_text(record.model_copy(update={"source": "other"}).to_json())
+    elif kind == "wrong_capability":
+        pin.write_text(record.model_copy(update={"capability_id": FUTURE_BAR_MINUTE}).to_json())
+    elif kind == "wrong_digest":
+        pin.write_text(record.model_copy(update={"content_digest": "0" * 64}).to_json())
+    else:
+        pin.write_text(record.to_json())
+    if kind == "interval":
+        demand_interval[0] = 3
     called.clear()
     config_path = _config(
         build, data, "minute-pinned", revisions=revisions, strategies=strategies, selectors=False
@@ -411,16 +504,17 @@ def test_minute_expected_record_failure_stops_batch_before_decisions(tmp_path, m
 
     loaded = _load(config_path, start="2025-01-02", end="2025-01-08")
     assert loaded.dal.expected_records[SPOT_BAR_MINUTE] == pin
-    pin.write_text("{}")
-    with pytest.raises(BatchError, match=SPOT_BAR_MINUTE):
+    output = tmp_path / "minute-fail"
+    with pytest.raises(BatchError, match=SPOT_BAR_MINUTE) as caught:
         batch.run_batch(
             _load(config_path, start="2025-01-02", end="2025-01-08"),
             base_dir=tmp_path / "minute-fail-work",
-            output=tmp_path / "minute-fail",
+            output=output,
             date_source="cli",
         )
+    assert re.search(detail, str(caught.value)), str(caught.value)
     assert called == []
-    assert not (tmp_path / "minute-fail").exists()
+    assert not output.exists()
 
 
 def test_admission_counters_show_no_extra_pass_for_pinned_cached_uncached_and_manifest(
@@ -597,3 +691,139 @@ def test_admission_counters_show_no_extra_pass_for_pinned_cached_uncached_and_ma
     )
     assert len(calls) == 4
     assert len(rows_called) == 1
+
+
+def test_pinned_standalone_spot_minute_with_authority_source_uses_no_futures_binding(
+    tmp_path, monkeypatch
+):
+    from joseph_dal.republication import authority_lineage
+
+    from joseph_mini.batch_admission import resolve_authority_context
+
+    root, record, _expected, minute_registration, reads = _valid_setup(
+        tmp_path, published_only=True
+    )
+    authority_root = tmp_path / "authority"
+    authority_root.mkdir()
+    payload = authority_lineage([record])
+    (authority_root / "lineage.json").write_bytes(payload)
+    files = (
+        RevisionFile(path="lineage.json", size=len(payload), digest=sha256(payload).hexdigest()),
+    )
+    authority_record = RevisionRecord(
+        capability_id=FUTURE_CONTRACT_AUTHORITY,
+        schema_version="1",
+        source="authority",
+        revision_id="authority",
+        files=files,
+        content_digest=RevisionRecord.compute_content_digest(
+            FUTURE_CONTRACT_AUTHORITY, "1", "authority", files
+        ),
+    )
+    (authority_root / "receipt.json").write_text(authority_record.to_json())
+
+    class Authority:
+        provider_id = "authority"
+        transports = ("file",)
+        published_only = True
+        capabilities = (
+            CapabilityDeclaration(
+                capability_id=FUTURE_CONTRACT_AUTHORITY,
+                schema_version="1",
+                source="authority",
+                history_mode="by_date",
+            ),
+        )
+
+        @staticmethod
+        def compatible(revision):
+            return revision.record.source == "authority"
+
+        @staticmethod
+        def closed_week_before():
+            return date(2026, 1, 5)
+
+        @staticmethod
+        def coverage(revision):
+            return Coverage(
+                "authority",
+                "1",
+                frozenset({CoverageCell(FUTURE_CONTRACT_AUTHORITY, date(2026, 1, 2), None)}),
+                True,
+            )
+
+        @staticmethod
+        def iter_events(revision, capability):
+            return iter(())
+
+    module = ModuleType("standalone_authority_provider")
+    module.DAL_PROVIDERS = {"authority": Authority}
+    authority_registration = discover_batch_providers([module], schemas=default_registry())[
+        "authority"
+    ]
+    config = SimpleNamespace(
+        start=DAY,
+        end=DAY,
+        dal=SimpleNamespace(
+            sources={
+                SPOT_BAR_MINUTE: ["minute"],
+                FUTURE_CONTRACT_AUTHORITY: ["authority"],
+            },
+            revisions={
+                SPOT_BAR_MINUTE: [str(root)],
+                FUTURE_CONTRACT_AUTHORITY: [str(authority_root)],
+            },
+            replay_manifests={},
+            expected_records={},
+            providers={},
+            corporate_actions=None,
+        ),
+    )
+    providers = {"minute": minute_registration, "authority": authority_registration}
+    resolve_calls = []
+    original_resolve = joseph_dal.resolve_authority
+
+    def capture_resolve(**kwargs):
+        resolve_calls.append(kwargs)
+        return original_resolve(**kwargs)
+
+    monkeypatch.setattr(joseph_dal, "resolve_authority", capture_resolve)
+    authority = resolve_authority_context(config, providers, tmp_path, None)
+    assert authority is not None
+    assert resolve_calls
+    assert resolve_calls[0]["governed_capabilities"] == frozenset()
+    requests = []
+    original_admit = joseph_dal.admit_capabilities
+
+    def capture_admit(request):
+        requests.append(request)
+        return original_admit(request)
+
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", capture_admit)
+    state = AdmissionState(
+        config=config,
+        providers=providers,
+        base_dir=tmp_path,
+        cache_dir=None,
+        manifests={},
+        authority=authority,
+    )
+    instance = SimpleNamespace(
+        strategy=SimpleNamespace(
+            sessions=(DAY,),
+            warmup_dates=(),
+            children={},
+            primary_instrument="X",
+        ),
+        uses_selector=False,
+        demands={SPOT_BAR_MINUTE: {CELL}},
+    )
+    from joseph_mini.batch_admission import prepare_pinned_admissions
+
+    prepare_pinned_admissions(state, [instance], {}, work_dir=tmp_path / "pinned")
+    window = state.pinned[SPOT_BAR_MINUTE]
+    assert window.result.revisions[0].revision.record == record
+    assert len(requests) == 1
+    assert requests[0].allow_partial is True
+    assert requests[0].context.authority_binding is None
+    assert reads == []

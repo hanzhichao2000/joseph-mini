@@ -23,9 +23,11 @@ from zoneinfo import ZoneInfo
 import joseph_exec
 import joseph_trading_gw
 from joseph_dal import (
+    RETIRED_CAPABILITY_IDS,
     CoverageCell,
     discover_batch_providers,
     resolve_cache_root,
+    validate_capability_id,
 )
 from joseph_dal.exceptions import DalHostError
 from joseph_dal.preflight import GapError, PreflightResult
@@ -440,6 +442,18 @@ def _window(config: BatchConfig) -> tuple[date, date]:
     return config.start, config.end
 
 
+def _reject_retired_capability(capability: Any) -> None:
+    if not isinstance(capability, str):
+        return
+    if capability in RETIRED_CAPABILITY_IDS:
+        raise BatchError(f"retired capability {capability} is unsupported")
+    try:
+        validate_capability_id(capability)
+    except ValueError as exc:
+        if "retired capability" in str(exc):
+            raise BatchError(str(exc)) from None
+
+
 def _read_provenance(
     capability: str, provider: str, result: PreflightResult, cache: Any
 ) -> dict[str, Any]:
@@ -805,9 +819,7 @@ def run_batch(
                 attach(strategy, entry)
             if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
                 raise TypeError("strategy must not declare capital or commission")
-            retired = {"futures_bars", "research-decision-clock", "research-futures-day"}
-            if getattr(strategy, "clock", None) in retired:
-                raise BatchError(f"retired capability {strategy.clock} is unsupported")
+            _reject_retired_capability(getattr(strategy, "clock", None))
             if isinstance(strategy, DailySecurity) and strategy.decision_timing == "next_close":
                 raise BatchError("unsupported timing next_close for direct DailySecurity")
             strategy = adapt_daily(strategy, config, providers)
@@ -995,13 +1007,8 @@ def run_batch(
                     if not isinstance(cell, CoverageCell) or cell.day is None:
                         raise ValueError("expected dated coverage cells")
                     demands.setdefault(cell.capability_id, set()).add(cell)
-                retired_demands = demands.keys() & {
-                    "futures_bars",
-                    "research-decision-clock",
-                    "research-futures-day",
-                }
-                if retired_demands:
-                    raise BatchError(f"retired capability {min(retired_demands)} is unsupported")
+                for capability in sorted(demands):
+                    _reject_retired_capability(capability)
                 strategy_cells = {capability: set(cells) for capability, cells in demands.items()}
                 uses_selector = (
                     declaration is not None
@@ -1013,7 +1020,8 @@ def run_batch(
                 )
                 if (
                     uses_selector
-                    and {CONTRACT_DAY, FUTURE_CONTRACT_CATALOG} <= strategy_cells.keys()
+                    and CONTRACT_DAY in strategy_cells
+                    and FUTURE_CONTRACT_CATALOG in strategy_cells
                 ):
                     selectors = tuple(filter(_is_selector, _instruments(strategy)))
                     if selectors and not _has_selector_evidence(strategy):
@@ -1191,9 +1199,6 @@ def run_batch(
                 else:
                     source = _read_provenance(capability, provider, admitted, admission_cache)
                     admitted_inputs[capability] = admitted
-                    if capability == CONTRACT_DAY:
-                        with closing(stream := _merged_events(capability, admitted)):
-                            events[capability] = [row for _, row in stream]
                 provenance.append(source)
             cost_inputs = _execution_cost_inputs(
                 config,
@@ -1270,15 +1275,22 @@ def run_batch(
                     )
                     if instance.cash is not None:
                         cash_load_rows(strategy, instance.cash, events, declaration.clock)
-                    if CONTRACT_DAY in admission_cache.windows:
-                        with closing(
-                            stream := _weight_events(
+                    if CONTRACT_DAY in instance.demands:
+                        stream = (
+                            _weight_events(
                                 weight_inputs,
                                 CONTRACT_DAY,
                                 instance.demands[CONTRACT_DAY],
                                 optional=True,
                             )
-                        ):
+                            if CONTRACT_DAY in admission_cache.windows
+                            else _weight_events(
+                                weight_inputs,
+                                CONTRACT_DAY,
+                                instance.demands[CONTRACT_DAY],
+                            )
+                        )
+                        with closing(stream):
                             weight_inputs.contract_day = [row for _, row in stream]
                     assert instance.execution is not None
                     worker = _replay_weights(

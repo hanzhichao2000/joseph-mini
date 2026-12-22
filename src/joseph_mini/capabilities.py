@@ -26,7 +26,6 @@ from joseph_dal import (
     ProviderPolicyFlags,
     capability_descriptor,
     collect_capability_declarations,
-    default_capability_registry,
 )
 
 __all__ = [
@@ -46,7 +45,6 @@ __all__ = [
     "SPOT_BAR_MINUTE",
     "TRADING_CALENDAR",
     "capability_descriptor",
-    "default_capability_registry",
     "plugin_declarations",
     "provider_declarations",
     "provider_policy_flags",

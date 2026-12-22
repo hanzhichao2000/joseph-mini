@@ -111,7 +111,6 @@ def execution_cost_cells(strategy: Any, start: date, end: date) -> set[CoverageC
 
 def selector_catalog_cells(
     strategy: Any,
-    plugin: Any,
     config: Any,
     universe_plugins: Mapping[str, Any],
     previous: Any,

@@ -728,3 +728,222 @@ def test_uncached_spot_minute_uses_memory_record(tmp_path):
     assert result.manifest["mode"] == "memory"
     [(arrival, row)] = batch._merged_events(capability, result)
     assert arrival == stamp and row["close"] == 1.0
+
+
+def _window_authority_environment(tmp_path, monkeypatch, data):
+    """Seed a published file window cache with a pinned/automatic authority receipt."""
+    build = env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    path = _selector_config(build, data)
+    config = yaml.safe_load(path.read_text())
+    from weight_stub import WeightStub
+
+    original = WeightStub.__init__
+
+    def init(self, primary_instrument, **kwargs):
+        original(self, **kwargs)
+        self.primary_instrument = primary_instrument
+
+    monkeypatch.setattr(WeightStub, "__init__", init)
+    run(tmp_path, path, "seed")
+    cache = tmp_path / "seed-work" / "cache"
+
+    import batch_fixture
+
+    fixture = batch_fixture.FixtureProvider
+    monkeypatch.setattr(fixture, "transports", ("file",))
+    monkeypatch.setattr(fixture, "published_only", True, raising=False)
+    monkeypatch.setattr(
+        fixture,
+        "closed_week_before_for_revision",
+        staticmethod(lambda revision: date(2026, 1, 5)),
+        raising=False,
+    )
+
+    class Authority:
+        provider_id = "authority"
+        transports = ("file",)
+        published_only = True
+        capabilities = (
+            CapabilityDeclaration(
+                capability_id=FUTURE_CONTRACT_AUTHORITY,
+                schema_version="1",
+                source="authority",
+                history_mode="by_date",
+            ),
+        )
+
+        @staticmethod
+        def compatible(revision):
+            return revision.record.source == "authority"
+
+        @staticmethod
+        def closed_week_before_for_revision(revision):
+            return date(2026, 1, 5)
+
+        @staticmethod
+        def coverage(revision):
+            return Coverage(
+                "authority",
+                "1",
+                frozenset(CoverageCell(FUTURE_CONTRACT_AUTHORITY, date(2026, 1, 2), None)),
+                True,
+            )
+
+        @staticmethod
+        def iter_events(revision, capability):
+            return iter(())
+
+    module = ModuleType("fixture_authority_window")
+    module.DAL_PROVIDERS = {"authority": Authority}
+    monkeypatch.setitem(__import__("sys").modules, module.__name__, module)
+    records = []
+    for receipt in cache.rglob("receipt.json"):
+        revision = admit_receipt_file(receipt.parent, receipt.name)
+        records.append(revision.record)
+    records = _governed_records(records)
+    root = cache / ("provider-" + hashlib.sha256(b"authority").hexdigest()) / "authority"
+    record = _publish_authority(root, authority_lineage(records))
+    config["plugins"].append(module.__name__)
+    config["dal"]["cache_dir"] = str(cache)
+    config["dal"]["sources"][FUTURE_CONTRACT_AUTHORITY] = ["authority"]
+    monkeypatch.delenv("JOSEPH_DAL_AUTHORITY", raising=False)
+    monkeypatch.setenv("JOSEPH_DAL_AUTHORITY", str(root.relative_to(cache)))
+    path.write_text(yaml.safe_dump(config))
+    return path, config, cache, root, record
+
+
+def test_window_keeps_live_non_governed_source_on_cached_path_and_preserves_provenance(
+    tmp_path, monkeypatch
+):
+    data = _selector_data_with_null_on(None)
+    path, config, cache, _root, _record = _window_authority_environment(tmp_path, monkeypatch, data)
+    import batch_fixture
+    import joseph_dal
+    from joseph_dal import Window
+    from joseph_dal import publish_revision as publish
+
+    class LiveExample(batch_fixture.FixtureProvider):
+        provider_id = "live_example"
+        transports = ("live",)
+        published_only = False
+        capabilities = (
+            CapabilityDeclaration(
+                capability_id="example-bars",
+                schema_version="1",
+                source="fixture",
+                history_mode="by_date",
+            ),
+        )
+
+    module = ModuleType("live_example_window")
+    module.DAL_PROVIDERS = {"live_example": LiveExample}
+    monkeypatch.setitem(__import__("sys").modules, module.__name__, module)
+    destination = (
+        cache / ("provider-" + hashlib.sha256(b"live_example").hexdigest()) / "example-bars"
+    )
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    days = sorted({row["day"] for row in data["example-bars"]})
+    publish(
+        batch_fixture._Rows(data["example-bars"]),
+        "example-bars",
+        Window(
+            start=date.fromisoformat(days[0]),
+            end=date.fromisoformat(days[-1]),
+        ),
+        destination,
+        receipt_name="receipt.json",
+    )
+    config["plugins"].append(module.__name__)
+    config["dal"]["sources"]["example-bars"] = ["live_example"]
+    path.write_text(yaml.safe_dump(config))
+
+    requests = []
+    original_admit = joseph_dal.admit_capabilities
+
+    def capture(request):
+        requests.append((request.allow_partial, set(request.demands)))
+        return original_admit(request)
+
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", capture)
+    result = run(tmp_path, path, "live-window")
+    assert any(
+        allow_partial and "example-bars" not in demands for allow_partial, demands in requests
+    )
+    assert any(
+        not allow_partial and "example-bars" in demands for allow_partial, demands in requests
+    )
+    provenance = [
+        entry
+        for instance in resolve_manifest_receipts(result.manifest)["instances"]
+        for entry in instance["provenance"]
+    ]
+    by_capability = {entry["capability"]: entry for entry in provenance}
+    example = by_capability["example-bars"]
+    assert example["provider"] == "live_example"
+    assert all("receipt" not in revision for revision in example["revisions"])
+    governed = by_capability["future-bar-minute"]
+    assert all("receipt" in revision for revision in governed["revisions"])
+
+
+def test_window_fails_closed_when_projected_target_source_is_missing(tmp_path, monkeypatch):
+    data = _selector_data_with_null_on(None)
+    path, config, _cache, _root, _record = _window_authority_environment(
+        tmp_path, monkeypatch, data
+    )
+    config["dal"]["sources"].pop("contract-observation")
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(
+        batch.BatchError,
+        match="window admission requires file-only providers for contract-observation",
+    ):
+        run(tmp_path, path, "missing-projection")
+    assert not (tmp_path / "missing-projection").exists()
+
+
+def test_window_fails_closed_when_projected_target_provider_is_not_file(tmp_path, monkeypatch):
+    data = _selector_data_with_null_on(None)
+    path, config, _cache, _root, _record = _window_authority_environment(
+        tmp_path, monkeypatch, data
+    )
+
+    class LiveObservation:
+        provider_id = "live_observation"
+        transports = ("live",)
+        capabilities = (
+            CapabilityDeclaration(
+                capability_id="contract-observation",
+                schema_version="1",
+                source="fixture",
+                history_mode="by_date",
+            ),
+        )
+
+        @staticmethod
+        def compatible(revision):
+            return revision.record.source == "fixture"
+
+        @staticmethod
+        def closed_week_before():
+            return date(2026, 1, 5)
+
+        @staticmethod
+        def coverage(revision):
+            return Coverage("fixture", "1", frozenset(), True)
+
+        @staticmethod
+        def iter_events(revision, capability):
+            return iter(())
+
+    module = ModuleType("live_observation_window")
+    module.DAL_PROVIDERS = {"live_observation": LiveObservation}
+    monkeypatch.setitem(__import__("sys").modules, module.__name__, module)
+    config["plugins"].append(module.__name__)
+    config["dal"]["sources"]["contract-observation"] = ["live_observation"]
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(
+        batch.BatchError,
+        match="window admission requires file-only providers for contract-observation",
+    ):
+        run(tmp_path, path, "non-file-projection")
+    assert not (tmp_path / "non-file-projection").exists()

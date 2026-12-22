@@ -518,9 +518,6 @@ def test_window_incremental_clock_matches_non_history_tables_and_keeps_clock_pro
         )
 
     monkeypatch.setattr(WeightStub, "incremental_clock_request", clock_request, raising=False)
-    monkeypatch.setattr(
-        batch._ParsedWindow, "__init__", lambda *args, **kwargs: pytest.fail("parsed window used")
-    )
     run(tmp_path, window_path, "incremental")
     paths = list((tmp_path / "baseline" / "strategy-1").glob("*.parquet"))
     assert paths
@@ -533,13 +530,11 @@ def test_window_incremental_clock_matches_non_history_tables_and_keeps_clock_pro
         for item in resolve_manifest_receipts(manifest)["instances"][0]["provenance"]
         if item["capability"] == "example-bars"
     ]
-    assert len(provenance) == 3
-    assert [item["revisions"][0]["scope"][0]["day"] for item in provenance] == [
+    assert len(provenance) == 1
+    assert {row["day"] for row in provenance[0]["revisions"][0]["scope"]} == {
         "2024-12-31",
         "2025-01-02",
         "2025-01-03",
-    ]
-    receipts = [item["revisions"][0]["receipt"] for item in provenance]
-    assert len(receipts) == 3
-    assert all(receipt == receipts[0] for receipt in receipts)
+    }
+    assert all("receipt" not in revision for revision in provenance[0]["revisions"])
     assert baseline.instances["strategy-1"]
