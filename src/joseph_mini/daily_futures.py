@@ -78,7 +78,6 @@ def _prepare_pinned_admissions(
     from joseph_mini.batch import (
         _GOVERNED,
         _admit_pinned,
-        _execution_cost_cells,
         _fixed_catalog_products,
         _has_selector_evidence,
         _instruments,
@@ -88,7 +87,7 @@ def _prepare_pinned_admissions(
         _validate_window_authority,
         _window,
     )
-    from joseph_mini.batch_providers import BatchError
+    from joseph_mini.batch_providers import BatchError, _execution_cost_cells
     from joseph_mini.weights import CONTRACT_BARS, CONTRACT_DAY
 
     start, end = _window(config)

@@ -4,17 +4,20 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from math import isfinite
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo
 
 from joseph_dal import CoverageCell
 
 from joseph_mini.as_of import AsOfView, _instant, _visible_row
 from joseph_mini.batch_progress import ReplayProgress
+from joseph_mini.portfolio import SessionCapital
 from joseph_mini.trading.day_engine import DayResult
 from joseph_mini.trading.models import Position
+from joseph_mini.trading.sizing import WholeLots
 
 if TYPE_CHECKING:
     from joseph_mini.batch import Engine, ReplayDay, _DecisionSettings, _DirectStrategy
@@ -156,11 +159,83 @@ def daily_at_close(arrival: datetime, row: dict[str, Any]) -> dict[str, Any]:
     return dict(visible)
 
 
-def admit_daily(strategy: Any, config: Any, providers: Any) -> Any:
+@dataclass
+class SecurityMarket:
+    """Admitted daily-security terms and normalized observations for one strategy."""
+
+    symbols: tuple[str, ...]
+    listings: Mapping[str, date]
+    security_events: Mapping[tuple[date, str], Mapping[str, Any]]
+    memory: bool
+    auxiliary: frozenset[str]
+    window: tuple[date, date] | None
+    lot_size: int
+    sessions: tuple[date, ...] = ()
+    warmup: tuple[date, ...] = ()
+    lookback: int = 0
+    rows: Mapping[date, Mapping[str, dict[str, Any]]] = field(default_factory=dict)
+
+    def plan_source(self, strategy: Any, sessions: Sequence[date], warmup: Sequence[date]) -> None:
+        self.sessions, self.warmup = tuple(sessions), tuple(warmup)
+        self.lookback = plan_daily_source(
+            strategy,
+            self.sessions,
+            self.warmup,
+            self.listings,
+            self.security_events,
+            self.window,
+        )
+
+    def demands(self, strategy: Any, start: date, end: date) -> set[CoverageCell]:
+        return daily_demands(
+            strategy,
+            (*self.warmup, *self.sessions),
+            self.symbols,
+            self.listings,
+            self.security_events,
+            start,
+            end,
+        )
+
+    def load(
+        self, strategy: Any, events: Mapping[str, Sequence[Mapping[str, Any]]], clock: str
+    ) -> None:
+        calendar = (*self.warmup, *self.sessions)
+        raw = normalize_daily_rows(
+            events[clock],
+            calendar,
+            self.symbols,
+            self.listings,
+            self.security_events,
+            self.memory,
+            self.auxiliary,
+        )
+        self.rows = index_daily_rows(
+            raw,
+            calendar,
+            self.symbols,
+            self.listings,
+            self.memory,
+            self.auxiliary,
+            ZoneInfo(strategy.timezone),
+        )
+
+    def declared_products(self) -> set[str]:
+        return {symbol.rsplit(".", 1)[-1].upper() for symbol in self.symbols}
+
+    def planning_scope(self) -> tuple[tuple[str, ...], tuple[date, ...], tuple[date, ...]]:
+        return (), self.sessions, (*self.warmup, *self.sessions)
+
+    def replay_calendar(self) -> tuple[tuple[date, ...], tuple[date, ...]]:
+        days = tuple(sorted(set(self.sessions)))
+        return days, tuple(sorted({*self.warmup, *days}))
+
+
+def admit_security_market(strategy: Any, config: Any, providers: Any) -> SecurityMarket | None:
     """Validate daily declarations and return admitted terms without wrapping the source."""
     if not isinstance(config.universe, list):
         return None
-    _declared_unit(strategy)
+    lot_size = _declared_unit(strategy)
     clock = getattr(strategy, "clock", None)
     if not isinstance(clock, str) or not clock:
         raise ValueError("daily security requires a declared clock")
@@ -227,25 +302,6 @@ def admit_daily(strategy: Any, config: Any, providers: Any) -> Any:
         if expected is not None and expected.window is not None
         else None
     )
-    return (
-        tuple(item.symbol for item in config.universe),
-        terms,
-        memory_bound,
-        auxiliary,
-        action_window,
-    )
-
-
-def adapt_daily(strategy: Any, config: Any, providers: Any) -> Any:
-    """Validate the declared daily unit while retaining the source strategy."""
-    if isinstance(config.universe, list):
-        _declared_unit(strategy)
-    return strategy
-
-
-def cash_admission_inputs(strategy: Any, admission: Any) -> dict[str, Any]:
-    """Resolve the admitted terms into the daily planning inputs."""
-    symbols, terms, memory_rows, auxiliary, window = admission
     listings, actions = (
         terms
         if terms is not None
@@ -254,77 +310,117 @@ def cash_admission_inputs(strategy: Any, admission: Any) -> dict[str, Any]:
             dict(getattr(strategy, "security_events", {}) or {}),
         )
     )
+    return SecurityMarket(
+        tuple(item.symbol for item in config.universe),
+        listings,
+        actions,
+        memory_bound,
+        frozenset(auxiliary) | frozenset(getattr(strategy, "auxiliary_instruments", ())),
+        action_window,
+        lot_size,
+    )
+
+
+def result_fields(strategy: Any, security: SecurityMarket | None) -> dict[str, Any]:
+    if security is not None:
+        return {
+            "sessions": security.sessions,
+            "warmup_dates": security.warmup,
+            "identity": daily_identity(strategy, security.window, security.security_events),
+            "decisions_recorded": True,
+        }
+    describe = getattr(strategy, "describe", None)
     return {
-        "symbols": symbols,
-        "listings": listings,
-        "events": actions,
-        "memory": memory_rows,
-        "auxiliary": frozenset(auxiliary)
-        | frozenset(getattr(strategy, "auxiliary_instruments", ())),
-        "window": window,
+        "sessions": tuple(getattr(strategy, "sessions", ())),
+        "warmup_dates": tuple(getattr(strategy, "warmup_dates", ())),
+        "identity": describe() if callable(describe) else {},
+        "decisions_recorded": hasattr(strategy, "decisions"),
     }
 
 
-def cash_plan_source(strategy: Any, cash: dict[str, Any], sessions: Any, warmup: Any) -> None:
-    cash["sessions"], cash["warmup"] = tuple(sessions), tuple(warmup)
-    cash["lookback"] = plan_daily_source(
-        strategy, sessions, warmup, cash["listings"], cash["events"], cash["window"]
+def strategy_sessions(strategy: Any, security: SecurityMarket | None) -> tuple[date, ...]:
+    return security.sessions if security is not None else tuple(getattr(strategy, "sessions", ()))
+
+
+def strategy_days(
+    strategy: Any, security: SecurityMarket | None, field_name: str
+) -> tuple[date, ...]:
+    if security is not None:
+        return security.warmup if field_name == "warmup_dates" else security.sessions
+    return tuple(getattr(strategy, field_name, ()))
+
+
+def demand_cells(strategy: Any, security: SecurityMarket | None, start: date, end: date) -> Any:
+    return (
+        security.demands(strategy, start, end)
+        if security is not None
+        else strategy.demands(start, end)
     )
 
 
-def cash_demand_cells(strategy: Any, cash: dict[str, Any], start: date, end: date) -> Any:
-    return daily_demands(
-        strategy,
-        (*cash["warmup"], *cash["sessions"]),
-        cash["symbols"],
-        cash["listings"],
-        cash["events"],
-        start,
-        end,
-    )
-
-
-def cash_load_rows(strategy: Any, cash: dict[str, Any], events: Any, clock: str) -> None:
-    calendar = (*cash["warmup"], *cash["sessions"])
-    raw = normalize_daily_rows(
-        events[clock],
-        calendar,
-        cash["symbols"],
-        cash["listings"],
-        cash["events"],
-        cash["memory"],
-        cash["auxiliary"],
-    )
-    cash["rows"] = index_daily_rows(
-        raw,
-        calendar,
-        cash["symbols"],
-        cash["listings"],
-        cash["memory"],
-        cash["auxiliary"],
-        ZoneInfo(strategy.timezone),
-    )
-
-
-def daily_replay_calendar(strategy: Any, cash: dict[str, Any] | None) -> Any:
-    sessions = cash["sessions"] if cash else getattr(strategy, "sessions", ())
-    warmup = cash["warmup"] if cash else getattr(strategy, "warmup_dates", ())
+def replay_calendar(
+    strategy: Any, security: SecurityMarket | None
+) -> tuple[tuple[date, ...], tuple[date, ...]]:
+    if security is not None:
+        return security.replay_calendar()
+    sessions = tuple(getattr(strategy, "sessions", ()))
+    warmup = tuple(getattr(strategy, "warmup_dates", ()))
     days = tuple(sorted(set(sessions)))
     return days, tuple(sorted({*warmup, *days}))
 
 
-def daily_result_fields(strategy: Any, cash: dict[str, Any] | None) -> dict[str, Any]:
-    describe = getattr(strategy, "describe", None)
-    return {
-        "sessions": cash["sessions"] if cash else tuple(getattr(strategy, "sessions", ())),
-        "warmup_dates": cash["warmup"] if cash else tuple(getattr(strategy, "warmup_dates", ())),
-        "identity": daily_identity(strategy, cash["window"], cash["events"])
-        if cash
-        else describe()
-        if callable(describe)
-        else {},
-        "decisions_recorded": cash is not None or hasattr(strategy, "decisions"),
-    }
+def declaration_with_lookback(declaration: Any, security: SecurityMarket | None) -> Any:
+    if security is None or declaration is None:
+        return declaration
+    from dataclasses import replace
+
+    return replace(declaration, lookback_sessions=security.lookback)
+
+
+def security_commission(config: Any) -> DailyCommission | None:
+    if config.dal.sources.get("execution-costs"):
+        return None
+    return DailyCommission(float(config.trading_gateway.params["commission_bp"]))
+
+
+def daily_at_close_rows(stream: Any) -> list[dict[str, Any]]:
+    return [daily_at_close(arrival, row) for arrival, row in stream]
+
+
+def account_products(strategy: Any, security: SecurityMarket | None, config: Any) -> set[str]:
+    if security is not None:
+        return security.declared_products()
+    from joseph_mini.batch import _weight_products
+
+    return {product.rsplit(".", 1)[-1].upper() for product in _weight_products(strategy, config)}
+
+
+def planning_scope(
+    strategy: Any, security: SecurityMarket | None, config: Any
+) -> tuple[tuple[str, ...], tuple[date, ...], tuple[date, ...]]:
+    if security is not None:
+        return security.planning_scope()
+
+    from joseph_mini.batch import _weight_products
+
+    sessions = tuple(getattr(strategy, "sessions", ()))
+    return (
+        _weight_products(strategy, config),
+        sessions,
+        (*getattr(strategy, "warmup_dates", ()), *sessions),
+    )
+
+
+def session_capital(
+    results: Sequence[tuple[date, DayResult]],
+    positions: Sequence[Position],
+    unfinished: bool,
+) -> SessionCapital:
+    return SessionCapital(
+        True,
+        results[-1][1].capital if results else 0.0,
+        bool(positions or unfinished),
+    )
 
 
 def plan_daily_source(
@@ -470,7 +566,7 @@ def normalize_daily_rows(
                     raise ValueError("traded instrument split is unsupported for memory daily data")
             bar = dict(row)
             if not memory_rows:
-                # Only dated terms can authorize cash actions. Reject conflicts
+                # Only dated terms can authorize security actions. Reject conflicts
                 # before deriving adjusted prices or handing a bar to the engine.
                 for field, neutral in (
                     ("dividend", 0.0),
@@ -701,93 +797,97 @@ def publish_daily(
     return weights, result_trace
 
 
-def replay_cash_days(
+def prepare_security_reviews(
     strategy: Any,
-    cash: dict[str, Any],
+    security: SecurityMarket | None,
     days: tuple[date, ...],
     calendar: tuple[date, ...],
+) -> tuple[dict[date, tuple[dict[str, float] | None, dict[str, Any]]], dict[date, date]]:
+    """Publish every scheduled review and map execution sessions to those reviews."""
+    if security is None:
+        return {}, {}
+    reviews = daily_review_days(strategy, days, security.warmup, calendar)
+    published = {
+        review: publish_daily(
+            strategy,
+            review,
+            calendar,
+            security.rows,
+            security.lookback,
+            security.memory,
+            security.auxiliary,
+        )
+        for review in reviews
+    }
+    return published, daily_execution_reviews(days, reviews)
+
+
+def security_day_stamp(security: SecurityMarket, day: date) -> datetime:
+    stamps = {datetime.fromisoformat(row["timestamp"]) for row in security.rows[day].values()}
+    if len(stamps) != 1:
+        from joseph_mini.batch_providers import BatchError
+
+        raise BatchError("daily instrument closes must align")
+    return next(iter(stamps))
+
+
+def replay_security_day(
+    security: SecurityMarket,
+    day: date,
+    review: date | None,
+    reviews: Mapping[date, tuple[dict[str, float] | None, dict[str, Any]]],
+    positions: tuple[Position, ...],
     replay: Any,
     engine: Any,
     multiplier: dict[str, float],
     margin_rates: dict[str, float],
-) -> Any:
-    """Schedule funded daily plans using the caller's engine and funding handshake."""
-    from joseph_mini.batch_providers import BatchError
-    from joseph_mini.portfolio import SessionCapital
-    from joseph_mini.trading.sizing import WholeLots
-
-    results: list[tuple[date, DayResult]] = []
-    positions: tuple[Position, ...] = ()
-    rows = cash["rows"]
-    reviews = daily_review_days(strategy, days, cash["warmup"], calendar)
-    cash_decisions = {
-        day: publish_daily(
-            strategy, day, calendar, rows, cash["lookback"], cash["memory"], cash["auxiliary"]
-        )
-        for day in reviews
-    }
-    execution_reviews = daily_execution_reviews(days, reviews)
-    for day in days:
-        yield day
-        stamps = {datetime.fromisoformat(row["timestamp"]) for row in rows[day].values()}
-        if len(stamps) != 1:
-            raise BatchError("daily instrument closes must align")
-        yield next(iter(stamps))
-        allocation = yield SessionCapital(
-            True,
-            results[-1][1].capital if results else 0.0,
-            bool(positions or engine.unfinished_contracts),
-        )
-        assert isinstance(allocation, tuple)
-        _, transfer = allocation
-        review = execution_reviews.get(day)
-        targets, trace = cash_decisions[review] if review is not None else (None, {})
-        cash_plan = replay.plan_cash_day(
-            day,
-            rows[day].values(),
-            tuple(targets.items()) if targets is not None else None,
-            positions,
-            lot_size=strategy.lot_size,
-            auxiliary=cash["auxiliary"],
-        )
-        if review is not None and targets is not None:
-            decided_at = replay._local(
-                next(
-                    iter(datetime.fromisoformat(row["timestamp"]) for row in rows[review].values())
-                )
+    *,
+    finalize: bool,
+    transfer: float,
+) -> DayResult:
+    """Plan, record and replay one funded daily-security session."""
+    targets, trace = reviews[review] if review is not None else (None, {})
+    plan = replay.plan_security_day(
+        day,
+        security.rows[day].values(),
+        tuple(targets.items()) if targets is not None else None,
+        positions,
+        lot_size=security.lot_size,
+        auxiliary=security.auxiliary,
+    )
+    if review is not None and targets is not None:
+        replay.recorded_decisions.extend(
+            daily_decision_records(
+                day,
+                review,
+                replay._local(security_day_stamp(security, review)),
+                plan.recorded_targets,
+                trace,
+                plan.suspended,
             )
-            replay.cash_decisions.extend(
-                daily_decision_records(
-                    day,
-                    review,
-                    decided_at,
-                    cash_plan.recorded_targets,
-                    trace,
-                    cash_plan.suspended,
-                )
-            )
-        multiplier.update(cash_plan.day.multiplier)
-        margin_rates.update(cash_plan.day.margin_rates)
-        result = engine.replay_batch_day(
+        )
+    multiplier.update(plan.multiplier)
+    margin_rates.update(plan.margin_rates)
+    return cast(
+        DayResult,
+        engine.replay_batch_day(
             trading_date=day,
-            opportunities=cash_plan.day.opportunities,
-            contract_bars=cash_plan.day.bars,
-            settlement_price=cash_plan.day.settlement_price,
-            margin_rates=cash_plan.day.margin_rates,
-            settlement_timestamp=cash_plan.day.settlement_timestamp,
-            finalize=day == days[-1],
+            opportunities=plan.opportunities,
+            contract_bars=plan.bars,
+            settlement_price=plan.settlement_price,
+            margin_rates=plan.margin_rates,
+            settlement_timestamp=plan.settlement_timestamp,
+            finalize=finalize,
             next_open=False,
             next_close=True,
             funded=True,
             decision_bars_to_feed=False,
             sizer=WholeLots(),
-            lot_size=cash_plan.lot_size,
-            security_actions=cash_plan.security_actions,
+            lot_size=plan.lot_size,
+            security_actions=plan.security_actions,
             portfolio_transfer=transfer,
-        )
-        results.append((day, result))
-        positions = result.positions
-    return tuple(results), replay
+        ),
+    )
 
 
 class DailySecurity:
@@ -797,6 +897,14 @@ class DailySecurity:
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         pass
+
+
+def admit_security_strategy(strategy: Any, config: Any, providers: Any) -> SecurityMarket | None:
+    if isinstance(strategy, DailySecurity) and strategy.decision_timing == "next_close":
+        from joseph_mini.batch_providers import BatchError
+
+        raise BatchError("unsupported timing next_close for direct DailySecurity")
+    return admit_security_market(strategy, config, providers)
 
 
 def _run_direct_days(

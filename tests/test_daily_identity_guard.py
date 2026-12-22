@@ -41,14 +41,14 @@ def test_index_is_read_only_and_not_fabricated():
         rows, (DAY,), (INDEX, ETF), {}, False, frozenset({INDEX}), ZoneInfo("Asia/Shanghai")
     )
     replay = WeightReplay((ETF,), "Asia/Shanghai", EpisodeSizing(1), 1, "test", None)
-    plan = replay.plan_cash_day(
+    plan = replay.plan_security_day(
         DAY, indexed[DAY].values(), [(ETF, 1.0)], (), lot_size=1, auxiliary={INDEX}
     )
-    assert set(plan.day.bars[0]) == {ETF}
-    assert plan.day.settlement_price == {ETF: 100.0}
-    assert plan.day.opportunities
+    assert set(plan.bars[0]) == {ETF}
+    assert plan.settlement_price == {ETF: 100.0}
+    assert plan.opportunities
     with pytest.raises(WeightStrategyError, match="invalid funded target"):
-        replay.plan_cash_day(
+        replay.plan_security_day(
             DAY, indexed[DAY].values(), [(INDEX, 1.0)], (), lot_size=1, auxiliary={INDEX}
         )
 
@@ -61,7 +61,7 @@ def test_index_or_unknown_identity_not_admitted_for_trading(candidate):
         normalize([candidate], (INDEX,))
     replay = WeightReplay((INDEX,), "Asia/Shanghai", EpisodeSizing(1), 1, "test", None)
     with pytest.raises(WeightStrategyError):
-        replay.plan_cash_day(DAY, [candidate], [(INDEX, 1.0)], (), lot_size=1)
+        replay.plan_security_day(DAY, [candidate], [(INDEX, 1.0)], (), lot_size=1)
 
 
 def test_contradictory_tradability_is_rejected():
