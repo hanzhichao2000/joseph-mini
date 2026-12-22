@@ -1,0 +1,274 @@
+"""Generic daily replay scheduling and the single engine day-call entry."""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from typing import Any, Protocol, cast
+
+import joseph_trading_gw
+
+from joseph_mini.batch_config import AccountConfig, BatchConfig
+from joseph_mini.batch_progress import ReplayProgress
+from joseph_mini.trading.day_engine import (
+    CostInputs,
+    DayResult,
+    TargetCallback,
+    TradingDayEngine,
+)
+from joseph_mini.trading.gateway_feed import GatewayFeed
+from joseph_mini.trading.models import Bar, Position
+from joseph_mini.trading.sizing import PositionSizer
+
+
+def _record_date(value: Any) -> date:
+    return value if type(value) is date else date.fromisoformat(str(value)[:10])
+
+
+ResizeTarget = Callable[[int, str, float, bool, bool], float]
+PostSettlementResizeTarget = Callable[[int, str, float, bool, bool, float], float]
+
+
+@dataclass(frozen=True)
+class ReplayDay:
+    opportunities: Sequence[tuple[str, float, set[str], Mapping[str, Bar]]]
+    settlement_price: Mapping[str, float]
+    margin_rates: Mapping[str, float]
+    multiplier: Mapping[str, float]
+    settlement_timestamp: datetime
+    bars: Sequence[Mapping[str, Bar]] = ()
+    economic_updates: Mapping[datetime, Mapping[str, float]] = field(default_factory=dict)
+    fill_margin_rates: Mapping[str, float] = field(default_factory=dict)
+    decision_times: Sequence[datetime] = ()
+    post_settlement_margin_rates: Mapping[str, float] = field(default_factory=dict)
+    security_actions: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    lot_size: int | None = None
+    suspended: tuple[str, ...] = ()
+    recorded_targets: tuple[tuple[str, float], ...] = ()
+
+
+@dataclass(frozen=True)
+class _DecisionSettings:
+    timing: str
+    callback: TargetCallback | None
+
+
+class Engine(Protocol):
+    """The day-atomic replay contract consumed by the scheduler."""
+
+    def replay_batch_day(
+        self,
+        *,
+        trading_date: date,
+        symbol: str | None = None,
+        target_quantity: float | None = None,
+        managed_symbols: set[str] | None = None,
+        bars: Sequence[Mapping[str, Bar]] | None = None,
+        opportunities: Sequence[tuple[str, float, set[str], Mapping[str, Bar]]] | None = None,
+        settlement_price: float | Mapping[str, float],
+        settlement_timestamp: datetime,
+        margin_rates: Mapping[str, float] | None = None,
+        finalize: bool = False,
+        next_open: bool = True,
+        next_close: bool = False,
+        funded: bool = False,
+        security_actions: Mapping[str, Mapping[str, Any]] | None = None,
+        decision_bars_to_feed: bool = True,
+        post_settlement_decision_times: Sequence[datetime] | None = None,
+        post_settlement_margin_rates: Mapping[str, float] | None = None,
+        contract_bars: Sequence[Mapping[str, Bar]] | None = None,
+        economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
+        portfolio_transfer: float = 0.0,
+        funding_timestamp: datetime | None = None,
+        on_opportunity: TargetCallback | None = None,
+        resize_target: ResizeTarget | None = None,
+        post_settlement_resize_target: PostSettlementResizeTarget | None = None,
+        sizer: PositionSizer | None = None,
+        lot_size: int | None = None,
+    ) -> DayResult: ...
+
+    def set_decision_views(self, views: Mapping[datetime, Any]) -> None: ...
+
+    @property
+    def unfinished_contracts(self) -> frozenset[str]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class EngineDay:
+    """One engine day request produced from an asset plan and scheduler settings."""
+
+    trading_date: date
+    plan: ReplayDay
+    finalize: bool
+    next_open: bool = True
+    next_close: bool = False
+    funded: bool = False
+    decision_bars_to_feed: bool = True
+    portfolio_transfer: float = 0.0
+    sizer: PositionSizer | None = None
+    on_opportunity: TargetCallback | None = None
+    resize_target: ResizeTarget | None = None
+    post_settlement_resize_target: PostSettlementResizeTarget | None = None
+    funding_timestamp: datetime | None = None
+    post_settlement_decision_times: Sequence[datetime] | None = None
+    post_settlement_margin_rates: Mapping[str, float] | None = None
+    contract_bars: Sequence[Mapping[str, Bar]] | None = None
+    margin_rates_update: Mapping[str, float] | None = None
+    decision_views: Mapping[datetime, Any] | None = None
+    strict_session_order: bool | None = None
+    liquidation_timestamp: datetime | None = None
+    liquidation_bar_visible: Callable[[str, datetime], bool] | None = None
+
+
+def create_replay_engine(
+    *,
+    initial_capital: float,
+    cost_inputs: CostInputs,
+    config: BatchConfig,
+    account: AccountConfig,
+    session_admission: bool,
+    execution: Any | None = None,
+    route: bool = True,
+    bar_class: str | None = None,
+) -> tuple[TradingDayEngine, dict[str, float], dict[str, float]]:
+    """Create the engine and the economics maps its scheduler updates per day."""
+    multiplier: dict[str, float] = {}
+    margin_rates: dict[str, float] = {}
+    feed = GatewayFeed()
+    params = dict(config.trading_gateway.params)
+    if bar_class is not None:
+        params["bar_class"] = bar_class
+    engine = TradingDayEngine(
+        initial_capital=initial_capital,
+        multiplier=multiplier,
+        margin_rate=margin_rates,
+        cost_inputs=cost_inputs,
+        session_admission=session_admission,
+        order_owner=config.order_owner,
+        integer_lots=not account.fractional_diagnostic,
+        leverage_limit=account.leverage_limit,
+        gateway=joseph_trading_gw.open_session(
+            config.gateway,
+            feed=feed,
+            cost_inputs=cost_inputs,
+            **params,
+        ),
+        feed=feed,
+        execution=execution,
+        route=route,
+    )
+    return engine, multiplier, margin_rates
+
+
+class ReplayScheduler:
+    """Apply one ``EngineDay`` and invoke the engine day replay exactly once."""
+
+    def __init__(
+        self,
+        engine: Engine,
+        multiplier: dict[str, float],
+        margin_rates: dict[str, float],
+    ) -> None:
+        self._engine = engine
+        self.multiplier = multiplier
+        self.margin_rates = margin_rates
+
+    @property
+    def unfinished_contracts(self) -> frozenset[str]:
+        """Read-only carried-order state needed by the funding-aware driver."""
+        return self._engine.unfinished_contracts
+
+    def run_day(self, day: EngineDay) -> DayResult:
+        plan = day.plan
+        self.multiplier.update(plan.multiplier)
+        self.margin_rates.update(
+            day.margin_rates_update if day.margin_rates_update is not None else plan.margin_rates
+        )
+        configured_views = day.decision_views is not None
+        configured_context = day.strict_session_order is not None
+        engine = cast(Any, self._engine)
+        try:
+            if configured_views:
+                self._engine.set_decision_views(day.decision_views or {})
+            if configured_context:
+                engine._strict_session_order = day.strict_session_order
+                engine._liquidation_timestamp = day.liquidation_timestamp
+                engine._feed._liquidation_bar_visible = day.liquidation_bar_visible
+            return self._engine.replay_batch_day(
+                trading_date=day.trading_date,
+                opportunities=plan.opportunities,
+                contract_bars=day.contract_bars if day.contract_bars is not None else plan.bars,
+                settlement_price=plan.settlement_price,
+                margin_rates=plan.margin_rates,
+                settlement_timestamp=plan.settlement_timestamp,
+                finalize=day.finalize,
+                next_open=day.next_open,
+                next_close=day.next_close,
+                funded=day.funded,
+                security_actions=plan.security_actions or None,
+                decision_bars_to_feed=day.decision_bars_to_feed,
+                post_settlement_decision_times=day.post_settlement_decision_times,
+                post_settlement_margin_rates=day.post_settlement_margin_rates,
+                economic_updates=plan.economic_updates,
+                portfolio_transfer=day.portfolio_transfer,
+                funding_timestamp=day.funding_timestamp,
+                on_opportunity=day.on_opportunity,
+                resize_target=day.resize_target,
+                post_settlement_resize_target=day.post_settlement_resize_target,
+                sizer=day.sizer,
+                lot_size=plan.lot_size,
+            )
+        finally:
+            if configured_views:
+                self._engine.set_decision_views({})
+            if configured_context:
+                engine._strict_session_order = False
+                engine._liquidation_timestamp = None
+                engine._feed._liquidation_bar_visible = None
+
+
+def run_direct_days(
+    engine: Engine,
+    strategy: Any,
+    days: Sequence[date],
+    plans: Mapping[date, Callable[[tuple[Position, ...]], ReplayDay]],
+    multiplier: dict[str, float],
+    margin_rates: dict[str, float],
+    settings: _DecisionSettings,
+    progress: ReplayProgress | None = None,
+) -> tuple[tuple[date, DayResult], ...]:
+    """Run prepared direct-strategy days through the shared scheduler."""
+    from joseph_mini.batch_providers import BatchError
+
+    scheduler = ReplayScheduler(engine, multiplier, margin_rates)
+    results: list[tuple[date, DayResult]] = []
+    positions: tuple[Position, ...] = ()
+    for day in days:
+        plan = plans[day](positions)
+        result = scheduler.run_day(
+            EngineDay(
+                trading_date=day,
+                plan=plan,
+                finalize=day == days[-1],
+                next_open=settings.timing == "next_open",
+                on_opportunity=settings.callback,
+            )
+        )
+        results.append((day, result))
+        if progress is not None:
+            progress.advance()
+        positions = result.positions
+    if hasattr(strategy, "decisions"):
+        records = list(strategy.decisions)
+        recorded = Counter(
+            _record_date(record.get("execution_date", record["trading_date"])) for record in records
+        )
+        for day, result in results:
+            if recorded[day] != len(result.allocations):
+                raise BatchError(f"recorded decisions do not match opportunities on {day}")
+    return tuple(results)
+
+
+_run_direct_days = run_direct_days

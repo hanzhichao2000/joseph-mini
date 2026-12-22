@@ -2,26 +2,22 @@
 
 from __future__ import annotations
 
-from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from math import isfinite
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 from joseph_dal import CoverageCell, capability_descriptor_for_receipt
 
 from joseph_mini.as_of import AsOfView, _instant, _visible_row
-from joseph_mini.batch_progress import ReplayProgress
+from joseph_mini.batch_replay import EngineDay, ReplayDay
 from joseph_mini.capabilities import EXECUTION_COSTS, SPOT_BAR
 from joseph_mini.portfolio import SessionCapital
 from joseph_mini.trading.day_engine import DayResult
 from joseph_mini.trading.models import Position
 from joseph_mini.trading.sizing import WholeLots
-
-if TYPE_CHECKING:
-    from joseph_mini.batch import Engine, ReplayDay, _DecisionSettings, _DirectStrategy
 
 
 class DailyCommission:
@@ -842,21 +838,18 @@ def security_day_stamp(security: SecurityMarket, day: date) -> datetime:
     return next(iter(stamps))
 
 
-def replay_security_day(
+def plan_security_engine_day(
     security: SecurityMarket,
     day: date,
     review: date | None,
     reviews: Mapping[date, tuple[dict[str, float] | None, dict[str, Any]]],
     positions: tuple[Position, ...],
     replay: Any,
-    engine: Any,
-    multiplier: dict[str, float],
-    margin_rates: dict[str, float],
     *,
     finalize: bool,
     transfer: float,
-) -> DayResult:
-    """Plan, record and replay one funded daily-security session."""
+) -> tuple[EngineDay, list[dict[str, Any]]]:
+    """Plan one funded daily-security session without touching the engine."""
     targets, trace = reviews[review] if review is not None else (None, {})
     plan = replay.plan_security_day(
         day,
@@ -866,38 +859,29 @@ def replay_security_day(
         lot_size=security.lot_size,
         auxiliary=security.auxiliary,
     )
+    records: list[dict[str, Any]] = []
     if review is not None and targets is not None:
-        replay.recorded_decisions.extend(
-            daily_decision_records(
-                day,
-                review,
-                replay._local(security_day_stamp(security, review)),
-                plan.recorded_targets,
-                trace,
-                plan.suspended,
-            )
+        records = daily_decision_records(
+            day,
+            review,
+            replay._local(security_day_stamp(security, review)),
+            plan.recorded_targets,
+            trace,
+            plan.suspended,
         )
-    multiplier.update(plan.multiplier)
-    margin_rates.update(plan.margin_rates)
-    return cast(
-        DayResult,
-        engine.replay_batch_day(
+    return (
+        EngineDay(
             trading_date=day,
-            opportunities=plan.opportunities,
-            contract_bars=plan.bars,
-            settlement_price=plan.settlement_price,
-            margin_rates=plan.margin_rates,
-            settlement_timestamp=plan.settlement_timestamp,
+            plan=cast(ReplayDay, plan),
             finalize=finalize,
             next_open=False,
             next_close=True,
             funded=True,
             decision_bars_to_feed=False,
-            sizer=WholeLots(),
-            lot_size=plan.lot_size,
-            security_actions=plan.security_actions,
             portfolio_transfer=transfer,
+            sizer=WholeLots(),
         ),
+        records,
     )
 
 
@@ -918,48 +902,3 @@ def admit_security_strategy(
 
         raise BatchError("unsupported timing next_close for direct DailySecurity")
     return admit_security_market(strategy, config, providers, base_dir=base_dir)
-
-
-def _run_direct_days(
-    engine: Engine,
-    strategy: _DirectStrategy,
-    days: Sequence[date],
-    plans: Mapping[date, Callable[[tuple[Position, ...]], ReplayDay]],
-    multiplier: dict[str, float],
-    margin_rates: dict[str, float],
-    settings: _DecisionSettings,
-    progress: ReplayProgress | None = None,
-) -> tuple[tuple[date, DayResult], ...]:
-    from joseph_mini.batch import BatchError, _record_date
-
-    results: list[tuple[date, DayResult]] = []
-    positions: tuple[Position, ...] = ()
-    for day in days:
-        plan = plans[day](positions)
-        multiplier.update(plan.multiplier)
-        margin_rates.update(plan.margin_rates)
-        result = engine.replay_batch_day(
-            trading_date=day,
-            opportunities=plan.opportunities,
-            contract_bars=plan.bars,
-            settlement_price=plan.settlement_price,
-            margin_rates=plan.margin_rates,
-            settlement_timestamp=plan.settlement_timestamp,
-            finalize=day == days[-1],
-            next_open=settings.timing == "next_open",
-            on_opportunity=settings.callback,
-        )
-        results.append((day, result))
-        if progress is not None:
-            progress.advance()
-        positions = result.positions
-    if hasattr(strategy, "decisions"):
-        records = list(strategy.decisions)
-        # A record names its execution session; an older record falls back to its date.
-        recorded = Counter(
-            _record_date(record.get("execution_date", record["trading_date"])) for record in records
-        )
-        for day, result in results:
-            if recorded[day] != len(result.allocations):
-                raise BatchError(f"recorded decisions do not match opportunities on {day}")
-    return tuple(results)

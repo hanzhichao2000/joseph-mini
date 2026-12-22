@@ -1,0 +1,246 @@
+"""Weight decision windows, views and per-decision call helpers."""
+
+from __future__ import annotations
+
+from bisect import bisect_left, bisect_right
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import closing
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from heapq import merge
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any
+
+from joseph_dal import CoverageCell
+from joseph_dal.preflight import PreflightResult
+
+from joseph_mini.as_of import (
+    AsOfView,
+    _instant,
+    _ParsedRow,
+    _trading_day,
+    _WeightDecisionDeclaration,
+)
+from joseph_mini.as_of import validate_decision_rows as _validate_decision_rows
+from joseph_mini.batch_providers import BatchError
+from joseph_mini.futures_host import (
+    _read_selection_evidence,
+    _record_selection_evidence,
+)
+from joseph_mini.weights import CONTRACT_DAY, WeightDecision
+
+if TYPE_CHECKING:
+    from joseph_mini.daily_securities import SecurityMarket
+
+
+@dataclass
+class _WeightInputs:
+    admitted: Mapping[str, PreflightResult]
+    strategy_cells: Mapping[str, set[CoverageCell]]
+    cells: Mapping[str, set[CoverageCell]]
+    contract_day: Sequence[Mapping[str, Any]]
+    windows: Mapping[str, Any] = field(default_factory=dict)
+    provenance: list[dict[str, Any]] = field(default_factory=list)
+    selector_evidence: dict[datetime, Any] = field(default_factory=dict)
+    daily_clock: bool = False
+    security: SecurityMarket | None = None
+
+
+def _window_days(day: date, calendar: tuple[date, ...], lookback: int) -> tuple[date, ...]:
+    index = bisect_left(calendar, day)
+    return calendar[max(0, index - lookback) : index + 1]
+
+
+def _cells_on(cells: set[CoverageCell], days: tuple[date, ...]) -> set[CoverageCell]:
+    sessions = frozenset(days)
+    return {cell for cell in cells if cell.day in sessions}
+
+
+class _ParsedWindow:
+    def __init__(
+        self, events: Mapping[str, Sequence[tuple[datetime, Any]]], window: tuple[date, ...]
+    ) -> None:
+        self._rows: dict[str, list[_ParsedRow]] = {}
+        self._arrivals: dict[str, list[datetime]] = {}
+        self._frozen: dict[int, tuple[tuple[object, ...], Mapping[str, object]]] = {}
+        self._last_cutoff: datetime | None = None
+        self._dated: frozenset[str] | None = None
+        self._visible: dict[str, dict[int, Mapping[str, object]]] = {}
+        self._changes: dict[str, list[tuple[datetime, int]]] = {}
+        for capability, rows in events.items():
+            by_day: dict[date, list[tuple[datetime, int, _ParsedRow]]] = {}
+            for ordinal, (arrival, row) in enumerate(rows):
+                if not isinstance(row, Mapping):
+                    raise BatchError(f"capability {capability!r} requires named observation rows")
+                _validate_decision_rows(capability, (row,))
+                day = _trading_day(row.get("day"), capability)
+                availability = row.get("availability")
+                clocks = (
+                    tuple((key, _instant(value)) for key, value in availability.items())
+                    if isinstance(availability, Mapping)
+                    else ()
+                )
+                parsed = _ParsedRow(
+                    day,
+                    _instant(row.get("timestamp")),
+                    _instant(row.get("known_at")),
+                    clocks,
+                    arrival,
+                    ordinal,
+                    row,
+                )
+                by_day.setdefault(day, []).append((arrival, ordinal, parsed))
+            merged = list(merge(*(by_day.get(session, ()) for session in window)))
+            self._rows[capability] = [row for _, _, row in merged]
+            self._arrivals[capability] = [arrival for arrival, _, _ in merged]
+            self._changes[capability] = sorted(
+                (clock, index)
+                for index, record in enumerate(self._rows[capability])
+                for clock in (
+                    record.arrival,
+                    record.timestamp,
+                    record.known_at,
+                    *(c for _, c in record.availability),
+                )
+                if clock is not None
+            )
+
+    def parsed_at(self, stamp: datetime) -> dict[str, tuple[_ParsedRow, ...]]:
+        return {
+            capability: tuple(rows[: bisect_right(self._arrivals[capability], stamp)])
+            for capability, rows in self._rows.items()
+        }
+
+    def view_at(
+        self, stamp: datetime, *, dated_capabilities: set[str], verified_clock: str | None = None
+    ) -> AsOfView:
+        from joseph_mini import as_of
+
+        cutoff = _instant(stamp)
+        if cutoff is None:
+            raise ValueError("as_of must be timezone-aware")
+        dated = frozenset(dated_capabilities)
+        rebuild = self._last_cutoff is None or cutoff <= self._last_cutoff or dated != self._dated
+        if rebuild:
+            self._frozen.clear()
+            self._visible = {cap: {} for cap in self._rows}
+        for cap, records in self._rows.items():
+            indices: Iterable[int]
+            if rebuild:
+                indices = range(bisect_right(self._arrivals[cap], cutoff))
+            else:
+                assert self._last_cutoff is not None
+                changes = self._changes[cap]
+                start = bisect_right(changes, (self._last_cutoff, len(records)))
+                end = bisect_right(changes, (cutoff, len(records)))
+                indices = {
+                    index for _, index in changes[start:end] if records[index].arrival <= cutoff
+                }
+            for index in indices:
+                row = as_of._visible_parsed(records[index], cutoff, cap in dated, self._frozen)
+                if row is None:
+                    self._visible[cap].pop(index, None)
+                else:
+                    if "subject" in records[index].row and "subject" not in row:
+                        raise ValueError("required subject is not published")
+                    self._visible[cap][index] = row
+        self._last_cutoff = cutoff
+        self._dated = dated
+        result = object.__new__(AsOfView)
+        object.__setattr__(result, "as_of", stamp)
+        object.__setattr__(result, "verified_clock", verified_clock)
+        object.__setattr__(result, "_ordered_clock", None)
+        object.__setattr__(
+            result,
+            "_rows",
+            MappingProxyType(
+                {
+                    cap: tuple(rows[index] for index in sorted(rows))
+                    for cap, rows in sorted(self._visible.items())
+                }
+            ),
+        )
+        object.__setattr__(
+            result,
+            "_timestamps",
+            MappingProxyType(
+                {
+                    cap: tuple(self._rows[cap][index].timestamp for index in sorted(rows))
+                    for cap, rows in sorted(self._visible.items())
+                }
+            ),
+        )
+        return result
+
+    def rows_at(self, stamp: datetime) -> dict[str, tuple[Mapping[str, object], ...]]:
+        return {
+            cap: tuple(record.row for record in rows) for cap, rows in self.parsed_at(stamp).items()
+        }
+
+
+def _decision_view(view: AsOfView) -> AsOfView:
+    from joseph_mini.as_of import decision_view, validate_decision_rows
+
+    return decision_view(view, validate_decision_rows)
+
+
+def _call_weight_decision(strategy: Any, stamp: datetime, view: Any) -> WeightDecision:
+    try:
+        composite = getattr(strategy, "decide_composite", None)
+        if callable(composite):
+            return WeightDecision(stamp, (), tuple(composite(stamp, view)))
+        return WeightDecision(stamp, tuple(strategy.decide(stamp, view)))
+    except Exception as exc:
+        from joseph_mini.futures_host import SelectorEvidenceError
+
+        if isinstance(exc, SelectorEvidenceError):
+            raise BatchError(str(exc)) from exc
+        raise BatchError("weight strategy decision failed") from exc
+
+
+def _weight_decisions(
+    strategy: Any,
+    declaration: _WeightDecisionDeclaration,
+    inputs: _WeightInputs,
+    day: date,
+    calendar: tuple[date, ...],
+    stamp: datetime,
+    cache: dict[date, _ParsedWindow],
+    verified_clock: str | None = None,
+    views: dict[datetime, AsOfView] | None = None,
+    selection_history: list[Any] | None = None,
+) -> WeightDecision:
+    from joseph_mini import batch as batch_module
+
+    window = _window_days(day, calendar, declaration.lookback_sessions)
+    if day not in cache:
+        cache.clear()
+        events: dict[str, list[tuple[datetime, Any]]] = {}
+        for capability, cells in inputs.strategy_cells.items():
+            selected = _cells_on(cells, window)
+            with closing(stream := batch_module._weight_events(inputs, capability, selected)):
+                events[capability] = list(stream)
+            for _, row in events[capability]:
+                if "availability" in row and "subject" in row:
+                    row_day = _trading_day(row.get("day"), capability)
+                    if not any(
+                        cell.day == row_day and cell.symbol == row["subject"] for cell in selected
+                    ):
+                        raise ValueError("subject does not match an admitted cell")
+        cache[day] = _ParsedWindow(events, window)
+    view = batch_module._decision_view(
+        cache[day].view_at(stamp, dated_capabilities={CONTRACT_DAY}, verified_clock=verified_clock)
+    )
+    if selection_history is not None:
+        object.__setattr__(view, "_selection_history", tuple(selection_history))
+    recorded = len(getattr(strategy, "decisions", ()))
+    decision = batch_module._call_weight_decision(strategy, stamp, view)
+    evidence_hook = getattr(strategy, "selection_evidence", None)
+    if callable(evidence_hook):
+        inputs.selector_evidence[stamp] = _read_selection_evidence(strategy, stamp, view)
+        _record_selection_evidence(strategy, recorded, inputs.selector_evidence[stamp])
+    if views is not None:
+        if stamp in views:
+            raise BatchError(f"duplicate decision view at {stamp}")
+        views[stamp] = view
+    return decision

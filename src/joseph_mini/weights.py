@@ -21,7 +21,8 @@ from joseph_mini.capabilities import (
 from joseph_mini.portfolio import Allocation
 
 if TYPE_CHECKING:
-    from joseph_mini.batch import ReplayDay, TargetBuilder
+    from joseph_mini.batch import TargetBuilder
+    from joseph_mini.batch_replay import ReplayDay
 from joseph_mini.trading.models import Bar, Position
 
 CONTRACT_BARS = FUTURE_BAR_MINUTE
@@ -327,7 +328,7 @@ class WeightReplay:
         Suspended rows must already carry their admitted valuation mark; this
         method never manufactures a price or sizes against an unknown budget.
         """
-        from joseph_mini.batch import ReplayDay
+        from joseph_mini.batch_replay import ReplayDay
 
         if type(lot_size) is not int or lot_size <= 0:
             raise WeightStrategyError("security lot size must be a positive integer")
@@ -1002,7 +1003,7 @@ class WeightReplay:
                 )
             opportunities = [opportunities[i] for i in order]
             opportunity_times = [opportunity_times[i] for i in order]
-        from joseph_mini.batch import ReplayDay
+        from joseph_mini.batch_replay import ReplayDay
 
         day_rows = tuple(self._day_rows(day))
         economics = {row["symbol"]: row for row in day_rows}
