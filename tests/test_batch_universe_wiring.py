@@ -236,7 +236,6 @@ def test_all_selectors_reach_batch_replay(tmp_path, monkeypatch, selector, winne
 
 @pytest.mark.parametrize("kind", ["catalog_missing", "catalog_late", "observation_late"])
 def test_futures_selector_rejects_invalid_field_clocks(tmp_path, monkeypatch, kind):
-    import joseph_dal.universe as legacy
     from joseph_dal.futures_universe import FuturesUniverseFilter
 
     build = env_builder(tmp_path, monkeypatch)
@@ -262,10 +261,6 @@ def test_futures_selector_rejects_invalid_field_clocks(tmp_path, monkeypatch, ki
         calls.append("resolve")
         return resolve(self, *args, **kwargs)
 
-    def retired(*args, **kwargs):
-        raise AssertionError("retired resolver was called")
-
-    monkeypatch.setattr(legacy, "_parse_bundle_row", retired)
     monkeypatch.setattr(FuturesUniverseFilter, "observation_demand", track_demand)
     monkeypatch.setattr(FuturesUniverseFilter, "resolve", track_resolve)
     with pytest.raises(BatchError):

@@ -164,7 +164,7 @@ dependencies = [
 [[package]]
 name = "joseph-dal"
 version = "0.4.2"
-source = { git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=42c4880880d63409b4cffa6dd0ac509b07eb3d18#42c4880880d63409b4cffa6dd0ac509b07eb3d18" }
+source = { git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=main#e6a7c87968e4b9dbbe1a33833a36e198b8e2ff36" }
 dependencies = [
     { name = "joseph-api" },
 ]
@@ -223,7 +223,7 @@ ux = [
 requires-dist = [
     { name = "joseph-alpha", marker = "extra == 'dev'", git = "https://github.com/hanzhichao2000/joseph-alpha.git?rev=926621605bda9580587f67b8836c59179bec35eb" },
     { name = "joseph-api", git = "https://github.com/hanzhichao2000/joseph-api.git?rev=a7bee999b73ca7a9e90afe76a0495d884b377020" },
-    { name = "joseph-dal", git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=42c4880880d63409b4cffa6dd0ac509b07eb3d18" },
+    { name = "joseph-dal", git = "https://github.com/hanzhichao2000/joseph-dal.git?rev=main" },
     { name = "joseph-exec", git = "https://github.com/hanzhichao2000/joseph-exec.git?rev=e5c7716f2b377f8827da6b5ce3b86abd35c7227d" },
     { name = "joseph-exec-immediate", git = "https://github.com/hanzhichao2000/joseph-exec.git?subdirectory=plugins%2Fimmediate&rev=e5c7716f2b377f8827da6b5ce3b86abd35c7227d" },
     { name = "joseph-trading-gw", git = "https://github.com/hanzhichao2000/joseph-trading-gw.git?rev=f7506e556c352021c3598ee1b3dbc9ffdd529a48" },
