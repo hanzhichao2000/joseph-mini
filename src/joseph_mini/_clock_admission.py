@@ -55,9 +55,11 @@ def _admit_incremental_clock(
 ) -> _ClockAdmission:
     """Scan selected cells once; grid must describe every replay and warmup clock.
 
-    The source's row ``subject`` must identify the DAL cell symbol. The caller
-    owns calendar completeness and must bind subsequent reads to this result's
-    revision identities, scopes, grid and fields.
+    The source's row ``subject`` (or canonical ``instrument``/``symbol`` when
+    ``subject`` is absent) must identify the DAL cell symbol, and any supplied
+    identity fields must agree. The caller owns calendar completeness and must
+    bind subsequent reads to this result's revision identities, scopes, grid
+    and fields.
     """
     if not grid or not fields or any(not isinstance(f, str) or not f for f in fields):
         raise ValueError("clock grid and required fields must be non-empty")
@@ -121,7 +123,21 @@ def _admit_incremental_clock(
             day = _trading_day(row.get("day"), capability)
             subject = row.get("subject")
             if not isinstance(subject, str) or not subject:
+                subject = next(
+                    (
+                        value
+                        for name in ("instrument", "symbol")
+                        if isinstance((value := row.get(name)), str) and value
+                    ),
+                    None,
+                )
+            if subject is None:
                 raise ValueError("clock row requires a cell subject")
+            if any(
+                row.get(name) is not None and row[name] != subject
+                for name in ("instrument", "symbol")
+            ):
+                raise ValueError("clock row cell identity fields disagree")
             candidates = [
                 cell
                 for cell, stamps in grid.items()

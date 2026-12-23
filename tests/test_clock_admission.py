@@ -273,6 +273,118 @@ def test_rejects_invalid_or_incomplete_rows(clock_data, mutation):
         _admit_incremental_clock("spot-bar-minute", admitted, grid, {"close"})
 
 
+@pytest.mark.parametrize(
+    "identity",
+    [
+        {"instrument": "IF", "symbol": "IF"},
+        {"instrument": "IF"},
+        {"symbol": "IF"},
+    ],
+)
+def test_admits_canonical_spot_bar_rows_without_subject(clock_data, identity):
+    admitted, grid, provider, _ = clock_data
+
+    def to_canonical(row):
+        result = {key: value for key, value in row.items() if key != "subject"}
+        result.update(
+            identity, bar_timestamp=row["timestamp"], open=1.0, high=1.0, low=1.0, volume=10
+        )
+        return [result]
+
+    provider.mutate = staticmethod(to_canonical)
+    evidence = _admit_incremental_clock(
+        "spot-bar-minute", admitted, grid, {"close"}, keep_history=True
+    )
+    assert evidence.grid == frozenset(
+        (cell, stamp) for cell, stamps in grid.items() for stamp in stamps
+    )
+    assert evidence.revisions[0][3] == frozenset(grid)
+    assert evidence.history is not None
+    assert len(evidence.history.rows) == 2
+    last = max(grid, key=lambda cell: cell.day)
+    view = evidence.history.view("spot-bar-minute", max(grid[last]), 0, 2)
+    assert [row["day"] for row in view.rows("spot-bar-minute")] == [
+        str(cell.day) for cell in sorted(grid, key=lambda cell: cell.day)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("mutation", "match"),
+    [
+        (lambda row: [dict(row, known_at="2030-01-01T00:00:00Z")], "missing or late"),
+        (lambda row: [dict(row, close=None)], "required signal field missing"),
+        (
+            lambda row: [dict(row, availability={"close": "2030-01-01T00:00:00Z"})],
+            "published clock or is late",
+        ),
+        (
+            lambda row: [dict(row, instrument="other", symbol="other")],
+            "unexpected or duplicate clock coordinate",
+        ),
+        (lambda row: [row, row], "unexpected or duplicate clock coordinate"),
+        (lambda row: [], "incomplete"),
+    ],
+)
+def test_canonical_clock_rows_keep_grid_and_availability_checks(clock_data, mutation, match):
+    admitted, grid, provider, _ = clock_data
+    provider.mutate = staticmethod(
+        lambda row: mutation(
+            {
+                key: value
+                for key, value in dict(row, instrument="IF", symbol="IF").items()
+                if key != "subject"
+            }
+        )
+    )
+    with pytest.raises(ValueError, match=match):
+        _admit_incremental_clock("spot-bar-minute", admitted, grid, {"close"})
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"subject": "IF", "instrument": "other"},
+        {"subject": "IF", "symbol": "other"},
+        {"subject": "IF", "instrument": "IF", "symbol": "other"},
+        {"instrument": "IF", "symbol": "other"},
+    ],
+)
+def test_rejects_disagreeing_clock_identity_fields(clock_data, fields):
+    admitted, grid, provider, _ = clock_data
+    provider.mutate = staticmethod(lambda row: [dict(row, **fields)])
+    with pytest.raises(ValueError):
+        _admit_incremental_clock("spot-bar-minute", admitted, grid, {"close"})
+
+
+def test_subject_and_canonical_identity_agreeing_is_admitted(clock_data):
+    admitted, grid, provider, _ = clock_data
+    provider.mutate = staticmethod(lambda row: [dict(row, instrument="IF", symbol="IF")])
+    _admit_incremental_clock("spot-bar-minute", admitted, grid, {"close"})
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"subject": None},
+        {"subject": ""},
+        {"subject": 123},
+        {"instrument": "", "symbol": ""},
+        {"instrument": None},
+    ],
+)
+def test_canonical_clock_row_without_identity_keeps_subject_error(clock_data, fields):
+    admitted, grid, provider, _ = clock_data
+
+    def strip_identity(row):
+        clean = {k: v for k, v in row.items() if k != "subject"}
+        return [dict(clean, **fields)]
+
+    provider.mutate = staticmethod(strip_identity)
+    with pytest.raises(ValueError, match="clock row requires a cell subject"):
+        _admit_incremental_clock("spot-bar-minute", admitted, grid, {"close"})
+
+
 def test_rejects_overlapping_revision_coordinates(clock_data):
     admitted, grid, _, _ = clock_data
     overlapping = PreflightResult(admitted.revisions * 2, [], {})
