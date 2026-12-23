@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from datetime import date
 from typing import Any
 
-from joseph_dal import CoverageCell
+from joseph_dal import CoverageCell, is_selector
 
 from joseph_mini.batch_providers import BatchError
 from joseph_mini.batch_signals import _demand_cells
@@ -16,10 +16,6 @@ from joseph_mini.capabilities import (
     FUTURE_BAR_MINUTE_INTERVAL,
     future_bar_minute_cell,
 )
-
-
-def is_selector(value: str) -> bool:
-    return any(marker in value for marker in "%@$*")
 
 
 def instruments(strategy: Any) -> tuple[str, ...]:
@@ -33,6 +29,9 @@ def instruments(strategy: Any) -> tuple[str, ...]:
     ):
         raise BatchError("additional_instruments must be a tuple of nonempty instruments")
     values = (primary, *additional)
+    for value in values:
+        if any(marker in value for marker in "%@$*") and not is_selector(value):
+            raise BatchError(f"invalid or unregistered Universe selector {value!r}")
     if len(set(values)) != len(values):
         raise BatchError("instrument declarations must be unique")
     if additional and not callable(getattr(strategy, "decide_composite", None)):

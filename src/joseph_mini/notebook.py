@@ -19,6 +19,7 @@ from time import monotonic
 from typing import Any
 
 import yaml
+from joseph_dal import parse_selector
 
 from joseph_mini.batch_config import read_config
 from joseph_mini.batch_progress import progress_text
@@ -101,10 +102,14 @@ def _public_name(value: Any) -> str:
 
 
 def _public_symbol(value: Any) -> str:
-    if isinstance(value, str) and re.fullmatch(
-        r"[A-Za-z0-9_]+[.][A-Za-z0-9_]+[@*%$][1-9][0-9]*", value
-    ):
-        return value
+    if isinstance(value, str):
+        try:
+            product, _, _ = parse_selector(value)
+        except ValueError:
+            pass
+        else:
+            _public_name(product)
+            return value
     return _public_name(value)
 
 

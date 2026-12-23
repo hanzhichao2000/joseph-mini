@@ -485,7 +485,9 @@ class WeightReplay:
             primary.previous_day != previous_day or primary.cutoff != cutoff
         ):
             raise WeightStrategyError("daily snapshot identity changed")
-        if any(marker in selector for marker in "%@$*"):
+        from joseph_dal import is_selector
+
+        if is_selector(selector):
             from joseph_dal.universe_filter import DataError, NormalNull, Resolved
 
             if plugin is None:

@@ -302,13 +302,17 @@ def validate_selector_mappings(
     selectors: Mapping[str, str], evidence: Mapping[str, Any]
 ) -> dict[str, str]:
     """Validate strategy-supplied physical identities without selecting contracts."""
-    import re
+    from joseph_dal import parse_selector
 
     resolved = {}
     for selector, product in selectors.items():
         claim = evidence.get(selector)
         try:
-            if re.fullmatch(re.escape(product) + r"[%@$*][1-9][0-9]*", selector) is None:
+            try:
+                selector_product, _, _ = parse_selector(selector)
+            except ValueError:
+                selector_product = None
+            if selector_product is None:
                 validate_fixed_contract(selector, product)
                 if claim is not None and (
                     not isinstance(claim, Mapping)
@@ -320,7 +324,8 @@ def validate_selector_mappings(
                 resolved[selector] = selector
                 continue
             if (
-                not isinstance(claim, Mapping)
+                selector_product != product
+                or not isinstance(claim, Mapping)
                 or claim.get("selector") != selector
                 or claim.get("product") != product
                 or not isinstance(claim.get("physical_symbol"), str)
@@ -706,11 +711,11 @@ def plan_execution_inputs(
 ) -> None:
     """Validate the daily execution configuration before data admission."""
     from joseph_api.symbol_utils import extract_variety_and_date, validate_symbol_contract
+    from joseph_dal import is_selector as _is_selector
 
     from joseph_mini.batch import BatchError
     from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
     from joseph_mini.batch_universe import instruments as _instruments
-    from joseph_mini.batch_universe import is_selector as _is_selector
 
     timing = getattr(strategy, "decision_timing", "next_open")
     if config.gateway != DEFAULT_BAR_GATEWAY:

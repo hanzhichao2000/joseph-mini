@@ -566,6 +566,18 @@ def test_daily_mixed_fixed_and_dynamic_legs_net_by_contract(tmp_path, monkeypatc
     assert {row["symbol"]: row["fill_quantity"] for row in opened} == expected
 
 
+def test_selector_mapping_rejects_double_suffix_product():
+    from joseph_mini.daily_futures import validate_selector_mappings
+
+    selector = "CFFEX.IF%1%1"
+    product = "CFFEX.IF%1"
+    evidence = {
+        selector: {"selector": selector, "product": product, "physical_symbol": "CFFEX.IF2502"}
+    }
+    with pytest.raises(ValueError, match="invalid or missing mapping"):
+        validate_selector_mappings({selector: product}, evidence)
+
+
 def test_fixed_leg_maps_only_to_itself_while_dynamic_leg_keeps_evidence():
     from joseph_mini.daily_futures import validate_selector_mappings
 

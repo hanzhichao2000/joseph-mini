@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from copy import deepcopy
 from datetime import date, datetime
@@ -10,10 +9,11 @@ from types import ModuleType
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from joseph_dal import UniverseSymbolsConfig, parse_selector
+
 from joseph_mini.batch_config import (
     BatchConfig,
     ConfigError,
-    UniverseSymbolsConfig,
     bind_universe_symbols,
 )
 from joseph_mini.capabilities import FUTURE_CONTRACT_CATALOG
@@ -193,8 +193,7 @@ class FuturesHost:
                     cell.capability_id != FUTURE_CONTRACT_CATALOG
                     or cell.day != snap.previous_day
                     or not isinstance(product, str)
-                    or re.fullmatch(re.escape(product) + r"[%@$*][1-9][0-9]*", snap.selector)
-                    is None
+                    or parse_selector(snap.selector)[0] != product
                 ):
                     raise ValueError
                 for row in rows:

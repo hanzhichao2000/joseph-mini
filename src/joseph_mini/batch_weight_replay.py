@@ -12,6 +12,7 @@ from typing import Any, cast
 
 import joseph_exec
 from joseph_dal import CoverageCell
+from joseph_dal import is_selector as _is_selector
 
 from joseph_mini.as_of import AsOfView
 from joseph_mini.batch_admission import (
@@ -34,7 +35,6 @@ from joseph_mini.batch_universe import (
 )
 from joseph_mini.batch_universe import has_selector_evidence as _has_selector_evidence
 from joseph_mini.batch_universe import instruments as _instruments
-from joseph_mini.batch_universe import is_selector as _is_selector
 from joseph_mini.batch_weight_decisions import _WeightInputs
 from joseph_mini.capabilities import (
     CONTRACT_OBSERVATION,

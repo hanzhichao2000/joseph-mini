@@ -13,7 +13,7 @@ dependencies = [
     "numpy>=2.4.6",
     "pydantic-settings>=2.13.1",
     "rfc8785>=0.1.4",
-    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@48043fef5180fa91cc479e93c5cb0dafe8027ace",
+    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@42c4880880d63409b4cffa6dd0ac509b07eb3d18",
     "joseph-exec @ git+https://github.com/hanzhichao2000/joseph-exec.git@e5c7716f2b377f8827da6b5ce3b86abd35c7227d",
     "joseph-exec-immediate @ git+https://github.com/hanzhichao2000/joseph-exec.git@e5c7716f2b377f8827da6b5ce3b86abd35c7227d#subdirectory=plugins/immediate",
     "joseph-trading-gw @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@f7506e556c352021c3598ee1b3dbc9ffdd529a48",

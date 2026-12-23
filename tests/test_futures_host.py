@@ -693,6 +693,18 @@ def test_unranked_member_reserves_cash_without_claiming_a_listed_contract(monkey
 
     from joseph_mini.batch_providers import BatchError
 
+    malformed = "CFFEX.IM*1*1"
+    legs["IM"].primary_instrument = malformed
+    malformed_host = FuturesHost(legs, FixedBudget(gross=1))
+    malformed_host.plan([day], [])
+    malformed_snapshots = (
+        *snapshots[:2],
+        SimpleNamespace(**{**vars(snapshots[2]), "selector": malformed}),
+    )
+    malformed_cell = CoverageCell(FUTURE_CONTRACT_CATALOG, previous, "CFFEX.IM*1")
+    with pytest.raises(BatchError, match="missing composite instrument resolution"):
+        malformed_host.bind_members(malformed_snapshots, {malformed: (object(), (malformed_cell,))})
+
     legacy = CoverageCell("contract-catalog", previous, "CFFEX.IM")
     with pytest.raises(BatchError, match="missing composite instrument resolution"):
         host.bind_members(snapshots, {"CFFEX.IM*1": (object(), (legacy,))})
