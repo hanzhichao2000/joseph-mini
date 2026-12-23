@@ -271,3 +271,34 @@ def test_equal_month_uses_valid_ic_months_only_d1_regression():
     assert pm["high_return"] == pytest.approx(0.5)
     p_groups = {g["group"]: g for g in pooled["groups"]}
     assert p_groups["low"]["n"] == p_groups["high"]["n"] == 2
+
+
+def test_common_valid_months_exclude_peer_constant_month_for_all_models():
+    jan = [date(2025, 1, 6) + timedelta(days=i) for i in range(4)]
+    feb = [date(2025, 2, 3) + timedelta(days=i) for i in range(4)]
+    mar = [date(2025, 3, 3) + timedelta(days=i) for i in range(4)]
+    actuals = [0.1, 0.2, 0.3, 0.4] * 3
+    labels = _labels(jan + feb + mar, actuals)
+    scores_a = [1, 2, 3, 4] + [7, 7, 7, 7] + [2, 1, 4, 3]
+    scores_b = [1, 3, 2, 4] + [1, 2, 3, 4] + [4, 1, 3, 2]
+    signals_a = _signals_from_labels(labels, scores_a, model_id="model-a")
+    signals_b = _signals_from_labels(labels, scores_b, model_id="model-b")
+
+    result = evaluate_signals(signals_a + signals_b, labels)
+    by_model = {m["model_id"]: m for m in result["metrics"]}
+    expected_a = {"2025-01": 1.0, "2025-03": pytest.approx(0.6)}
+    expected_b = {"2025-01": pytest.approx(0.8), "2025-03": pytest.approx(-0.4)}
+    assert by_model["model-a"]["monthly_ic"] == expected_a
+    assert by_model["model-b"]["monthly_ic"] == expected_b
+    assert set(by_model["model-a"]["monthly_ic"]) == set(by_model["model-b"]["monthly_ic"])
+    assert all(m["valid_months"] == 2 for m in by_model.values())
+    assert by_model["model-a"]["rank_ic"] == pytest.approx(0.8)
+    assert by_model["model-b"]["rank_ic"] == pytest.approx(0.2)
+    assert by_model["model-a"]["icir"] == pytest.approx(icir({"2025-01": 1.0, "2025-03": 0.6}))
+    assert by_model["model-b"]["icir"] == pytest.approx(icir({"2025-01": 0.8, "2025-03": -0.4}))
+    assert all(m["n"] == 12 for m in by_model.values())
+    assert all(c["excluded_months"] == 1 for c in result["coverage"])
+    peer_exclusions = [e for e in result["exclusions"] if e["reason"] == "peer_constant_score"]
+    assert {e["model_id"] for e in peer_exclusions} >= {"model-a"}
+    assert all(e["date"].strftime("%Y-%m") == "2025-02" for e in peer_exclusions)
+    assert any(e["model_id"] == "model-a" and e["date"] == feb[0] for e in peer_exclusions)

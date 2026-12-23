@@ -459,40 +459,52 @@ def evaluate_signals(
             )
         exclusions.extend(deferred_nonfinite)
 
-        monthly_by_model: dict[str, dict[str, float]] = {}
-        for model, common_days in samples.items():
-            by_month: dict[str, list[date]] = {}
-            for day in common_days:
-                by_month.setdefault(day.strftime("%Y-%m"), []).append(day)
+        by_month: dict[str, list[date]] = {}
+        for day in next(iter(samples.values()), []):
+            by_month.setdefault(day.strftime("%Y-%m"), []).append(day)
+        raw_ic: dict[str, dict[str, float]] = {}
+        for model in samples:
             model_ic: dict[str, float] = {}
-            excluded_count = 0
             for month, mdays in sorted(by_month.items()):
                 sc = [score_maps[model][d] for d in mdays]
                 ac = [target_map[d]["actual"] for d in mdays]
-                ic_val = _rank_ic(sc, ac)
-                if math.isnan(ic_val):
-                    excluded_count += 1
-                    if len(mdays) < 2:
-                        reason = "insufficient_samples"
-                    elif len(set(ac)) < 2:
-                        reason = "constant_label"
-                    elif len(set(sc)) < 2:
-                        reason = "constant_score"
-                    else:
-                        reason = "peer_constant_score"
-                    exclusions.append(
-                        {
-                            "symbol": symbol,
-                            "horizon": horizon,
-                            "date": mdays[0],
-                            "model_id": model,
-                            "reason": reason,
-                        }
-                    )
-                else:
-                    model_ic[month] = ic_val
+                model_ic[month] = _rank_ic(sc, ac)
+            raw_ic[model] = model_ic
+
+        valid_months = [
+            month
+            for month in sorted(by_month)
+            if all(not math.isnan(raw_ic[model][month]) for model in samples)
+        ]
+        valid_set = set(valid_months)
+        multi_model = len(samples) > 1
+        monthly_by_model: dict[str, dict[str, float]] = {}
+        for model in samples:
+            model_ic = {month: raw_ic[model][month] for month in valid_months}
             monthly_by_model[model] = model_ic
-            model_cov_rows[model]["excluded_months"] = excluded_count
+            model_cov_rows[model]["excluded_months"] = len(by_month) - len(model_ic)
+            for month, mdays in sorted(by_month.items()):
+                if month in valid_set:
+                    continue
+                sc = [score_maps[model][d] for d in mdays]
+                ac = [target_map[d]["actual"] for d in mdays]
+                if len(mdays) < 2:
+                    reason = "insufficient_samples"
+                elif len(set(ac)) < 2:
+                    reason = "constant_label"
+                elif not multi_model and len(set(sc)) < 2:
+                    reason = "constant_score"
+                else:
+                    reason = "peer_constant_score"
+                exclusions.append(
+                    {
+                        "symbol": symbol,
+                        "horizon": horizon,
+                        "date": mdays[0],
+                        "model_id": model,
+                        "reason": reason,
+                    }
+                )
 
         for model, common_days in samples.items():
             scores = [score_maps[model][d] for d in common_days]
