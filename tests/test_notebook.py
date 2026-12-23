@@ -277,6 +277,21 @@ def test_display_universe_symbols_without_daily_price_policy(capsys, tmp_path):
     assert "raw close" not in out
 
 
+def test_display_dal_selector_with_safe_punctuation(capsys, tmp_path):
+    data = settings()
+    data["universe"] = {"symbols": [{"symbol": "SHFE.rb-test%1"}]}
+    batch.show_config(batch.Config(data, tmp_path / "config.yaml"))
+    assert "SHFE.rb-test%1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("symbol", ["CFFEX.IF%1%1", "SHFE.rb/private%1"])
+def test_display_rejects_malformed_or_unsafe_selector(tmp_path, symbol):
+    data = settings()
+    data["universe"] = {"symbols": [{"symbol": symbol}]}
+    with pytest.raises(ValueError, match="Invalid configuration identity"):
+        batch.show_config(batch.Config(data, tmp_path / "config.yaml"))
+
+
 @pytest.mark.parametrize(("bars", "calendar"), [("spot-bar", "trading-calendar")])
 def test_display_declared_inputs_and_price_policy(capsys, tmp_path, bars, calendar):
     data = settings()

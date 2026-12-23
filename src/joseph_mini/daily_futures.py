@@ -302,13 +302,17 @@ def validate_selector_mappings(
     selectors: Mapping[str, str], evidence: Mapping[str, Any]
 ) -> dict[str, str]:
     """Validate strategy-supplied physical identities without selecting contracts."""
-    import re
+    from joseph_dal import parse_selector
 
     resolved = {}
     for selector, product in selectors.items():
         claim = evidence.get(selector)
         try:
-            if re.fullmatch(re.escape(product) + r"[%@$*][1-9][0-9]*", selector) is None:
+            try:
+                selector_product, _, _ = parse_selector(selector)
+            except ValueError:
+                selector_product = None
+            if selector_product is None:
                 validate_fixed_contract(selector, product)
                 if claim is not None and (
                     not isinstance(claim, Mapping)
@@ -320,7 +324,8 @@ def validate_selector_mappings(
                 resolved[selector] = selector
                 continue
             if (
-                not isinstance(claim, Mapping)
+                selector_product != product
+                or not isinstance(claim, Mapping)
                 or claim.get("selector") != selector
                 or claim.get("product") != product
                 or not isinstance(claim.get("physical_symbol"), str)
