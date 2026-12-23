@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from joseph_mini.batch_results import PublishedBatch
 from joseph_mini.experimental.analytics import evaluate_nav
+
+if TYPE_CHECKING:
+    from joseph_mini.batch_results import PublishedBatch
 
 
 class _DisplayTable:

@@ -91,6 +91,7 @@ from joseph_mini.batch_results import (
     reserve_output,
     write_results,
 )
+from joseph_mini.batch_signals import _demand_cells
 from joseph_mini.batch_universe import (
     fixed_catalog_products as _fixed_catalog_products,
 )
@@ -199,7 +200,7 @@ class Strategy(Protocol):
     session_admission: bool
     decision_timing: str
 
-    def demands(self, start: date, end: date) -> Iterable[CoverageCell]: ...
+    def demands(self, start: date, end: date) -> Iterable[Any]: ...
 
 
 class _DirectStrategy(Strategy, Protocol):
@@ -884,7 +885,11 @@ def run_batch(
             declaration = declaration_with_lookback(declaration, security)
             try:
                 demands: dict[str, set[CoverageCell]] = {}
-                cells = demand_cells(strategy, security, start, end)
+                cells = (
+                    _demand_cells(strategy, start, end)
+                    if security is None
+                    else demand_cells(strategy, security, start, end)
+                )
                 for cell in cells:
                     if not isinstance(cell, CoverageCell) or cell.day is None:
                         raise ValueError("expected dated coverage cells")

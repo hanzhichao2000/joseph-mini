@@ -1,3 +1,7 @@
+import math
+
+import pytest
+
 from joseph_mini.portfolio import EpisodeSizing
 
 
@@ -71,3 +75,57 @@ def test_release_clears_only_this_instances_legs():
     for leg in ("A1", "A2"):
         assert policy.target("A", leg, 0.3, 150, 1, instance="one") == 3
         assert policy.target("A", leg, 0.3, 150, 1, instance="two") == 9
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [None, 0, -1, float("nan"), float("inf"), -float("inf"), True, False],
+)
+def test_multiplier_fails_closed_before_cache_and_zero_weight(bad):
+    policy = EpisodeSizing(900_000)
+    policy.share(3)
+    expected = policy.target("AU", "AU2506", 0.3, 4000, 300)
+    assert expected == pytest.approx(0.075)
+
+    with pytest.raises(ValueError, match="multiplier"):
+        policy.target("AU", "AU2506", 0.3, 9999, bad, instance=None)
+    with pytest.raises(ValueError, match="multiplier"):
+        policy.target("AU", "AU2506", 0.0, 4000, bad)
+    with pytest.raises(ValueError, match="multiplier"):
+        policy.target("RB", "RB2510", 0.2, 3500, bad)
+
+    # The prior sticky cache entry is untouched and still used for a valid multiplier.
+    assert policy.target("AU", "AU2506", 0.3, 1234, 300) == expected
+    assert policy.sizings[("AU", "AU")].contract == "AU2506"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [None, 0, -1, float("nan"), float("inf"), -float("inf"), True, False],
+)
+def test_sized_routes_reject_invalid_multiplier(bad):
+    policy = EpisodeSizing(900_000)
+    policy.share(1)
+    assert math.isclose(policy.sized("AU", "AU2506", 0.3, 4000, 300), 0.225)
+    with pytest.raises(ValueError, match="multiplier"):
+        policy.sized("AU", "AU2506", 0.3, 4000, bad)
+    with pytest.raises(ValueError, match="multiplier"):
+        policy.sized("AU", "AU2506", 0.0, 4000, bad)
+    with pytest.raises(ValueError, match="multiplier"):
+        policy.sized_at_equity("RB2510", 0.3, 3500, bad)
+
+
+def test_invalid_multiplier_never_reaches_sizer_or_populates_cache():
+    calls = []
+
+    class SpySizer:
+        def size(self, targets, **kwargs):
+            calls.append((targets, kwargs))
+            return (1.0,)
+
+    policy = EpisodeSizing(1_000_000, sizer=SpySizer())
+    policy.share(1)
+    with pytest.raises(ValueError, match="multiplier"):
+        policy.target("AU", "AU2506", 0.5, 4000, 0)
+    assert calls == []
+    assert policy.sizings == {}

@@ -15,6 +15,7 @@ from joseph_dal.streaming import ScopedRevision
 from joseph_dal.verify import AdmittedRevision
 
 from joseph_mini.batch_config import BatchConfig
+from joseph_mini.batch_signals import _demand_cells
 from joseph_mini.capabilities import EXECUTION_COSTS, provider_declarations, provider_policy_flags
 
 
@@ -67,7 +68,7 @@ class _ZonedCostInputs:
 def _execution_cost_cells(strategy: Any, start: date, end: date) -> set[CoverageCell]:
     """The execution-cost cells one strategy's replay sessions need."""
     days = tuple(getattr(strategy, "sessions", ())) or tuple(
-        {cell.day for cell in strategy.demands(start, end) if cell.day is not None}
+        {cell.day for cell in _demand_cells(strategy, start, end) if cell.day is not None}
     )
     return {CoverageCell(EXECUTION_COSTS, day, None) for day in days}
 

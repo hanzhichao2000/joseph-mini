@@ -9,6 +9,7 @@ from typing import Any
 from joseph_dal import CoverageCell
 
 from joseph_mini.batch_providers import BatchError
+from joseph_mini.batch_signals import _demand_cells
 from joseph_mini.capabilities import (
     FUTURE_BAR,
     FUTURE_BAR_MINUTE,
@@ -104,7 +105,7 @@ def execution_cost_cells(strategy: Any, start: date, end: date) -> set[CoverageC
     from joseph_mini.capabilities import EXECUTION_COSTS
 
     days = tuple(getattr(strategy, "sessions", ())) or tuple(
-        {cell.day for cell in strategy.demands(start, end) if cell.day is not None}
+        {cell.day for cell in _demand_cells(strategy, start, end) if cell.day is not None}
     )
     return {CoverageCell(EXECUTION_COSTS, day, None) for day in days}
 
