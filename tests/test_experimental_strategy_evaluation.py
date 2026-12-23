@@ -390,3 +390,26 @@ def test_evaluate_batch_result_lazy_read_results_and_pure_import(monkeypatch):
         "assert 'joseph_mini.batch_results' not in sys.modules"
     )
     subprocess.run([sys.executable, "-I", "-c", code], check=True)
+
+
+@pytest.mark.parametrize("bad_capital", [0, 0.0, -100, -5e-7, -1e-12])
+def test_configured_initial_capital_must_be_positive_direct(bad_capital):
+    from joseph_mini.experimental.strategy_evaluation import _read_account_config
+
+    b = _batch()
+    b.run["configuration"]["accounts"][0]["initial_capital"] = bad_capital
+    with pytest.raises(ValueError, match="capital"):
+        _read_account_config(b)
+
+
+def test_configured_negative_capital_within_tolerance_fails_end_to_end():
+    b = _batch()
+    b.instances["SleeveA"] = _instance(4e-7, 4.4e-7)
+    b.instances["SleeveB"] = _instance(4e-7, 3.6e-7)
+    b.run["configuration"]["accounts"][0]["initial_capital"] = -1e-7
+    with pytest.raises(ValueError, match="capital"):
+        evaluate_batch(b)
+
+    positive = _batch()
+    assert positive.run["configuration"]["accounts"][0]["initial_capital"] == 400
+    assert len(evaluate_batch(positive).metrics) == 6

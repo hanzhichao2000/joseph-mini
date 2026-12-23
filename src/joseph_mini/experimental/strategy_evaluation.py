@@ -311,7 +311,12 @@ def _read_account_config(batch: Any) -> float:
         raise ValueError("Expected a single account with distinct strategy names")
     account = accounts[0]
     cap = account.get("initial_capital") if isinstance(account, dict) else None
-    if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not math.isfinite(cap):
+    if (
+        isinstance(cap, bool)
+        or not isinstance(cap, (int, float))
+        or not math.isfinite(cap)
+        or cap <= 0
+    ):
         raise ValueError("Invalid or missing initial capital")
     return float(cap)
 

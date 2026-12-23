@@ -246,3 +246,28 @@ def test_csv_paths_and_subprocess_no_pandas(tmp_path):
         "joseph_mini.experimental.factor_evaluation; assert 'pandas' not in sys.modules"
     )
     subprocess.run([sys.executable, "-I", "-c", code], check=True)
+
+
+def test_equal_month_uses_valid_ic_months_only_d1_regression():
+    days = [date(2025, 1, 2), date(2025, 1, 3), date(2025, 2, 3), date(2025, 2, 4)]
+    labels = _labels(days, [0.2, 0.2, 0.4, 0.8], symbol="AU", horizon=5)
+    signals = _signals_from_labels(labels, [1, 2, 1, 2], model_id="m-reg")
+
+    equal = evaluate_signals(signals, labels, grouping="equal_month")
+    m = equal["metrics"][0]
+    assert m["valid_months"] == 1 and list(m["monthly_ic"]) == ["2025-02"]
+    assert m["low_return"] == pytest.approx(0.4)
+    assert m["high_return"] == pytest.approx(0.8)
+    assert m["factor_return"] == pytest.approx(0.4)
+    by_group = {g["group"]: g for g in equal["groups"]}
+    assert by_group["low"]["n"] == by_group["high"]["n"] == 1
+    assert by_group["low"]["mean_return"] == pytest.approx(0.4)
+    assert by_group["high"]["mean_return"] == pytest.approx(0.8)
+    assert any(e["reason"] == "constant_label" for e in equal["exclusions"])
+
+    pooled = evaluate_signals(signals, labels, grouping="pooled")
+    pm = pooled["metrics"][0]
+    assert pm["low_return"] == pytest.approx(0.3)
+    assert pm["high_return"] == pytest.approx(0.5)
+    p_groups = {g["group"]: g for g in pooled["groups"]}
+    assert p_groups["low"]["n"] == p_groups["high"]["n"] == 2
