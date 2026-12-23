@@ -55,8 +55,9 @@ def _admit_incremental_clock(
 ) -> _ClockAdmission:
     """Scan selected cells once; grid must describe every replay and warmup clock.
 
-    The source's row ``subject`` must identify the DAL cell symbol. The caller
-    owns calendar completeness and must bind subsequent reads to this result's
+    A row's cell symbol is its non-empty ``subject`` (product for futures), else
+    ``symbol``, else ``instrument`` (canonical spot rows). The caller owns
+    calendar completeness and must bind subsequent reads to this result's
     revision identities, scopes, grid and fields.
     """
     if not grid or not fields or any(not isinstance(f, str) or not f for f in fields):
@@ -99,6 +100,11 @@ def _admit_incremental_clock(
                 raise ValueError("invalid empty clock proof")
             # A revision may cover more cells than this replay selected.
             empty.update(declared & scope)
+    by_day_symbol: dict[
+        tuple[date | None, str | None], list[tuple[CoverageCell, AbstractSet[datetime]]]
+    ] = {}
+    for cell, stamps in grid.items():
+        by_day_symbol.setdefault((cell.day, cell.symbol), []).append((cell, stamps))
     seen: set[tuple[CoverageCell, datetime]] = set()
     days: list[date] = []
     timestamps: list[datetime] = []
@@ -121,15 +127,22 @@ def _admit_incremental_clock(
             day = _trading_day(row.get("day"), capability)
             subject = row.get("subject")
             if not isinstance(subject, str) or not subject:
+                subject = row.get("symbol")
+            if not isinstance(subject, str) or not subject:
+                subject = row.get("instrument")
+            if not isinstance(subject, str) or not subject:
                 raise ValueError("clock row requires a cell subject")
-            candidates = [
-                cell
-                for cell, stamps in grid.items()
-                if cell.day == day and cell.symbol == subject and clock in stamps
-            ]
-            if len(candidates) != 1:
+            found: CoverageCell | None = None
+            group = by_day_symbol.get((day, subject))
+            if group is not None:
+                for candidate, stamps in group:
+                    if clock in stamps:
+                        if found is not None:
+                            raise ValueError("unexpected or duplicate clock coordinate")
+                        found = candidate
+            if found is None:
                 raise ValueError("unexpected or duplicate clock coordinate")
-            coordinate = (candidates[0], clock)
+            coordinate = (found, clock)
             if coordinate[0] in empty:
                 raise ValueError("empty clock cell contains an event")
             if coordinate not in expected or coordinate in seen:

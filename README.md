@@ -195,7 +195,12 @@ when that session requires it. With DAL replay verification, an eligible immutab
 checked before replay and again before the results are published. Its actual file reads retain
 the DAL verification rules. For a strategy that demands only its verified incremental clock,
 Mini can reuse the admitted clock history when all fields are visible at each bar and trading
-days arrive in order. Otherwise it uses the general as-of path. Replay manifests retain DAL's
+days arrive in order. Otherwise it uses the general as-of path. Clock rows identify their
+cell symbol by non-empty `subject` (the product for futures), else `symbol`, else `instrument`
+(canonical spot rows). Setting top-level `verify_clock_grid: false` (default `true`) skips the
+full incremental clock grid scan and replay visibility still uses the general as-of path;
+`manifest.json` records `clock_admission: "skipped"` so the relaxation is explicit
+(omitted on verified runs). Replay manifests retain DAL's
 exact-demand and source validation. For contract catalog and observation selector reads, Mini
 validates the complete manifest demand and uses it only when it covers the requested session cells.
 Selector plugins receive a scoped view of the verified revisions and manifest demand for each

@@ -2103,6 +2103,107 @@ def test_incremental_clock_rejects_claimed_but_missing_middle_session_before_dec
     assert set(observed) == {"2025-01-02", "2025-01-06"}
 
 
+def test_verify_clock_grid_false_skips_scan_and_records_skip_in_manifest(
+    tmp_path, env, monkeypatch
+):
+    from joseph_dal import CoverageCell
+    from joseph_dal import verify as dal_verify
+    from weight_stub import WeightStub
+
+    from joseph_mini import _clock_admission
+
+    data = rows()
+    last = "2025-01-06"
+    for day in ("2025-01-04", "2025-01-05", last):
+        data["trading-calendar"].append(
+            {
+                "day": day,
+                "subject": None,
+                "timestamp": local(day, "00:00"),
+                "is_trading": day == last,
+            }
+        )
+    for capability in ("example-bars", "future-bar-minute", "future-bar"):
+        for row in list(data[capability]):
+            if row["day"] == "2025-01-03":
+                data[capability].append(
+                    {
+                        key: value.replace("2025-01-03", last) if isinstance(value, str) else value
+                        for key, value in row.items()
+                    }
+                )
+    data["example-bars"] = [
+        row for row in data["example-bars"] if row["timestamp"] == shanghai(row["day"], "09:35")
+    ]
+    for row in data["example-bars"]:
+        row["known_at"] = row["timestamp"]
+
+    extra_stamp = []
+    decisions = []
+
+    def clock_request(self):
+        return (
+            {
+                CoverageCell(self.clock, day, "IF"): {
+                    datetime.fromisoformat(shanghai(day.isoformat(), "09:35")),
+                    *(
+                        {datetime.fromisoformat(shanghai(day.isoformat(), "09:40"))}
+                        if extra_stamp
+                        else set()
+                    ),
+                }
+                for day in self.sessions
+            },
+            {"close"},
+        )
+
+    monkeypatch.setattr(WeightStub, "incremental_clock_request", clock_request, raising=False)
+    monkeypatch.setattr(WeightStub, "decide", lambda *args: decisions.append(args[1]) or ())
+    monkeypatch.setattr(dal_verify, "replay_verification_covers", lambda revisions: True)
+    # Request an extra 09:40 grid clock with no published bar so strict scan fails
+    # completeness while the ordinary bar stream still contains 09:35 rows.
+    extra_stamp.append(True)
+    strict_config = load_config(env(data), start="2025-01-02", end=last)
+    assert strict_config.verify_clock_grid is True
+    with pytest.raises(BatchError, match="clock grid is incomplete"):
+        run_batch(
+            strict_config,
+            base_dir=tmp_path / "strict",
+            output=tmp_path / "strict-out",
+            date_source="cli",
+        )
+
+    path = env(data)
+    yaml_config = yaml.safe_load(path.read_text())
+    yaml_config["verify_clock_grid"] = False
+    path.write_text(yaml.safe_dump(yaml_config))
+    config = load_config(path, start="2025-01-02", end=last)
+    assert config.verify_clock_grid is False
+    scan_calls = []
+    original_admit = _clock_admission._admit_incremental_clock
+
+    def spy_admit(*args, **kwargs):
+        scan_calls.append(args)
+        return original_admit(*args, **kwargs)
+
+    monkeypatch.setattr(_clock_admission, "_admit_incremental_clock", spy_admit)
+    out = tmp_path / "out"
+    run_batch(config, base_dir=tmp_path / "work", output=out, date_source="cli")
+    on_disk = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert on_disk["clock_admission"] == "skipped"
+    assert read_results(out).manifest["clock_admission"] == "skipped"
+    assert scan_calls == []
+    assert decisions
+
+    extra_stamp.clear()
+    strict_out = tmp_path / "strict-ok-out"
+    run_batch(strict_config, base_dir=tmp_path / "strict-ok", output=strict_out, date_source="cli")
+    strict_on_disk = json.loads((strict_out / "manifest.json").read_text(encoding="utf-8"))
+    assert "clock_admission" not in strict_on_disk
+    assert read_results(strict_out).manifest.get("clock_admission", "verified") == "verified"
+    assert scan_calls
+
+
 def test_duplicate_decision_view_keys_are_rejected(tmp_path, env, monkeypatch):
     import joseph_exec
     from joseph_exec_immediate import Immediate
