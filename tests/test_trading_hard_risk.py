@@ -2,7 +2,7 @@ from datetime import date, datetime
 
 import pytest
 
-from joseph_mini.trading.hard_risk import SimpleMarginChecker
+from joseph_mini.experimental.hard_risk import SimpleMarginChecker
 from joseph_mini.trading.models import Order, PhysicalAccount, Position
 
 

@@ -40,7 +40,6 @@ from joseph_mini.trading.day_context import (
 )
 from joseph_mini.trading.economics import AccountMarginBasis, account_collateral_margin
 from joseph_mini.trading.gateway_feed import GatewayFeed
-from joseph_mini.trading.hard_risk import SimpleMarginChecker
 from joseph_mini.trading.ledger import EntryType, LedgerEntry, LedgerStore
 from joseph_mini.trading.models import Bar, Fill, Order, Position, require_fixed_quantity
 from joseph_mini.trading.oms import OrderSnapshot, OrderStatus
@@ -57,7 +56,6 @@ __all__ = [
     "IntradayContext",
     "ObservedFill",
     "OrderAction",
-    "SimpleMarginChecker",
     "TargetCallback",
     "TradingDayEngine",
     "opening_margin",
@@ -209,6 +207,18 @@ class _CountingSession:
             symbol=symbol, trading_day=trading_day, at=at, price=price, quantity=quantity
         )
         return float(result) if result is not None else None
+
+    def snapshot_estimates(
+        self, *, symbols: frozenset[str], trading_day: date, at: datetime
+    ) -> Any:
+        snapshot = getattr(self._session, "snapshot_estimates", None)
+        if callable(snapshot):
+            return snapshot(symbols=symbols, trading_day=trading_day, at=at)
+        if callable(getattr(self._session, "estimate_execution_price", None)) or callable(
+            getattr(self._session, "estimate_opening_fee", None)
+        ):
+            raise TypeError("the gateway session does not provide estimation snapshots")
+        return None
 
     def reports(self) -> Iterator[ExecutionReport]:
         for report in self._session.reports():

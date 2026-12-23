@@ -719,12 +719,19 @@ def test_funded_trims_the_increment_to_the_declared_unit_in_upstream_order():
 def test_funded_recheck_cancels_only_unaffordable_order(held_order):
     from types import SimpleNamespace
 
+    from joseph_trading_gw_bar import BarGateway
+
+    from joseph_mini.experimental.hard_risk import DefaultHardRiskPolicy
     from joseph_mini.trading.day_context import OrderAction
     from joseph_mini.trading.reference_owner import MiniReferenceOrderOwner
 
     decision_day, trading_day = date(2025, 1, 2), date(2025, 1, 3)
     cancelled = []
-    owner = MiniReferenceOrderOwner(session=SimpleNamespace(cancel=cancelled.append))
+    session = SimpleNamespace(cancel=cancelled.append)
+    session.snapshot_estimates = BarGateway(
+        object(), cost_inputs=Costs(multiplier=1), fill_timing="same_close"
+    ).snapshot_estimates
+    owner = MiniReferenceOrderOwner(session=session, hard_risk=DefaultHardRiskPolicy())
     orders = {}
     for symbol in (A, B):
         order = Order(
@@ -758,7 +765,11 @@ def test_funded_recheck_cancels_only_unaffordable_order(held_order):
         },
         multipliers={A: 1.0, B: 1.0},
         fill_rates={A: 0.0, B: 0.0},
+        integer_lots=True,
+        leverage_limit=None,
+        margin_basis="gross",
         cost_inputs=Costs(multiplier=1),
+        cost=lambda symbol, at: Costs(multiplier=1).cost(symbol, at.date(), at),
         actions=[],
     )
     owner._recheck_funded_orders(day)

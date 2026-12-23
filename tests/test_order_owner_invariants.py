@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from cost_stub import Costs
 
+from joseph_mini.experimental.hard_risk import DefaultHardRiskPolicy
 from joseph_mini.oms.guards import owner_plugin_import_violations
 from joseph_mini.trading.day_engine import TradingDayEngine
 
@@ -527,7 +528,7 @@ def test_mini_day_logical_status_cancel_and_step_fills():
         True,
     )
     context.latest_bars[symbol] = engine_bar(2, "10:00", symbol)
-    owner = MiniReferenceOrderOwner(session=session)
+    owner = MiniReferenceOrderOwner(session=session, hard_risk=DefaultHardRiskPolicy())
     owner.begin_day(context)
 
     def submit(oid, quantity):
@@ -1376,7 +1377,9 @@ def test_logical_batch_preflight_refuses_all_before_gateway(case):
         True,
     )
     context.latest_bars[symbol] = engine_bar(2, "10:00", symbol)
-    owner = MiniReferenceOrderOwner(session=session, planner=Planner())
+    owner = MiniReferenceOrderOwner(
+        session=session, planner=Planner(), hard_risk=DefaultHardRiskPolicy()
+    )
     owner.begin_day(context)
     result = owner.submit_logical(order, marks={symbol: 100}, at=at)
     assert not result.admitted and len(result.refused) == (1 if single else 2)
@@ -1564,7 +1567,7 @@ def test_physical_deadline_refused_before_submission(mini_day):
         }
     )
     session = _RecordingSession()
-    owner = MiniReferenceOrderOwner(session=session)
+    owner = MiniReferenceOrderOwner(session=session, hard_risk=DefaultHardRiskPolicy())
     if mini_day:
         ledger, positions = LedgerStore(1000, init_timestamp=at), PositionManager()
         owner.begin_day(
@@ -1611,7 +1614,7 @@ def test_standalone_deadline_preflight_refuses_entire_batch():
     )
     deadline_order = order.model_copy(update={"order_id": "second", "deadline": at})
     session = _RecordingSession()
-    owner = MiniReferenceOrderOwner(session=session)
+    owner = MiniReferenceOrderOwner(session=session, hard_risk=DefaultHardRiskPolicy())
     result = owner._admit((order, deadline_order))
     assert not result.admitted
     assert [(r.order_id, r.reason) for r in result.refused] == [

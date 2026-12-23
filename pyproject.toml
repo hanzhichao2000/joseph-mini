@@ -16,8 +16,8 @@ dependencies = [
     "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@48043fef5180fa91cc479e93c5cb0dafe8027ace",
     "joseph-exec @ git+https://github.com/hanzhichao2000/joseph-exec.git@e5c7716f2b377f8827da6b5ce3b86abd35c7227d",
     "joseph-exec-immediate @ git+https://github.com/hanzhichao2000/joseph-exec.git@e5c7716f2b377f8827da6b5ce3b86abd35c7227d#subdirectory=plugins/immediate",
-    "joseph-trading-gw @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@9c399bdf06d1afa8bd2b72c2c28456627bc44737",
-    "joseph-trading-gw-bar @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@9c399bdf06d1afa8bd2b72c2c28456627bc44737#subdirectory=plugins/bar",
+    "joseph-trading-gw @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@f7506e556c352021c3598ee1b3dbc9ffdd529a48",
+    "joseph-trading-gw-bar @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@f7506e556c352021c3598ee1b3dbc9ffdd529a48#subdirectory=plugins/bar",
     "PyYAML>=6",
     "pyarrow>=14",
     "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@a7bee999b73ca7a9e90afe76a0495d884b377020",
@@ -31,7 +31,7 @@ dev = [
 ux = ["rich>=14.3.3"]
 
 [project.entry-points."joseph_oms.owners"]
-mini-reference = "joseph_mini.trading.reference_owner:MiniReferenceOrderOwner"
+mini-reference = "joseph_mini.experimental.hard_risk:ExperimentalMiniReferenceOrderOwner"
 
 [project.scripts]
 joseph = "joseph_mini.batch_cli:main"

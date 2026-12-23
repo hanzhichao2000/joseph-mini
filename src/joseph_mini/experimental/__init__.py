@@ -1,6 +1,6 @@
-"""Research governance: hypothesis pre-registration, cross-batch trial ledgers
-with HAC/FDR, one-time holdout confirmation, and research-side statistics.
+"""Immature reusable modules and research-governance tools.
 
-No other joseph_mini module imports this subpackage; it imports only numpy,
-the standard library, and itself.
+Experimental modules may depend on stable Mini contracts. Production modules do not
+import experimental implementations; the owner references the hard-risk protocol only
+under ``TYPE_CHECKING`` and receives its runtime implementation through composition.
 """

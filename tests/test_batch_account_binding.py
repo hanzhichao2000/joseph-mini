@@ -179,11 +179,14 @@ def test_direct_declaration_without_binding_hooks_fails_during_config(monkeypatc
 
 def test_open_owner_rejects_factory_and_instance_declaration_mismatch(monkeypatch):
     from joseph_mini.batch_config import _ProbeSession
+    from joseph_mini.experimental.hard_risk import DefaultHardRiskPolicy
     from joseph_mini.oms import host
     from joseph_mini.trading.reference_owner import MiniReferenceOrderOwner
 
     def mismatched(*, session, planner=None):
-        return MiniReferenceOrderOwner(session=session, planner=planner)
+        return MiniReferenceOrderOwner(
+            session=session, planner=planner, hard_risk=DefaultHardRiskPolicy()
+        )
 
     mismatched.batch_features = ("direct-quantity",)
     monkeypatch.setattr(host, "discover_order_owners", lambda: {"mismatched": mismatched})
