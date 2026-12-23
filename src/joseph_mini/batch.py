@@ -24,6 +24,9 @@ from joseph_dal import (
     resolve_cache_root,
     validate_capability_id,
 )
+from joseph_dal import (
+    is_selector as _is_selector,
+)
 from joseph_dal.exceptions import DalHostError
 from joseph_dal.preflight import GapError, PreflightResult
 from joseph_dal.schemas import default_registry
@@ -103,9 +106,6 @@ from joseph_mini.batch_universe import (
 )
 from joseph_mini.batch_universe import (
     instruments as _instruments,
-)
-from joseph_mini.batch_universe import (
-    is_selector as _is_selector,
 )
 from joseph_mini.batch_weight_decisions import (
     _call_weight_decision as _call_weight_decision,  # noqa: PLC0414

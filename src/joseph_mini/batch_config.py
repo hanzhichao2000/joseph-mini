@@ -17,7 +17,14 @@ import joseph_trading_gw
 import yaml
 from joseph_api.enums import Exchange
 from joseph_api.symbol_utils import extract_variety_and_date, validate_symbol_contract
-from joseph_dal import validate_admission_config, validate_capability_id
+from joseph_dal import (
+    UniverseItem,
+    UniverseSymbolsConfig,
+    is_selector,
+    parse_selector,
+    validate_admission_config,
+    validate_capability_id,
+)
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -460,25 +467,6 @@ class GatewayConfig(BaseModel):
         return value
 
 
-class UniverseItem(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    symbol: str = Field(min_length=1)
-    name: str | None = Field(default=None, min_length=1)
-    index: str | None = None
-    role: str | None = None
-
-    @field_validator("symbol")
-    @classmethod
-    def validate_symbol(cls, value: str) -> str:
-        exchange, suffix = validate_symbol_contract(value)
-        if exchange == Exchange.UNKNOWN or not suffix or any(ch.isspace() for ch in value):
-            raise ValueError(
-                "symbol requires a known exchange, a nonblank suffix and no whitespace"
-            )
-        return value
-
-
 def _check_universe_filters(filters: dict[str, dict[str, Any]]) -> None:
     for options in filters.values():
         for key in (
@@ -515,40 +503,6 @@ class UniverseConfig(BaseModel):
             raise ValueError("duplicate Universe plugin activation")
         if self.filters.keys() - set(self.plugins):
             raise ValueError("filters require an activated Universe plugin")
-        _check_universe_filters(self.filters)
-        return self
-
-
-class UniverseSymbolsConfig(BaseModel):
-    """Universe declared as symbols, optional market filters and explicit external plugins."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    symbols: list[UniverseItem] = Field(min_length=1)
-    allow_duplicate_products: bool = Field(default=False, strict=True)
-    filters: dict[Name, dict[str, Any]] = Field(default_factory=dict)
-    plugins: list[Name] = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def check_symbols(self) -> Self:
-        symbols = [item.symbol for item in self.symbols]
-        if len(set(symbols)) != len(symbols):
-            raise ValueError("duplicate Universe symbol")
-        by_product: dict[str, str] = {}
-        for symbol in symbols:
-            product = _universe_product(symbol)
-            if not self.allow_duplicate_products and product in by_product:
-                raise ConfigError(
-                    f"duplicate futures product {product} in universe.symbols: "
-                    f"{by_product[product]} and {symbol}"
-                )
-            by_product[product] = symbol
-        if len(self.plugins) != len(set(self.plugins)):
-            raise ValueError("duplicate Universe plugin activation")
-        if self.filters.keys() - set(self.plugins) - {"futures", "spot"}:
-            raise ValueError("filters require an activated Universe plugin")
-        if self.filters.get("spot"):
-            raise ConfigError("filters.spot is not implemented")
         _check_universe_filters(self.filters)
         return self
 
@@ -818,9 +772,7 @@ class BatchConfig(BaseModel):
             names = ([primary] if isinstance(primary, str) else []) + list(additional)
             if len(names) != len(set(names)):
                 raise ValueError("instrument declarations must be unique")
-            if self.universe is None and any(
-                any(marker in value for marker in "%@$*") for value in names
-            ):
+            if self.universe is None and any(is_selector(value) for value in names):
                 raise ValueError("selector requires an activated Universe plugin")
         if self.start is None or self.end is None:
             raise ValueError("start and end dates are required")
@@ -979,28 +931,12 @@ def universe_filter_plugins(config: BatchConfig) -> list[str] | None:
         isinstance(config.universe, UniverseSymbolsConfig)
         and (
             "futures" in config.universe.filters
-            or any(
-                any(marker in item.symbol for marker in "%@$*") for item in config.universe.symbols
-            )
+            or any(is_selector(item.symbol) for item in config.universe.symbols)
         )
         and "futures" not in names
     ):
         names.append("futures")
     return names
-
-
-def _universe_product(symbol: str) -> str:
-    match = re.fullmatch(r"(.+?)([%@$*][1-9][0-9]*)", symbol)
-    if match is not None:
-        return match.group(1)
-    exchange, exchange_symbol = validate_symbol_contract(symbol)
-    try:
-        variety, _ = extract_variety_and_date(exchange_symbol)
-    except ValueError:
-        return symbol
-    if exchange == Exchange.UNKNOWN or not variety:
-        return symbol
-    return f"{exchange.value}.{variety}"
 
 
 def bind_universe_symbols(strategy: Any, config: BatchConfig) -> None:
@@ -1011,7 +947,23 @@ def bind_universe_symbols(strategy: Any, config: BatchConfig) -> None:
         raise ConfigError("universe symbols must not be empty")
     strategy.primary_instrument = symbols[0]
     strategy.additional_instruments = symbols[1:]
-    strategy.products = tuple(_universe_product(symbol) for symbol in symbols)
+    products = []
+    for symbol in symbols:
+        if is_selector(symbol):
+            products.append(parse_selector(symbol)[0])
+            continue
+        exchange, suffix = validate_symbol_contract(symbol)
+        try:
+            variety, _ = extract_variety_and_date(suffix)
+        except ValueError:
+            products.append(symbol)
+        else:
+            products.append(
+                f"{exchange.value}.{variety}"
+                if exchange != Exchange.UNKNOWN and variety
+                else symbol
+            )
+    strategy.products = tuple(products)
 
 
 def valid_instance_id(value: str) -> bool:
@@ -1064,6 +1016,24 @@ def validate_batch_config(data: Any) -> BatchConfig:
             cause = error.get("ctx", {}).get("error")
             if isinstance(cause, ConfigError):
                 config_error = cause
+                break
+            if (
+                error.get("loc", ())[:2]
+                == ("universe", "function-after[check_symbols(), UniverseSymbolsConfig]")
+                and isinstance(cause, ValueError)
+                and (
+                    str(cause).startswith("duplicate futures product ")
+                    or str(cause) == "filters.spot is not implemented"
+                )
+            ):
+                config_error = ConfigError(str(cause))
+                break
+            if (
+                error.get("loc", ())[:1] == ("universe",)
+                and isinstance(cause, ValueError)
+                and str(cause).startswith("invalid selector: ")
+            ):
+                config_error = ConfigError(str(cause))
                 break
         if config_error is None:
             raise

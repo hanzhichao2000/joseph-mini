@@ -10,10 +10,11 @@ from types import ModuleType
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from joseph_dal import UniverseSymbolsConfig
+
 from joseph_mini.batch_config import (
     BatchConfig,
     ConfigError,
-    UniverseSymbolsConfig,
     bind_universe_symbols,
 )
 from joseph_mini.capabilities import FUTURE_CONTRACT_CATALOG

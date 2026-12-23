@@ -11,6 +11,31 @@ from test_batch_weights import env_builder, rows, run
 from joseph_mini.batch import BatchError
 
 
+@pytest.mark.parametrize(
+    ("symbol", "expected"),
+    [("CFFEX.IF%1", True), ("CFFEX.IF2502", False), ("CFFEX.IF%0", False)],
+)
+def test_selector_classification_uses_dal_syntax(symbol, expected):
+    from joseph_mini.batch_universe import is_selector
+
+    assert is_selector(symbol) is expected
+
+
+@pytest.mark.parametrize("symbol", ["CFFEX.IF%0", "CFFEX.IF%1%1"])
+def test_malformed_universe_selector_is_rejected(tmp_path, monkeypatch, symbol):
+    from joseph_mini.batch_config import ConfigError
+
+    path = env_builder(tmp_path, monkeypatch)(rows(), universe=None)
+    config = yaml.safe_load(path.read_text())
+    config["strategies"][0]["params"] = {}
+    config["universe"] = {"symbols": [{"symbol": symbol}]}
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ConfigError, match="invalid selector") as error:
+        run(tmp_path, path)
+    assert symbol in str(error.value)
+    assert not (tmp_path / "out").exists()
+
+
 def test_fixed_primary_runs_without_universe_plugin(tmp_path, monkeypatch):
     build = env_builder(tmp_path, monkeypatch)
     config_path = build(rows(), universe=None)
