@@ -298,7 +298,17 @@ def test_common_valid_months_exclude_peer_constant_month_for_all_models():
     assert by_model["model-b"]["icir"] == pytest.approx(icir({"2025-01": 0.8, "2025-03": -0.4}))
     assert all(m["n"] == 12 for m in by_model.values())
     assert all(c["excluded_months"] == 1 for c in result["coverage"])
-    peer_exclusions = [e for e in result["exclusions"] if e["reason"] == "peer_constant_score"]
-    assert {e["model_id"] for e in peer_exclusions} >= {"model-a"}
-    assert all(e["date"].strftime("%Y-%m") == "2025-02" for e in peer_exclusions)
-    assert any(e["model_id"] == "model-a" and e["date"] == feb[0] for e in peer_exclusions)
+    exclusions = result["exclusions"]
+    assert {
+        (e["model_id"], e["reason"])
+        for e in exclusions
+        if e["reason"] in ("constant_score", "peer_constant_score")
+    } == {("model-a", "constant_score"), ("model-b", "peer_constant_score")}
+    assert any(
+        e["model_id"] == "model-a" and e["reason"] == "constant_score" and e["date"] == feb[0]
+        for e in exclusions
+    )
+    assert any(
+        e["model_id"] == "model-b" and e["reason"] == "peer_constant_score" and e["date"] == feb[0]
+        for e in exclusions
+    )

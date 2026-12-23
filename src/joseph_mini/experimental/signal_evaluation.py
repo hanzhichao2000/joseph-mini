@@ -477,7 +477,6 @@ def evaluate_signals(
             if all(not math.isnan(raw_ic[model][month]) for model in samples)
         ]
         valid_set = set(valid_months)
-        multi_model = len(samples) > 1
         monthly_by_model: dict[str, dict[str, float]] = {}
         for model in samples:
             model_ic = {month: raw_ic[model][month] for month in valid_months}
@@ -492,7 +491,7 @@ def evaluate_signals(
                     reason = "insufficient_samples"
                 elif len(set(ac)) < 2:
                     reason = "constant_label"
-                elif not multi_model and len(set(sc)) < 2:
+                elif len(set(sc)) < 2:
                     reason = "constant_score"
                 else:
                     reason = "peer_constant_score"
