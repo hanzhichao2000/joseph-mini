@@ -273,6 +273,9 @@ class _Manifest(BaseModel):
     date_source: str | None = None
     run: str | None = None
     runtime: dict[str, str] | None = None
+    clock_admission: Literal["verified", "skipped"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
 
 class _WindowReceipt(dict[str, Any]):
@@ -1165,6 +1168,15 @@ def _compose_results(
         date_source=date_source if trace else None,
         run=_RUN if trace else None,
         runtime=runtime_config,
+        clock_admission=(
+            None
+            if (
+                configuration.get("verify_clock_grid", True)
+                if isinstance(configuration, Mapping)
+                else getattr(configuration, "verify_clock_grid", True)
+            )
+            else "skipped"
+        ),
         instances=[
             _ManifestInstance.model_validate(
                 {

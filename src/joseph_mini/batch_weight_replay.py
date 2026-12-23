@@ -181,6 +181,7 @@ class WeightReplayPlanner:
                 self.calendar,
                 keep_views=self.selection_hooks or bool(self.execution.capabilities),
                 selection_history=self.history_view,
+                verify_clock_grid=self.config.verify_clock_grid,
             )
         self.replay._incremental_bars = True
 

@@ -574,6 +574,7 @@ class BatchConfig(BaseModel):
     decision_path: Literal["composed"] | None = Field(default=None, exclude_if=_unset)
     mode: Literal["event", "hybrid"] | None = Field(default=None, exclude_if=_unset)
     timezone: str | None = Field(default=None, exclude_if=_unset)
+    verify_clock_grid: bool = Field(default=True, strict=True, exclude_if=lambda v: v is True)
     portfolios: list[PortfolioConfig] = Field(min_length=1)
     factors: list[FactorConfig] = Field(default_factory=list)
     signal_generators: list[SignalGeneratorConfig] = Field(default_factory=list, exclude_if=_unset)

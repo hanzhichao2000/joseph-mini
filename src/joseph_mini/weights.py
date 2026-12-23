@@ -1453,6 +1453,7 @@ def _ordered_weight_days(
     calendar: tuple[date, ...],
     keep_views: bool = False,
     selection_history: list[Any] | None = None,
+    verify_clock_grid: bool = True,
 ) -> Generator[datetime | tuple[list[WeightDecision], dict[datetime, Any]] | None, None, None]:
     """Deliver each trading day's decisions to the settled-day engine in session order."""
     from contextlib import closing
@@ -1472,7 +1473,7 @@ def _ordered_weight_days(
     history = None
     window_clock_provenance: list[dict[str, Any]] = []
     clock_request = getattr(strategy, "incremental_clock_request", None)
-    if clock_request is not None and selection_history is None:
+    if clock_request is not None and selection_history is None and verify_clock_grid:
         from joseph_mini._clock_admission import _admit_incremental_clock
 
         try:
