@@ -2,9 +2,12 @@
 
 import importlib
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from datetime import date
 from pathlib import Path
 from typing import Any
+
+from joseph_dal import CoverageCell
 
 from joseph_mini.batch_config import BatchConfig, ConfigError, StrategyConfig
 
@@ -76,10 +79,54 @@ def prepare_signals(config: BatchConfig, base_dir: Path) -> Callable[[Any, Strat
     factors = build_factors(config, factories, base_dir)
 
     def bind(strategy: Any, entry: StrategyConfig) -> None:
-        hook = getattr(strategy, "bind_factors", None)
-        if callable(hook):
-            hook(dict(factors))
-        elif "factor" in entry.params:
-            raise ConfigError("strategy must implement bind_factors")
+        _bind_factors(strategy, factors, entry)
 
     return bind
+
+
+def _bind_factors(strategy: Any, factors: Mapping[str, Any], entry: StrategyConfig) -> None:
+    hook: Any = getattr(strategy, "bind_factors", None)
+    defines = [cls for cls in type(strategy).__mro__ if "bind_factors" in vars(cls)]
+    is_base_default = (
+        len(defines) == 1
+        and defines[0].__module__ == "joseph_alpha.strategy"
+        and defines[0].__name__ == "Strategy"
+    )
+    overrides = callable(hook) and not is_base_default
+    if "factor" in entry.params:
+        if not overrides:
+            raise ConfigError("strategy must implement bind_factors")
+        try:
+            hook(dict(factors))
+        except NotImplementedError:
+            raise ConfigError("strategy must implement bind_factors") from None
+    elif overrides:
+        hook(dict(factors))
+
+
+def _demand_cells(strategy: Any, start: date, end: date) -> list[CoverageCell]:
+    """Normalize strategy.demands() items into CoverageCell records once."""
+    cells: list[CoverageCell] = []
+    for item in strategy.demands(start, end):
+        if isinstance(item, CoverageCell):
+            cells.append(item)
+            continue
+        try:
+            clock = item.clock
+            day = item.day
+            product = item.product
+        except AttributeError:
+            raise ValueError("expected dated coverage cells") from None
+        if (
+            not isinstance(clock, str)
+            or not clock
+            or not isinstance(day, date)
+            or not isinstance(product, str)
+            or not product
+        ):
+            raise ValueError("expected dated coverage cells")
+        try:
+            cells.append(CoverageCell(clock, day, product))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("expected dated coverage cells") from exc
+    return cells

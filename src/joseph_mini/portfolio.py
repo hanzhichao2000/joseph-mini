@@ -2,9 +2,20 @@
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from math import isfinite
 from typing import Any, Protocol
 
 from joseph_mini.trading.sizing import FractionalContracts, PositionSizer, SizingTarget
+
+
+def _validate_multiplier(multiplier: float) -> None:
+    if (
+        isinstance(multiplier, bool)
+        or not isinstance(multiplier, (int, float))
+        or not isfinite(multiplier)
+        or multiplier <= 0
+    ):
+        raise ValueError(f"multiplier must be positive and finite: {multiplier!r}")
 
 
 def episode_resize_callback(
@@ -150,6 +161,7 @@ class EpisodeSizing:
         *,
         instance: str | None = None,
     ) -> float:
+        _validate_multiplier(multiplier)
         key = instance if instance is not None else product
         # One budget per instance, one sticky quantity per physical leg.
         # Standalone product sizing keeps its original single-contract behavior.
@@ -185,6 +197,7 @@ class EpisodeSizing:
         instance: str | None = None,
     ) -> float:
         """One conversion through the same sizer, without the sticky per-leg memory."""
+        _validate_multiplier(multiplier)
         return self._size(
             contract, weight, price, multiplier, self.episode_share(product, instance)
         )
@@ -192,6 +205,7 @@ class EpisodeSizing:
     def sized_at_equity(
         self, contract: str, weight: float, price: float, multiplier: float
     ) -> float:
+        _validate_multiplier(multiplier)
         if self._share is None:
             raise ValueError("instance share must be configured before sizing")
         return self._size(contract, weight, price, multiplier, self._share)
@@ -199,6 +213,7 @@ class EpisodeSizing:
     def _size(
         self, contract: str, weight: float, price: float, multiplier: float, budget: float
     ) -> float:
+        _validate_multiplier(multiplier)
         return self.sizer.size(
             [SizingTarget(contract, weight)],
             budget=budget,
