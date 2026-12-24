@@ -131,9 +131,7 @@ def test_selector_prepare_only_completes_observations_without_hooks(tmp_path, mo
     stages = {stage["name"]: stage["status"] for stage in report["stages"]}
     assert stages["observation-admission"] == "completed"
     assert all(
-        status in {"completed", "skipped"}
-        for name, status in stages.items()
-        if name != "observation-admission"
+        status == "completed" for name, status in stages.items() if name != "observation-admission"
     )
     assert report["capabilities"][OBSERVATION_CAPABILITY]["status"] == "completed"
     assert report["capabilities"][CATALOG_CAPABILITY]["cells"] >= 2

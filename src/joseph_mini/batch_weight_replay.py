@@ -739,7 +739,7 @@ def prepare_selector_coverage(
 ) -> None:
     """Admit T-1 catalog/observations and call DAL resolve per replay day without decisions."""
     from joseph_mini.batch import _merged_events
-    from joseph_mini.daily_futures import OPEN_CAPABILITY
+    from joseph_mini.daily_futures import OPEN_CAPABILITY, history_positions
 
     strategy = instance.strategy
     declaration = instance.declaration
@@ -930,27 +930,36 @@ def prepare_selector_coverage(
             physical_contracts = sorted(
                 selected_today | (previously_selected & listed_today) | set(prepare_coverage)
             )
-            for contract in physical_contracts:
-                capabilities = (
+            physical_cells = {
+                (capability, day, contract)
+                for contract in physical_contracts
+                for capability in dict.fromkeys(
                     (FUTURE_BAR,) if daily_close else (declaration.clock, OPEN_CAPABILITY)
                 )
-                for capability in dict.fromkeys(capabilities):
-                    cells = {CoverageCell(capability, day, contract)}
-                    try:
-                        admission_cache.admit_cached(
-                            capability,
-                            cells,
-                            work_dir=work_root / day.isoformat() / "physical",
-                            cache_dir=cache,
-                            allow_manifest_subset=True,
-                        )
-                    except BatchError as exc:
-                        raise SelectorPrepareError(str(exc), stage_status="unresolved") from exc
-                    except Exception as exc:
-                        raise SelectorPrepareError(
-                            f"physical execution cell admission failed for {contract} on {day}",
-                            stage_status="unresolved",
-                        ) from exc
+            }
+            if getattr(strategy, "selection_history", False) is True and not daily_close:
+                for position in history_positions(calendar, day, declaration.lookback_sessions):
+                    physical_cells.update(
+                        (declaration.clock, calendar[position - 1], contract)
+                        for contract in selection_by_day.get(calendar[position], ())
+                    )
+            for capability, cell_day, contract in sorted(physical_cells):
+                cells = {CoverageCell(capability, cell_day, contract)}
+                try:
+                    admission_cache.admit_cached(
+                        capability,
+                        cells,
+                        work_dir=work_root / day.isoformat() / "physical",
+                        cache_dir=cache,
+                        allow_manifest_subset=True,
+                    )
+                except BatchError as exc:
+                    raise SelectorPrepareError(str(exc), stage_status="unresolved") from exc
+                except Exception as exc:
+                    raise SelectorPrepareError(
+                        f"physical execution cell admission failed for {contract} on {day}",
+                        stage_status="unresolved",
+                    ) from exc
 
 
 def _replay_weights(

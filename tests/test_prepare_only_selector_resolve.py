@@ -656,6 +656,11 @@ class DailyPhysicalSelector(WeightStub):
         return [(self.products[0], self.weight)]
 
 
+class DailyHistorySelector(DailyPhysicalSelector):
+    selection_history = True
+    lookback_sessions = 1
+
+
 class DailySignalClockSelector(WeightStub):
     clock = "daily-signal"
     decision_timing = "same_close"
@@ -666,6 +671,7 @@ class DailySignalClockSelector(WeightStub):
 
 STRATEGIES = {
     "DailyPhysicalSelector": DailyPhysicalSelector,
+    "DailyHistorySelector": DailyHistorySelector,
     "DailySignalClockSelector": DailySignalClockSelector,
 }
 THIS_PLUGIN = Path(__file__).stem
@@ -847,7 +853,10 @@ def test_co_bound_instances_use_minimum_clock_cutoff(tmp_path, monkeypatch, caps
     assert day1_normal and all(r["cutoff"] == expected_cutoff for r in day1_normal), day1_normal
 
 
-def test_daily_physical_prepare_and_new_process_warm_zero_calls(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("klass", ["DailyPhysicalSelector", "DailyHistorySelector"])
+def test_daily_physical_prepare_and_new_process_warm_zero_calls(
+    tmp_path, monkeypatch, capsys, klass
+):
     data = make_data()
     # Roll from IF2502 to IF2503 on DAY2 by observation OI on DAY1, keep rolling on DAY3.
     set_oi(data, PREV_DAY1, {"CFFEX.IF2502": 2000.0, "CFFEX.IF2503": 1000.0})
@@ -869,7 +878,7 @@ def test_daily_physical_prepare_and_new_process_warm_zero_calls(tmp_path, monkey
                 "id": "strategy-1",
                 "portfolio": "equal",
                 "accounts": ["main"],
-                "klass": "DailyPhysicalSelector",
+                "klass": klass,
                 "params": {"weight": 0.6},
             }
         ],
