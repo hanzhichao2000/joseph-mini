@@ -48,6 +48,7 @@ from joseph_mini.capabilities import (
     EXECUTION_COSTS,
     FUTURE_BAR,
     FUTURE_BAR_MINUTE,
+    FUTURE_BAR_MINUTE_INTERVAL,
     FUTURE_CONTRACT_AUTHORITY,
     FUTURE_CONTRACT_CATALOG,
     provider_declarations,
@@ -602,7 +603,11 @@ def prepare_pinned_admissions(
                 )
             if FUTURE_BAR_MINUTE in config.dal.revisions:
                 sessions.setdefault(FUTURE_BAR_MINUTE, set()).update(
-                    future_bar_minute_cells(strategy, days)
+                    future_bar_minute_cells(
+                        strategy,
+                        days,
+                        interval=getattr(instance, "minute_interval", FUTURE_BAR_MINUTE_INTERVAL),
+                    )
                 )
     if EXECUTION_COSTS in config.dal.revisions:
         for instance in instances:
@@ -706,7 +711,11 @@ def prepare_window_admissions(
                 selector_catalog_cells(strategy, config, universe_plugins, previous)
             )
             demands.setdefault(FUTURE_BAR_MINUTE, set()).update(
-                future_bar_minute_cells(strategy, days)
+                future_bar_minute_cells(
+                    strategy,
+                    days,
+                    interval=getattr(instance, "minute_interval", FUTURE_BAR_MINUTE_INTERVAL),
+                )
             )
     demands = {capability: cells for capability, cells in demands.items() if cells}
     if not demands:

@@ -1,3 +1,4 @@
+import importlib
 import json
 from datetime import date, timedelta
 
@@ -159,11 +160,30 @@ def test_five_minute_clocks_keep_the_registry_interval(tmp_path, build):
     assert "minute_interval_mismatch" not in codes(result, "strategy-1")
 
 
-def test_rows_of_several_intervals_in_one_cell_fail_before_execution(tmp_path, build):
+def test_replay_guard_names_the_cell_and_its_row_intervals(tmp_path, build):
     first = minute_rows(1, cell_interval=1)
     first[1] = {**first[1], "interval": 5}
-    with pytest.raises(BatchError, match=r"future-bar-minute cell IF on 2025-01-02.*1, 5"):
+    with pytest.raises(BatchError, match=r"future-bar-minute cell IF on 2025-01-02.*several.*1, 5"):
         run(tmp_path, build(dataset(first)))
+
+
+def test_row_interval_differing_from_the_bar_interval_is_distinguished(tmp_path, build):
+    wrong = minute_rows(5, cell_interval=1)
+    with pytest.raises(BatchError, match=r"row interval 5 that differs from the instance bar") as e:
+        run(tmp_path, build(dataset(wrong)))
+    assert "several" not in str(e.value)
+
+
+def test_admission_refuses_one_demand_at_several_intervals_before_any_day_executes(tmp_path, build):
+    data = dataset(minute_rows(1), minute_rows(5))
+    config = build(data, ("DualIntervalStub",))
+    stub = importlib.import_module("minute_interval_stub").DualIntervalStub
+    stub.executed.clear()
+    with pytest.raises(
+        BatchError, match=r"future-bar-minute.*unsupported minute interval: \[1, 5\]"
+    ):
+        run(tmp_path, config)
+    assert stub.executed == []
 
 
 def test_one_and_five_minute_cells_coexist_in_one_batch(tmp_path, build):

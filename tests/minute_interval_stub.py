@@ -4,6 +4,7 @@ import json
 import os
 from datetime import date, datetime
 from pathlib import Path
+from typing import ClassVar
 
 from batch_fixture import FixtureProvider, _Rows
 from joseph_dal import Window, publish_revision
@@ -117,6 +118,24 @@ class MinuteClockStub(WeightStub):
         return [(row["subject"], self.weight)]
 
 
+class DualIntervalStub(MinuteClockStub):
+    """Demands one product's clock cell at both 1 and 5 minutes."""
+
+    executed: ClassVar[list] = []
+
+    def demands(self, start, end):
+        return [
+            CoverageCell(self.clock, day, product, interval)
+            for day in self.sessions
+            for product in self.products
+            for interval in (1, 5)
+        ]
+
+    def decide(self, as_of, view):
+        type(self).executed.append(as_of)
+        return super().decide(as_of, view)
+
+
 class FiveMinuteClockStub(MinuteClockStub):
     interval = 5
 
@@ -129,5 +148,6 @@ STRATEGIES = {
     "MinuteClockStub": MinuteClockStub,
     "FiveMinuteClockStub": FiveMinuteClockStub,
     "MixedDemandStub": MixedDemandStub,
+    "DualIntervalStub": DualIntervalStub,
 }
 DAL_PROVIDERS = {"fixture": IntervalProvider}

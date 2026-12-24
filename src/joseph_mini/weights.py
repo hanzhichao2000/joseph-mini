@@ -588,17 +588,23 @@ class WeightReplay:
                 if type(interval) is not int or interval <= 0:
                     raise WeightStrategyError(f"invalid {CONTRACT_BARS} interval {interval!r}")
                 cell = (day, row.get("subject", row.get("product")))
-                cell_intervals.setdefault(cell, {self.bar_interval}).add(interval)
+                cell_intervals.setdefault(cell, set()).add(interval)
             key = (day, self._local(row["timestamp"]), row["symbol"])
             if key in seen:
                 raise WeightStrategyError("duplicate contract bar")
             seen.add(key)
             grouped.setdefault(day, []).append((key, row))
         for (day, subject), intervals in cell_intervals.items():
+            listed = ", ".join(map(str, sorted(intervals)))
             if len(intervals) > 1:
                 raise WeightStrategyError(
                     f"{CONTRACT_BARS} cell {subject} on {day} carries rows of several intervals: "
-                    f"{', '.join(map(str, sorted(intervals)))}"
+                    f"{listed}"
+                )
+            if intervals != {self.bar_interval}:
+                raise WeightStrategyError(
+                    f"{CONTRACT_BARS} cell {subject} on {day} has row interval {listed} that "
+                    f"differs from the instance bar interval {self.bar_interval}"
                 )
         for session in () if self._incremental_bars else self._bar_inputs.keys() - grouped.keys():
             del self._bar_inputs[session]

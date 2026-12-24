@@ -183,6 +183,7 @@ tests/test_intraday_callback.py
 tests/test_margin_release_points.py
 tests/test_minute_expected_record.py
 tests/test_minute_interval_clock.py
+tests/test_minute_interval_selector.py
 tests/test_missing_snapshot.py
 tests/test_month_end_decision.py
 tests/test_multi_acceptance.py
