@@ -630,10 +630,27 @@ def _replay_weights(
                 )
                 assert isinstance(allocation, tuple)
                 _, transfer = allocation
+                initial_review = planner.execution_reviews.get(day)
+                if day == planner.days[0] and initial_review is not None and initial_review < day:
+                    initial_request, initial_records = plan_security_engine_day(
+                        planner.security,
+                        initial_review,
+                        initial_review,
+                        planner.security_reviews,
+                        positions,
+                        planner.replay,
+                        finalize=False,
+                        transfer=transfer,
+                    )
+                    planner.replay.recorded_decisions.extend(initial_records)
+                    initial_result = scheduler.run_day(initial_request)
+                    results.append((initial_review, initial_result))
+                    positions = initial_result.positions
+                    transfer = 0.0
                 request, records = plan_security_engine_day(
                     planner.security,
                     day,
-                    planner.execution_reviews.get(day),
+                    day if day in planner.security_reviews else None,
                     planner.security_reviews,
                     positions,
                     planner.replay,
@@ -869,4 +886,4 @@ def _replay_weights(
         for day, _ in results:
             if recorded[day] != planner.replay.target_counts[day]:
                 raise BatchError(f"recorded decisions do not match targets on {day}")
-    return tuple(results), planner.replay
+    return tuple((day, result) for day, result in results if day in planner.days), planner.replay

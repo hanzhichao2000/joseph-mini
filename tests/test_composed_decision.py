@@ -1486,22 +1486,22 @@ def _cli_round_trip(tmp_path, monkeypatch, doc):
         assert any(row["weight"] > 0 for row in decisions)
         return decisions
     reviews = [day.isoformat() for day in SESSIONS[FIRST_REPLAY - 1 : -1]]
-    assert {(str(r["trading_date"]), str(r["execution_date"])) for r in decisions} == set(
-        zip(reviews, replay, strict=True)
-    )
+    assert {(str(r["trading_date"]), str(r["execution_date"])) for r in decisions} == {
+        (review, review) for review in reviews
+    }
     weights = {(str(r["execution_date"]), r["symbol"]): r["weight"] for r in decisions}
     assert len(seen) == 1 and len(seen[0].trace) == 6
     # The selections are non-empty with the exact weights of the table below.
-    assert {day for (day, _), weight in weights.items() if weight > 0} == set(replay[1:-1])
+    assert {day for (day, _), weight in weights.items() if weight > 0} == set(replay[:-2])
     assert approx(seen[0].trace[3]["targets"]) == [
         (SYMBOLS[1], 0.0),
         (SYMBOLS[0], 4 * NINTH),
         (SYMBOLS[2], 5 * NINTH),
     ]
-    assert weights[(replay[3], SYMBOLS[0])] == pytest.approx(4 * NINTH, abs=1e-12)
-    assert weights[(replay[3], SYMBOLS[2])] == pytest.approx(5 * NINTH, abs=1e-12)
-    assert weights[(replay[1], SYMBOLS[1])] == pytest.approx(THIRD, abs=1e-12)
-    assert weights[(replay[5], SYMBOLS[0])] == 0.0
+    assert weights[(replay[2], SYMBOLS[0])] == pytest.approx(4 * NINTH, abs=1e-12)
+    assert weights[(replay[2], SYMBOLS[2])] == pytest.approx(5 * NINTH, abs=1e-12)
+    assert weights[(replay[0], SYMBOLS[1])] == pytest.approx(THIRD, abs=1e-12)
+    assert weights[(replay[4], SYMBOLS[0])] == 0.0
     return weights
 
 
@@ -1518,8 +1518,9 @@ def test_cli_runs_registered_composed_roles_through_the_engine(roles, tmp_path, 
         ),
     )
     # Retirements are explicit zero weights in the published decision table.
-    assert weights[(replay[3], SYMBOLS[1])] == 0.0
-    assert sorted(weights) == sorted((day, symbol) for day in replay for symbol in SYMBOLS)
+    assert weights[(replay[2], SYMBOLS[1])] == 0.0
+    decision_days = [day.isoformat() for day in SESSIONS[FIRST_REPLAY - 1 : -1]]
+    assert sorted(weights) == sorted((day, symbol) for day in decision_days for symbol in SYMBOLS)
 
 
 def test_cli_reaches_the_real_composed_roles_and_publishes_targets(
@@ -1827,12 +1828,12 @@ def test_cli_keeps_a_legitimate_rebalance_and_its_explicit_exit(candidate, tmp_p
     decisions = published.instances["decision"].tables["decisions"].to_pylist()
     weights = {(str(r["execution_date"]), r["symbol"]): r["weight"] for r in decisions}
     # B is bought with the first selection, loses its momentum at the fourth review and
-    # leaves through an explicit zero target that the next close executes as a sale.
-    assert weights[(replay[1], SYMBOLS[1])] == pytest.approx(0.5)
-    assert weights[(replay[3], SYMBOLS[1])] == 0.0
-    assert weights[(replay[3], SYMBOLS[0])] > 0 and weights[(replay[3], SYMBOLS[2])] > 0
-    assert (replay[1], SYMBOLS[1], 4.0) in _fills(published)
-    assert any(day == replay[3] and symbol == SYMBOLS[1] for day, symbol, _ in _fills(published))
+    # leaves through an explicit zero target that the same close executes as a sale.
+    assert weights[(replay[0], SYMBOLS[1])] == pytest.approx(0.5)
+    assert weights[(replay[2], SYMBOLS[1])] == 0.0
+    assert weights[(replay[2], SYMBOLS[0])] > 0 and weights[(replay[2], SYMBOLS[2])] > 0
+    assert (replay[0], SYMBOLS[1], 4.0) in _fills(published)
+    assert any(day == replay[2] and symbol == SYMBOLS[1] for day, symbol, _ in _fills(published))
 
 
 # The budget the host enforces is bound once when the portfolio is constructed: the

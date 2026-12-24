@@ -620,8 +620,8 @@ def test_cli_month_end_warmup_reviews_and_keeps_the_hurdle_out_of_trading(
     assert seen[0].review_days == (date(2024, 1, 31), date(2024, 2, 29))
     decisions = read_results(tmp_path / "out").instances["gate"].tables["decisions"].to_pylist()
     assert {(str(r["trading_date"]), str(r["execution_date"])) for r in decisions} == {
-        ("2024-01-31", "2024-02-01"),
-        ("2024-02-29", "2024-03-01"),
+        ("2024-01-31", "2024-01-31"),
+        ("2024-02-29", "2024-02-29"),
     }
     # Tradable funds outside the selection keep their explicit zero exits; the
     # read-only column never appears as a target at all.
@@ -633,6 +633,6 @@ def test_cli_month_end_warmup_reviews_and_keeps_the_hurdle_out_of_trading(
             {HURDLE: momentum(HURDLE, date.fromisoformat(str(row["trading_date"])))}, rel=1e-12
         )
         assert set(inputs["signal"]["values"]) == set(POOL)
-    sizing = read_results(tmp_path / "out").instances["gate"].tables["sizing"].to_pylist()
-    assert HURDLE not in {row["symbol"] for row in sizing}
-    assert {row["symbol"] for row in sizing if row["sized_quantity"]} == {LEAD}
+    positions = read_results(tmp_path / "out").instances["gate"].tables["positions"].to_pylist()
+    assert HURDLE not in {row["symbol"] for row in positions}
+    assert {row["symbol"] for row in positions} == {LEAD}
