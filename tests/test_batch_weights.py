@@ -19,6 +19,12 @@ CAPABILITIES = (
     "future-bar",
     "execution-costs",
 )
+MARGIN_FIELDS = (
+    "margin_rate_long",
+    "margin_rate_short",
+    "hedge_margin_rate_long",
+    "hedge_margin_rate_short",
+)
 RULE = {"name": "oi", "version": "1", "metric": "open_interest"}
 
 
@@ -87,6 +93,10 @@ def rows(prior=True):
                     "availability": {
                         "settle": shanghai(day, "09:00" if day >= "2025-01-02" else "15:00"),
                         "margin_rate": shanghai(day, "09:00" if day >= "2025-01-02" else "15:00"),
+                        **dict.fromkeys(
+                            MARGIN_FIELDS,
+                            shanghai(day, "09:00" if day >= "2025-01-02" else "15:00"),
+                        ),
                         "multiplier": shanghai(day, "09:00" if day >= "2025-01-02" else "15:00"),
                     },
                     "subject": "IF",
@@ -99,6 +109,10 @@ def rows(prior=True):
                     "volume": 10.0,
                     "multiplier": 300.0,
                     "margin_rate": 0.1,
+                    "margin_rate_long": 0.1,
+                    "margin_rate_short": 0.1,
+                    "hedge_margin_rate_long": 0.1,
+                    "hedge_margin_rate_short": 0.1,
                     "settle": 3000.0,
                     "maturity_date": "2025-02-21",
                 }
@@ -1580,22 +1594,22 @@ def test_required_margin_must_be_known_at_settlement(tmp_path, env):
     data = rows()
     for row in data["future-bar"]:
         if row["symbol"] == "CFFEX.IF2502":
-            row.setdefault("availability", {})["margin_rate"] = (
+            row.setdefault("availability", {})["margin_rate_long"] = (
                 shanghai(row["day"], "18:00") if row["day"] == "2025-01-02" else None
             )
-    with pytest.raises(BatchError, match="missing margin_rate for CFFEX.IF2502.*15:00"):
+    with pytest.raises(BatchError, match="missing margin_rate_long for CFFEX.IF2502.*15:00"):
         run(tmp_path, env(data))
 
     for row in data["future-bar"]:
         if row["day"] == "2025-01-02":
             row["timestamp"] = shanghai(row["day"], "18:00")
             row.setdefault("availability", {})["settle"] = row["timestamp"]
-    with pytest.raises(BatchError, match="missing margin_rate for CFFEX.IF2502.*09:35"):
+    with pytest.raises(BatchError, match="missing margin_rate_long for CFFEX.IF2502.*09:35"):
         run(tmp_path, env(data), output="without-intraday-rate")
 
     for row in data["future-bar"]:
         if row["day"] < "2025-01-02" and row["symbol"] == "CFFEX.IF2502":
-            row["availability"]["margin_rate"] = row["timestamp"]
+            row["availability"]["margin_rate_long"] = row["timestamp"]
     result = run(tmp_path, env(data), output="after-observation")
     assert result.instances["strategy-1"].summary["fill_count"] > 0
 
@@ -1730,6 +1744,10 @@ def test_allocation_rows_link_to_the_weight_decision_they_come_from(tmp_path, en
                 "volume": 10.0,
                 "multiplier": 300.0,
                 "margin_rate": 0.1,
+                "margin_rate_long": 0.1,
+                "margin_rate_short": 0.1,
+                "hedge_margin_rate_long": 0.1,
+                "hedge_margin_rate_short": 0.1,
                 "settle": 3000.0,
                 "maturity_date": "2025-02-21",
             }

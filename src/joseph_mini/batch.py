@@ -3,10 +3,11 @@
 import json
 import logging
 import re
+import sys
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, closing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from heapq import merge
 from importlib import import_module
@@ -14,7 +15,7 @@ from inspect import signature
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import Any, Literal, Protocol, cast, overload, runtime_checkable
 
 import joseph_exec
 from joseph_dal import (
@@ -102,10 +103,20 @@ from joseph_mini.batch_universe import (
     framework_cells as _framework_cells,
 )
 from joseph_mini.batch_universe import (
+    framework_minute_interval,
+    minute_interval_warning,
+)
+from joseph_mini.batch_universe import (
+    future_bar_minute_cells as _future_bar_minute_cells,
+)
+from joseph_mini.batch_universe import (
     has_selector_evidence as _has_selector_evidence,
 )
 from joseph_mini.batch_universe import (
     instruments as _instruments,
+)
+from joseph_mini.batch_universe import (
+    selector_catalog_cells as _selector_catalog_cells,
 )
 from joseph_mini.batch_weight_decisions import (
     _call_weight_decision as _call_weight_decision,  # noqa: PLC0414
@@ -120,9 +131,17 @@ from joseph_mini.batch_weight_decisions import (
 from joseph_mini.batch_weight_decisions import (
     _decision_view as _decision_view,  # noqa: PLC0414
 )
-from joseph_mini.batch_weight_replay import _replay_weights
+from joseph_mini.batch_weight_replay import (
+    SelectorPrepareError,
+    _prepare_clock_cutoffs,
+    _replay_weights,
+    prepare_selector_coverage,
+)
 from joseph_mini.capabilities import (
+    CONTRACT_OBSERVATION,
     EXECUTION_COSTS,
+    FUTURE_BAR_MINUTE,
+    FUTURE_BAR_MINUTE_INTERVAL,
     FUTURE_CONTRACT_AUTHORITY,
     FUTURE_CONTRACT_CATALOG,
     TRADING_CALENDAR,
@@ -139,6 +158,7 @@ from joseph_mini.daily_securities import (
     declaration_with_lookback,
     demand_cells,
     planning_scope,
+    replay_calendar,
     result_fields,
     security_commission,
     strategy_sessions,
@@ -230,6 +250,8 @@ class _PlannedStrategy:
     expiry_schedule: dict[date, tuple[bool, datetime | None]]
     daily_clock: bool = False
     security: SecurityMarket | None = None
+    minute_interval: int = FUTURE_BAR_MINUTE_INTERVAL
+    warnings: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _merged_events(
@@ -447,11 +469,13 @@ def _execution_cost_inputs(
 
     if security and (commission := security_commission(config)) is not None:
         return commission
+    cost_cells = _execution_cost_cells(strategy, start, end)
     provider, admitted = admission_cache.admit_cached(
         EXECUTION_COSTS,
-        _execution_cost_cells(strategy, start, end),
+        cost_cells,
         work_dir=work_dir / EXECUTION_COSTS,
         cache_dir=cache_dir,
+        context=admission_cache.cost_context(strategy, cost_cells),
     )
     provenance.append(_provenance(EXECUTION_COSTS, provider, admitted))
     inputs = tuple(
@@ -616,6 +640,199 @@ def _plan(
     return [source]
 
 
+def _dynamic_observation_instance(instance: _PlannedStrategy) -> bool:
+    return (
+        instance.uses_selector
+        and not _has_selector_evidence(instance.strategy)
+        and any(map(_is_selector, _instruments(instance.strategy)))
+    )
+
+
+_PIT_ACQUISITION_CLOCK = "actual_acquisition_clock"
+
+
+def _merge_source_counters(summaries: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    total: dict[str, Any] = {
+        "attempts": 0,
+        "by_outcome": {"ok": 0, "failed": 0},
+        "by_endpoint": {},
+        "pages": 0,
+        "retries": 0,
+        "initial": 0,
+        "batch_sizes": {"min": 0, "max": 0, "sum": 0},
+        "live_client_constructions": 0,
+        "dispatches": 0,
+        "observed_dispatches": 0,
+        "measured": True,
+    }
+    minimums: list[int] = []
+    measured_all = True
+    for summary in summaries:
+        measured_all = measured_all and bool(summary.get("measured", True))
+        for key in (
+            "attempts",
+            "pages",
+            "retries",
+            "initial",
+            "live_client_constructions",
+            "dispatches",
+            "observed_dispatches",
+        ):
+            total[key] += int(summary.get(key, 0))
+        outcome = summary.get("by_outcome") or {}
+        total["by_outcome"]["ok"] += int(outcome.get("ok", 0))
+        total["by_outcome"]["failed"] += int(outcome.get("failed", 0))
+        for endpoint, count in (summary.get("by_endpoint") or {}).items():
+            by_endpoint = total["by_endpoint"]
+            by_endpoint[endpoint] = by_endpoint.get(endpoint, 0) + int(count)
+        sizes = summary.get("batch_sizes") or {}
+        total["batch_sizes"]["sum"] += int(sizes.get("sum", 0))
+        if int(summary.get("attempts", 0)) > 0:
+            minimums.append(int(sizes.get("min", 0)))
+        maximum = int(sizes.get("max", 0))
+        total["batch_sizes"]["max"] = max(total["batch_sizes"]["max"], maximum)
+    if minimums:
+        total["batch_sizes"]["min"] = min(minimums)
+    total["measured"] = measured_all and total["observed_dispatches"] == total["dispatches"]
+    return total
+
+
+def _pit_availability_summary(
+    capability: str, results: Sequence[PreflightResult]
+) -> dict[str, int] | None:
+    counts: dict[str, int] = {}
+    seen: set[tuple[str, CoverageCell]] = set()
+    found = False
+    for admitted in results:
+        for scoped in admitted.revisions:
+            revision_id = scoped.revision.record.revision_id
+            fresh = frozenset(cell for cell in scoped.scope if (revision_id, cell) not in seen)
+            if not fresh:
+                continue
+            seen.update((revision_id, cell) for cell in fresh)
+            stream: Stream[AdmittedRevision, Any] = open_stream(
+                (ScopedRevision(scoped.revision, fresh, scoped.provider),), capability
+            )
+            try:
+                while stream.peek() is not None:
+                    row = stream.next()
+                    if not isinstance(row, Mapping):
+                        continue
+                    if "availability_convention" in row:
+                        found = True
+                    convention = row.get("availability_convention")
+                    label = _PIT_ACQUISITION_CLOCK if convention is None else str(convention)
+                    counts[label] = counts.get(label, 0) + 1
+            finally:
+                stream.close()
+    return dict(sorted(counts.items())) if found else None
+
+
+def _build_prepare_report(
+    *,
+    config: BatchConfig,
+    start: date,
+    end: date,
+    admission_cache: AdmissionState,
+    instances: Sequence[_PlannedStrategy],
+    stage_order: Sequence[str],
+    stage_statuses: Mapping[str, str],
+    current_stage: str | None,
+    error: BatchError | None = None,
+) -> dict[str, Any]:
+    cells_by_capability: dict[str, set[CoverageCell]] = {}
+    revisions_by_capability: dict[str, set[str]] = {}
+    statuses: dict[str, set[str]] = {}
+    policies: set[str] = set()
+    results_by_capability: dict[str, list[PreflightResult]] = {}
+    counters_by_capability: dict[str, list[Mapping[str, Any]]] = {}
+    all_source_counters: list[Mapping[str, Any]] = []
+    cache_provenance: dict[str, Any] | None = None
+    for capability, _, admitted in admission_cache.admitted_results:
+        cells = cells_by_capability.setdefault(capability, set())
+        for scoped in admitted.revisions:
+            cells.update(scoped.scope)
+        revisions = revisions_by_capability.setdefault(capability, set())
+        for row in admitted.manifest.get("revisions", ()):
+            revisions.add(row["record"]["revision_id"])
+        statuses.setdefault(capability, set()).add(admitted.manifest.get("status", "success"))
+        results_by_capability.setdefault(capability, []).append(admitted)
+        source_counters = admitted.manifest.get("source_counters")
+        if isinstance(source_counters, Mapping) and source_counters:
+            counters_by_capability.setdefault(capability, []).append(source_counters)
+            all_source_counters.append(source_counters)
+        policy = admitted.manifest.get("read_policy")
+        if isinstance(policy, str):
+            policies.add(policy)
+        if cache_provenance is None and "cache" in admitted.manifest:
+            cache_provenance = dict(admitted.manifest["cache"])
+    for failed_capability, summary in getattr(admission_cache, "failed_source_counters", ()):
+        if not (isinstance(summary, Mapping) and summary):
+            continue
+        all_source_counters.append(summary)
+        if isinstance(failed_capability, str):
+            counters_by_capability.setdefault(failed_capability, []).append(summary)
+
+    capabilities: dict[str, Any] = {}
+    for capability in sorted(cells_by_capability):
+        entry_status = "completed" if statuses[capability] == {"success"} else "partial"
+        entry: dict[str, Any] = {
+            "cells": len(cells_by_capability[capability]),
+            "revisions": sorted(revisions_by_capability[capability]),
+            "status": entry_status,
+        }
+        if counters_by_capability.get(capability):
+            entry["source_counters"] = _merge_source_counters(counters_by_capability[capability])
+        pit = _pit_availability_summary(capability, results_by_capability[capability])
+        if pit is not None:
+            entry["pit_availability"] = pit
+        capabilities[capability] = entry
+
+    observation_available = (
+        CONTRACT_OBSERVATION in config.dal.sources
+        or CONTRACT_OBSERVATION in admission_cache.pinned
+        or CONTRACT_OBSERVATION in admission_cache.windows
+    )
+    deferred: list[dict[str, Any]] = []
+
+    stages: list[dict[str, str]] = []
+    for name in stage_order:
+        if name == "observation-admission":
+            status = stage_statuses.get(name, "unresolved")
+            if status == "completed" and (error is not None or not observation_available):
+                status = "unresolved"
+            if status not in {"completed", "failed", "unresolved"}:
+                status = "unresolved"
+        elif name in stage_statuses:
+            status = stage_statuses[name]
+        elif error is not None:
+            status = "failed" if name == current_stage else "unresolved"
+        else:
+            status = "skipped"
+        stages.append({"name": name, "status": status})
+
+    top_status = "prepared"
+    if error is not None or any(stage["status"] in {"failed", "unresolved"} for stage in stages):
+        has_completed = any(value == "completed" for value in stage_statuses.values())
+        top_status = "partial" if has_completed else "failed"
+    report_dict: dict[str, Any] = {
+        "status": top_status,
+        "window": {"start": start.isoformat(), "end": end.isoformat()},
+        "stages": stages,
+        "capabilities": capabilities,
+        "deferred": deferred,
+        "read_policy": next(iter(policies)) if len(policies) == 1 else None,
+    }
+    if all_source_counters:
+        report_dict["source_counters"] = _merge_source_counters(all_source_counters)
+    if cache_provenance is not None:
+        report_dict["cache"] = cache_provenance
+    if error is not None:
+        report_dict["error"] = str(error)
+    return report_dict
+
+
+@overload
 def run_batch(
     config: BatchConfig,
     *,
@@ -624,7 +841,97 @@ def run_batch(
     date_source: str = "config",
     runtime: RuntimeContext | None = None,
     progress: Progress | None = None,
-) -> PublishedBatch | None:
+    prepare_only: Literal[False] = False,
+) -> PublishedBatch | None: ...
+
+
+@overload
+def run_batch(
+    config: BatchConfig,
+    *,
+    base_dir: Path,
+    output: Path | None = None,
+    date_source: str = "config",
+    runtime: RuntimeContext | None = None,
+    progress: Progress | None = None,
+    prepare_only: Literal[True],
+) -> dict[str, Any]: ...
+
+
+def run_batch(
+    config: BatchConfig,
+    *,
+    base_dir: Path,
+    output: Path | None = None,
+    date_source: str = "config",
+    runtime: RuntimeContext | None = None,
+    progress: Progress | None = None,
+    prepare_only: bool = False,
+) -> PublishedBatch | dict[str, Any] | None:
+    """Replay and publish a batch, or admit its pre-replay demands and report preparation."""
+    if not prepare_only:
+        return _run_batch(
+            config,
+            base_dir=base_dir,
+            output=output,
+            date_source=date_source,
+            runtime=runtime,
+            progress=progress,
+            prepare_only=False,
+        )
+    tracker: dict[str, Any] = {
+        "stage_statuses": {},
+        "current": "calendar-planning",
+        "in_admission": False,
+        "admission": None,
+        "instances": [],
+        "stage_order": [
+            "calendar-planning",
+            "decision-clock",
+            "demand-admission",
+            "execution-cost-admission",
+        ],
+    }
+    try:
+        return _run_batch(
+            config,
+            base_dir=base_dir,
+            output=output,
+            date_source=date_source,
+            runtime=runtime,
+            progress=progress,
+            prepare_only=True,
+            _tracker=tracker,
+        )
+    except BatchError as exc:
+        admission_cache = tracker["admission"]
+        if not tracker["in_admission"] or admission_cache is None:
+            raise
+        start, end = _window(config)
+        return _build_prepare_report(
+            config=config,
+            start=start,
+            end=end,
+            admission_cache=admission_cache,
+            instances=tracker["instances"],
+            stage_order=tracker["stage_order"],
+            stage_statuses=tracker["stage_statuses"],
+            current_stage=tracker["current"],
+            error=exc,
+        )
+
+
+def _run_batch(
+    config: BatchConfig,
+    *,
+    base_dir: Path,
+    output: Path | None = None,
+    date_source: str = "config",
+    runtime: RuntimeContext | None = None,
+    progress: Progress | None = None,
+    prepare_only: bool = False,
+    _tracker: dict[str, Any] | None = None,
+) -> PublishedBatch | dict[str, Any] | None:
     """Return uncached results in process or publish a cached batch to the required output."""
     report(progress, "validation")
     modules, registrations = _load_plugins(
@@ -681,7 +988,11 @@ def run_batch(
     )
     if memory and output is not None:
         raise BatchError("uncached providers cannot publish to an output directory")
-    if not memory and output is None:
+    if prepare_only and memory:
+        raise BatchError("uncached providers cannot be prepared: nothing to cache")
+    if prepare_only and output is not None:
+        raise BatchError("output directory is not allowed with prepare-only")
+    if not memory and output is None and not prepare_only:
         raise BatchError("output directory is required")
     pinned = bool(
         (config.dal.revisions.keys() - {FUTURE_CONTRACT_AUTHORITY}) or config.dal.replay_manifests
@@ -846,6 +1157,11 @@ def run_batch(
         config, providers, base_dir, cache if cache is not None else resolve_cache_root()
     )
     admission_cache.authority = authority
+    stage_statuses: dict[str, str] = _tracker["stage_statuses"] if _tracker is not None else {}
+    if prepare_only and _tracker is not None:
+        _tracker["admission"] = admission_cache
+        _tracker["current"] = "calendar-planning"
+        _tracker["in_admission"] = True
     report(progress, "planning")
     with TemporaryDirectory(prefix="joseph-batch-") as temp, ExitStack() as replay_scope:
         pinned_work = Path(temp) / "pinned"
@@ -915,6 +1231,8 @@ def run_batch(
                         raise BatchError(f"missing selection evidence for selector {selectors[0]}")
                 execution = None
                 daily_clock = False
+                minute_interval = FUTURE_BAR_MINUTE_INTERVAL
+                interval_warnings: list[dict[str, Any]] = []
                 if declaration is not None:
                     declaration.require_clock_demand(strategy_cells.keys())
                     if probe_execution is not None:
@@ -952,6 +1270,9 @@ def run_batch(
                             strategy_cells[declaration.clock],
                             work_dir=Path(temp) / "clock" / str(len(instances)),
                             cache_dir=cache,
+                            context=admission_cache.bar_context(
+                                strategy_cells[declaration.clock], history
+                            ),
                         )
                         daily_clock = _is_daily_clock_stream(clock_admission, declaration.clock)
                     if security is None and (daily_clock or settings.timing == "next_close"):
@@ -960,6 +1281,8 @@ def run_batch(
                         plan_execution_inputs(
                             config, strategy, products, sessions, uses_selector, demands
                         )
+                    minute_interval = framework_minute_interval(declaration.clock, strategy_cells)
+                    framework_minutes: list[CoverageCell] = []
                     for product in products:
                         for cell in _framework_cells(
                             history,
@@ -967,8 +1290,20 @@ def run_batch(
                             if uses_selector or daily_clock or settings.timing == "next_close"
                             else sessions,
                             product,
+                            minute_interval,
                         ):
                             demands.setdefault(cell.capability_id, set()).add(cell)
+                            if cell.interval is not None:
+                                framework_minutes.append(cell)
+                    if mismatch := minute_interval_warning(
+                        declaration.clock, strategy_cells, framework_minutes, klass
+                    ):
+                        interval_warnings.append(mismatch)
+                        print(
+                            f"joseph batch: warning: {mismatch['code']} for {klass}: "
+                            + json.dumps(mismatch["demands"], sort_keys=True),
+                            file=sys.stderr,
+                        )
             except _WeightDeclarationError as exc:
                 raise BatchError(str(exc)) from exc
             except BatchError:
@@ -991,8 +1326,35 @@ def run_batch(
                     expiry_schedule,
                     daily_clock,
                     security,
+                    minute_interval,
+                    interval_warnings,
                 )
             )
+
+        stage_order = ["calendar-planning"]
+        if config.dal.revisions.keys() - {FUTURE_CONTRACT_AUTHORITY}:
+            stage_order.append("pinned-admission")
+        if not pinned and FUTURE_CONTRACT_AUTHORITY in config.dal.sources:
+            stage_order.append("window-admission")
+        stage_order.extend(["decision-clock", "demand-admission", "execution-cost-admission"])
+        enumerable_needed = any(
+            instance.uses_selector and not _has_selector_evidence(instance.strategy)
+            for instance in instances
+        )
+        observation_needed = any(_dynamic_observation_instance(instance) for instance in instances)
+        if prepare_only and enumerable_needed:
+            stage_order.append("enumerable-admission")
+        if prepare_only and observation_needed:
+            stage_order.append("observation-admission")
+        stage_statuses["calendar-planning"] = (
+            "completed"
+            if any(getattr(i.strategy, "planning", "none") == "calendar" for i in instances)
+            else "skipped"
+        )
+        if prepare_only and _tracker is not None:
+            _tracker["stage_order"] = stage_order
+            _tracker["instances"] = instances
+            _tracker["current"] = "pinned-admission"
 
         weight_sessions: dict[str | None, tuple[date, ...]] = {}
         for account_id, instance in zip(bindings, instances, strict=True):
@@ -1024,6 +1386,9 @@ def run_batch(
                 ),
             )
         authority_provenance = authority.provenance() if authority else None
+        stage_statuses["pinned-admission"] = "completed"
+        if prepare_only and _tracker is not None:
+            _tracker["current"] = "window-admission"
         if not pinned and FUTURE_CONTRACT_AUTHORITY in config.dal.sources:
             assert cache is not None
             _prepare_window_admissions(
@@ -1032,6 +1397,9 @@ def run_batch(
                 universe_plugins,
                 work_dir=Path(temp) / "window",
             )
+        stage_statuses["window-admission"] = "completed"
+        if prepare_only and _tracker is not None:
+            _tracker["current"] = "demand-admission"
 
         if output is not None:
             try:
@@ -1051,6 +1419,10 @@ def run_batch(
             provenance = list(instance.planning)
             if authority_provenance is not None:
                 provenance.append(authority_provenance)
+            planning_history = (
+                *getattr(strategy, "warmup_dates", ()),
+                *getattr(strategy, "sessions", ()),
+            )
             for demand_index, (capability, cells) in enumerate(sorted(instance.demands.items())):
                 if declaration is not None and capability in admission_cache.windows:
                     continue
@@ -1060,6 +1432,7 @@ def run_batch(
                     work_dir=Path(temp) / "replay" / instance_id / str(demand_index),
                     cache_dir=cache,
                     allow_manifest_subset=instance.uses_selector,
+                    context=admission_cache.bar_context(cells, planning_history),
                 )
                 if (
                     instance.security is not None
@@ -1067,35 +1440,68 @@ def run_batch(
                     and capability == declaration.clock
                 ):
                     source = _provenance(capability, provider, admitted)
-                    with closing(stream := _merged_events(capability, admitted)):
-                        events[capability] = daily_at_close_rows(stream)
+                    if not prepare_only:
+                        with closing(stream := _merged_events(capability, admitted)):
+                            events[capability] = daily_at_close_rows(stream)
                 elif declaration is None:
-                    decoded, source = _decode(capability, provider, admitted)
-                    with closing(decoded):
-                        events[capability] = list(decoded)
+                    if prepare_only:
+                        source = _provenance(capability, provider, admitted)
+                    else:
+                        decoded, source = _decode(capability, provider, admitted)
+                        with closing(decoded):
+                            events[capability] = list(decoded)
                 else:
                     source = _read_provenance(capability, provider, admitted, admission_cache)
-                    admitted_inputs[capability] = admitted
+                    if not prepare_only:
+                        admitted_inputs[capability] = admitted
                 provenance.append(source)
-            cost_inputs = _execution_cost_inputs(
-                config,
-                strategy,
-                start,
-                end,
-                providers,
-                admission_cache,
-                work_dir=Path(temp) / "replay" / instance_id / "cost-inputs",
-                cache_dir=cache,
-                manifests=manifests,
-                base_dir=base_dir,
-                provenance=provenance,
-                security=instance.security is not None,
-            )
+            if not prepare_only:
+                cost_inputs = _execution_cost_inputs(
+                    config,
+                    strategy,
+                    start,
+                    end,
+                    providers,
+                    admission_cache,
+                    work_dir=Path(temp) / "replay" / instance_id / "cost-inputs",
+                    cache_dir=cache,
+                    manifests=manifests,
+                    base_dir=base_dir,
+                    provenance=provenance,
+                    security=instance.security is not None,
+                )
+                prepared.append(
+                    (instance_id, instance, events, admitted_inputs, provenance, cost_inputs)
+                )
             report(progress, "admission", index, len(instances))
-            prepared.append(
-                (instance_id, instance, events, admitted_inputs, provenance, cost_inputs)
-            )
 
+        stage_statuses["decision-clock"] = (
+            "completed" if any(i.declaration is not None for i in instances) else "skipped"
+        )
+        stage_statuses["demand-admission"] = "completed"
+        if prepare_only:
+            if _tracker is not None:
+                _tracker["current"] = "execution-cost-admission"
+            for index, instance in enumerate(instances):
+                _execution_cost_inputs(
+                    config,
+                    instance.strategy,
+                    start,
+                    end,
+                    providers,
+                    admission_cache,
+                    work_dir=Path(temp) / "replay" / config.strategies[index].id / "cost-inputs",
+                    cache_dir=cache,
+                    manifests=manifests,
+                    base_dir=base_dir,
+                    provenance=[],
+                    security=instance.security is not None,
+                )
+        stage_statuses["execution-cost-admission"] = (
+            "completed"
+            if any(cap == EXECUTION_COSTS for cap, _, _ in admission_cache.admitted_results)
+            else "skipped"
+        )
         if admission_cache.window_mode:
             _enter_replay_verification(
                 replay_scope,
@@ -1105,6 +1511,125 @@ def run_batch(
                     for candidate in window.candidates
                     for scoped in candidate.result.revisions
                 ),
+            )
+
+        if prepare_only:
+            if _tracker is not None:
+                _tracker["current"] = "enumerable-admission"
+            for index, instance in enumerate(instances):
+                if not (instance.uses_selector and not _has_selector_evidence(instance.strategy)):
+                    continue
+                strategy = instance.strategy
+                session_days, calendar = replay_calendar(strategy, instance.security)
+                previous = [
+                    calendar[calendar.index(day) - 1]
+                    for day in session_days
+                    if calendar.index(day) > 0
+                ]
+                catalog_cells = _selector_catalog_cells(
+                    strategy, config, universe_plugins, previous
+                )
+                if catalog_cells:
+                    admission_cache.admit_cached(
+                        FUTURE_CONTRACT_CATALOG,
+                        catalog_cells,
+                        work_dir=Path(temp) / "prepare" / str(index) / "catalog",
+                        cache_dir=cache,
+                        allow_manifest_subset=True,
+                    )
+                daily_open = bool(instance.daily_clock and instance.settings.timing == "next_open")
+                daily_close = instance.settings.timing == "next_close"
+                minute_cells = (
+                    _future_bar_minute_cells(
+                        strategy, session_days, interval=instance.minute_interval
+                    )
+                    if not (daily_open or daily_close)
+                    else set()
+                )
+                if minute_cells:
+                    admission_cache.admit_cached(
+                        FUTURE_BAR_MINUTE,
+                        minute_cells,
+                        work_dir=Path(temp) / "prepare" / str(index) / "minute",
+                        cache_dir=cache,
+                        allow_manifest_subset=True,
+                        context=admission_cache.bar_context(minute_cells, calendar),
+                    )
+            stage_statuses["enumerable-admission"] = "completed"
+            observation_instances = [
+                (index, instance)
+                for index, instance in enumerate(instances)
+                if _dynamic_observation_instance(instance)
+            ]
+            if observation_instances and _tracker is not None:
+                _tracker["current"] = "observation-admission"
+            try:
+                raw_cutoffs = _prepare_clock_cutoffs(
+                    instances,
+                    admission_cache,
+                    work_dir=Path(temp) / "prepare" / "clock",
+                    cache=cache,
+                )
+            except SelectorPrepareError as exc:
+                stage_statuses["observation-admission"] = exc.stage_status
+                raise BatchError(str(exc)) from exc
+            except BatchError as exc:
+                stage_statuses["observation-admission"] = "unresolved"
+                raise BatchError(str(exc)) from exc
+            except Exception as exc:
+                stage_statuses["observation-admission"] = "failed"
+                raise BatchError(f"selector preparation failed: {exc}") from exc
+            group_cutoffs: dict[int, dict[date, datetime | None]] = {}
+            for index, mapping in raw_cutoffs.items():
+                group_cutoffs[index] = {
+                    day: min(
+                        (
+                            stamp
+                            for other, stamps in raw_cutoffs.items()
+                            for other_day, stamp in stamps.items()
+                            if other_day == day
+                            and bindings[other] == bindings[index]
+                            and stamp is not None
+                        ),
+                        default=None,
+                    )
+                    for day in mapping
+                }
+            for index, instance in observation_instances:
+                try:
+                    prepare_selector_coverage(
+                        config,
+                        instance,
+                        instance_id=config.strategies[index].id,
+                        prepare_coverage=config.strategies[index].prepare_coverage,
+                        day_cutoffs=group_cutoffs.get(index),
+                        work_dir=Path(temp) / "prepare" / str(index) / "selector",
+                        admission_cache=admission_cache,
+                        universe_plugins=universe_plugins,
+                        cache=cache,
+                    )
+                except SelectorPrepareError as exc:
+                    stage_statuses["observation-admission"] = exc.stage_status
+                    raise BatchError(str(exc)) from exc
+                except BatchError as exc:
+                    stage_statuses["observation-admission"] = "failed"
+                    raise BatchError(str(exc)) from exc
+                except Exception as exc:
+                    stage_statuses["observation-admission"] = "failed"
+                    raise BatchError(f"selector preparation failed: {exc}") from exc
+            if observation_instances:
+                stage_statuses["observation-admission"] = "completed"
+            if _tracker is not None:
+                _tracker["in_admission"] = False
+            return _build_prepare_report(
+                config=config,
+                start=start,
+                end=end,
+                admission_cache=admission_cache,
+                instances=instances,
+                stage_order=stage_order,
+                stage_statuses=stage_statuses,
+                current_stage=None,
             )
 
         # Only active allocation can redistribute idle balance, and only among the
@@ -1146,6 +1671,7 @@ def run_batch(
                         provenance,
                         daily_clock=instance.daily_clock,
                         security=instance.security,
+                        minute_interval=instance.minute_interval,
                     )
                     if instance.security is not None:
                         instance.security.load(strategy, events, declaration.clock)
@@ -1220,6 +1746,7 @@ def run_batch(
                     decisions=list(strategy.decisions) if hasattr(strategy, "decisions") else [],
                     split_trace=instance.execution is not None
                     and "split" in instance.execution.features,
+                    warnings=instance.warnings,
                     **extra,
                 )
             )

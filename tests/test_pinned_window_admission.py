@@ -13,7 +13,7 @@ from joseph_dal import verify
 from joseph_dal.coverage import CoverageCell
 from joseph_dal.preflight import PreflightResult
 from test_batch_universe_wiring import _activate_selector_fixture
-from test_batch_weights import env_builder, local, shanghai, trading_days
+from test_batch_weights import MARGIN_FIELDS, env_builder, local, shanghai, trading_days
 from weight_stub import WeightStub
 
 from joseph_mini import batch
@@ -103,7 +103,7 @@ def _rows(calendar_first="2024-12-10", expired=False):
             "day": day,
             "availability": {
                 name: shanghai(day, "09:00" if day >= START else "15:00")
-                for name in ("settle", "margin_rate", "multiplier")
+                for name in ("settle", "margin_rate", "multiplier", *MARGIN_FIELDS)
             },
             "subject": "IF",
             "product": "IF",
@@ -115,6 +115,10 @@ def _rows(calendar_first="2024-12-10", expired=False):
             "volume": 10.0,
             "multiplier": 300.0,
             "margin_rate": 0.1,
+            "margin_rate_long": 0.1,
+            "margin_rate_short": 0.1,
+            "hedge_margin_rate_long": 0.1,
+            "hedge_margin_rate_short": 0.1,
             "settle": 3000.0,
             "maturity_date": "2025-02-21",
         }

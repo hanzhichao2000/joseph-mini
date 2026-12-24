@@ -116,7 +116,7 @@ class Economics(PurchaseCosts):
     def multiplier(self, symbol):
         return self.multiplier_value
 
-    def margin_rate(self, symbol):
+    def margin_rate(self, symbol, direction):
         return self.margin_rate_value
 
     def estimate_price(self, side, mark):

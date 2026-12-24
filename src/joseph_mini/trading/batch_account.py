@@ -6,6 +6,7 @@ from joseph_mini.oms.protocols import (
     BatchPosition,
 )
 from joseph_mini.trading.day_context import MiniDayContext
+from joseph_mini.trading.position import leg_margin_rate
 
 
 class MiniBatchAccountView:
@@ -21,7 +22,8 @@ class MiniBatchAccountView:
         economics = {
             symbol: BatchContractEconomics(
                 multiplier=multiplier,
-                margin_rate=self._context.fill_rates[symbol],
+                margin_rate_long=leg_margin_rate(self._context.fill_rates[symbol], "LONG"),
+                margin_rate_short=leg_margin_rate(self._context.fill_rates[symbol], "SHORT"),
                 opening_fee_rate=cost.rate,
                 opening_fee_fixed_per_lot=cost.fixed_per_lot,
             )

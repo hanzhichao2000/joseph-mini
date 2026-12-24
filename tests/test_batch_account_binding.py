@@ -72,7 +72,8 @@ def test_batch_account_view_projects_current_host_economics():
         (other, 0, 1),
     ]
     assert snapshot.economics[symbol].multiplier == 300
-    assert snapshot.economics[symbol].margin_rate == 0.12
+    assert snapshot.economics[symbol].margin_rate_long == 0.12
+    assert snapshot.economics[symbol].margin_rate_short == 0.12
     assert snapshot.economics[symbol].opening_fee_rate == 0.001
     assert snapshot.economics[symbol].opening_fee_fixed_per_lot == 3
     assert snapshot.economics[other].multiplier == 200

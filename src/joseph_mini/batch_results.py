@@ -226,6 +226,7 @@ class BatchInstanceResult:
     remainders: tuple[RemainderRecord, ...] = ()
     physical_logical_ids: Mapping[str, str | None] = field(default_factory=dict)
     initial_days: tuple[tuple[date, DayResult], ...] = ()
+    warnings: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -1252,7 +1253,7 @@ def _compose_results(
             ]
             if retained_positions
             else []
-        )
+        ) + list(instance.warnings)
         summary = _Summary(
             terminal_equity=instance.days[-1][1].capital,
             total_fees=fsum(row["fee"] for row in rows["fills"]),

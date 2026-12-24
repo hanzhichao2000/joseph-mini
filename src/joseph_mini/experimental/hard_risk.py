@@ -151,7 +151,7 @@ class HardRiskEconomics(Protocol):
 
     def multiplier(self, symbol: str) -> float: ...
 
-    def margin_rate(self, symbol: str) -> float: ...
+    def margin_rate(self, symbol: str, direction: Literal["LONG", "SHORT"]) -> float: ...
 
     def estimate_price(self, side: str, mark: float) -> float: ...
 
@@ -295,14 +295,14 @@ class DefaultHardRiskPolicy:
             if waiting_symbols.intersection(request.managed_symbols):
                 admitted.append(WeightAdmission(index, None, "order pending"))
                 continue
-            direction = "LONG" if quantity > 0 else "SHORT"
+            direction: Literal["LONG", "SHORT"] = "LONG" if quantity > 0 else "SHORT"
             covered = fsum(
                 p.quantity for p in positions if p.symbol == symbol and p.direction == direction
             )
             mark = marks[symbol]
             price = economics.estimate_price("BUY" if quantity > 0 else "SELL", mark)
             multiplier = economics.multiplier(symbol)
-            margin_rate = economics.margin_rate(symbol)
+            margin_rate = economics.margin_rate(symbol, direction)
             unit_notional = max(price, mark) * multiplier
             unit_margin = unit_notional * margin_rate
             slip = abs(price - mark) * multiplier
