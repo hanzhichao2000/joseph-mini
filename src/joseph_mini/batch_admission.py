@@ -56,6 +56,7 @@ from joseph_mini.capabilities import (
     FUTURE_BAR_MINUTE_INTERVAL,
     FUTURE_CONTRACT_AUTHORITY,
     FUTURE_CONTRACT_CATALOG,
+    SPOT_BAR,
     provider_declarations,
 )
 from joseph_mini.capabilities import (
@@ -396,7 +397,7 @@ class AdmissionState:
         man_pins = all_manifests
         if len(demands) == 1:
             target = next(iter(demands))
-            keep = {target, FUTURE_CONTRACT_AUTHORITY}
+            keep = {target, FUTURE_CONTRACT_AUTHORITY, *expected_records}
             rev_pins = {c: v for c, v in all_revisions.items() if c in keep}
             man_pins = {c: v for c, v in all_manifests.items() if c in keep}
             target_pinned = target in rev_pins or target in man_pins
@@ -483,6 +484,8 @@ class AdmissionState:
             expected_records = self._expected_subset(
                 self.config.dal.sources if corporate_actions else normalized
             )
+            if corporate_actions and SPOT_BAR not in expected_records:
+                raise BatchError("corporate actions require one pinned spot-bar expected record")
         request = self._request(
             normalized,
             work_dir,

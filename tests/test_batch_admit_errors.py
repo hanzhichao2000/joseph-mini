@@ -280,16 +280,18 @@ def test_calendar_admission_preserves_corporate_action_records(tmp_path, monkeyp
 
     if context_kind == "default":
         del config.dal.expected_records[SPOT_BAR]
-        with pytest.raises(BatchError, match="corporate actions require one pinned spot-bar"):
+        with pytest.raises(batch.BatchError) as missing:
             _state(config, providers, base_dir=tmp_path).admit_single(
                 TRADING_CALENDAR, {cells[TRADING_CALENDAR]}, tmp_path / "missing"
             )
+        assert "corporate actions require one pinned spot-bar" in str(missing.value.__cause__)
         config.dal.expected_records[SPOT_BAR] = tmp_path / "daily.pin.json"
         (tmp_path / "daily.pin.json").write_text(records[TRADING_CALENDAR].to_json())
-        with pytest.raises(BatchError, match="expected record capability mismatch"):
+        with pytest.raises(batch.BatchError) as conflict:
             _state(config, providers, base_dir=tmp_path).admit_single(
                 TRADING_CALENDAR, {cells[TRADING_CALENDAR]}, tmp_path / "conflict"
             )
+        assert "expected record capability mismatch" in str(conflict.value.__cause__)
 
 
 def test_data_access_error_names_a_designed_dal_diagnostic(tmp_path, monkeypatch):
