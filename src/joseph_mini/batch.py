@@ -32,7 +32,7 @@ from joseph_dal import (
 from joseph_dal.exceptions import DalHostError
 from joseph_dal.pit_availability import summarize_pit_availability
 from joseph_dal.preflight import GapError, PreflightResult
-from joseph_dal.schemas import CONTRACT_DAY, default_registry
+from joseph_dal.schemas import default_registry
 from joseph_dal.streaming import ScopedRevision, Stream, open_stream
 from joseph_dal.verify import AdmittedRevision
 
@@ -724,20 +724,17 @@ def _validate_weight_margin_fields(
         else:
             events = (
                 (cell, stamp, row)
-                for cell, stamp, row in scoped.provider.iter_events(
-                    scoped.revision, CONTRACT_DAY
-                )
+                for cell, stamp, row in scoped.provider.iter_events(scoped.revision, CONTRACT_DAY)
                 if cell in wanted
             )
         for cell, _, row in events:
             for name in required:
                 if _missing_margin_field(row, name):
                     raise _RequiredMarginFieldError(
-                        "missing required margin field for weight strategy: "
+                        f"missing {name} for {row.get('symbol') or cell.symbol}: "
                         f"capability={cell.capability_id}, symbol={row.get('symbol') or cell.symbol}, "
                         f"day={cell.day.isoformat() if cell.day else None}, field={name}"
                     )
-
 
 
 def _pit_availability_summary(
