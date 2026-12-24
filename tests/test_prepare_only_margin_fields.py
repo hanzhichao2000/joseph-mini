@@ -86,6 +86,33 @@ def test_missing_hedging_long_rate_fails_both_modes_without_speculative_fallback
 
 
 @MODES
+def test_nan_short_rate_fails_both_modes(tmp_path, monkeypatch, prepare_only):
+    data = _data()
+    for row in data["future-bar"]:
+        row["margin_rate_short"] = float("nan")
+    path = env_builder(tmp_path, monkeypatch)(data)
+    with pytest.raises(BatchError) as caught:
+        _admit(tmp_path, path, prepare_only=prepare_only)
+    _assert_gap(caught.value, "margin_rate_short")
+    assert not (tmp_path / "out" / "manifest.json").exists()
+
+
+@MODES
+def test_short_rate_named_missing_fails_both_modes_despite_present_value(
+    tmp_path, monkeypatch, prepare_only
+):
+    data = _data()
+    for row in data["future-bar"]:
+        row["missing"] = ["margin_rate_short"]
+        assert row["margin_rate_short"] == 0.3
+    path = env_builder(tmp_path, monkeypatch)(data)
+    with pytest.raises(BatchError) as caught:
+        _admit(tmp_path, path, prepare_only=prepare_only)
+    _assert_gap(caught.value, "margin_rate_short")
+    assert not (tmp_path / "out" / "manifest.json").exists()
+
+
+@MODES
 def test_complete_margin_fields_succeed_in_both_modes(tmp_path, monkeypatch, prepare_only):
     path = env_builder(tmp_path, monkeypatch)(_data())
     _assert_succeeds(tmp_path, path, prepare_only=prepare_only, table="positions")
