@@ -23,6 +23,7 @@ from joseph_mini.as_of import (
 )
 from joseph_mini.as_of import validate_decision_rows as _validate_decision_rows
 from joseph_mini.batch_providers import BatchError
+from joseph_mini.capabilities import FUTURE_BAR_MINUTE_INTERVAL
 from joseph_mini.futures_host import (
     _read_selection_evidence,
     _record_selection_evidence,
@@ -44,6 +45,7 @@ class _WeightInputs:
     selector_evidence: dict[datetime, Any] = field(default_factory=dict)
     daily_clock: bool = False
     security: SecurityMarket | None = None
+    minute_interval: int = FUTURE_BAR_MINUTE_INTERVAL
 
 
 def _window_days(day: date, calendar: tuple[date, ...], lookback: int) -> tuple[date, ...]:

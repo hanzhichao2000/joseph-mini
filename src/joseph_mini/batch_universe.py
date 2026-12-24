@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import date
 from typing import Any
 
@@ -89,14 +89,53 @@ def weight_products(strategy: Any, config: Any) -> tuple[str, ...]:
     return products
 
 
-def framework_cells(history: Any, sessions: Any, product: str) -> list[CoverageCell]:
+def framework_minute_interval(
+    clock: str, strategy_cells: Mapping[str, Iterable[CoverageCell]]
+) -> int:
+    """The clock's declared interval when the clock is the framework minute capability."""
+    if clock == FUTURE_BAR_MINUTE:
+        intervals = {cell.interval for cell in strategy_cells.get(clock, ())}
+        if len(intervals) == 1 and None not in intervals:
+            return int(intervals.pop() or FUTURE_BAR_MINUTE_INTERVAL)
+    return FUTURE_BAR_MINUTE_INTERVAL
+
+
+def framework_cells(
+    history: Any, sessions: Any, product: str, interval: int = FUTURE_BAR_MINUTE_INTERVAL
+) -> list[CoverageCell]:
     """Contract-day history and replay-session bars for a product."""
     cells = [CoverageCell(FUTURE_BAR, day, product) for day in history]
-    cells.extend(
-        CoverageCell(FUTURE_BAR_MINUTE, day, product, FUTURE_BAR_MINUTE_INTERVAL)
-        for day in sessions
-    )
+    cells.extend(CoverageCell(FUTURE_BAR_MINUTE, day, product, interval) for day in sessions)
     return cells
+
+
+def minute_interval_warning(
+    clock: str,
+    strategy_cells: Mapping[str, Iterable[CoverageCell]],
+    framework: Iterable[CoverageCell],
+    component: str,
+) -> dict[str, Any] | None:
+    """A `minute_interval_mismatch` entry when an instance's minute demands differ in interval."""
+    demands: set[tuple[str, int, str]] = set()
+    for capability, cells in strategy_cells.items():
+        owner = "clock" if capability == clock else component
+        demands.update(
+            (capability, cell.interval, owner) for cell in cells if cell.interval is not None
+        )
+    demands.update(
+        (cell.capability_id, cell.interval, "framework execution bars")
+        for cell in framework
+        if cell.interval is not None
+    )
+    if len({interval for _, interval, _ in demands}) < 2:
+        return None
+    return {
+        "code": "minute_interval_mismatch",
+        "demands": [
+            {"capability": capability, "interval": interval, "component": owner}
+            for capability, interval, owner in sorted(demands)
+        ],
+    }
 
 
 def execution_cost_cells(strategy: Any, start: date, end: date) -> set[CoverageCell]:
@@ -140,10 +179,10 @@ def selector_catalog_cells(
 
 
 def future_bar_minute_cells(
-    strategy: Any, days: Any, *, capability: str = FUTURE_BAR_MINUTE
+    strategy: Any, days: Any, *, capability: str = FUTURE_BAR_MINUTE, interval: int | None = None
 ) -> set[CoverageCell]:
     return {
-        future_bar_minute_cell(capability, day, product)
+        future_bar_minute_cell(capability, day, product, interval)
         for day in days
         for product in strategy.products
     }

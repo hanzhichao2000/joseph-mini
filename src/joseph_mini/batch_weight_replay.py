@@ -145,6 +145,7 @@ class WeightReplayPlanner:
             instance=instance_id,
             settlement_cutoffs=config.settlement_cutoffs,
             session_close=config.session_close,
+            bar_interval=inputs.minute_interval,
         )
         self.replay.load({CONTRACT_DAY: inputs.contract_day}, self.calendar)
         self.current_snapshots: dict[date, tuple[DailySnapshot, ...]] = {}
@@ -403,7 +404,10 @@ class WeightReplayPlanner:
                 raise BatchError(
                     f"missing {CONTRACT_DAY} for {', '.join(sorted(contracts - known))} on {day}"
                 )
-        cells = {future_bar_minute_cell(CONTRACT_BARS, day, product) for product in products}
+        cells = {
+            future_bar_minute_cell(CONTRACT_BARS, day, product, self.inputs.minute_interval)
+            for product in products
+        }
         missing_cells = cells - self.inputs.cells.get(CONTRACT_BARS, set())
         if missing_cells and not market_loaded:
             if CONTRACT_BARS in self.inputs.windows and not contracts:
@@ -799,7 +803,10 @@ def _replay_weights(
                 ): stamp
                 for stamp, row in stamped
             }
-            bar_rows = planner.replay.load_bars((row for _, row in stamped), bar_arrivals)
+            try:
+                bar_rows = planner.replay.load_bars((row for _, row in stamped), bar_arrivals)
+            except WeightStrategyError as exc:
+                raise BatchError(str(exc)) from exc
             eligible = snapshot is None or any(
                 item.contract is not None for item in planner.current_snapshots.get(day, ())
             )

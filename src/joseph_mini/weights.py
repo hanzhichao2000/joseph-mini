@@ -259,6 +259,7 @@ class _BarInput(NamedTuple):
     point: bool
     limit_up: float | None
     limit_down: float | None
+    interval: int
 
 
 @dataclass
@@ -275,6 +276,7 @@ class WeightReplay:
     calendar: tuple[date, ...] = ()
     settlement_cutoffs: Mapping[date, datetime] | None = None
     session_close: Mapping[date, datetime] | None = None
+    bar_interval: int = FUTURE_BAR_MINUTE_INTERVAL
     zone: ZoneInfo = field(init=False)
     bars: dict[tuple[date, datetime, str], Bar] = field(default_factory=dict, init=False)
     _bar_rows: dict[tuple[date, datetime, str], Mapping[str, Any]] = field(
@@ -578,13 +580,26 @@ class WeightReplay:
         # Timestamp order does not imply trading-day order when night sessions overlap.
         grouped: dict[date, list[tuple[tuple[date, datetime, str], Mapping[str, Any]]]] = {}
         seen: set[tuple[date, datetime, str]] = set()
+        cell_intervals: dict[tuple[date, Any], set[int]] = {}
         for row in rows:
             day = self._row_day(row)
+            if not row.get("_point_observation", False):
+                interval = row.get("interval", self.bar_interval)
+                if type(interval) is not int or interval <= 0:
+                    raise WeightStrategyError(f"invalid {CONTRACT_BARS} interval {interval!r}")
+                cell = (day, row.get("subject", row.get("product")))
+                cell_intervals.setdefault(cell, {self.bar_interval}).add(interval)
             key = (day, self._local(row["timestamp"]), row["symbol"])
             if key in seen:
                 raise WeightStrategyError("duplicate contract bar")
             seen.add(key)
             grouped.setdefault(day, []).append((key, row))
+        for (day, subject), intervals in cell_intervals.items():
+            if len(intervals) > 1:
+                raise WeightStrategyError(
+                    f"{CONTRACT_BARS} cell {subject} on {day} carries rows of several intervals: "
+                    f"{', '.join(map(str, sorted(intervals)))}"
+                )
         for session in () if self._incremental_bars else self._bar_inputs.keys() - grouped.keys():
             del self._bar_inputs[session]
             del self._bar_snapshots[session]
@@ -616,6 +631,7 @@ class WeightReplay:
                     row.get("_point_observation", False),
                     row.get("_limit_up"),
                     row.get("_limit_down"),
+                    row.get("interval", self.bar_interval),
                 )
                 for key, row in session_rows
             ]
@@ -656,7 +672,7 @@ class WeightReplay:
                     open_time=(
                         row.timestamp
                         if row.point
-                        else row.timestamp - timedelta(minutes=FUTURE_BAR_MINUTE_INTERVAL)
+                        else row.timestamp - timedelta(minutes=row.interval)
                     ),
                     trading_date=session,
                     symbol=row.symbol,
