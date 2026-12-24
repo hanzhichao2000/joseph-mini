@@ -238,8 +238,9 @@ How orders travel:
 - A weight strategy whose clock is `future-bar-minute` gets framework execution bars at the
   clock's declared interval, and each replay bar starts one row interval before its end. Cells of
   1-minute and 5-minute intervals of one product coexist in a batch as separate cells with separate
-  revisions and provenance. Rows of several intervals inside one admitted cell fail as a
-  data-integrity error naming the cell and intervals. When one instance's clock, framework bars
+  revisions and provenance. Selector, window and pinned admission demand the same interval. One
+  demand mixing intervals is refused at admission, before any session runs; rows of several
+  intervals inside one admitted cell fail as a data-integrity error naming the cell and intervals. When one instance's clock, framework bars
   and strategy minute demands do not share one interval, the run completes and a
   `minute_interval_mismatch` entry naming each capability, interval and demanding component is
   added to that instance's `warnings` and printed to stderr; a single-interval instance has none.
