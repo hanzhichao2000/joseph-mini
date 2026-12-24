@@ -142,9 +142,12 @@ def execution_cost_cells(strategy: Any, start: date, end: date) -> set[CoverageC
     """The execution-cost cells one strategy's replay sessions need."""
     from joseph_mini.capabilities import EXECUTION_COSTS
 
-    days = tuple(getattr(strategy, "sessions", ())) or tuple(
+    days = (
         {cell.day for cell in _demand_cells(strategy, start, end) if cell.day is not None}
+        if not getattr(strategy, "sessions", ())
+        else set(strategy.sessions)
     )
+    days.update(getattr(strategy, "review_days", None) or ())
     return {CoverageCell(EXECUTION_COSTS, day, None) for day in days}
 
 

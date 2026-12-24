@@ -153,7 +153,7 @@ def batch(tmp_path, monkeypatch):
         gateway = config.get("trading_gateway", {})
         if gateway.get("klass") == "NaiveBarGateway":
             params = gateway.setdefault("params", {})
-            params.setdefault("fill_timing", "same_close")
+            params.setdefault("fill_timing", "next_close")
             params.setdefault("bar_class", "daily")
         path.write_text(yaml.safe_dump(config))
         return main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")])
@@ -187,8 +187,12 @@ def test_daily_funded_targets(batch, tmp_path, monkeypatch, weight, target):
     tables = result.instances["strategy-1"].tables
     assert result.manifest["instances"][0]["decision_timing"] == "next_close"
     assert result.run["strategies"][0]["identity"]["primary_instrument"] == SYMBOL
-    # The review on the last session has no next session to execute in.
-    assert [r["weight"] for r in tables["decisions"].to_pylist()] == [0.5, weight, weight]
+    assert [r["weight"] for r in tables["decisions"].to_pylist()] == [
+        0.5,
+        weight,
+        weight,
+        weight,
+    ]
     fills = tables["fills"].to_pylist()
     assert [(r["symbol"], r["fill_quantity"], r["timestamp"]) for r in fills] == [
         (SYMBOL, 50, DAYS[1] + "T16:00:00"),
@@ -207,8 +211,8 @@ def test_daily_funded_targets(batch, tmp_path, monkeypatch, weight, target):
     ]
     cash = 1000 - 10 * target
     assert [r["available"] for r in result.run["account_daily"]] == [
-        1000,
         500,
+        cash,
         cash,
         cash,
     ]
@@ -219,13 +223,18 @@ def test_daily_funded_targets(batch, tmp_path, monkeypatch, weight, target):
         50,
         target,
         target,
+        target,
     ]
     assert all(r["target_quantity"] is None for r in tables["decisions"].to_pylist())
     assert [o["status"] for o in tables["orders"].to_pylist()] == ["FILLED", "FILLED"]
 
 
-def test_daily_funded_next_close_uses_execution_day_fill_configuration(
-    batch, tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    ("fill_timing", "fill_days"),
+    [("same_close", DAYS[:2]), ("next_close", DAYS[1:3])],
+)
+def test_daily_funded_gateway_controls_close_fill_timing(
+    batch, tmp_path, monkeypatch, fill_timing, fill_days
 ):
     from joseph_trading_gw_bar import BarGateway
 
@@ -239,7 +248,19 @@ def test_daily_funded_next_close_uses_execution_day_fill_configuration(
         return submit(self, command)
 
     monkeypatch.setattr(BarGateway, "submit", record)
-    assert batch() == 0
+    assert (
+        batch(
+            trading_gateway={
+                "klass": "NaiveBarGateway",
+                "params": {
+                    "fill_timing": fill_timing,
+                    "bar_class": "daily",
+                    "participation": 1.0,
+                },
+            }
+        )
+        == 0
+    )
     result = read_results(tmp_path / "out")
     instance = result.instances["strategy-1"]
     manifest = result.manifest["instances"][0]
@@ -247,23 +268,40 @@ def test_daily_funded_next_close_uses_execution_day_fill_configuration(
     decisions = instance.tables["decisions"].to_pylist()
     orders = instance.tables["orders"].to_pylist()
     fills = {row["order_id"]: row for row in instance.tables["fills"].to_pylist()}
+    assert len(decisions) == len(DAYS)
     assert len(commands) == len(orders) == 2
-    for review_day, execution_day, decision, command in zip(
-        DAYS[:2], DAYS[1:3], decisions[:2], commands, strict=True
+    for review_day, fill_day, decision, command, policy in zip(
+        DAYS[:2], fill_days, decisions[:2], commands, policies, strict=True
     ):
         assert str(decision["trading_date"]) == review_day
-        assert str(decision["execution_date"]) == execution_day
+        assert str(decision["execution_date"]) == review_day
         assert decision["timestamp"] == review_day + "T16:00:00"
-        assert decision["decision_id"] == execution_day + "#0"
+        assert decision["decision_id"] == review_day + "#0"
         order = next(row for row in orders if row["order_id"] == command.order_id)
         assert order["decision_id"] == decision["decision_id"]
-        assert str(order["trading_date"]) == execution_day
-        assert order["submitted_at"] == order["filled_at"] == execution_day + "T16:00:00"
-        assert fills[order["order_id"]]["timestamp"] == execution_day + "T16:00:00"
-        assert command.as_of.isoformat() == execution_day + "T16:00:00"
+        assert order["submitted_at"] == review_day + "T16:00:00"
+        assert order["filled_at"] == fill_day + "T16:00:00"
+        assert fills[order["order_id"]]["timestamp"] == fill_day + "T16:00:00"
+        assert command.as_of.isoformat() == review_day + "T16:00:00"
         assert not hasattr(command, "timing")
-        assert policies[-1] == "same_close"
-        assert decision["timestamp"] < command.as_of.isoformat()
+        assert policy == fill_timing
+        assert decision["timestamp"] == command.as_of.isoformat()
+
+
+def test_daily_funded_submission_sizes_from_the_decision_close(batch, monkeypatch):
+    from joseph_trading_gw_bar import BarGateway
+
+    commands = []
+    submit = BarGateway.submit
+
+    def record(self, command):
+        commands.append(command)
+        return submit(self, command)
+
+    monkeypatch.setattr(BarGateway, "submit", record)
+    assert batch(change={"close": 11}) == 0
+    assert commands[0].quantity == 50
+    assert commands[0].as_of.isoformat() == DAYS[0] + "T16:00:00"
 
 
 @pytest.mark.parametrize(
@@ -300,11 +338,21 @@ def test_reject_unsupported_daily_inputs(batch, tmp_path, change):
 
 
 def test_suspended_balance_is_replaced_from_actual_holdings(batch, tmp_path):
-    assert batch(change={"tradable": False}) == 0
+    assert (
+        batch(
+            change={"tradable": False},
+            trading_gateway={
+                "klass": "NaiveBarGateway",
+                "params": {"fill_timing": "same_close", "bar_class": "daily", "participation": 1.0},
+            },
+        )
+        == 0
+    )
     tables = read_results(tmp_path / "out").instances["strategy-1"].tables
     orders = tables["orders"].to_pylist()
     assert [(o["quantity"], o["filled_quantity"], o["status"]) for o in orders] == [
-        (100, 100, "FILLED")
+        (50, 50, "FILLED"),
+        (50, 50, "FILLED"),
     ]
     assert tables["positions"].to_pylist()[-1]["quantity"] == 100
 
@@ -318,7 +366,7 @@ def test_decimal_price_uses_whole_share_budget(batch, tmp_path):
     assert batch(price=0.1, accounts=[{"id": "main", "initial_capital": 0.3}]) == 0
     result = read_results(tmp_path / "out")
     tables = result.instances["strategy-1"].tables
-    assert [r["requested_quantity"] for r in tables["allocations"].to_pylist()] == [1, 3, 3]
+    assert [r["requested_quantity"] for r in tables["allocations"].to_pylist()] == [1, 3, 3, 3]
     assert tables["positions"].to_pylist()[-1]["quantity"] == 3
 
 
@@ -512,6 +560,7 @@ def test_funded_equity_decimal_preserves_full_position(batch, tmp_path):
         50,
         100,
         100,
+        100,
     ]
     assert [row["quantity"] for row in tables["positions"].to_pylist()] == [50, 100, 100]
     assert result.run["account_daily"][2]["available"] == 0
@@ -622,6 +671,8 @@ def basket(tmp_path, monkeypatch):
         warmup=0,
         review_days=None,
         days=DAYS,
+        fill_timing="next_close",
+        cost_source=False,
     ):
         Scripted.security_events = {
             (date.fromisoformat(k), s): action for (k, s), action in (events or {}).items()
@@ -655,6 +706,22 @@ def basket(tmp_path, monkeypatch):
                 or Scripted.security_events[(date.fromisoformat(day), symbol)].get("tradable", True)
             ],
         }
+        if cost_source:
+            data["execution-costs"] = [
+                {
+                    "day": day,
+                    "subject": None,
+                    "timestamp": local(day, "21:00"),
+                    "known_at": local(day, "21:00"),
+                    "symbol": symbol,
+                    "trading_date": day,
+                    "rate": 0.0001,
+                    "fixed_per_lot": 0,
+                    "multiplier": 1.0,
+                }
+                for day in (*WARM[:warmup], *days)
+                for symbol in BASKET
+            ]
         path = build(data, sources={key: ["fixture"] for key in data})
         config = yaml.safe_load(path.read_text())
         config.update(
@@ -668,7 +735,7 @@ def basket(tmp_path, monkeypatch):
                 "params": {
                     "participation": 1.0,
                     "commission_bp": bp,
-                    "fill_timing": "same_close",
+                    "fill_timing": fill_timing,
                     "bar_class": "daily",
                 },
             },
@@ -695,62 +762,50 @@ def basket(tmp_path, monkeypatch):
 EQUAL = {day: [[BASKET[0], 0.5], [BASKET[1], 0.5]] for day in DAYS}
 
 
-@pytest.mark.parametrize(
-    ("second", "shares", "cash"),
-    [(10, 4997, 10.02), (20, 2498, 30.04)],
-)
-def test_common_budget_sizes_at_the_next_visible_close(basket, second, shares, cash):
-    # T only sets equal weights. T+1's own close sizes the basket: 4997 shares
-    # each at 10, or 2498 each when the next close is 20, whatever the rank.
+@pytest.mark.parametrize("second", [10, 20])
+def test_common_budget_sizes_at_the_decision_close(basket, second):
     prices = {(day, symbol): 10 if day == DAYS[0] else second for day in DAYS for symbol in BASKET}
-    rc, result, captured = basket(EQUAL, prices)
+    rc, result, captured = basket(EQUAL, prices, fill_timing="same_close")
     assert rc == 0
     tables = result.instances["strategy-1"].tables
-    assert [
-        (r["symbol"], r["fill_quantity"], r["fill_price"]) for r in tables["fills"].to_pylist()
-    ] == [
-        (BASKET[0], float(shares), float(second)),
-        (BASKET[1], float(shares), float(second)),
+    fills = tables["fills"].to_pylist()
+    assert [(r["symbol"], r["fill_quantity"], r["fill_price"]) for r in fills[:2]] == [
+        (BASKET[0], 4997.0, 10.0),
+        (BASKET[1], 4997.0, 10.0),
     ]
-    assert [(str(r["trading_date"]), r["fill_quantity"]) for r in tables["fills"].to_pylist()] == [
-        (DAYS[1], float(shares)),
-        (DAYS[1], float(shares)),
-    ]
+    assert [str(r["trading_date"]) for r in fills[:2]] == [DAYS[0], DAYS[0]]
     assert all(r["target_quantity"] is None for r in tables["decisions"].to_pylist())
-    day, sized = captured[1]
-    assert day == date.fromisoformat(DAYS[1])
-    assert sized.sizing[0].sized == (float(shares), float(shares))
+    day, sized = captured[0]
+    assert day == date.fromisoformat(DAYS[0])
+    assert sized.sizing[0].sized == (4997.0, 4997.0)
     assert sized.sizing[0].budget == 100_000
-    assert sized.sizing[0].prices == {BASKET[0]: float(second), BASKET[1]: float(second)}
+    assert sized.sizing[0].prices == {BASKET[0]: 10.0, BASKET[1]: 10.0}
     assert sized.sizing[0].lot_sizes == dict.fromkeys(BASKET, 1)
-    assert sized.cash == pytest.approx(cash, abs=1e-9)
-    assert sized.market_value == pytest.approx(2 * shares * second)
+    assert sized.cash == pytest.approx(10.02, abs=1e-9)
+    assert sized.market_value == pytest.approx(99_940)
     assert sized.receivables == 0
-    assert result.run["account_daily"][1]["available"] == pytest.approx(cash, abs=1e-9)
+    assert result.run["account_daily"][0]["available"] == pytest.approx(10.02, abs=1e-9)
     assert [d for d, _ in captured] == [date.fromisoformat(d) for d in DAYS]
 
 
 def test_confirmed_sale_funds_the_purchase_at_the_same_close(basket):
-    # Hold A after the first review, then switch to B. T+1 sells A, and only the
-    # confirmed proceeds size and fund the B purchase at that same close.
     decisions = dict(EQUAL)
     decisions[DAYS[0]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
     decisions[DAYS[1]] = [[BASKET[1], 1.0], [BASKET[0], 0.0]]
     decisions[DAYS[2]] = [[BASKET[1], 1.0], [BASKET[0], 0.0]]
-    rc, result, captured = basket(decisions, {})
+    rc, result, captured = basket(decisions, {}, fill_timing="same_close")
     assert rc == 0
     orders = result.instances["strategy-1"].tables["orders"].to_pylist()
     assert [
         (str(o["trading_date"]), o["symbol"], o["side"], o["quantity"], o["filled_quantity"])
-        for o in orders
+        for o in orders[:3]
     ] == [
-        (DAYS[1], BASKET[0], "BUY", 9995, 9995),
-        (DAYS[2], BASKET[0], "SELL", 9995, 9995),
-        (DAYS[2], BASKET[1], "BUY", 9985, 9985),
+        (DAYS[0], BASKET[0], "BUY", 9995, 9995),
+        (DAYS[1], BASKET[0], "SELL", 9995, 9995),
+        (DAYS[1], BASKET[1], "BUY", 9985, 9985),
     ]
-    _, sized = captured[2]
-    # The sale is sized as part of the common budget; the purchase is admitted
-    # against the 99900.04 cash the sale actually credited.
+    _, sized = captured[1]
+    # The purchase is admitted against the 99900.04 cash the sale actually credited.
     assert sized.sizing[0].sized == (9985, 0)
     assert [(r.admitted_quantity, r.reason) for r in sized.allocations] == [
         (9985, None),
@@ -763,33 +818,34 @@ def test_confirmed_sale_funds_the_purchase_at_the_same_close(basket):
 def test_suspended_member_skips_the_whole_basket(basket):
     prices = {(day, symbol): 10 for day in DAYS for symbol in BASKET}
     suspended = {(DAYS[1], BASKET[1]): {"tradable": False}}
-    rc, result, captured = basket(EQUAL, prices, events=suspended)
+    rc, result, captured = basket(EQUAL, prices, events=suspended, fill_timing="same_close")
     assert rc == 0
     tables = result.instances["strategy-1"].tables
     orders = tables["orders"].to_pylist()
-    # Nothing trades on the suspended close; the next review trades both legs.
-    assert [(str(o["trading_date"]), o["symbol"], o["filled_quantity"]) for o in orders] == [
-        (DAYS[2], BASKET[0], 4997),
-        (DAYS[2], BASKET[1], 4997),
+    assert [(str(o["trading_date"]), o["symbol"]) for o in orders[:2]] == [
+        (DAYS[0], BASKET[0]),
+        (DAYS[0], BASKET[1]),
     ]
+    assert all(str(o["trading_date"]) != DAYS[1] for o in orders)
     assert captured[1][1].sizing == ()
     skipped = [
         row for row in tables["decisions"].to_pylist() if str(row["execution_date"]) == DAYS[1]
     ]
     assert skipped
-    assert all(str(row["trading_date"]) == DAYS[0] for row in skipped)
+    assert all(str(row["trading_date"]) == DAYS[1] for row in skipped)
     assert all(json.loads(row["payload"])["skipped_suspended"] == [BASKET[1]] for row in skipped)
     assert not any(str(row["trading_date"]) == DAYS[1] for row in tables["fills"].to_pylist())
-    assert [len(r.sizing) for _, r in captured] == [0, 0, 1, 1]
+    assert [len(r.sizing) for _, r in captured] == [1, 0, 1, 1]
 
 
 def test_unpaid_dividend_stays_out_of_the_sizing_budget(basket):
     decisions = dict(EQUAL)
     decisions[DAYS[0]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
-    decisions[DAYS[1]] = [[BASKET[1], 1.0], [BASKET[0], 0.0]]
+    decisions[DAYS[1]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
     decisions[DAYS[2]] = [[BASKET[1], 1.0], [BASKET[0], 0.0]]
+    decisions[DAYS[3]] = [[BASKET[1], 1.0], [BASKET[0], 0.0]]
     events = {(DAYS[2], BASKET[0]): {"dividend": 0.5, "payment": DAYS[3]}}
-    rc, result, captured = basket(decisions, {}, events=events)
+    rc, result, captured = basket(decisions, {}, events=events, fill_timing="same_close")
     assert rc == 0
     tables = result.instances["strategy-1"].tables
     # Ex-date holdings earn the receivable; it is paid only on the payment date.
@@ -813,28 +869,32 @@ def test_unpaid_dividend_stays_out_of_the_sizing_budget(basket):
 def test_review_days_publish_at_the_last_warmup_close_and_none_plans_nothing(basket):
     reviews = (WARM[1], DAYS[1], DAYS[2])
     decisions = {WARM[1]: [[BASKET[0], 1.0], [BASKET[1], 0.0]], DAYS[1]: None, DAYS[2]: []}
-    rc, result, captured = basket(decisions, {}, warmup=2, review_days=reviews)
+    rc, result, captured = basket(
+        decisions, {}, warmup=2, review_days=reviews, fill_timing="next_close"
+    )
     assert rc == 0
     tables = result.instances["strategy-1"].tables
-    # The first review publishes at the last warmup close and trades at the
-    # first session; None publishes no plan; an empty selection liquidates.
     rows = tables["decisions"].to_pylist()
-    # The decision is dated by its review close; the id names the execution session.
     assert [
         (str(r["trading_date"]), r["decision_id"].split("#")[0], r["weight"]) for r in rows
     ] == [
-        (WARM[1], DAYS[0], 1.0),
-        (WARM[1], DAYS[0], 0.0),
-        (DAYS[2], DAYS[3], 0.0),
-        (DAYS[2], DAYS[3], 0.0),
+        (WARM[1], WARM[1], 1.0),
+        (WARM[1], WARM[1], 0.0),
+        (DAYS[2], DAYS[2], 0.0),
+        (DAYS[2], DAYS[2], 0.0),
     ]
+    assert captured[0][0] == date.fromisoformat(WARM[1])
+    assert tables["orders"].to_pylist()[0]["submitted_at"] == WARM[1] + "T16:00:00"
     assert [
         (str(r["trading_date"]), r["side"], r["fill_quantity"]) for r in tables["fills"].to_pylist()
     ] == [
         (DAYS[0], "BUY", 9995),
         (DAYS[3], "SELL", 9995),
     ]
-    assert [len(r.sizing) for _, r in captured] == [1, 0, 0, 1]
+    assert [len(r.sizing) for _, r in captured] == [1, 0, 0, 1, 0]
+    assert result.run["account_daily"][0]["equity"] == pytest.approx(99_950.02)
+    assert result.run["account_daily"][0]["idle_capital"] == pytest.approx(0)
+    assert result.run["total_metrics"]["total_return"] == pytest.approx(-0.0009996)
     # Two warm-up closes are visible at the first review; three closes afterwards.
     assert [json.loads(r["payload"])["rows"] for r in tables["decisions"].to_pylist()] == [
         4,
@@ -842,6 +902,59 @@ def test_review_days_publish_at_the_last_warmup_close_and_none_plans_nothing(bas
         6,
         6,
     ]
+
+
+def test_warmup_same_close_preserves_opening_execution_evidence(basket):
+    reviews = (WARM[1], DAYS[1], DAYS[2])
+    decisions = {WARM[1]: [[BASKET[0], 1.0], [BASKET[1], 0.0]], DAYS[1]: None, DAYS[2]: []}
+    rc, result, _ = basket(decisions, {}, warmup=2, review_days=reviews, fill_timing="same_close")
+    assert rc == 0
+    instance = result.instances["strategy-1"]
+    fills = instance.tables["fills"].to_pylist()
+    assert [(str(row["trading_date"]), row["side"], row["fill_quantity"]) for row in fills] == [
+        (WARM[1], "BUY", 9995),
+        (DAYS[2], "SELL", 9995),
+    ]
+    assert fills[0]["fee"] == pytest.approx(49.98)
+    orders = instance.tables["orders"].to_pylist()
+    assert [str(row["trading_date"]) for row in orders] == [WARM[1], DAYS[2]]
+    assert orders[0]["submitted_at"] == WARM[1] + "T16:00:00"
+    ledger = instance.tables["ledger"].to_pylist()
+    opening_commission = next(
+        row
+        for row in ledger
+        if row["entry_type"] == "COMMISSION" and row["source_id"] == fills[0]["fill_id"]
+    )
+    assert str(opening_commission["trading_date"]) == WARM[1]
+    daily = instance.tables["daily"].to_pylist()
+    assert [str(row["trading_date"]) for row in daily] == list(DAYS)
+    assert daily[0]["fees"] == 0
+    assert result.run["account_daily"][0]["equity"] == pytest.approx(99_950.02)
+    assert result.run["account_daily"][0]["idle_capital"] == pytest.approx(0)
+    assert result.run["total_metrics"]["total_return"] == pytest.approx(-0.0009996)
+    sizing = instance.tables["sizing"].to_pylist()
+    assert str(sizing[0]["trading_date"]) == WARM[1]
+    assert sizing[0]["symbol"] == BASKET[0]
+    assert instance.summary["fill_count"] == 2
+    assert instance.summary["total_fees"] == pytest.approx(99.96)
+
+
+@pytest.mark.parametrize("fill_timing", ["same_close", "next_close"])
+def test_warmup_review_admits_execution_costs(basket, fill_timing):
+    reviews = (WARM[1], DAYS[1], DAYS[2])
+    decisions = {WARM[1]: [[BASKET[0], 1.0], [BASKET[1], 0.0]], DAYS[1]: None, DAYS[2]: []}
+    rc, result, captured = basket(
+        decisions,
+        {},
+        warmup=2,
+        review_days=reviews,
+        fill_timing=fill_timing,
+        cost_source=True,
+    )
+    assert rc == 0
+    assert result is not None
+    assert captured[0][0] == date.fromisoformat(WARM[1])
+    assert captured[0][1].sizing[0].fees
 
 
 def test_decisions_carry_the_real_review_trace(basket):
@@ -857,10 +970,14 @@ def test_decisions_carry_the_real_review_trace(basket):
 def test_provider_daily_terms_are_consumed_before_data(basket):
     listings = {BASKET[0]: date.fromisoformat(WARM[0]), BASKET[1]: date.fromisoformat(WARM[0])}
     events = {(date.fromisoformat(DAYS[1]), BASKET[1]): {"tradable": False}}
-    rc, result, _ = basket(EQUAL, {}, terms=(listings, events))
+    rc, result, _ = basket(EQUAL, {}, terms=(listings, events), fill_timing="same_close")
     assert rc == 0
     orders = result.instances["strategy-1"].tables["orders"].to_pylist()
-    assert [str(o["trading_date"]) for o in orders] == [DAYS[2], DAYS[2]]
+    assert [(str(o["trading_date"]), o["symbol"]) for o in orders[:2]] == [
+        (DAYS[0], BASKET[0]),
+        (DAYS[0], BASKET[1]),
+    ]
+    assert all(str(o["trading_date"]) != DAYS[1] for o in orders)
     for bad in (
         ({BASKET[0]: "2024-12-26"}, {}),
         (listings, {(date.fromisoformat(DAYS[1]), BASKET[1]): {"split": 0}}),
@@ -934,7 +1051,7 @@ def test_unlisted_members_are_padded_only_once_they_have_a_bar(basket):
         (DAYS[3], BASKET[0], "SELL"),
         (DAYS[3], BASKET[1], "BUY"),
     ]
-    assert [len(r.sizing) for _, r in captured] == [0, 1, 0, 1]
+    assert [len(r.sizing) for _, r in captured] == [1, 0, 1, 1]
 
 
 def events_suspended_none():

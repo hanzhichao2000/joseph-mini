@@ -250,10 +250,10 @@ How orders travel:
   `next_close` fills at the following trading session's admitted daily close. Order commands carry
   `as_of` and order intent, never a fill policy. A `same_close` decision is look-ahead-sensitive;
   a `same_close` fill setting alone does not set that metadata.
-  In the funded daily-security (ETF and composed) `next_close` path the decision is recorded at
-  review session T close, and its order is materialized and submitted on execution session T+1 with
-  `as_of` at T+1 close. The explicitly configured execution-day `same_close` filler matches that
-  bar. Result metadata keeps `decision_timing` `next_close` and `look_ahead_sensitive` false.
+  In the funded daily-security (ETF and composed) `next_close` path the decision and its order
+  are recorded and submitted at review session T close with `as_of` at that close. The configured
+  gateway fills at T for `same_close` or the following trading session for `next_close`. Result
+  metadata keeps `decision_timing` `next_close` and `look_ahead_sensitive` false.
   At every window end, unresolved orders cancel with `window end`; open positions are valued and
   retained without finalization orders, extra fills or fees. Each instance summary's deterministic
   `warnings` list identifies retained positions with `window_end_open_positions`, or is empty.
@@ -274,9 +274,8 @@ How orders travel:
   reported before that is applied.
 - An order row carries `submitted_at`, normally the decision timestamp, `placed_at`, when the
   gateway placed the order, and `filled_at`. In the funded daily-security `next_close` path
-  `submitted_at` is the execution close, when the order is materialized. A decision row's
-  `timestamp` is the review close, while `execution_date` and the linked order's `trading_date`
-  name the execution session.
+  `submitted_at` and the command's `as_of` are the review close. A decision row's `timestamp` and
+  `execution_date` identify that review close; the gateway's fill policy determines `filled_at`.
 - A day that fails after its orders reached the gateway leaves the carried state at the previous
   successful day; a `TradingDayEngine` that saw such a day must be replaced before replaying.
 
@@ -676,16 +675,20 @@ Missing asset identity is rejected rather than inferred from a symbol.
 
 Each daily bar and its fields must arrive by the close. Missing sessions fail validation. ETF
 weight reviews set targets at the decision close; the unified funded execution path sizes the
-basket from marked equity and visible prices at the following close. Daily ETF and composed
+basket from marked equity and visible prices at that same close. Daily ETF and composed
 weight strategies use the unified funded weight replay and engine chain; no separate cash/ETF
 dedicated generator, legacy module or compatibility wrapper remains, while the daily-security
 terms and normalization path above is retained. The decision records the review close
-in `trading_date` and `timestamp` and the execution session in `execution_date`; the order is
-materialized and submitted at the execution session's close with `as_of` and `submitted_at`
-there and the execution-day session is explicitly configured with `fill_timing=same_close`, so its
-filler matches that execution bar rather than the review bar. The command carries no fill-policy
-field. The result metadata remains `decision_timing` `next_close` with `look_ahead_sensitive`
-false. Direct `DailySecurity` strategies with `next_close` are unsupported and rejected
+in `trading_date`, `timestamp` and `execution_date`; the order is materialized and submitted
+there with the same `as_of` and `submitted_at`. The configured `same_close` or `next_close`
+gateway then fills at that close or the following trading session's close. The command carries
+no fill-policy field. The result metadata remains `decision_timing` `next_close` with
+`look_ahead_sensitive` false. A review at the last warmup close can establish opening holdings
+before the first configured session. Its decision, sizing, orders, fills and ledger entries retain
+their actual warmup dates in the execution tables; daily and position rows remain within the
+configured window. Opening fees contribute to `total_fees` once and are not charged again to the
+first window day. Execution-cost admission includes these actual pre-window review dates.
+Direct `DailySecurity` strategies with `next_close` are unsupported and rejected
 before replay. The owner reserves cash including estimated fees.
 Admission trims each target to affordable whole units. If an execution-day recheck finds a
 submitted buy order unaffordable at the latest execution price and fees, the owner cancels that
@@ -783,11 +786,11 @@ session than the largest factor `lookback`, and that close plus the `lookback`
 before it form the first review. Further reviews fall every `N` sessions on the
 calendar. The final session has no next execution boundary and never reviews. After
 planning, `review_days` lists the review closes and `needs_review` answers from it;
-the daily executor runs `decide` at such a close and trades the result at the next
-session.
+the daily executor runs `decide` at such a close and immediately submits the resulting order
+intent. The gateway's `same_close` or `next_close` policy controls when it fills.
 
-The decisions table records the review close in `trading_date` and the planned
-execution session in `execution_date`. A suspended basket retains its decision
+The decisions table records the review close in `trading_date`, `timestamp` and
+`execution_date`. A suspended basket retains its decision
 and lists the affected instruments in the payload under `skipped_suspended`.
 No orders or sizing requests are generated for that basket. The sizing table
 links actual requests to each decision by ID and records both dates. The daily

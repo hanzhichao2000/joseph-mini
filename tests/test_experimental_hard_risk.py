@@ -431,7 +431,7 @@ def test_suspended_basket_skips_policy_admission(basket, monkeypatch):  # noqa: 
     prices = {(day, symbol): 10 for day in DAYS for symbol in BASKET}
     suspended = {(DAYS[1], BASKET[1]): {"tradable": False}}
 
-    rc, result, captured = basket(EQUAL, prices, events=suspended)
+    rc, result, captured = basket(EQUAL, prices, events=suspended, fill_timing="same_close")
 
     assert rc == 0
     assert calls == 0
