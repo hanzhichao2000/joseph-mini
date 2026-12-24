@@ -29,6 +29,7 @@ from joseph_dal import (
     is_selector as _is_selector,
 )
 from joseph_dal.exceptions import DalHostError
+from joseph_dal.pit_availability import summarize_pit_availability
 from joseph_dal.preflight import GapError, PreflightResult
 from joseph_dal.schemas import default_registry
 from joseph_dal.streaming import ScopedRevision, Stream, open_stream
@@ -648,9 +649,6 @@ def _dynamic_observation_instance(instance: _PlannedStrategy) -> bool:
     )
 
 
-_PIT_ACQUISITION_CLOCK = "actual_acquisition_clock"
-
-
 def _merge_source_counters(summaries: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     total: dict[str, Any] = {
         "attempts": 0,
@@ -700,32 +698,8 @@ def _merge_source_counters(summaries: Iterable[Mapping[str, Any]]) -> dict[str, 
 def _pit_availability_summary(
     capability: str, results: Sequence[PreflightResult]
 ) -> dict[str, int] | None:
-    counts: dict[str, int] = {}
-    seen: set[tuple[str, CoverageCell]] = set()
-    found = False
-    for admitted in results:
-        for scoped in admitted.revisions:
-            revision_id = scoped.revision.record.revision_id
-            fresh = frozenset(cell for cell in scoped.scope if (revision_id, cell) not in seen)
-            if not fresh:
-                continue
-            seen.update((revision_id, cell) for cell in fresh)
-            stream: Stream[AdmittedRevision, Any] = open_stream(
-                (ScopedRevision(scoped.revision, fresh, scoped.provider),), capability
-            )
-            try:
-                while stream.peek() is not None:
-                    row = stream.next()
-                    if not isinstance(row, Mapping):
-                        continue
-                    if "availability_convention" in row:
-                        found = True
-                    convention = row.get("availability_convention")
-                    label = _PIT_ACQUISITION_CLOCK if convention is None else str(convention)
-                    counts[label] = counts.get(label, 0) + 1
-            finally:
-                stream.close()
-    return dict(sorted(counts.items())) if found else None
+    summary = summarize_pit_availability(capability, results)
+    return None if summary is None else summary.get("availability_convention")
 
 
 def _build_prepare_report(

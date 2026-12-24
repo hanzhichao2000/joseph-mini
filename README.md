@@ -190,9 +190,13 @@ also report `pit_availability`, mapping each convention name to its admitted
 row count. Rows with `availability_convention` equal to `null` or missing are
 counted under `actual_acquisition_clock` whenever at least one row carries the
 field; `pit_availability` is omitted when no admitted row carries the field.
-Repeated admissions of the same revision cell count its rows once. This summary
-is data-quality metadata only: it never marks a field gap, triggers a re-query
-or rewrites row markers or provenance.
+Repeated admissions of the same revision cell count its rows once. DAL computes
+this summary from the rows its preflight already decoded and decodes only cells
+that preflight did not scan. Published manifest provenance carries the same
+summary per admission as `pit_availability`, with the observed `known_at`,
+`field_known_at` and `observed_at` ranges, built from preflight records without
+decoding rows. This summary is data-quality metadata only: it never marks a
+field gap, triggers a re-query or rewrites row markers.
 
 The command exits 0 when every applicable stage completed or
 only deferred stages remain, and non-zero when a stage failed or is unresolved.
