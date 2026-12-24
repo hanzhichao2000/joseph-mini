@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import re
 import sys
 from collections import Counter
@@ -31,7 +32,7 @@ from joseph_dal import (
 from joseph_dal.exceptions import DalHostError
 from joseph_dal.pit_availability import summarize_pit_availability
 from joseph_dal.preflight import GapError, PreflightResult
-from joseph_dal.schemas import default_registry
+from joseph_dal.schemas import CONTRACT_DAY, default_registry
 from joseph_dal.streaming import ScopedRevision, Stream, open_stream
 from joseph_dal.verify import AdmittedRevision
 
@@ -695,6 +696,50 @@ def _merge_source_counters(summaries: Iterable[Mapping[str, Any]]) -> dict[str, 
     return total
 
 
+class _RequiredMarginFieldError(BatchError):
+    pass
+
+
+def _missing_margin_field(row: Mapping[str, Any], name: str) -> bool:
+    value = row.get(name)
+    return (
+        value is None
+        or (isinstance(value, float) and math.isnan(value))
+        or name in (row.get("missing") or ())
+    )
+
+
+def _validate_weight_margin_fields(
+    admitted: PreflightResult, cells: set[CoverageCell], margin_class: str
+) -> None:
+    prefix = "hedge_" if margin_class == "hedging" else ""
+    required = (f"{prefix}margin_rate_long", f"{prefix}margin_rate_short")
+    for scoped in admitted.revisions:
+        wanted = scoped.scope & cells
+        if not wanted:
+            continue
+        scoped_decoder = getattr(scoped.provider, "iter_events_scoped", None)
+        if callable(scoped_decoder):
+            events = scoped_decoder(scoped.revision, CONTRACT_DAY, cells=wanted)
+        else:
+            events = (
+                (cell, stamp, row)
+                for cell, stamp, row in scoped.provider.iter_events(
+                    scoped.revision, CONTRACT_DAY
+                )
+                if cell in wanted
+            )
+        for cell, _, row in events:
+            for name in required:
+                if _missing_margin_field(row, name):
+                    raise _RequiredMarginFieldError(
+                        "missing required margin field for weight strategy: "
+                        f"capability={cell.capability_id}, symbol={row.get('symbol') or cell.symbol}, "
+                        f"day={cell.day.isoformat() if cell.day else None}, field={name}"
+                    )
+
+
+
 def _pit_availability_summary(
     capability: str, results: Sequence[PreflightResult]
 ) -> dict[str, int] | None:
@@ -878,6 +923,8 @@ def run_batch(
             _tracker=tracker,
         )
     except BatchError as exc:
+        if isinstance(exc, _RequiredMarginFieldError):
+            raise
         admission_cache = tracker["admission"]
         if not tracker["in_admission"] or admission_cache is None:
             raise
@@ -1408,6 +1455,16 @@ def _run_batch(
                     allow_manifest_subset=instance.uses_selector,
                     context=admission_cache.bar_context(cells, planning_history),
                 )
+                if declaration is not None and capability == CONTRACT_DAY:
+                    _validate_weight_margin_fields(
+                        admitted,
+                        {
+                            cell
+                            for cell in cells
+                            if cell.day is not None and start <= cell.day <= end
+                        },
+                        accounts[bindings[index - 1]].margin_class,
+                    )
                 if (
                     instance.security is not None
                     and declaration is not None
