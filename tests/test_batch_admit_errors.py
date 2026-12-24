@@ -11,6 +11,7 @@ from joseph_api import RevisionFile, RevisionRecord
 from joseph_dal import (
     SPOT_BAR,
     TRADING_CALENDAR,
+    AdmissionContext,
     CapabilityDeclaration,
     CoverageCell,
     discover_batch_providers,
@@ -169,6 +170,109 @@ def test_pinned_capabilities_use_independent_trusted_records_through_stream(tmp_
     state = _state(config, providers, base_dir=tmp_path)
     with pytest.raises(batch.BatchError, match="etf_daily_inputs"):
         read("etf_daily_inputs", state)
+
+
+@pytest.mark.parametrize("explicit_context", [False, True])
+def test_calendar_admission_preserves_corporate_action_records(
+    tmp_path, monkeypatch, explicit_context
+):
+    day = date(2025, 1, 2)
+    cells = {
+        SPOT_BAR: CoverageCell(SPOT_BAR, day, "X"),
+        TRADING_CALENDAR: CoverageCell(TRADING_CALENDAR, day, None),
+    }
+    provider_ids = {SPOT_BAR: "daily", TRADING_CALENDAR: "calendar"}
+    module = ModuleType("corporate_calendar_fixture")
+    module.DAL_PROVIDERS = {}
+    records = {}
+    for capability in (SPOT_BAR, TRADING_CALENDAR):
+        cell = cells[capability]
+
+        def make_provider(name, covered, capability_id):
+            class Provider:
+                provider_id = name
+                transports = ("file",)
+                requires_expected_record = True
+                single_revision = True
+                capabilities = (
+                    CapabilityDeclaration(
+                        capability_id=capability_id,
+                        schema_version="1",
+                        source="fixture",
+                        history_mode="by_date",
+                    ),
+                )
+
+                @staticmethod
+                def compatible(revision):
+                    return revision.record.capability_id == capability_id
+
+                @staticmethod
+                def coverage(revision):
+                    return Coverage("fixture", "1", frozenset({covered}), True)
+
+                @staticmethod
+                def iter_events(revision, requested):
+                    with revision.open_verified("data") as data:
+                        yield covered, datetime.combine(day, time(), UTC), json.load(data)
+
+            return Provider
+
+        module.DAL_PROVIDERS[provider_ids[capability]] = make_provider(
+            provider_ids[capability], cell, capability
+        )
+        root = tmp_path / provider_ids[capability]
+        root.mkdir()
+        payload = json.dumps({"capability": capability}).encode()
+        (root / "data").write_bytes(payload)
+        files = (RevisionFile(path="data", size=len(payload), digest=sha256(payload).hexdigest()),)
+        record = RevisionRecord(
+            capability_id=capability,
+            schema_version="1",
+            source="fixture",
+            revision_id=capability,
+            files=files,
+            content_digest=RevisionRecord.compute_content_digest(capability, "1", "fixture", files),
+        )
+        records[capability] = record
+        (root / "receipt.json").write_text(record.to_json())
+        (tmp_path / f"{provider_ids[capability]}.pin.json").write_text(record.to_json())
+
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    providers = discover_batch_providers([module])
+    data = _config(tmp_path, plugins=[module.__name__]).model_dump(mode="json")
+    data["dal"] = {
+        "sources": {capability: [provider_ids[capability]] for capability in cells},
+        "revisions": {capability: [provider_ids[capability]] for capability in cells},
+        "expected_records": {
+            capability: f"{provider_ids[capability]}.pin.json" for capability in cells
+        },
+        **({} if explicit_context else {"corporate_actions": {"source": SPOT_BAR}}),
+    }
+    config = batch.BatchConfig.model_validate(data)
+    state = _state(config, providers, base_dir=tmp_path)
+    context = AdmissionContext(corporate_actions=True) if explicit_context else None
+    provider, result = state.admit_single(
+        TRADING_CALENDAR,
+        {cells[TRADING_CALENDAR]},
+        tmp_path / "work",
+        context=context,
+    )
+    assert provider == "calendar"
+    assert result.revisions[0].scope == frozenset({cells[TRADING_CALENDAR]})
+
+    if not explicit_context:
+        del config.dal.expected_records[SPOT_BAR]
+        with pytest.raises(BatchError, match="corporate actions require one pinned spot-bar"):
+            _state(config, providers, base_dir=tmp_path).admit_single(
+                TRADING_CALENDAR, {cells[TRADING_CALENDAR]}, tmp_path / "missing"
+            )
+        config.dal.expected_records[SPOT_BAR] = tmp_path / "daily.pin.json"
+        (tmp_path / "daily.pin.json").write_text(records[TRADING_CALENDAR].to_json())
+        with pytest.raises(BatchError, match="expected record capability mismatch"):
+            _state(config, providers, base_dir=tmp_path).admit_single(
+                TRADING_CALENDAR, {cells[TRADING_CALENDAR]}, tmp_path / "conflict"
+            )
 
 
 def test_data_access_error_names_a_designed_dal_diagnostic(tmp_path, monkeypatch):

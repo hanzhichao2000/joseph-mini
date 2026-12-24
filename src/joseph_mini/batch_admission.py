@@ -288,7 +288,14 @@ class AdmissionState:
         if not normalized:
             raise BatchError("admission requires grouped capability demands")
         if expected_records is None:
-            expected_records = self._expected_subset(normalized)
+            corporate_actions = (
+                context.corporate_actions
+                if context is not None
+                else self.config.dal.corporate_actions is not None
+            ) or any(item.corporate_actions for item in (capability_contexts or {}).values())
+            expected_records = self._expected_subset(
+                self.config.dal.sources if corporate_actions else normalized
+            )
         request = self._request(
             normalized,
             work_dir,
