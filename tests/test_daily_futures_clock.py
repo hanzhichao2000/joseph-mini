@@ -1453,13 +1453,17 @@ def test_native_strategy_entries_replay_without_research_sources(tmp_path, monke
             "day": day,
             "subject": "CFFEX.IF",
             "product": "CFFEX.IF",
-            "symbol": "CFFEX.IF2502",
+            "symbol": symbol,
             "listing_date": "2024-06-01",
             "maturity_date": "2025-02-21",
             "timestamp": shanghai(day, "17:00"),
             "known_at": shanghai(day, "17:00"),
         }
         for day in trading_days()
+        for symbol in ("CFFEX.IF2502", "CFFEX.IF2503")
+    ]
+    data["execution-costs"] = [
+        row for row in data["execution-costs"] if row["symbol"] != "CFFEX.IH2502"
     ]
     sources = {
         cap: ["fixture"]

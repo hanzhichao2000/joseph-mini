@@ -8,7 +8,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from itertools import groupby
 from math import isclose, isfinite
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 from zoneinfo import ZoneInfo
 
 from joseph_mini.as_of import _visible_row
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from joseph_mini.batch import TargetBuilder
     from joseph_mini.batch_replay import ReplayDay
 from joseph_mini.trading.models import Bar, Position
+from joseph_mini.trading.position import MarginRates
 
 CONTRACT_BARS = FUTURE_BAR_MINUTE
 CONTRACT_DAY = FUTURE_BAR
@@ -259,6 +260,7 @@ class _BarInput(NamedTuple):
     point: bool
     limit_up: float | None
     limit_down: float | None
+    interval: int
 
 
 @dataclass
@@ -275,6 +277,8 @@ class WeightReplay:
     calendar: tuple[date, ...] = ()
     settlement_cutoffs: Mapping[date, datetime] | None = None
     session_close: Mapping[date, datetime] | None = None
+    bar_interval: int = FUTURE_BAR_MINUTE_INTERVAL
+    margin_class: Literal["speculative", "hedging"] = "speculative"
     zone: ZoneInfo = field(init=False)
     bars: dict[tuple[date, datetime, str], Bar] = field(default_factory=dict, init=False)
     _bar_rows: dict[tuple[date, datetime, str], Mapping[str, Any]] = field(
@@ -578,13 +582,32 @@ class WeightReplay:
         # Timestamp order does not imply trading-day order when night sessions overlap.
         grouped: dict[date, list[tuple[tuple[date, datetime, str], Mapping[str, Any]]]] = {}
         seen: set[tuple[date, datetime, str]] = set()
+        cell_intervals: dict[tuple[date, Any], set[int]] = {}
         for row in rows:
             day = self._row_day(row)
+            if not row.get("_point_observation", False):
+                interval = row.get("interval", self.bar_interval)
+                if type(interval) is not int or interval <= 0:
+                    raise WeightStrategyError(f"invalid {CONTRACT_BARS} interval {interval!r}")
+                cell = (day, row.get("subject", row.get("product")))
+                cell_intervals.setdefault(cell, set()).add(interval)
             key = (day, self._local(row["timestamp"]), row["symbol"])
             if key in seen:
                 raise WeightStrategyError("duplicate contract bar")
             seen.add(key)
             grouped.setdefault(day, []).append((key, row))
+        for (day, subject), intervals in cell_intervals.items():
+            listed = ", ".join(map(str, sorted(intervals)))
+            if len(intervals) > 1:
+                raise WeightStrategyError(
+                    f"{CONTRACT_BARS} cell {subject} on {day} carries rows of several intervals: "
+                    f"{listed}"
+                )
+            if intervals != {self.bar_interval}:
+                raise WeightStrategyError(
+                    f"{CONTRACT_BARS} cell {subject} on {day} has row interval {listed} that "
+                    f"differs from the instance bar interval {self.bar_interval}"
+                )
         for session in () if self._incremental_bars else self._bar_inputs.keys() - grouped.keys():
             del self._bar_inputs[session]
             del self._bar_snapshots[session]
@@ -616,6 +639,7 @@ class WeightReplay:
                     row.get("_point_observation", False),
                     row.get("_limit_up"),
                     row.get("_limit_down"),
+                    row.get("interval", self.bar_interval),
                 )
                 for key, row in session_rows
             ]
@@ -656,7 +680,7 @@ class WeightReplay:
                     open_time=(
                         row.timestamp
                         if row.point
-                        else row.timestamp - timedelta(minutes=FUTURE_BAR_MINUTE_INTERVAL)
+                        else row.timestamp - timedelta(minutes=row.interval)
                     ),
                     trading_date=session,
                     symbol=row.symbol,
@@ -1056,32 +1080,27 @@ class WeightReplay:
         settlement_cutoff = self._aware(settlement_timestamp)
         settlement_prices = self._settlement_prices(day_rows, required, day, settlement_cutoff)
         fill_cutoff = self._aware(min(stamps, default=settlement_timestamp))
-        post_rates: dict[str, float] = {}
+        post_rates: dict[str, MarginRates] = {}
         if post_close and opportunity_times:
             index = self.calendar.index(day)
             if index + 1 < len(self.calendar):
                 next_day = self.calendar[index + 1]
                 decision_cutoff = self._aware(min(opportunity_times))
                 post_rates = {
-                    name: float(
-                        self._economic_field(next_day, name, "margin_rate", decision_cutoff)
-                    )
-                    for name in required
+                    name: self._margin_rates(next_day, name, decision_cutoff) for name in required
                 }
         rates = {
             name: (
                 post_rates[name]
                 if post_close and name not in carried and name in post_rates
-                else float(self._economic_field(day, name, "margin_rate", settlement_cutoff))
+                else self._margin_rates(day, name, settlement_cutoff)
             )
             for name in required
         }
         initial_rates = (
             {
                 name: (
-                    float(self._economic_field(day, name, "margin_rate", fill_cutoff))
-                    if name in carried
-                    else rates[name]
+                    self._margin_rates(day, name, fill_cutoff) if name in carried else rates[name]
                 )
                 for name in required
             }
@@ -1102,10 +1121,7 @@ class WeightReplay:
             fill_margin_rates=(
                 initial_rates
                 if post_close
-                else {
-                    name: float(self._economic_field(day, name, "margin_rate", fill_cutoff))
-                    for name in required
-                }
+                else {name: self._margin_rates(day, name, fill_cutoff) for name in required}
             ),
             decision_times=opportunity_times if post_close else (),
             post_settlement_margin_rates=post_rates,
@@ -1119,6 +1135,13 @@ class WeightReplay:
             else None
         )
         return {name: self._bar(day, timestamp, name, as_of) for name in sorted(managed)}
+
+    def _margin_rates(self, day: date, contract: str, as_of: datetime) -> MarginRates:
+        prefix = "hedge_" if self.margin_class == "hedging" else ""
+        return MarginRates(
+            long=float(self._economic_field(day, contract, f"{prefix}margin_rate_long", as_of)),
+            short=float(self._economic_field(day, contract, f"{prefix}margin_rate_short", as_of)),
+        )
 
     def _economic_field(self, day: date, contract: str, name: str, as_of: datetime) -> Any:
         key = (day, contract, name)

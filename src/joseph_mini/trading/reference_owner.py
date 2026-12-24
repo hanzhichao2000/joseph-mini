@@ -50,7 +50,12 @@ from joseph_mini.trading.models import (
     require_fixed_quantity,
 )
 from joseph_mini.trading.oms import OrderManager, OrderSnapshot
-from joseph_mini.trading.position import PositionManager
+from joseph_mini.trading.position import (
+    Direction,
+    PositionManager,
+    leg_margin_rate,
+    margin_rate_values,
+)
 
 if TYPE_CHECKING:
     from joseph_mini.experimental.hard_risk import HardRiskPolicy
@@ -171,8 +176,8 @@ class _OwnerRiskEconomics:
     def multiplier(self, symbol: str) -> float:
         return self._multipliers[symbol]
 
-    def margin_rate(self, symbol: str) -> float:
-        return self._fill_rates[symbol]
+    def margin_rate(self, symbol: str, direction: Direction) -> float:
+        return leg_margin_rate(self._fill_rates[symbol], direction)
 
     def estimate_price(self, side: str, mark: float) -> float:
         return float(self._snapshot.estimate_price(side, mark))
@@ -273,7 +278,7 @@ class MiniReferenceOrderOwner:
                     gross = (
                         day.latest_bars[symbol].close * position.quantity * day.multipliers[symbol]
                     )
-                    required = gross * day.fill_rates[symbol]
+                    required = gross * leg_margin_rate(day.fill_rates[symbol], position.direction)
                     if required > position.margin:
                         held[index] = position.model_copy(update={"margin": required})
         long_hold = short_hold = 0.0
@@ -398,7 +403,9 @@ class MiniReferenceOrderOwner:
             long_hold=long_hold,
             short_hold=short_hold,
             multiplier=day.multipliers[order.symbol],
-            margin_rate=day.fill_rates[order.symbol],
+            margin_rate=leg_margin_rate(
+                day.fill_rates[order.symbol], "LONG" if order.side == "BUY" else "SHORT"
+            ),
             margin_basis=day.margin_basis,
             leverage_limit=day.leverage_limit,
             fee=fee,
@@ -430,7 +437,7 @@ class MiniReferenceOrderOwner:
         config = day.cost_inputs.cost(symbol, day.trading_date, at)
         if config is None or config.symbol != symbol or config.trading_date != day.trading_date:
             raise ValueError("missing or mismatched funded cost input")
-        if day.multipliers[symbol] != 1 or day.fill_rates[symbol] != 0:
+        if day.multipliers[symbol] != 1 or any(margin_rate_values(day.fill_rates[symbol])):
             raise ValueError("funded orders require unit multipliers and zero margin")
         if isinstance(config.multiplier, bool) or config.multiplier != 1:
             raise ValueError(
@@ -650,7 +657,9 @@ class MiniReferenceOrderOwner:
                     max(bar.close, self.estimate_price(order.side, bar.close)),
                     max(price, self.estimate_price(order.side, price)),
                     day.multipliers[order.symbol],
-                    day.fill_rates[order.symbol],
+                    leg_margin_rate(
+                        day.fill_rates[order.symbol], "LONG" if order.side == "BUY" else "SHORT"
+                    ),
                     account,
                 )
 

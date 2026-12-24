@@ -43,7 +43,12 @@ from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.ledger import EntryType, LedgerEntry, LedgerStore
 from joseph_mini.trading.models import Bar, Fill, Order, Position, require_fixed_quantity
 from joseph_mini.trading.oms import OrderSnapshot, OrderStatus
-from joseph_mini.trading.position import PositionManager
+from joseph_mini.trading.position import (
+    MarginRate,
+    PositionManager,
+    leg_margin_rate,
+    margin_rate_values,
+)
 from joseph_mini.trading.settlement import settle_day
 from joseph_mini.trading.sizing import PositionSizer, SizingTarget
 from joseph_mini.trading.target_execution import plan_target_execution, plan_target_legs
@@ -454,11 +459,11 @@ def replay_day(
     events: Sequence[tuple[Order, Bar]],
     initial_capital: float,
     multiplier: float | Mapping[str, float],
-    margin_rate: float | Mapping[str, float],
+    margin_rate: MarginRate | Mapping[str, MarginRate],
     cost_inputs: CostInputs,
     settlement_price: float | Mapping[str, float],
     settlement_timestamp: datetime,
-    margin_rates: Mapping[str, float] | None = None,
+    margin_rates: Mapping[str, MarginRate] | None = None,
     should_submit: Callable[[Order, Bar, tuple[Fill, ...]], bool] | None = None,
     _ledger: LedgerStore | None = None,
     _positions: PositionManager | None = None,
@@ -475,7 +480,7 @@ def replay_day(
     _funded: bool = False,
     _decision_bars_to_feed: bool = True,
     _decision_times: Sequence[datetime] | None = None,
-    _post_settlement_rates: Mapping[str, float] | None = None,
+    _post_settlement_rates: Mapping[str, MarginRate] | None = None,
     _bars: Sequence[Mapping[str, Bar]] | None = None,
     _economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
     _on_opportunity: TargetCallback | None = None,
@@ -523,7 +528,7 @@ def replay_day(
     if _owner is not None:
         symbols.update(getattr(_owner, "open_symbols", lambda: frozenset())())
     multipliers: dict[str, float] = {}
-    fill_rates: dict[str, float] = {}
+    fill_rates: dict[str, MarginRate] = {}
     for symbol in symbols:
         try:
             m = multiplier[symbol] if isinstance(multiplier, Mapping) else multiplier
@@ -531,7 +536,11 @@ def replay_day(
         except KeyError as exc:
             raise ValueError("missing per-contract economics") from exc
         try:
-            valid = isfinite(m) and m > 0 and isfinite(r) and 0 <= r <= 1
+            valid = (
+                isfinite(m)
+                and m > 0
+                and all(isfinite(value) and 0 <= value <= 1 for value in margin_rate_values(r))
+            )
         except TypeError as exc:
             raise ValueError("invalid economics") from exc
         if not valid:
@@ -567,12 +576,12 @@ def replay_day(
                 not _integer_lots
                 or not _next_close
                 or _economic_updates
-                or rate != 0
-                or fill_rates[symbol] != 0
+                or any(margin_rate_values(rate))
+                or any(margin_rate_values(fill_rates[symbol]))
                 or multipliers[symbol] != 1
             ):
                 raise ValueError("invalid funded instrument economics")
-        elif not isfinite(rate) or not 0 < rate <= 1:
+        elif any(not isfinite(value) or not 0 < value <= 1 for value in margin_rate_values(rate)):
             raise ValueError("invalid settlement margin rate")
     for mapping in _bars or ():
         for bar in mapping.values():
@@ -1196,7 +1205,11 @@ def replay_day(
                         if isfinite(value)
                     )
                     bar = opportunity[symbol]
-                    unit_margin = bar.close * multipliers[symbol] * fill_rates[symbol]
+                    unit_margin = (
+                        bar.close
+                        * multipliers[symbol]
+                        * leg_margin_rate(fill_rates[symbol], "LONG" if quantity > 0 else "SHORT")
+                    )
                     config = context.cost(symbol, bar.timestamp)
                     unit_fee = bar.close * config.multiplier * config.rate + config.fixed_per_lot
                     if not isfinite(unit_margin) or not isfinite(unit_fee) or unit_fee < 0:
@@ -1597,7 +1610,7 @@ class TradingDayEngine:
         *,
         initial_capital: float,
         multiplier: float | Mapping[str, float],
-        margin_rate: float | Mapping[str, float],
+        margin_rate: MarginRate | Mapping[str, MarginRate],
         cost_inputs: CostInputs,
         fill_timing: str | None = None,
         session_admission: bool = False,
@@ -1700,7 +1713,7 @@ class TradingDayEngine:
         opportunities: Sequence[tuple[str, float, set[str], Mapping[str, Bar]]] | None = None,
         settlement_price: float | Mapping[str, float],
         settlement_timestamp: datetime,
-        margin_rates: Mapping[str, float] | None = None,
+        margin_rates: Mapping[str, MarginRate] | None = None,
         finalize: bool = False,
         next_open: bool = False,
         contract_bars: Sequence[Mapping[str, Bar]] | None = None,
@@ -1740,7 +1753,7 @@ class TradingDayEngine:
         opportunities: Sequence[tuple[str, float, set[str], Mapping[str, Bar]]] | None = None,
         settlement_price: float | Mapping[str, float],
         settlement_timestamp: datetime,
-        margin_rates: Mapping[str, float] | None = None,
+        margin_rates: Mapping[str, MarginRate] | None = None,
         finalize: bool = False,
         next_open: bool = True,
         next_close: bool = False,
@@ -1748,7 +1761,7 @@ class TradingDayEngine:
         security_actions: Mapping[str, Mapping[str, Any]] | None = None,
         decision_bars_to_feed: bool = True,
         post_settlement_decision_times: Sequence[datetime] | None = None,
-        post_settlement_margin_rates: Mapping[str, float] | None = None,
+        post_settlement_margin_rates: Mapping[str, MarginRate] | None = None,
         contract_bars: Sequence[Mapping[str, Bar]] | None = None,
         economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
         portfolio_transfer: float = 0.0,
@@ -1808,8 +1821,9 @@ class TradingDayEngine:
         if post_settlement_margin_rates is not None and (
             post_settlement_decision_times is None
             or any(
-                not isfinite(rate) or not 0 < rate <= 1
+                not isfinite(value) or not 0 < value <= 1
                 for rate in post_settlement_margin_rates.values()
+                for value in margin_rate_values(rate)
             )
         ):
             raise ValueError("invalid post-settlement margin rates")
@@ -2052,7 +2066,7 @@ class TradingDayEngine:
         events: Sequence[tuple[Order, Bar]],
         settlement_price: float | Mapping[str, float],
         settlement_timestamp: datetime,
-        margin_rates: Mapping[str, float] | None = None,
+        margin_rates: Mapping[str, MarginRate] | None = None,
         should_submit: Callable[[Order, Bar, tuple[Fill, ...]], bool] | None = None,
     ) -> DayResult:
         if self._funded:

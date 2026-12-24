@@ -663,6 +663,10 @@ def test_null_instance_and_opening_share(tmp_path, monkeypatch, weight, requeste
     data = _selector_data_with_null_on(None)
     for row in data["future-bar"]:
         row["margin_rate"] = 1.0
+        row["margin_rate_long"] = row["margin_rate"]
+        row["margin_rate_short"] = row["margin_rate"]
+        row["hedge_margin_rate_long"] = row["margin_rate"]
+        row["hedge_margin_rate_short"] = row["margin_rate"]
     for day in ("2024-12-31", "2025-01-02"):
         known = f"{day}T07:00:00+00:00"
         data["future-contract-catalog"].append(
@@ -843,6 +847,10 @@ def test_session_funding_moves_only_idle_principal(tmp_path, monkeypatch, first_
             data[capability].append(clone)
     for row in data["future-bar"]:
         row["margin_rate"] = 1.0
+        row["margin_rate_long"] = row["margin_rate"]
+        row["margin_rate_short"] = row["margin_rate"]
+        row["hedge_margin_rate_long"] = row["margin_rate"]
+        row["hedge_margin_rate_short"] = row["margin_rate"]
     for capability in ("example-bars", "future-bar-minute"):
         for row in data[capability]:
             if row["day"] == "2025-01-03" and row["subject"] == "IF":
@@ -953,6 +961,10 @@ def test_filled_flat_reopens_at_current_session_share(tmp_path, monkeypatch):
             data[capability].append(clone)
     for row in data["future-bar"]:
         row["margin_rate"] = 1.0
+        row["margin_rate_long"] = row["margin_rate"]
+        row["margin_rate_short"] = row["margin_rate"]
+        row["hedge_margin_rate_long"] = row["margin_rate"]
+        row["hedge_margin_rate_short"] = row["margin_rate"]
     config_path = _selector_config(build, data)
     config = yaml.safe_load(config_path.read_text())
     config["strategies"].append(
@@ -998,11 +1010,14 @@ def _shfe_selector_data():
         row["symbol"] = row["symbol"].replace("CFFEX.IF", "SHFE.rb")
     for row in data["example-bars"]:
         row.update(subject="SHFE.rb", symbol="SHFE.rb")
+    data["execution-costs"] = [
+        row for row in data["execution-costs"] if row["symbol"] != "CFFEX.IH2502"
+    ]
     for row in data["execution-costs"]:
         row["symbol"] = row["symbol"].replace("CFFEX.IF", "SHFE.rb")
     data["future-contract-catalog"] = []
     data["contract-observation"] = []
-    for day in ("2024-12-31", "2025-01-02"):
+    for day in ("2024-12-31", "2025-01-02", "2025-01-03"):
         known = f"{day}T07:00:00+00:00"
         for symbol, oi, volume, close, maturity in (
             ("SHFE.rb2502", 1000, 10, 3000, "2025-02-21"),

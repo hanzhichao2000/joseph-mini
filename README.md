@@ -71,7 +71,8 @@ The former Mini allocation class path is rejected. Historical short policies
 inputs. Registered class paths are checked without importing arbitrary names.
 The reference owner uses whole lots and accepts
 an optional positive account `leverage_limit`. Only a virtual account can opt
-into `fractional_diagnostic: true`. These are hypothetical units.
+into `fractional_diagnostic: true`. These are hypothetical units. Futures accounts choose
+`margin_class` (`speculative` or `hedging`); see weight replay below.
 Each historical instance has a separate execution ledger, without order netting.
 A physical account here is a local simulation. Map each logical ID to a distinct
 simulation route via the JSON object `JOSEPH_MINI_SIMULATED_ROUTES`. Overlapping
@@ -113,6 +114,97 @@ and data errors fail the run.
 
 Calendar planning accepts a shorter leading history when the available calendar
 is contiguous and supplies every requested warm-up session.
+
+### Prepare the cache without replay
+
+Run `joseph batch --path-config config.yaml --prepare-only` to admit the data a
+normal run needs before replay without running the batch. Do not pass
+`--dir-output` with `--prepare-only`; `--dir-output` stays required without it.
+Both combinations are checked as usage errors before any data access. The flag
+performs the same calendar planning, pinned and window pre-admissions, decision
+clock, per-instance demand and execution-cost admissions, plus whole-window
+catalog and minute cells that replay would otherwise admit day by day. Product
+`future-bar`/`future-bar-minute` and day-only `execution-costs` admissions carry
+the planning `session_days` (warm-up plus formal sessions) on `AdmissionContext`
+(and day-only costs carry `strategy.products` via `catalog_products`) so DAL can
+bind T-dated catalog contracts. Selector daily physical-execution strategies
+prepare their selected, still-listed and declared physical cells instead of
+unread product minute cells. It refuses uncached (`cache: false` or
+in-memory) providers because there is no cache to prepare, and it never reserves
+or publishes an output directory, runs strategy decisions or orders, or strips
+PIT availability markers.
+
+Standard output carries exactly one JSON report. It has `status` (`prepared`,
+`partial` or `failed`), `window`, ordered `stages` (`name` and `status`: `completed`,
+`skipped` for stages that do not apply, `deferred`, `failed` or `unresolved`),
+`capabilities` (cell count, revision IDs and status per admitted capability,
+summarized from calendar, pinned, window and demand admissions),
+`deferred` (genuinely optional scopes left for a later run, with capability,
+count and reason; empty when none remain) and `read_policy` (the single observed
+admission policy, or null when none or several policies were observed), plus DAL
+cache provenance when present. Only instances with a dynamic selector without
+selection evidence get an `observation-admission` stage; pure fixed composites
+and fixed contracts never do. For such selectors, preparation admits T-1 catalog
+and T-1 observations at replay's cutoff on the replay calendar and calls DAL's
+`resolve` per day with the instance identity. `Resolved` contracts and the optional
+per-strategy `prepare_coverage` list of canonical physical contracts (such as
+initial-position, open-order or external-instrument declarations) are covered by
+the product bar/minute cells replay reads (or standalone physical cells for
+physical-execution paths); `NormalNull` is an empty selection and `DataError`
+fails without substitution. `observation-admission` is `completed`
+only when observation admission and per-day `resolve` both finish. Missing required
+observation/selection scope or a coverage/catalog conflict is `unresolved` (or
+`failed`) with `status` not `prepared` and non-zero exit. `prepare_coverage`
+defaults to `[]`, is never passed to strategy factories/decisions or injected into
+trading state (and its empty value does not assert flat/no-order state), never
+triggers duplicate physical bar/minute fetches beyond DAL's T-dated product binding,
+and does not roll expired selections forward.
+
+When preflight manifests carry `source_counters`, each capability entry includes
+`source_counters` merged across that capability's admissions, and the report
+includes a top-level `source_counters` aggregate across all of them; both are
+omitted when no manifest reports them. `source_counters` comes only from the
+plugin transport sink and reports `attempts` (physical transport requests, with
+`by_outcome` `ok`/`failed` and `by_endpoint` counts), `pages`, `retries`,
+`initial`, `batch_sizes` (`min`, `max`, `sum`), `live_client_constructions`,
+`dispatches` and `observed_dispatches` (DAL-side sink counters, never vendor
+calls), and `measured`. `measured` is true only when every dispatch reported at
+least one transport attempt (`observed_dispatches == dispatches`); a warm
+preparation served from cache therefore reports `measured: true` with zero
+attempts, constructions and dispatches, while an uninstrumented provider
+reports `measured: false` rather than substituting dispatch counts as provider
+calls. `batch_sizes.min` is the smallest batch size among summaries with
+attempts (0 when no attempt was recorded). Transport counters from failed
+admission attempts whose preflight manifests report `source_counters` (such as
+a calendar-prefix admission retried with a trimmed suffix, or a failed stage)
+are merged once per failed admission into the global aggregate and into that
+capability's `source_counters` when reported there, without adding their rows
+or revisions to admitted capabilities. If a DAL `AdmissionError` or
+`DalHostError` carries no counters itself, only its direct inner exception's
+manifest is read once; a failed admission that dispatched but has no usable
+counter report is marked unmeasured (`measured: false`) rather than measured
+with zero attempts.
+
+Capabilities whose admitted rows carry the row field `availability_convention`
+also report `pit_availability`, mapping each convention name to its admitted
+row count. Rows with `availability_convention` equal to `null` or missing are
+counted under `actual_acquisition_clock` whenever at least one row carries the
+field; `pit_availability` is omitted when no admitted row carries the field.
+Repeated admissions of the same revision cell count its rows once. This summary
+is data-quality metadata only: it never marks a field gap, triggers a re-query
+or rewrites row markers or provenance.
+
+The command exits 0 when every applicable stage completed or
+only deferred stages remain, and non-zero when a stage failed or is unresolved.
+Uncached-provider refusal and usage errors exit non-zero with a diagnostic on
+standard error instead.
+
+Preparation is only complete when a separate normal process can reuse it. After
+`--prepare-only` exits 0, run `joseph batch --path-config config.yaml --dir-output warm/`
+in a new process against the same configuration and cache. Every stage marked
+`completed` reads from cache without fetching upstream data, and a fixed-contract
+configuration runs warm without source calls and produces the same economic
+results as a cold run.
 
 ## Replay an archived diagnostic capture
 
@@ -161,6 +253,15 @@ How orders travel:
   At every window end, unresolved orders cancel with `window end`; open positions are valued and
   retained without finalization orders, extra fills or fees. Each instance summary's deterministic
   `warnings` list identifies retained positions with `window_end_open_positions`, or is empty.
+- A weight strategy whose clock is `future-bar-minute` gets framework execution bars at the
+  clock's declared interval, and each replay bar starts one row interval before its end. Cells of
+  1-minute and 5-minute intervals of one product coexist in a batch as separate cells with separate
+  revisions and provenance. Selector, window and pinned admission demand the same interval. One
+  demand mixing intervals is refused at admission, before any session runs; rows of several
+  intervals inside one admitted cell fail as a data-integrity error naming the cell and intervals. When one instance's clock, framework bars
+  and strategy minute demands do not share one interval, the run completes and a
+  `minute_interval_mismatch` entry naming each capability, interval and demanding component is
+  added to that instance's `warnings` and printed to stderr; a single-interval instance has none.
 - The legs of a roll leave together, the closing legs first and the opening leg waiting for them;
   an opening leg whose closing leg did not fill is cancelled with `dependency unfilled`.
 - A cancelled order's published reason is the owner's when the risk re-check asked for the
@@ -359,9 +460,20 @@ do not extend replay or expose future bars.
 
 Weight replay uses the latest positive settlement published for that contract and trading day
 by the engine's settlement cutoff. If a required price is unavailable at that cutoff, replay
-reports a settlement gap. Settlement also requires the contract multiplier and margin rate
-visible at that cutoff. Intraday margin uses the rate already visible at the first replay
-event of the session. Contracts the engine does not use need no settlement inputs.
+reports a settlement gap. Settlement also requires the contract multiplier and the margin
+rates visible at that cutoff. Intraday margin uses the rates already visible at the first
+replay event of the session. Contracts the engine does not use need no settlement inputs.
+
+Margin is exact per contract, position direction and account class. Each account sets
+`margin_class: speculative` (default) or `hedging`. A speculative account reads the
+`future-bar` fields `margin_rate_long` and `margin_rate_short`; a hedging account reads
+`hedge_margin_rate_long` and `hedge_margin_rate_short`. Every field is a ratio of notional
+with its own availability clock. A long leg uses the long rate and a short leg the short
+rate when opening, reducing, closing, and revalued at settlement. A missing or not yet
+visible field fails the run with an error naming it; the generic `margin_rate` and the
+other direction's rate are never substituted. Engine callers that pass an explicit scalar
+or per-symbol `margin_rate` apply that value to both directions, and `MarginRates(long,
+short)` supplies a pair.
 
 ## Historical portfolio volatility
 

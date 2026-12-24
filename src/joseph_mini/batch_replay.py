@@ -20,6 +20,7 @@ from joseph_mini.trading.day_engine import (
 )
 from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.models import Bar, Position
+from joseph_mini.trading.position import MarginRate
 from joseph_mini.trading.sizing import PositionSizer
 
 
@@ -35,14 +36,14 @@ PostSettlementResizeTarget = Callable[[int, str, float, bool, bool, float], floa
 class ReplayDay:
     opportunities: Sequence[tuple[str, float, set[str], Mapping[str, Bar]]]
     settlement_price: Mapping[str, float]
-    margin_rates: Mapping[str, float]
+    margin_rates: Mapping[str, MarginRate]
     multiplier: Mapping[str, float]
     settlement_timestamp: datetime
     bars: Sequence[Mapping[str, Bar]] = ()
     economic_updates: Mapping[datetime, Mapping[str, float]] = field(default_factory=dict)
-    fill_margin_rates: Mapping[str, float] = field(default_factory=dict)
+    fill_margin_rates: Mapping[str, MarginRate] = field(default_factory=dict)
     decision_times: Sequence[datetime] = ()
-    post_settlement_margin_rates: Mapping[str, float] = field(default_factory=dict)
+    post_settlement_margin_rates: Mapping[str, MarginRate] = field(default_factory=dict)
     security_actions: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     lot_size: int | None = None
     suspended: tuple[str, ...] = ()
@@ -69,7 +70,7 @@ class Engine(Protocol):
         opportunities: Sequence[tuple[str, float, set[str], Mapping[str, Bar]]] | None = None,
         settlement_price: float | Mapping[str, float],
         settlement_timestamp: datetime,
-        margin_rates: Mapping[str, float] | None = None,
+        margin_rates: Mapping[str, MarginRate] | None = None,
         finalize: bool = False,
         next_open: bool = True,
         next_close: bool = False,
@@ -77,7 +78,7 @@ class Engine(Protocol):
         security_actions: Mapping[str, Mapping[str, Any]] | None = None,
         decision_bars_to_feed: bool = True,
         post_settlement_decision_times: Sequence[datetime] | None = None,
-        post_settlement_margin_rates: Mapping[str, float] | None = None,
+        post_settlement_margin_rates: Mapping[str, MarginRate] | None = None,
         contract_bars: Sequence[Mapping[str, Bar]] | None = None,
         economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
         portfolio_transfer: float = 0.0,
@@ -113,9 +114,9 @@ class EngineDay:
     post_settlement_resize_target: PostSettlementResizeTarget | None = None
     funding_timestamp: datetime | None = None
     post_settlement_decision_times: Sequence[datetime] | None = None
-    post_settlement_margin_rates: Mapping[str, float] | None = None
+    post_settlement_margin_rates: Mapping[str, MarginRate] | None = None
     contract_bars: Sequence[Mapping[str, Bar]] | None = None
-    margin_rates_update: Mapping[str, float] | None = None
+    margin_rates_update: Mapping[str, MarginRate] | None = None
     decision_views: Mapping[datetime, Any] | None = None
     strict_session_order: bool | None = None
     liquidation_timestamp: datetime | None = None
@@ -131,10 +132,10 @@ def create_replay_engine(
     session_admission: bool,
     execution: Any | None = None,
     route: bool = True,
-) -> tuple[TradingDayEngine, dict[str, float], dict[str, float]]:
+) -> tuple[TradingDayEngine, dict[str, float], dict[str, MarginRate]]:
     """Create the engine and the economics maps its scheduler updates per day."""
     multiplier: dict[str, float] = {}
-    margin_rates: dict[str, float] = {}
+    margin_rates: dict[str, MarginRate] = {}
     feed = GatewayFeed()
     params = dict(config.trading_gateway.params)
     engine = TradingDayEngine(
@@ -166,7 +167,7 @@ class ReplayScheduler:
         self,
         engine: Engine,
         multiplier: dict[str, float],
-        margin_rates: dict[str, float],
+        margin_rates: dict[str, MarginRate],
     ) -> None:
         self._engine = engine
         self.multiplier = multiplier
@@ -232,7 +233,7 @@ def run_direct_days(
     days: Sequence[date],
     plans: Mapping[date, Callable[[tuple[Position, ...]], ReplayDay]],
     multiplier: dict[str, float],
-    margin_rates: dict[str, float],
+    margin_rates: dict[str, MarginRate],
     settings: _DecisionSettings,
     progress: ReplayProgress | None = None,
 ) -> tuple[tuple[date, DayResult], ...]:

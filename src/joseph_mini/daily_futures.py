@@ -766,6 +766,12 @@ def validate_history_clock(cells: Any, calendar: Any) -> None:
             raise BatchError(f"selection history requires one physical daily clock on {day}")
 
 
+def history_positions(calendar: Any, day: Any, lookback: int) -> range:
+    """Calendar positions whose daily closes selection history reads for ``day``."""
+    index = calendar.index(day)
+    return range(max(1, index - lookback + 1), index + 1)
+
+
 def selection_history(
     day: Any,
     calendar: Any,
@@ -798,9 +804,7 @@ def selection_history(
         _weight_events,
     )
 
-    index = calendar.index(day)
-    start = max(1, index - lookback + 1)
-    for position in range(start, index + 1):
+    for position in history_positions(calendar, day, lookback):
         current, previous = calendar[position], calendar[position - 1]
         if current in records:
             continue
@@ -870,4 +874,8 @@ def selection_history(
                     item[field] = close
                     item[field + "_known_at"] = known_at
             records.setdefault(current, []).append(MappingProxyType(item))
-    return [item for position in range(start, index + 1) for item in records[calendar[position]]]
+    return [
+        item
+        for position in history_positions(calendar, day, lookback)
+        for item in records[calendar[position]]
+    ]

@@ -349,13 +349,23 @@ def run_roll(
                 "day": day,
                 "subject": "CFFEX.IF",
                 "product": "CFFEX.IF",
-                "symbol": "CFFEX.IF2502",
+                "symbol": symbol,
                 "listing_date": "2024-06-01",
                 "maturity_date": "2025-02-21",
                 "timestamp": shanghai(day, "17:00"),
                 "known_at": shanghai(day, "17:00"),
+                "field_known_at": dict.fromkeys(
+                    ("symbol", "product", "listing_date", "maturity_date"),
+                    shanghai(day, "17:00"),
+                ),
             }
             for day in ("2024-12-31", *days)
+            for symbol in ("CFFEX.IF2502", "CFFEX.IF2503")
+        ]
+        data["execution-costs"] = [
+            row
+            for row in data["execution-costs"]
+            if row["symbol"] in ("CFFEX.IF2502", "CFFEX.IF2503")
         ]
     sources = {
         cap: ["fixture"]

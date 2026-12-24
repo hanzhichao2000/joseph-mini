@@ -72,9 +72,46 @@ def _gateway_registration(name: str) -> str:
 Name = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", strict=True)]
 
 
+def _speculative(value: Any) -> bool:
+    return bool(value == "speculative")
+
+
 def _unset(value: Any) -> bool:
     """Leave composed-only fields out of recorded configurations that never used them."""
     return value is None or value == []
+
+
+def canonical_physical_product(symbol: Any) -> str | None:
+    """Return the canonical product of a canonical physical contract, or None."""
+    if not isinstance(symbol, str) or not symbol or symbol.strip() != symbol or is_selector(symbol):
+        return None
+    try:
+        exchange, suffix = validate_symbol_contract(symbol)
+    except ValueError:
+        return None
+    if exchange == Exchange.UNKNOWN or f"{exchange.value}.{suffix}" != symbol:
+        return None
+    try:
+        variety, _ = extract_variety_and_date(suffix)
+    except ValueError:
+        return None
+    return f"{exchange.value}.{variety}" if variety else None
+
+
+def is_canonical_product_symbol(symbol: Any) -> bool:
+    if not isinstance(symbol, str) or "." not in symbol or is_selector(symbol):
+        return False
+    try:
+        exchange, suffix = validate_symbol_contract(symbol)
+    except ValueError:
+        return False
+    if exchange == Exchange.UNKNOWN or f"{exchange.value}.{suffix}" != symbol:
+        return False
+    try:
+        extract_variety_and_date(suffix)
+    except ValueError:
+        return True
+    return False
 
 
 ModuleName = Annotated[
@@ -370,6 +407,14 @@ class StrategyConfig(ComponentConfig):
     schedule: StrategySchedule | None = Field(default=None, exclude_if=_unset)
     instruments: list[str] = Field(default_factory=list, exclude_if=_unset)
     subscriptions: list[SubscriptionConfig] = Field(default_factory=list, exclude_if=_unset)
+    prepare_coverage: list[str] = Field(default_factory=list, exclude_if=_unset)
+
+    @field_validator("prepare_coverage")
+    @classmethod
+    def check_prepare_coverage(cls, value: list[str]) -> list[str]:
+        if any(canonical_physical_product(item) is None for item in value):
+            raise ConfigError("prepare_coverage requires canonical physical contract symbols")
+        return sorted(set(value))
 
     def clock_subscription(self) -> SubscriptionConfig:
         if self.schedule is not None:
@@ -426,6 +471,9 @@ class AccountConfig(BaseModel):
     id: str = Field(min_length=1)
     initial_capital: float = Field(ge=0, strict=True)
     fractional_diagnostic: bool = Field(default=False, strict=True)
+    margin_class: Literal["speculative", "hedging"] = Field(
+        default="speculative", exclude_if=_speculative
+    )
     leverage_limit: float | None = Field(default=None, gt=0, strict=True)
     lot_size: int | None = Field(default=None, gt=0, strict=True, exclude_if=_unset)
     kind: Literal["virtual", "physical"] = "virtual"
