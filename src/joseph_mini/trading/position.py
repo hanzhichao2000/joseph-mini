@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
@@ -8,6 +8,31 @@ from typing import Literal
 from joseph_mini.trading.models import Fill, Position, TargetLeg
 
 Direction = Literal["LONG", "SHORT"]
+
+
+@dataclass(frozen=True, slots=True)
+class MarginRates:
+    """One contract's margin ratios per position direction."""
+
+    long: float
+    short: float
+
+    def __iter__(self) -> Iterator[float]:
+        return iter((self.long, self.short))
+
+
+MarginRate = float | MarginRates
+
+
+def leg_margin_rate(rate: MarginRate, direction: Direction) -> float:
+    """Select the ratio for a position leg; a plain float applies to both directions."""
+    if isinstance(rate, MarginRates):
+        return rate.long if direction == "LONG" else rate.short
+    return rate
+
+
+def margin_rate_values(rate: MarginRate) -> tuple[float, ...]:
+    return tuple(rate) if isinstance(rate, MarginRates) else (rate,)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,7 +73,7 @@ class PositionManager:
         self.daily_commission = 0.0
 
     def update(
-        self, fill: Fill, multiplier: float, commission: float = 0.0, margin_rate: float = 0.12
+        self, fill: Fill, multiplier: float, commission: float = 0.0, margin_rate: MarginRate = 0.12
     ) -> Position:
         if fill.offset == "OPEN":
             if fill.trading_date is None:
@@ -65,7 +90,10 @@ class PositionManager:
                     yd_quantity=0.0,
                     avg_price=fill.fill_price,
                     open_trading_date=fill.trading_date,
-                    margin=fill.fill_price * fill.fill_quantity * multiplier * margin_rate,
+                    margin=fill.fill_price
+                    * fill.fill_quantity
+                    * multiplier
+                    * leg_margin_rate(margin_rate, direction),
                 )
                 self._positions.setdefault(fill.symbol, {})[direction] = position
             else:
@@ -85,7 +113,12 @@ class PositionManager:
                 self._open_roundoff[key] = fill.order_id, fsum((*parts, -position.td_quantity))
                 position.quantity = position.yd_quantity + position.td_quantity
                 position.avg_price = total_cost / position.quantity
-                position.margin = position.avg_price * position.quantity * multiplier * margin_rate
+                position.margin = (
+                    position.avg_price
+                    * position.quantity
+                    * multiplier
+                    * leg_margin_rate(margin_rate, direction)
+                )
             self._close_runs.pop((fill.symbol, direction), None)
         else:
             close_direction: Direction = "SHORT" if fill.side == "BUY" else "LONG"
@@ -126,7 +159,12 @@ class PositionManager:
             )
             position.yd_quantity = prior - yd_reduce
             position.quantity = position.td_quantity + position.yd_quantity
-            position.margin = position.avg_price * position.quantity * multiplier * margin_rate
+            position.margin = (
+                position.avg_price
+                * position.quantity
+                * multiplier
+                * leg_margin_rate(margin_rate, close_direction)
+            )
             if position.quantity == 0.0:
                 del self._close_runs[key]
                 del legs[close_direction]

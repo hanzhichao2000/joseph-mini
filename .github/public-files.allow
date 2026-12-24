@@ -248,3 +248,4 @@ tests/weight_stub.py
 tools/compare_signal_results.py
 tools/replay_frozen_20d.py
 uv.lock
+tests/test_margin_direction.py

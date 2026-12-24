@@ -159,7 +159,8 @@ class BatchPosition:
 @dataclass(frozen=True, slots=True)
 class BatchContractEconomics:
     multiplier: float
-    margin_rate: float
+    margin_rate_long: float
+    margin_rate_short: float
     opening_fee_rate: float
     opening_fee_fixed_per_lot: float
 
