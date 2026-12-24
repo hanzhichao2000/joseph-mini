@@ -62,10 +62,13 @@ def minute_interval(capability: str, *, declared: Mapping[str, Any] | None = Non
 FUTURE_BAR_MINUTE_INTERVAL = minute_interval(FUTURE_BAR_MINUTE)
 
 
-def future_bar_minute_cell(capability: str, day: Any, symbol: Any) -> Any:
+def future_bar_minute_cell(
+    capability: str, day: Any, symbol: Any, interval: int | None = None
+) -> Any:
     from joseph_dal import CoverageCell
 
-    interval = capability_descriptor(capability).declared_interval(capability)
+    if interval is None:
+        interval = capability_descriptor(capability).declared_interval(capability)
     return CoverageCell(capability, day, symbol, interval)
 
 
