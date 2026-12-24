@@ -650,7 +650,9 @@ def _merge_source_counters(summaries: Iterable[Mapping[str, Any]]) -> dict[str, 
         "measured": True,
     }
     minimums: list[int] = []
+    measured_all = True
     for summary in summaries:
+        measured_all = measured_all and bool(summary.get("measured", True))
         for key in (
             "attempts",
             "pages",
@@ -675,7 +677,7 @@ def _merge_source_counters(summaries: Iterable[Mapping[str, Any]]) -> dict[str, 
         total["batch_sizes"]["max"] = max(total["batch_sizes"]["max"], maximum)
     if minimums:
         total["batch_sizes"]["min"] = min(minimums)
-    total["measured"] = total["observed_dispatches"] == total["dispatches"]
+    total["measured"] = measured_all and total["observed_dispatches"] == total["dispatches"]
     return total
 
 

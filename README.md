@@ -161,7 +161,11 @@ admission attempts whose preflight manifests report `source_counters` (such as
 a calendar-prefix admission retried with a trimmed suffix, or a failed stage)
 are merged once per failed admission into the global aggregate and into that
 capability's `source_counters` when reported there, without adding their rows
-or revisions to admitted capabilities.
+or revisions to admitted capabilities. If a DAL `AdmissionError` or
+`DalHostError` carries no counters itself, only its direct inner exception's
+manifest is read once; a failed admission that dispatched but has no usable
+counter report is marked unmeasured (`measured: false`) rather than measured
+with zero attempts.
 
 Capabilities whose admitted rows carry the row field `availability_convention`
 also report `pit_availability`, mapping each convention name to its admitted

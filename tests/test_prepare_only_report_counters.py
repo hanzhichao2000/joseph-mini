@@ -37,6 +37,7 @@ CALLS_ENV = "COUNTER_FIXTURE_CALLS"
 DATA_ENV = "COUNTER_FIXTURE_DATA"
 INSTRUMENTED_ENV = "COUNTER_FIXTURE_INSTRUMENTED"
 SILENT_CAPABILITY_ENV = "COUNTER_FIXTURE_SILENT_CAPABILITY"
+FEE_TIMEOUT_ENV = "COUNTER_FEE_TIMEOUT"
 CREDENTIAL_ENV = f"JOSEPH_{SOURCE.upper()}_MARKER"
 CAPABILITIES = ("trading-calendar", "example-bars", "execution-costs")
 CONVENTION_A = "historical-viewpoint-bar-end-not-real-time-arrival"
@@ -131,6 +132,12 @@ class _CounterProvider:
         if log_path := os.environ.get(CALLS_ENV):
             with Path(log_path).open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps({"kind": "source", "capability": capability}) + "\n")
+        fee_mode = os.environ.get(FEE_TIMEOUT_ENV)
+        if capability == "execution-costs" and fee_mode in {"timeout", "silent-timeout"}:
+            if fee_mode == "timeout":
+                report_live_client_construction()
+                report_transport_attempt("fees", "failed", "initial", len(cells))
+            raise TimeoutError("fee timeout")
         if os.environ.get(INSTRUMENTED_ENV, "1") == "1" and capability != os.environ.get(
             SILENT_CAPABILITY_ENV
         ):
@@ -590,3 +597,88 @@ def test_admit_raw_records_exception_manifest_once_without_recursing(monkeypatch
     )
     assert "capabilities" in report and report["capabilities"] == {}
     assert report["source_counters"]["attempts"] == 5
+
+
+def test_fee_timeout_wrapped_manifest_counts_two_partial_runs(
+    counter_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv(FEE_TIMEOUT_ENV, "timeout")
+    config_path = counter_env["config_path"]
+
+    code1, report1, _ = _prepare(config_path)
+    assert code1 != 0 and report1["status"] != "prepared"
+    top1 = report1["source_counters"]
+    assert top1["attempts"] == 11
+    assert top1["by_outcome"] == {"ok": 8, "failed": 3}
+    assert top1["live_client_constructions"] == 3
+    assert top1["measured"] is True
+
+    code2, report2, _ = _prepare(config_path)
+    assert code2 != 0 and report2["status"] != "prepared"
+    top2 = report2["source_counters"]
+    assert top2["attempts"] == 1
+    assert top2["by_outcome"]["failed"] == 1
+    assert top2["by_outcome"]["ok"] == 0
+    assert top2["live_client_constructions"] == 1
+    assert top2["measured"] is True
+
+
+def test_fee_timeout_silent_variant_is_unmeasured(
+    counter_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv(FEE_TIMEOUT_ENV, "silent-timeout")
+    code, report, _ = _prepare(counter_env["config_path"])
+    assert code != 0 and report["status"] != "prepared"
+    top = report["source_counters"]
+    assert top["measured"] is False
+    assert top["observed_dispatches"] < top["dispatches"]
+
+
+def test_wrapper_counter_selection_prefers_outer_and_unmeasured_fallback():
+    from joseph_dal import AdmissionError
+    from joseph_dal.exceptions import DalHostError
+
+    import joseph_mini.batch_admission as admission_module
+
+    outer_summary = {"attempts": 3, "dispatches": 1, "observed_dispatches": 1, "measured": True}
+    inner_summary = {"attempts": 7, "dispatches": 1, "observed_dispatches": 1, "measured": True}
+
+    both_inner = DalHostError("inner")
+    both_inner.manifest = {
+        "capability_id": "execution-costs",
+        "source_counters": inner_summary,
+        "host_counters": {"dispatch_attempts": 1},
+    }
+    both_outer = AdmissionError("outer")
+    both_outer.manifest = {
+        "capability_id": "example-bars",
+        "source_counters": outer_summary,
+        "host_counters": {"dispatch_attempts": 1},
+    }
+    both_outer.__context__ = both_inner
+
+    state = admission_module.AdmissionState.__new__(admission_module.AdmissionState)
+    state.failed_source_counters = []
+    state._record_failed_source_counters(both_outer, {"example-bars": ()})
+    assert state.failed_source_counters == [("example-bars", outer_summary)]
+
+    inner_unmeasured = DalHostError("inner-no-counters")
+    inner_unmeasured.manifest = {"host_counters": {"dispatch_attempts": 1}}
+    no_outer_counters = AdmissionError("outer-no-counters")
+    no_outer_counters.manifest = {"host_counters": {"dispatch_attempts": 1}}
+    no_outer_counters.__context__ = inner_unmeasured
+    state.failed_source_counters.clear()
+    state._record_failed_source_counters(no_outer_counters, {"execution-costs": ()})
+    assert len(state.failed_source_counters) == 1
+    cap, rec_summary = state.failed_source_counters[0]
+    assert cap == "execution-costs"
+    merged = _merge_source_counters([rec_summary])
+    assert merged["measured"] is False and merged["attempts"] == 0
+
+    plain = RuntimeError("plain")
+    plain.manifest = {"host_counters": {"dispatch_attempts": 1}}
+    plain.__context__ = both_inner
+    state.failed_source_counters.clear()
+    state._record_failed_source_counters(plain, {"example-bars": ()})
+    assert len(state.failed_source_counters) == 1
+    assert _merge_source_counters([state.failed_source_counters[0][1]])["measured"] is False

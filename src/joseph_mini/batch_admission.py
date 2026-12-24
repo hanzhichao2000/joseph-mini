@@ -89,6 +89,49 @@ def _gap_cause(exc: BaseException) -> GapError | None:
     return None
 
 
+def _manifest_capability(manifest: Any) -> str | None:
+    if not isinstance(manifest, Mapping):
+        return None
+    capability = manifest.get("capability_id")
+    return capability if isinstance(capability, str) and capability else None
+
+
+def _manifest_source_counters(manifest: Any) -> dict[str, Any] | None:
+    if not isinstance(manifest, Mapping):
+        return None
+    summary = manifest.get("source_counters")
+    if isinstance(summary, Mapping) and summary:
+        return dict(summary)
+    return None
+
+
+def _manifest_dispatched(manifest: Any) -> bool:
+    if not isinstance(manifest, Mapping):
+        return False
+    host = manifest.get("host_counters")
+    return (
+        isinstance(host, Mapping)
+        and isinstance(host.get("dispatch_attempts"), int)
+        and host["dispatch_attempts"] > 0
+    )
+
+
+def _unmeasured_summary() -> dict[str, Any]:
+    return {
+        "attempts": 0,
+        "by_outcome": {"ok": 0, "failed": 0},
+        "by_endpoint": {},
+        "pages": 0,
+        "retries": 0,
+        "initial": 0,
+        "batch_sizes": {"min": 0, "max": 0, "sum": 0},
+        "live_client_constructions": 0,
+        "dispatches": 0,
+        "observed_dispatches": 0,
+        "measured": False,
+    }
+
+
 def _gap_capability(gaps: frozenset[CoverageCell] | Any, fallback: str | None = None) -> str:
     names = {cell.capability_id for cell in gaps}
     if len(names) == 1:
@@ -315,14 +358,28 @@ class AdmissionState:
         return result
 
     def _record_failed_source_counters(self, exc: Exception, normalized: Mapping[str, Any]) -> None:
-        manifest = getattr(exc, "manifest", None)
-        if not isinstance(manifest, Mapping):
+        outer_manifest = getattr(exc, "manifest", None)
+        summary = _manifest_source_counters(outer_manifest)
+        summary_manifest = outer_manifest
+        if summary is None and isinstance(exc, (AdmissionError, DalHostError)):
+            inner = exc.__cause__ if exc.__cause__ is not None else exc.__context__
+            inner_manifest = getattr(inner, "manifest", None) if inner is not None else None
+            summary = _manifest_source_counters(inner_manifest)
+            if summary is not None:
+                summary_manifest = inner_manifest
+            elif _manifest_dispatched(inner_manifest) or _manifest_dispatched(outer_manifest):
+                summary = _unmeasured_summary()
+                summary_manifest = (
+                    inner_manifest if isinstance(inner_manifest, Mapping) else outer_manifest
+                )
+        if summary is None and _manifest_dispatched(outer_manifest):
+            summary = _unmeasured_summary()
+        if summary is None:
             return
-        summary = manifest.get("source_counters")
-        if not (isinstance(summary, Mapping) and summary):
-            return
-        capability = manifest.get("capability_id")
-        name = capability if isinstance(capability, str) and capability else None
+
+        name = _manifest_capability(summary_manifest)
+        if name is None:
+            name = _manifest_capability(outer_manifest)
         if name is None and len(normalized) == 1:
             name = next(iter(normalized))
         if name is None:
@@ -334,7 +391,7 @@ class AdmissionState:
             }
             if len(gap_capabilities) == 1:
                 name = next(iter(gap_capabilities))
-        self.failed_source_counters.append((name, dict(summary)))
+        self.failed_source_counters.append((name, summary))
 
     def admit_single(
         self,
