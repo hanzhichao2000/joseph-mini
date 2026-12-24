@@ -739,7 +739,11 @@ def prepare_selector_coverage(
 ) -> None:
     """Admit T-1 catalog/observations and call DAL resolve per replay day without decisions."""
     from joseph_mini.batch import _merged_events
-    from joseph_mini.daily_futures import OPEN_CAPABILITY, history_positions
+    from joseph_mini.daily_futures import (
+        OPEN_CAPABILITY,
+        history_positions,
+        validate_history_clock,
+    )
 
     strategy = instance.strategy
     declaration = instance.declaration
@@ -802,6 +806,7 @@ def prepare_selector_coverage(
     )
     prepare_days = list(days)
     if reads_history:
+        validate_history_clock(instance.strategy_cells[declaration.clock], calendar)
         window = history_positions(calendar, days[0], declaration.lookback_sessions)
         prepare_days = [calendar[p] for p in window if calendar[p] not in days] + prepare_days
 

@@ -672,6 +672,11 @@ class DailyDeepHistorySelector(DailyHistorySelector):
         ]
 
 
+class DailySessionOnlyClockHistorySelector(DailyHistorySelector):
+    warmup_sessions = 3
+    lookback_sessions = 3
+
+
 class DailySignalClockSelector(WeightStub):
     clock = "daily-signal"
     decision_timing = "same_close"
@@ -684,6 +689,7 @@ STRATEGIES = {
     "DailyPhysicalSelector": DailyPhysicalSelector,
     "DailyHistorySelector": DailyHistorySelector,
     "DailyDeepHistorySelector": DailyDeepHistorySelector,
+    "DailySessionOnlyClockHistorySelector": DailySessionOnlyClockHistorySelector,
     "DailySignalClockSelector": DailySignalClockSelector,
 }
 THIS_PLUGIN = Path(__file__).stem
@@ -970,6 +976,55 @@ def test_daily_physical_prepare_and_new_process_warm_zero_calls(
     cold = read_results(cold_dir / "out")
     assert cold.instances == warm.instances
     assert cold.run.get("account_daily") == warm.run.get("account_daily")
+
+
+def test_session_only_history_clock_fails_with_and_without_prepare_only(
+    tmp_path, monkeypatch, capsys
+):
+    data = make_data()
+    install_env(tmp_path, monkeypatch, data)
+    capabilities = (
+        *BASIC_CAPABILITIES,
+        CATALOG_CAPABILITY,
+        OBSERVATION_CAPABILITY,
+        DAILY_SIGNAL_CAPABILITY,
+        FUTURES_OPEN_CAPABILITY,
+    )
+    config = {
+        "plugins": [THIS_PLUGIN, "canonical_fixture"],
+        "start": DAY1.isoformat(),
+        "end": DAY3.isoformat(),
+        "universe": {
+            "symbols": [{"symbol": f"{PRODUCT}%1"}],
+            "filters": {"futures": {"min_volume": 0}},
+        },
+        "portfolios": [{"id": "equal", "klass": "ActiveEqualNotional"}],
+        "accounts": [{"id": "main", "initial_capital": 3_000_000, "fractional_diagnostic": False}],
+        "strategies": [
+            {
+                "id": "strategy-1",
+                "portfolio": "equal",
+                "accounts": ["main"],
+                "klass": "DailySessionOnlyClockHistorySelector",
+                "params": {"weight": 0.6},
+            }
+        ],
+        "trading_gateway": {"params": {"participation": 1.0, "fill_timing": "next_open"}},
+        "dal": {
+            "cache_dir": "cache",
+            "sources": {name: [SOURCE] for name in capabilities},
+        },
+    }
+    path = tmp_path / "session-only-clock.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    message = "selection history requires one physical daily clock on"
+
+    with pytest.raises(BatchError, match=message):
+        run_batch(load_config(path), base_dir=tmp_path, output=tmp_path / "out")
+    code, report = _run_cli_prepare(path, capsys)
+    assert code != 0
+    assert report["status"] != "prepared"
+    assert message in json.dumps(report)
 
 
 def test_plugin_resolve_exception_emits_single_json_report(tmp_path, monkeypatch, capsys):
