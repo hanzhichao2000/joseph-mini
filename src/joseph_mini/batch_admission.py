@@ -9,6 +9,7 @@ contexts into DAL admission requests and preserves Mini's diagnostics/provenance
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -197,6 +198,7 @@ class AdmissionState:
     receipts: dict[str, _WindowReceipt] = field(default_factory=dict)
     declared: dict[str, Any] = field(default_factory=dict)
     admitted_results: list[tuple[str, str, PreflightResult]] = field(default_factory=list)
+    failed_source_counters: list[tuple[str | None, dict[str, Any]]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.declared:
@@ -302,11 +304,37 @@ class AdmissionState:
             revisions=revisions,
             replay_manifests=replay_manifests,
         )
-        result = joseph_dal.admit_capabilities(request)
+        try:
+            result = joseph_dal.admit_capabilities(request)
+        except Exception as exc:
+            self._record_failed_source_counters(exc, normalized)
+            raise
         for capability in result.windows:
             window = result.window(capability)
             self.admitted_results.append((capability, window.provider_id, window.result))
         return result
+
+    def _record_failed_source_counters(self, exc: Exception, normalized: Mapping[str, Any]) -> None:
+        manifest = getattr(exc, "manifest", None)
+        if not isinstance(manifest, Mapping):
+            return
+        summary = manifest.get("source_counters")
+        if not (isinstance(summary, Mapping) and summary):
+            return
+        capability = manifest.get("capability_id")
+        name = capability if isinstance(capability, str) and capability else None
+        if name is None and len(normalized) == 1:
+            name = next(iter(normalized))
+        if name is None:
+            gaps = getattr(exc, "gaps", None) or ()
+            gap_capabilities = {
+                cell.capability_id
+                for cell in gaps
+                if isinstance(getattr(cell, "capability_id", None), str)
+            }
+            if len(gap_capabilities) == 1:
+                name = next(iter(gap_capabilities))
+        self.failed_source_counters.append((name, dict(summary)))
 
     def admit_single(
         self,

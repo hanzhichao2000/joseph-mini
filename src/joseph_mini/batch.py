@@ -728,6 +728,7 @@ def _build_prepare_report(
     policies: set[str] = set()
     results_by_capability: dict[str, list[PreflightResult]] = {}
     counters_by_capability: dict[str, list[Mapping[str, Any]]] = {}
+    all_source_counters: list[Mapping[str, Any]] = []
     cache_provenance: dict[str, Any] | None = None
     for capability, _, admitted in admission_cache.admitted_results:
         cells = cells_by_capability.setdefault(capability, set())
@@ -741,11 +742,18 @@ def _build_prepare_report(
         source_counters = admitted.manifest.get("source_counters")
         if isinstance(source_counters, Mapping) and source_counters:
             counters_by_capability.setdefault(capability, []).append(source_counters)
+            all_source_counters.append(source_counters)
         policy = admitted.manifest.get("read_policy")
         if isinstance(policy, str):
             policies.add(policy)
         if cache_provenance is None and "cache" in admitted.manifest:
             cache_provenance = dict(admitted.manifest["cache"])
+    for failed_capability, summary in getattr(admission_cache, "failed_source_counters", ()):
+        if not (isinstance(summary, Mapping) and summary):
+            continue
+        all_source_counters.append(summary)
+        if isinstance(failed_capability, str):
+            counters_by_capability.setdefault(failed_capability, []).append(summary)
 
     capabilities: dict[str, Any] = {}
     for capability in sorted(cells_by_capability):
@@ -808,11 +816,8 @@ def _build_prepare_report(
         "deferred": deferred,
         "read_policy": next(iter(policies)) if len(policies) == 1 else None,
     }
-    all_counters = [
-        summary for summaries in counters_by_capability.values() for summary in summaries
-    ]
-    if all_counters:
-        report_dict["source_counters"] = _merge_source_counters(all_counters)
+    if all_source_counters:
+        report_dict["source_counters"] = _merge_source_counters(all_source_counters)
     if cache_provenance is not None:
         report_dict["cache"] = cache_provenance
     if error is not None:

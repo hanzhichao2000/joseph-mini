@@ -18,7 +18,7 @@ from joseph_api import AuthDeclaration, RevisionFile, RevisionRecord, RevisionWi
 from joseph_dal import CapabilityDeclaration, CoverageCell, Window, publish_revision
 from joseph_dal.counters import report_live_client_construction, report_transport_attempt
 from joseph_dal.coverage import Coverage
-from joseph_dal.preflight import PreflightResult
+from joseph_dal.preflight import GapError, PreflightResult
 
 from joseph_mini.batch import (
     _build_prepare_report,
@@ -36,6 +36,7 @@ PLUGIN = "counter_fixture_report_plugin"
 CALLS_ENV = "COUNTER_FIXTURE_CALLS"
 DATA_ENV = "COUNTER_FIXTURE_DATA"
 INSTRUMENTED_ENV = "COUNTER_FIXTURE_INSTRUMENTED"
+SILENT_CAPABILITY_ENV = "COUNTER_FIXTURE_SILENT_CAPABILITY"
 CREDENTIAL_ENV = f"JOSEPH_{SOURCE.upper()}_MARKER"
 CAPABILITIES = ("trading-calendar", "example-bars", "execution-costs")
 CONVENTION_A = "historical-viewpoint-bar-end-not-real-time-arrival"
@@ -130,7 +131,9 @@ class _CounterProvider:
         if log_path := os.environ.get(CALLS_ENV):
             with Path(log_path).open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps({"kind": "source", "capability": capability}) + "\n")
-        if os.environ.get(INSTRUMENTED_ENV, "1") == "1":
+        if os.environ.get(INSTRUMENTED_ENV, "1") == "1" and capability != os.environ.get(
+            SILENT_CAPABILITY_ENV
+        ):
             report_live_client_construction()
             report_transport_attempt("quotes", "ok", "initial", 4)
             report_transport_attempt("quotes", "failed", "retry", 4)
@@ -468,3 +471,122 @@ def test_counters_aggregate_skips_zero_attempt_min_and_omits_missing():
     assert "source_counters" not in report
     assert "source_counters" not in report["capabilities"]["example-bars"]
     assert "source_counters" not in report["capabilities"]["spot-bar"]
+
+
+def test_failed_then_trimmed_calendar_counts_attempts_and_silent_failure(
+    counter_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    calendar = counter_env["data"]["trading-calendar"]
+    assert calendar[0]["day"] == "2024-12-12"
+    calendar.pop(0)
+    counter_env["write_data"]()
+    config_path = counter_env["config_path"]
+
+    code1, report1, err1 = _prepare(config_path)
+    assert code1 == 0 and report1["status"] == "prepared", err1
+    top1 = report1["source_counters"]
+    assert top1["attempts"] == 15
+    assert top1["measured"] is True
+    cal1 = report1["capabilities"]["trading-calendar"]
+    assert cal1["source_counters"]["attempts"] == 5
+    admitted_revisions = cal1["revisions"]
+
+    code2, report2, err2 = _prepare(config_path)
+    assert code2 == 0 and report2["status"] == "prepared", err2
+    top2 = report2["source_counters"]
+    assert top2["attempts"] == 5
+    assert top2["dispatches"] >= 1
+    assert top2["measured"] is True
+    assert report2["capabilities"]["trading-calendar"]["revisions"] == admitted_revisions
+
+
+def test_failed_silent_admission_keeps_aggregate_unmeasured(
+    counter_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    calendar = counter_env["data"]["trading-calendar"]
+    calendar.pop(0)
+    counter_env["write_data"]()
+    monkeypatch.setenv(SILENT_CAPABILITY_ENV, "trading-calendar")
+
+    code, report, err = _prepare(counter_env["config_path"])
+    assert code == 0 and report["status"] == "prepared", err
+    top = report["source_counters"]
+    assert top["measured"] is False
+    assert top["dispatches"] > top["observed_dispatches"]
+
+
+def test_failed_execution_costs_report_counts_each_partial_run(
+    counter_env: dict[str, Any],
+):
+    counter_env["data"]["execution-costs"] = []
+    counter_env["write_data"]()
+    config_path = counter_env["config_path"]
+
+    code1, report1, _ = _prepare(config_path)
+    assert code1 != 0 and report1["status"] != "prepared"
+    assert report1["source_counters"]["attempts"] >= 5
+
+    code2, report2, _ = _prepare(config_path)
+    assert code2 != 0 and report2["status"] != "prepared"
+    assert report2["source_counters"]["attempts"] == 5
+    assert report2["source_counters"]["dispatches"] >= 1
+
+
+def test_admit_raw_records_exception_manifest_once_without_recursing(monkeypatch, tmp_path: Path):
+    import joseph_mini.batch_admission as admission_module
+    from joseph_mini.batch import BatchError
+
+    summary = {
+        "attempts": 5,
+        "dispatches": 1,
+        "observed_dispatches": 1,
+        "measured": True,
+    }
+    nested_summary = {**summary, "attempts": 99}
+
+    err = GapError(set())
+    err.manifest = {
+        "capability_id": "example-bars",
+        "source_counters": summary,
+        "nested": {"source_counters": nested_summary},
+    }
+    cause = RuntimeError("inner")
+    cause.manifest = {"source_counters": nested_summary}
+    err.__cause__ = cause
+
+    def boom(request):
+        raise err
+
+    monkeypatch.setattr(admission_module.joseph_dal, "admit_capabilities", boom)
+    state = admission_module.AdmissionState.__new__(admission_module.AdmissionState)
+    state.config = SimpleNamespace(dal=SimpleNamespace(expected_records={}, sources={}))
+    state.failed_source_counters = []
+    state.admitted_results = []
+    state.pinned = {}
+    state.windows = {}
+    monkeypatch.setattr(state, "_request", lambda *a, **kw: object())
+    monkeypatch.setattr(state, "_expected_subset", lambda *a, **kw: {})
+
+    with pytest.raises(GapError) as caught:
+        state._admit_raw(
+            {"example-bars": (CoverageCell("example-bars", date(2025, 1, 2), "example"),)},
+            tmp_path,
+            expected_records={},
+        )
+    assert caught.value is err
+    assert state.failed_source_counters == [("example-bars", summary)]
+    assert state.admitted_results == []
+
+    report = _build_prepare_report(
+        config=SimpleNamespace(dal=SimpleNamespace(sources={})),
+        start=date(2025, 1, 2),
+        end=date(2025, 1, 3),
+        admission_cache=state,
+        instances=(),
+        stage_order=(),
+        stage_statuses={},
+        current_stage=None,
+        error=BatchError("failed"),
+    )
+    assert "capabilities" in report and report["capabilities"] == {}
+    assert report["source_counters"]["attempts"] == 5
