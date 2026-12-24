@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from typing import Any
 
+from joseph_dal.pit_availability import summarize_pit_availability
 from joseph_dal.preflight import PreflightResult
 
 
@@ -35,6 +36,10 @@ def _provenance(capability: str, provider: str, result: PreflightResult) -> dict
         entry["mode"] = "memory"
         entry["availability"] = result.manifest.get("availability")
         entry["rows"] = result.manifest.get("rows")
+    # Counts come from preflight manifests only; provenance never decodes rows.
+    pit = summarize_pit_availability(capability, [result], decode_missing=False)
+    if pit is not None:
+        entry["pit_availability"] = pit
     catalog_binding = result.manifest.get("catalog_binding")
     if isinstance(catalog_binding, Mapping):
         entry["catalog_binding"] = {
