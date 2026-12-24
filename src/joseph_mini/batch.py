@@ -712,6 +712,8 @@ def _missing_margin_field(row: Mapping[str, Any], name: str) -> bool:
 def _validate_weight_margin_fields(
     admitted: PreflightResult, cells: set[CoverageCell], margin_class: str
 ) -> None:
+    if admitted.manifest.get("mode") == "memory":
+        return
     prefix = "hedge_" if margin_class == "hedging" else ""
     required = (f"{prefix}margin_rate_long", f"{prefix}margin_rate_short")
     for scoped in admitted.revisions:
@@ -727,14 +729,15 @@ def _validate_weight_margin_fields(
                 for cell, stamp, row in scoped.provider.iter_events(scoped.revision, CONTRACT_DAY)
                 if cell in wanted
             )
-        for cell, _, row in events:
-            for name in required:
-                if _missing_margin_field(row, name):
-                    raise _RequiredMarginFieldError(
-                        f"missing {name} for {row.get('symbol') or cell.symbol}: "
-                        f"capability={cell.capability_id}, symbol={row.get('symbol') or cell.symbol}, "
-                        f"day={cell.day.isoformat() if cell.day else None}, field={name}"
-                    )
+        with closing(events):
+            for cell, _, row in events:
+                for name in required:
+                    if _missing_margin_field(row, name):
+                        raise _RequiredMarginFieldError(
+                            f"missing {name} for {row.get('symbol') or cell.symbol}: "
+                            f"capability={cell.capability_id}, symbol={row.get('symbol') or cell.symbol}, "
+                            f"day={cell.day.isoformat() if cell.day else None}, field={name}"
+                        )
 
 
 def _pit_availability_summary(
@@ -1443,6 +1446,24 @@ def _run_batch(
             )
             for demand_index, (capability, cells) in enumerate(sorted(instance.demands.items())):
                 if declaration is not None and capability in admission_cache.windows:
+                    if capability == CONTRACT_DAY:
+                        provider, admitted = admission_cache.admit_cached(
+                            capability,
+                            cells,
+                            work_dir=Path(temp) / "replay" / instance_id / str(demand_index),
+                            cache_dir=cache,
+                            allow_manifest_subset=instance.uses_selector,
+                            context=admission_cache.bar_context(cells, planning_history),
+                        )
+                        _validate_weight_margin_fields(
+                            admitted,
+                            {
+                                cell
+                                for cell in cells
+                                if cell.day is not None and start <= cell.day <= end
+                            },
+                            accounts[bindings[index - 1]].margin_class,
+                        )
                     continue
                 provider, admitted = admission_cache.admit_cached(
                     capability,

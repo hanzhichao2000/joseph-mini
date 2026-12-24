@@ -1,14 +1,22 @@
 """Prepare-only and execution reject missing weight margin fields at the same admission."""
 
+import hashlib
+import json
+import shutil
 import sys
 from dataclasses import replace
+from datetime import date
 from types import ModuleType
 
 import pytest
 import yaml
+from joseph_dal import Window, discover_batch_providers, publish_revision
 from joseph_dal.coverage import CoverageCell
-from test_batch_weights import MARGIN_FIELDS, env_builder, rows, run
+from joseph_dal.row_provider import RowProviderSpec
+from joseph_dal.schemas import default_registry
+from test_batch_weights import CAPABILITIES, MARGIN_FIELDS, env_builder, rows, run
 from test_margin_direction import _data
+from test_window_batch import _window_config
 
 from joseph_mini.batch import BatchError, run_batch
 from joseph_mini.batch_config import load_config
@@ -166,3 +174,106 @@ def test_direct_quantity_consumer_without_margin_fields_succeeds_in_both_modes(
     config["strategies"][0].update(klass="ContractDayFixtureStrategy", params={"quantity": 1})
     path.write_text(yaml.safe_dump(config))
     _assert_succeeds(tmp_path, path, prepare_only=prepare_only, table="fills")
+
+
+def _window_authority_config(tmp_path, monkeypatch, build):
+    """Seed a published cache, swap its future-bar rows for ones lacking the short rate."""
+    config_path = build(_data())
+    run(tmp_path, config_path, "baseline")
+    cache = tmp_path / "baseline-work" / "cache"
+    import batch_fixture
+
+    namespace = cache / ("provider-" + hashlib.sha256(b"fixture").hexdigest())
+    for receipt in list(namespace.rglob("receipt.json")):
+        if json.loads(receipt.read_text())["capability_id"] == "future-bar":
+            shutil.rmtree(receipt.parent)
+    gap = _data()["future-bar"]
+    for row in gap:
+        del row["margin_rate_short"]
+    days = [date.fromisoformat(row["day"]) for row in gap]
+    publish_revision(
+        batch_fixture._Rows(gap),
+        "future-bar",
+        Window(start=min(days), end=max(days)),
+        namespace / "future-bar-gap",
+        receipt_name="receipt.json",
+    )
+    return _window_config(tmp_path, monkeypatch, config_path, cache)[0]
+
+
+@MODES
+def test_window_authority_short_rate_gap_fails_both_modes(tmp_path, monkeypatch, prepare_only):
+    config_path = _window_authority_config(
+        tmp_path, monkeypatch, env_builder(tmp_path, monkeypatch)
+    )
+    with pytest.raises(BatchError) as caught:
+        _admit(tmp_path, config_path, prepare_only=prepare_only)
+    _assert_gap(caught.value, "margin_rate_short")
+    assert not (tmp_path / "out" / "manifest.json").exists()
+
+
+ROW_FIELDS = (
+    "product",
+    "volume",
+    "open_interest",
+    "multiplier",
+    "margin_rate_long",
+    "hedge_margin_rate_long",
+    "hedge_margin_rate_short",
+    "settle",
+    "maturity_date",
+)
+
+
+def _partitioned_config(tmp_path, monkeypatch, *, short_rate):
+    """Serve future-bar from a registered row provider whose partitioned decoder may omit the rate."""
+    data = _data()
+    if not short_rate:
+        for row in data["future-bar"]:
+            del row["margin_rate_short"]
+
+    def cell(row):
+        return CoverageCell("future-bar", date.fromisoformat(row["day"]), row["product"])
+
+    def fetch(cells):
+        return [row for row in data["future-bar"] if cell(row) in cells]
+
+    fields = (*ROW_FIELDS, "margin_rate_short") if short_rate else ROW_FIELDS
+    spec = RowProviderSpec(
+        provider_id="rowbars",
+        capability_id="future-bar",
+        fields=fields,
+        pit_fields=(),
+        cell_key=cell,
+        fetch=fetch,
+    )
+    plugin = "margin_fields_rowbars"
+    module = ModuleType(plugin)
+    module.DAL_PROVIDERS = {"rowbars": spec}
+    monkeypatch.setitem(sys.modules, plugin, module)
+    provider = discover_batch_providers([module], schemas=default_registry())["rowbars"].provider
+    assert callable(getattr(provider, "iter_events_scoped", None))
+    sources = {capability: ["fixture"] for capability in CAPABILITIES}
+    sources["future-bar"] = ["rowbars"]
+    path = env_builder(tmp_path, monkeypatch)(data, sources=sources)
+    config = yaml.safe_load(path.read_text())
+    config["plugins"] = [plugin, *config["plugins"]]
+    path.write_text(yaml.safe_dump(config))
+    return path
+
+
+@MODES
+def test_partitioned_decoder_short_rate_gap_fails_both_modes(tmp_path, monkeypatch, prepare_only):
+    path = _partitioned_config(tmp_path, monkeypatch, short_rate=False)
+    with pytest.raises(BatchError) as caught:
+        _admit(tmp_path, path, prepare_only=prepare_only)
+    _assert_gap(caught.value, "margin_rate_short")
+    assert not (tmp_path / "out" / "manifest.json").exists()
+
+
+@MODES
+def test_partitioned_decoder_complete_fields_succeed_in_both_modes(
+    tmp_path, monkeypatch, prepare_only
+):
+    path = _partitioned_config(tmp_path, monkeypatch, short_rate=True)
+    _assert_succeeds(tmp_path, path, prepare_only=prepare_only, table="positions")
