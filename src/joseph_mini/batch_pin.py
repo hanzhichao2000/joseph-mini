@@ -1,5 +1,6 @@
 """Preserve the published provenance shape for admitted batch demands."""
 
+from collections.abc import Mapping
 from typing import Any
 
 from joseph_dal.preflight import PreflightResult
@@ -34,4 +35,18 @@ def _provenance(capability: str, provider: str, result: PreflightResult) -> dict
         entry["mode"] = "memory"
         entry["availability"] = result.manifest.get("availability")
         entry["rows"] = result.manifest.get("rows")
+    catalog_binding = result.manifest.get("catalog_binding")
+    if isinstance(catalog_binding, Mapping):
+        entry["catalog_binding"] = {
+            key: (
+                {
+                    field: value
+                    for field, value in item.items()
+                    if field not in ("host_counters", "pass_counts", "source_counters")
+                }
+                if key == "catalog" and isinstance(item, Mapping)
+                else item
+            )
+            for key, item in catalog_binding.items()
+        }
     return entry

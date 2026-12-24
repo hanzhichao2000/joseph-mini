@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from joseph_api import AuthDeclaration, RevisionFile, RevisionRecord, RevisionWindow
+from joseph_api import AuthDeclaration, Bar, RevisionFile, RevisionRecord, RevisionWindow
 from joseph_dal import CapabilityDeclaration, CoverageCell, Window, publish_revision
 from joseph_dal.coverage import CatalogCompleteness, Coverage
 from weight_stub import WeightStub
@@ -28,6 +28,8 @@ ZONE = ZoneInfo("Asia/Shanghai")
 MINUTE_INTERVAL = 5
 CATALOG_CAPABILITY = "future-contract-catalog"
 OBSERVATION_CAPABILITY = "contract-observation"
+DAILY_SIGNAL_CAPABILITY = "daily-signal"
+FUTURES_OPEN_CAPABILITY = "futures_open"
 CAPABILITIES = (
     "trading-calendar",
     "example-bars",
@@ -85,10 +87,36 @@ def make_data(
     costs: list[dict] = []
     catalog: list[dict] = []
     observations: list[dict] = []
+    daily_signal: list[dict] = []
+    futures_open: list[dict] = []
     for day in trading:
         stamp = shanghai(day, "15:00")
         cost_stamp = shanghai(day - timedelta(days=1), "15:00")
         for symbol in (PRIMARY, OTHER):
+            daily_signal.append(
+                {
+                    "day": day.isoformat(),
+                    "subject": symbol,
+                    "symbol": symbol,
+                    "timestamp": stamp,
+                    "start": shanghai(day, "09:30"),
+                    "close": 3000.0,
+                    "known_at": shanghai(day, "09:30"),
+                }
+            )
+            futures_open.append(
+                {
+                    "day": day.isoformat(),
+                    "subject": symbol,
+                    "symbol": symbol,
+                    "timestamp": shanghai(day, "09:30"),
+                    "session_open": shanghai(day, "09:30"),
+                    "known_at": shanghai(day, "09:30"),
+                    "tradable": True,
+                    "capacity": 1,
+                    "price": 3000,
+                }
+            )
             contract_day.append(
                 {
                     "day": day.isoformat(),
@@ -184,6 +212,8 @@ def make_data(
         "execution-costs": costs,
         CATALOG_CAPABILITY: catalog,
         OBSERVATION_CAPABILITY: observations,
+        DAILY_SIGNAL_CAPABILITY: daily_signal,
+        FUTURES_OPEN_CAPABILITY: futures_open,
     }
 
 
@@ -257,7 +287,7 @@ class CanonicalFixtureProvider:
         CapabilityDeclaration(
             capability_id=name, schema_version="1", source=SOURCE, history_mode="by_date"
         )
-        for name in CAPABILITIES
+        for name in (*CAPABILITIES, DAILY_SIGNAL_CAPABILITY, FUTURES_OPEN_CAPABILITY)
     )
 
     def __init__(self, *, credentials):
@@ -303,6 +333,24 @@ class CanonicalFixtureProvider:
             rows = json.load(stream)
         for source in rows:
             row = dict(source)
+            if capability == DAILY_SIGNAL_CAPABILITY:
+                yield (
+                    cell_key(capability, row),
+                    datetime.fromisoformat(row["timestamp"]),
+                    Bar(
+                        symbol=row["symbol"],
+                        exchange="CFFEX",
+                        start=datetime.fromisoformat(row["start"]),
+                        end=datetime.fromisoformat(row["timestamp"]),
+                        open=3000.0,
+                        high=3001.0,
+                        low=2999.0,
+                        close=row["close"],
+                        volume=100,
+                        extra={"known_at": row["known_at"]},
+                    ),
+                )
+                continue
             if capability == CATALOG_CAPABILITY:
                 for field in ("listing_date", "maturity_date"):
                     row[field] = date.fromisoformat(row[field])

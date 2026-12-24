@@ -131,7 +131,12 @@ from joseph_mini.batch_weight_decisions import (
 from joseph_mini.batch_weight_decisions import (
     _decision_view as _decision_view,  # noqa: PLC0414
 )
-from joseph_mini.batch_weight_replay import _replay_weights
+from joseph_mini.batch_weight_replay import (
+    SelectorPrepareError,
+    _prepare_clock_cutoffs,
+    _replay_weights,
+    prepare_selector_coverage,
+)
 from joseph_mini.capabilities import (
     CONTRACT_OBSERVATION,
     EXECUTION_COSTS,
@@ -153,6 +158,7 @@ from joseph_mini.daily_securities import (
     declaration_with_lookback,
     demand_cells,
     planning_scope,
+    replay_calendar,
     result_fields,
     security_commission,
     strategy_sessions,
@@ -463,11 +469,13 @@ def _execution_cost_inputs(
 
     if security and (commission := security_commission(config)) is not None:
         return commission
+    cost_cells = _execution_cost_cells(strategy, start, end)
     provider, admitted = admission_cache.admit_cached(
         EXECUTION_COSTS,
-        _execution_cost_cells(strategy, start, end),
+        cost_cells,
         work_dir=work_dir / EXECUTION_COSTS,
         cache_dir=cache_dir,
+        context=admission_cache.cost_context(strategy, cost_cells),
     )
     provenance.append(_provenance(EXECUTION_COSTS, provider, admitted))
     inputs = tuple(
@@ -780,32 +788,21 @@ def _build_prepare_report(
             entry["pit_availability"] = pit
         capabilities[capability] = entry
 
-    deferred_count = 0
-    for instance in instances:
-        if _dynamic_observation_instance(instance):
-            deferred_count += len(tuple(getattr(instance.strategy, "sessions", ())))
     observation_available = (
         CONTRACT_OBSERVATION in config.dal.sources
         or CONTRACT_OBSERVATION in admission_cache.pinned
         or CONTRACT_OBSERVATION in admission_cache.windows
     )
     deferred: list[dict[str, Any]] = []
-    if error is None and deferred_count and observation_available:
-        deferred.append(
-            {
-                "capability": CONTRACT_OBSERVATION,
-                "cells": deferred_count,
-                "reason": (
-                    "observation cells are derived per day from the visible catalog during replay; "
-                    "count is deferred session days"
-                ),
-            }
-        )
 
     stages: list[dict[str, str]] = []
     for name in stage_order:
         if name == "observation-admission":
-            status = "unresolved" if error is not None or not observation_available else "deferred"
+            status = stage_statuses.get(name, "unresolved")
+            if status == "completed" and (error is not None or not observation_available):
+                status = "unresolved"
+            if status not in {"completed", "failed", "unresolved"}:
+                status = "unresolved"
         elif name in stage_statuses:
             status = stage_statuses[name]
         elif error is not None:
@@ -1273,6 +1270,9 @@ def _run_batch(
                             strategy_cells[declaration.clock],
                             work_dir=Path(temp) / "clock" / str(len(instances)),
                             cache_dir=cache,
+                            context=admission_cache.bar_context(
+                                strategy_cells[declaration.clock], history
+                            ),
                         )
                         daily_clock = _is_daily_clock_stream(clock_admission, declaration.clock)
                     if security is None and (daily_clock or settings.timing == "next_close"):
@@ -1419,6 +1419,10 @@ def _run_batch(
             provenance = list(instance.planning)
             if authority_provenance is not None:
                 provenance.append(authority_provenance)
+            planning_history = (
+                *getattr(strategy, "warmup_dates", ()),
+                *getattr(strategy, "sessions", ()),
+            )
             for demand_index, (capability, cells) in enumerate(sorted(instance.demands.items())):
                 if declaration is not None and capability in admission_cache.windows:
                     continue
@@ -1428,6 +1432,7 @@ def _run_batch(
                     work_dir=Path(temp) / "replay" / instance_id / str(demand_index),
                     cache_dir=cache,
                     allow_manifest_subset=instance.uses_selector,
+                    context=admission_cache.bar_context(cells, planning_history),
                 )
                 if (
                     instance.security is not None
@@ -1515,12 +1520,11 @@ def _run_batch(
                 if not (instance.uses_selector and not _has_selector_evidence(instance.strategy)):
                     continue
                 strategy = instance.strategy
-                session_days = tuple(getattr(strategy, "sessions", ()))
-                history = (*getattr(strategy, "warmup_dates", ()), *session_days)
+                session_days, calendar = replay_calendar(strategy, instance.security)
                 previous = [
-                    history[history.index(day) - 1]
+                    calendar[calendar.index(day) - 1]
                     for day in session_days
-                    if history.index(day) > 0
+                    if calendar.index(day) > 0
                 ]
                 catalog_cells = _selector_catalog_cells(
                     strategy, config, universe_plugins, previous
@@ -1533,8 +1537,14 @@ def _run_batch(
                         cache_dir=cache,
                         allow_manifest_subset=True,
                     )
-                minute_cells = _future_bar_minute_cells(
-                    strategy, session_days, interval=instance.minute_interval
+                daily_open = bool(instance.daily_clock and instance.settings.timing == "next_open")
+                daily_close = instance.settings.timing == "next_close"
+                minute_cells = (
+                    _future_bar_minute_cells(
+                        strategy, session_days, interval=instance.minute_interval
+                    )
+                    if not (daily_open or daily_close)
+                    else set()
                 )
                 if minute_cells:
                     admission_cache.admit_cached(
@@ -1543,8 +1553,72 @@ def _run_batch(
                         work_dir=Path(temp) / "prepare" / str(index) / "minute",
                         cache_dir=cache,
                         allow_manifest_subset=True,
+                        context=admission_cache.bar_context(minute_cells, calendar),
                     )
             stage_statuses["enumerable-admission"] = "completed"
+            observation_instances = [
+                (index, instance)
+                for index, instance in enumerate(instances)
+                if _dynamic_observation_instance(instance)
+            ]
+            if observation_instances and _tracker is not None:
+                _tracker["current"] = "observation-admission"
+            try:
+                raw_cutoffs = _prepare_clock_cutoffs(
+                    instances,
+                    admission_cache,
+                    work_dir=Path(temp) / "prepare" / "clock",
+                    cache=cache,
+                )
+            except SelectorPrepareError as exc:
+                stage_statuses["observation-admission"] = exc.stage_status
+                raise BatchError(str(exc)) from exc
+            except BatchError as exc:
+                stage_statuses["observation-admission"] = "unresolved"
+                raise BatchError(str(exc)) from exc
+            except Exception as exc:
+                stage_statuses["observation-admission"] = "failed"
+                raise BatchError(f"selector preparation failed: {exc}") from exc
+            group_cutoffs: dict[int, dict[date, datetime | None]] = {}
+            for index, mapping in raw_cutoffs.items():
+                group_cutoffs[index] = {
+                    day: min(
+                        (
+                            stamp
+                            for other, stamps in raw_cutoffs.items()
+                            for other_day, stamp in stamps.items()
+                            if other_day == day
+                            and bindings[other] == bindings[index]
+                            and stamp is not None
+                        ),
+                        default=None,
+                    )
+                    for day in mapping
+                }
+            for index, instance in observation_instances:
+                try:
+                    prepare_selector_coverage(
+                        config,
+                        instance,
+                        instance_id=config.strategies[index].id,
+                        prepare_coverage=config.strategies[index].prepare_coverage,
+                        day_cutoffs=group_cutoffs.get(index),
+                        work_dir=Path(temp) / "prepare" / str(index) / "selector",
+                        admission_cache=admission_cache,
+                        universe_plugins=universe_plugins,
+                        cache=cache,
+                    )
+                except SelectorPrepareError as exc:
+                    stage_statuses["observation-admission"] = exc.stage_status
+                    raise BatchError(str(exc)) from exc
+                except BatchError as exc:
+                    stage_statuses["observation-admission"] = "failed"
+                    raise BatchError(str(exc)) from exc
+                except Exception as exc:
+                    stage_statuses["observation-admission"] = "failed"
+                    raise BatchError(f"selector preparation failed: {exc}") from exc
+            if observation_instances:
+                stage_statuses["observation-admission"] = "completed"
             if _tracker is not None:
                 _tracker["in_admission"] = False
             return _build_prepare_report(

@@ -603,7 +603,9 @@ def test_selector_product_day_missing_demanded_contract_is_incomplete(selector_e
         if not (row["day"] == DAY2.isoformat() and row["symbol"] == PRIMARY)
     ]
     path, calls_file = selector_env(data=data, calls_name="selector-missing-contract")
-    with pytest.raises(BatchError, match="missing future-bar-minute") as caught:
+    with pytest.raises(
+        BatchError, match="missing future-bar-minute|insufficient coverage for future-bar-minute"
+    ) as caught:
         _run(path, tmp_path / "selector-missing-contract-out", tmp_path)
     assert PRIMARY in str(caught.value)
     assert read_calls(calls_file)

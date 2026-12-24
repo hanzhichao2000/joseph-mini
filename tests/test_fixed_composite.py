@@ -215,6 +215,14 @@ def test_complete_strategy_products_provide_catalog_scope_without_extra_declarat
                 row["product"] = "CFFEX.IF"
             if capability == "example-bars" and row.get("symbol") == "IF":
                 row["symbol"] = "CFFEX.IF"
+    for row in list(data["future-contract-catalog"]):
+        if row["day"] == "2025-01-02":
+            t_row = dict(row, day="2025-01-03")
+            t_row["field_known_at"] = dict(row["field_known_at"])
+            data["future-contract-catalog"].append(t_row)
+    data["execution-costs"] = [
+        row for row in data["execution-costs"] if row["symbol"] in ("CFFEX.IF2502", "CFFEX.IF2503")
+    ]
     data_path.write_text(json.dumps(data))
     result = run(tmp_path, path)
     assert {row["contract"] for row in result.run["strategies"][0]["universe"]} == {
