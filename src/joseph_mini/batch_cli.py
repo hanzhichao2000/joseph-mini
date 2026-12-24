@@ -110,7 +110,9 @@ def _run(args: argparse.Namespace) -> int:
             ok = (
                 isinstance(report, dict)
                 and report.get("status") == "prepared"
-                and all(stage.get("status") in {"completed", "deferred"} for stage in stages)
+                and all(
+                    stage.get("status") in {"completed", "deferred", "skipped"} for stage in stages
+                )
             )
             payload = report if isinstance(report, dict) else {"status": "failed"}
             print(json.dumps(payload, sort_keys=True))

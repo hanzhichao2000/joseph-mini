@@ -46,10 +46,17 @@ def test_prepare_only_then_separate_warm_process_matches_cold(tmp_path, monkeypa
     assert report["window"] == {"start": "2025-01-02", "end": "2025-01-03"}
     assert report["deferred"] == []
     assert report["stages"] and all(stage["status"] == "completed" for stage in report["stages"])
-    for capability in ("example-bars", "future-bar", "future-bar-minute", "execution-costs"):
+    for capability in (
+        "trading-calendar",
+        "example-bars",
+        "future-bar",
+        "future-bar-minute",
+        "execution-costs",
+    ):
         entry = report["capabilities"][capability]
         assert set(entry) == {"cells", "revisions", "status"}
         assert entry["cells"] > 0 and entry["status"] == "completed"
+        assert entry["revisions"]
     assert report["read_policy"] == "local_first"
     if "cache" in report:
         assert "effective" in report["cache"]

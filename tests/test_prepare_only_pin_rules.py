@@ -160,4 +160,16 @@ def test_pinned_stage_failure_does_not_mark_clock_completed_or_invent_policy(
     assert report["status"] in {"partial", "failed"}
     assert stages["pinned-admission"] == "failed"
     assert stages["decision-clock"] in {"failed", "unresolved"}
-    assert report["read_policy"] is None
+    assert report["read_policy"] == "strict_local"
+
+
+def test_pinned_prepare_report_summarizes_every_pinned_capability(pinned_config):
+    path, pins, _ = pinned_config
+    report = run_batch(load_config(path), base_dir=path.parent, prepare_only=True)
+    assert set(pins) <= set(report["capabilities"])
+    for capability, paths in pins.items():
+        receipt = json.loads((Path(paths[0]) / "receipt.json").read_text(encoding="utf-8"))
+        entry = report["capabilities"][capability]
+        assert entry["status"] == "completed"
+        assert entry["cells"] > 0
+        assert receipt["revision_id"] in entry["revisions"]

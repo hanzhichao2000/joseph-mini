@@ -8,7 +8,13 @@ from pathlib import Path
 
 import pytest
 import yaml
+from test_batch_universe_wiring import (
+    _activate_selector_fixture,
+    _selector_config,
+    _selector_data_with_null_on,
+)
 from test_batch_weights import env_builder, rows
+from test_daily_securities import batch as _daily_batch_fixture
 
 from joseph_mini.batch import BatchError, run_batch
 from joseph_mini.batch_cli import main
@@ -197,27 +203,113 @@ def test_prepare_report_read_policy_none_when_policies_mixed():
 
     from joseph_mini import batch as batch_module
 
-    single = {
-        ("a", frozenset()): (
-            "p1",
-            PreflightResult((), [], {"revisions": [], "read_policy": "local_first"}),
-        ),
-        ("b", frozenset()): (
-            "p2",
-            PreflightResult((), [], {"revisions": [], "read_policy": "strict_local"}),
-        ),
-    }
+    admitted_results = [
+        ("a", "p1", PreflightResult((), [], {"revisions": [], "read_policy": "local_first"})),
+        ("b", "p2", PreflightResult((), [], {"revisions": [], "read_policy": "strict_local"})),
+    ]
     report = batch_module._build_prepare_report(
         config=SimpleNamespace(dal=SimpleNamespace(sources={})),
         start=date(2025, 1, 2),
         end=date(2025, 1, 3),
-        admission_cache=SimpleNamespace(single=single),
+        admission_cache=SimpleNamespace(admitted_results=admitted_results, pinned={}, windows={}),
         instances=[],
         stage_order=["demand-admission"],
-        completed_stages=["demand-admission"],
+        stage_statuses={"demand-admission": "completed"},
         current_stage=None,
     )
     assert report["read_policy"] is None
+    empty_report = batch_module._build_prepare_report(
+        config=SimpleNamespace(dal=SimpleNamespace(sources={})),
+        start=date(2025, 1, 2),
+        end=date(2025, 1, 3),
+        admission_cache=SimpleNamespace(admitted_results=[], pinned={}, windows={}),
+        instances=[],
+        stage_order=["demand-admission"],
+        stage_statuses={},
+        current_stage="demand-admission",
+        error=BatchError("stop"),
+    )
+    assert empty_report["read_policy"] is None
+
+
+def _selector_obs_config(tmp_path, monkeypatch, *, with_source: bool) -> Path:
+    build = env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    path = _selector_config(build, _selector_data_with_null_on(None))
+    raw = yaml.safe_load(path.read_text())
+    raw["start"], raw["end"] = "2025-01-02", "2025-01-03"
+    if not with_source:
+        del raw["dal"]["sources"]["contract-observation"]
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    return path
+
+
+def test_selector_without_observation_source_is_unresolved_and_nonzero(
+    tmp_path, monkeypatch, capsys
+):
+    path = _selector_obs_config(tmp_path, monkeypatch, with_source=False)
+    code = main(["batch", "--path-config", str(path), "--prepare-only"])
+    captured = capsys.readouterr()
+    report = _assert_single_json(captured.out)
+    assert code != 0
+    assert report["status"] != "prepared"
+    assert report["deferred"] == []
+    assert any(
+        "observation" in stage["name"] and stage["status"] == "unresolved"
+        for stage in report["stages"]
+    )
+
+    with pytest.raises(BatchError, match="configure a source for contract-observation"):
+        run_batch(load_config(path), base_dir=tmp_path, output=tmp_path / "normal-out")
+
+
+def test_selector_with_observation_source_lists_deferred_and_exits_zero(
+    tmp_path, monkeypatch, capsys
+):
+    path = _selector_obs_config(tmp_path, monkeypatch, with_source=True)
+    code = main(["batch", "--path-config", str(path), "--prepare-only"])
+    captured = capsys.readouterr()
+    report = _assert_single_json(captured.out)
+    assert code == 0, captured.err
+    assert report["status"] == "prepared"
+    assert len(report["deferred"]) == 1
+    assert report["deferred"][0]["capability"] == "contract-observation"
+    assert report["deferred"][0]["cells"] > 0
+
+
+def test_fixed_contract_without_observation_source_still_prepared(tmp_path, monkeypatch, capsys):
+    path = _config(tmp_path, monkeypatch)
+    raw = yaml.safe_load(path.read_text())
+    raw["dal"]["sources"].pop("contract-observation", None)
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    code = main(["batch", "--path-config", str(path), "--prepare-only"])
+    captured = capsys.readouterr()
+    report = _assert_single_json(captured.out)
+    assert code == 0, captured.err
+    assert report["status"] == "prepared"
+    assert report["deferred"] == []
+
+
+@pytest.fixture
+def security_batch(tmp_path, monkeypatch):
+    return _daily_batch_fixture.__wrapped__(tmp_path, monkeypatch)
+
+
+def test_no_cost_demand_reports_cost_stage_skipped(tmp_path, security_batch, capsys):
+    gateway = {
+        "klass": "NaiveBarGateway",
+        "params": {"participation": 1.0, "commission_bp": 5},
+    }
+    assert security_batch(without_cost_source=True, trading_gateway=gateway) == 0
+    capsys.readouterr()
+    config_path = tmp_path / "config.yaml"
+    code = main(["batch", "--path-config", str(config_path), "--prepare-only"])
+    captured = capsys.readouterr()
+    report = _assert_single_json(captured.out)
+    assert code == 0, captured.err
+    assert report["status"] == "prepared"
+    stages = {stage["name"]: stage["status"] for stage in report["stages"]}
+    assert stages["execution-cost-admission"] == "skipped"
 
 
 def test_uncached_providers_refused_with_batch_error(tmp_path, monkeypatch, capsys):

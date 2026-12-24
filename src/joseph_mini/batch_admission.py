@@ -196,6 +196,7 @@ class AdmissionState:
     )
     receipts: dict[str, _WindowReceipt] = field(default_factory=dict)
     declared: dict[str, Any] = field(default_factory=dict)
+    admitted_results: list[tuple[str, str, PreflightResult]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.declared:
@@ -301,7 +302,11 @@ class AdmissionState:
             revisions=revisions,
             replay_manifests=replay_manifests,
         )
-        return joseph_dal.admit_capabilities(request)
+        result = joseph_dal.admit_capabilities(request)
+        for capability in result.windows:
+            window = result.window(capability)
+            self.admitted_results.append((capability, window.provider_id, window.result))
+        return result
 
     def admit_single(
         self,

@@ -632,7 +632,7 @@ def _build_prepare_report(
     admission_cache: AdmissionState,
     instances: Sequence[_PlannedStrategy],
     stage_order: Sequence[str],
-    completed_stages: Sequence[str],
+    stage_statuses: Mapping[str, str],
     current_stage: str | None,
     error: BatchError | None = None,
 ) -> dict[str, Any]:
@@ -641,8 +641,10 @@ def _build_prepare_report(
     statuses: dict[str, set[str]] = {}
     policies: set[str] = set()
     cache_provenance: dict[str, Any] | None = None
-    for (capability, cells), (_, admitted) in admission_cache.single.items():
-        cells_by_capability.setdefault(capability, set()).update(cells)
+    for capability, _, admitted in admission_cache.admitted_results:
+        cells = cells_by_capability.setdefault(capability, set())
+        for scoped in admitted.revisions:
+            cells.update(scoped.scope)
         revisions = revisions_by_capability.setdefault(capability, set())
         for row in admitted.manifest.get("revisions", ()):
             revisions.add(row["record"]["revision_id"])
@@ -666,8 +668,13 @@ def _build_prepare_report(
     for instance in instances:
         if instance.uses_selector and not _has_selector_evidence(instance.strategy):
             deferred_count += len(tuple(getattr(instance.strategy, "sessions", ())))
+    observation_available = (
+        CONTRACT_OBSERVATION in config.dal.sources
+        or CONTRACT_OBSERVATION in admission_cache.pinned
+        or CONTRACT_OBSERVATION in admission_cache.windows
+    )
     deferred: list[dict[str, Any]] = []
-    if deferred_count and CONTRACT_OBSERVATION in config.dal.sources:
+    if error is None and deferred_count and observation_available:
         deferred.append(
             {
                 "capability": CONTRACT_OBSERVATION,
@@ -679,20 +686,22 @@ def _build_prepare_report(
             }
         )
 
-    completed = set(completed_stages)
     stages: list[dict[str, str]] = []
     for name in stage_order:
-        if error is None or name in completed:
-            status = "completed"
-        elif name == current_stage:
-            status = "failed"
+        if name == "observation-admission":
+            status = "unresolved" if error is not None or not observation_available else "deferred"
+        elif name in stage_statuses:
+            status = stage_statuses[name]
+        elif error is not None:
+            status = "failed" if name == current_stage else "unresolved"
         else:
-            status = "unresolved"
+            status = "skipped"
         stages.append({"name": name, "status": status})
 
     top_status = "prepared"
-    if error is not None:
-        top_status = "partial" if completed else "failed"
+    if error is not None or any(stage["status"] in {"failed", "unresolved"} for stage in stages):
+        has_completed = any(value == "completed" for value in stage_statuses.values())
+        top_status = "partial" if has_completed else "failed"
     report_dict: dict[str, Any] = {
         "status": top_status,
         "window": {"start": start.isoformat(), "end": end.isoformat()},
@@ -756,7 +765,7 @@ def run_batch(
             prepare_only=False,
         )
     tracker: dict[str, Any] = {
-        "completed": [],
+        "stage_statuses": {},
         "current": "calendar-planning",
         "in_admission": False,
         "admission": None,
@@ -791,7 +800,7 @@ def run_batch(
             admission_cache=admission_cache,
             instances=tracker["instances"],
             stage_order=tracker["stage_order"],
-            completed_stages=tracker["completed"],
+            stage_statuses=tracker["stage_statuses"],
             current_stage=tracker["current"],
             error=exc,
         )
@@ -1033,7 +1042,7 @@ def _run_batch(
         config, providers, base_dir, cache if cache is not None else resolve_cache_root()
     )
     admission_cache.authority = authority
-    completed_stages: list[str] = _tracker["completed"] if _tracker is not None else []
+    stage_statuses: dict[str, str] = _tracker["stage_statuses"] if _tracker is not None else {}
     if prepare_only and _tracker is not None:
         _tracker["admission"] = admission_cache
         _tracker["current"] = "calendar-planning"
@@ -1192,12 +1201,18 @@ def _run_batch(
         if not pinned and FUTURE_CONTRACT_AUTHORITY in config.dal.sources:
             stage_order.append("window-admission")
         stage_order.extend(["decision-clock", "demand-admission", "execution-cost-admission"])
-        if prepare_only and any(
+        observation_needed = any(
             instance.uses_selector and not _has_selector_evidence(instance.strategy)
             for instance in instances
-        ):
+        )
+        if prepare_only and observation_needed:
             stage_order.append("enumerable-admission")
-        completed_stages.append("calendar-planning")
+            stage_order.append("observation-admission")
+        stage_statuses["calendar-planning"] = (
+            "completed"
+            if any(getattr(i.strategy, "planning", "none") == "calendar" for i in instances)
+            else "skipped"
+        )
         if prepare_only and _tracker is not None:
             _tracker["stage_order"] = stage_order
             _tracker["instances"] = instances
@@ -1233,7 +1248,7 @@ def _run_batch(
                 ),
             )
         authority_provenance = authority.provenance() if authority else None
-        completed_stages.append("pinned-admission")
+        stage_statuses["pinned-admission"] = "completed"
         if prepare_only and _tracker is not None:
             _tracker["current"] = "window-admission"
         if not pinned and FUTURE_CONTRACT_AUTHORITY in config.dal.sources:
@@ -1244,7 +1259,7 @@ def _run_batch(
                 universe_plugins,
                 work_dir=Path(temp) / "window",
             )
-        completed_stages.append("window-admission")
+        stage_statuses["window-admission"] = "completed"
         if prepare_only and _tracker is not None:
             _tracker["current"] = "demand-admission"
 
@@ -1320,7 +1335,15 @@ def _run_batch(
                 (instance_id, instance, events, admitted_inputs, provenance, cost_inputs)
             )
 
-        completed_stages.extend(["decision-clock", "demand-admission", "execution-cost-admission"])
+        stage_statuses["decision-clock"] = (
+            "completed" if any(i.declaration is not None for i in instances) else "skipped"
+        )
+        stage_statuses["demand-admission"] = "completed"
+        stage_statuses["execution-cost-admission"] = (
+            "completed"
+            if any(cap == EXECUTION_COSTS for cap, _, _ in admission_cache.admitted_results)
+            else "skipped"
+        )
         if admission_cache.window_mode:
             _enter_replay_verification(
                 replay_scope,
@@ -1366,7 +1389,7 @@ def _run_batch(
                         cache_dir=cache,
                         allow_manifest_subset=True,
                     )
-            completed_stages.append("enumerable-admission")
+            stage_statuses["enumerable-admission"] = "completed"
             if _tracker is not None:
                 _tracker["in_admission"] = False
             return _build_prepare_report(
@@ -1376,7 +1399,7 @@ def _run_batch(
                 admission_cache=admission_cache,
                 instances=instances,
                 stage_order=stage_order,
-                completed_stages=completed_stages,
+                stage_statuses=stage_statuses,
                 current_stage=None,
             )
 

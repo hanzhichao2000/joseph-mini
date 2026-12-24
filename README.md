@@ -128,15 +128,21 @@ cache to prepare, and it never reserves or publishes an output directory, runs
 strategy decisions or orders, or strips PIT availability markers.
 
 Standard output carries exactly one JSON report. It has `status` (`prepared`,
-`partial` or `failed`), `window`, ordered `stages` (`name` and `status`),
-`capabilities` (cell count, revision IDs and status per admitted capability),
-`deferred` (replay-derived observation scopes with counts and a reason, reported
-when observations cannot be enumerated up front) and `read_policy` (the single
-observed admission policy, or null when none or several policies were observed),
-plus DAL cache provenance when present. DAL dispatch counts are not vendor-call counts.
-The command exits 0 when every stage completed or only deferred stages remain,
-and non-zero when a stage failed or is unresolved. Uncached-provider refusal and
-usage errors exit non-zero with a diagnostic on standard error instead.
+`partial` or `failed`), `window`, ordered `stages` (`name` and `status`: `completed`,
+`skipped` for stages that do not apply, `deferred`, `failed` or `unresolved`),
+`capabilities` (cell count, revision IDs and status per admitted capability,
+summarized from calendar, pinned, window and demand admissions),
+`deferred` (replay-derived observation scopes a later run can fetch, with counts
+and a reason, reported when observations cannot be enumerated up front) and
+`read_policy` (the single observed admission policy, or null when none or several
+policies were observed), plus DAL cache provenance when present. If a selector
+needs replay-derived observations but no observation source is configured (and
+no pinned or window admission provides them), `deferred` is empty, the observation
+stage is `unresolved` and `status` is not `prepared`. DAL dispatch counts are not
+vendor-call counts. The command exits 0 when every applicable stage completed or
+only deferred stages remain, and non-zero when a stage failed or is unresolved.
+Uncached-provider refusal and usage errors exit non-zero with a diagnostic on
+standard error instead.
 
 Preparation is only complete when a separate normal process can reuse it. After
 `--prepare-only` exits 0, run `joseph batch --path-config config.yaml --dir-output warm/`

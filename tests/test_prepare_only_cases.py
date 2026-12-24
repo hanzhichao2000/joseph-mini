@@ -294,7 +294,7 @@ def test_product_day_missing_demanded_contract_is_incomplete(tmp_path, case_env)
 
 @pytest.mark.xfail(
     strict=True,
-    reason="DAL required-field gap admission (task 3.3) is not implemented yet",
+    reason="until DAL enforces schema-required fields with a bounded re-query",
 )
 def test_product_day_row_missing_required_field_is_incomplete(tmp_path, case_env):
     state = _RowState(bars=_default_bars(), missing_close=True)
@@ -306,7 +306,7 @@ def test_product_day_row_missing_required_field_is_incomplete(tmp_path, case_env
 
 @pytest.mark.xfail(
     strict=True,
-    reason="DAL bounded field-gap re-query (task 3.3) is not implemented yet",
+    reason="until DAL enforces schema-required fields with a bounded re-query",
 )
 def test_missing_field_bounded_requery_still_fails_closed(tmp_path, case_env):
     state = _RowState(bars=_default_bars(), missing_close=True)
