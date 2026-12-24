@@ -3,10 +3,11 @@
 import json
 import logging
 import re
+import sys
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, closing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from heapq import merge
 from importlib import import_module
@@ -102,6 +103,10 @@ from joseph_mini.batch_universe import (
     framework_cells as _framework_cells,
 )
 from joseph_mini.batch_universe import (
+    framework_minute_interval,
+    minute_interval_warning,
+)
+from joseph_mini.batch_universe import (
     future_bar_minute_cells as _future_bar_minute_cells,
 )
 from joseph_mini.batch_universe import (
@@ -136,6 +141,7 @@ from joseph_mini.capabilities import (
     CONTRACT_OBSERVATION,
     EXECUTION_COSTS,
     FUTURE_BAR_MINUTE,
+    FUTURE_BAR_MINUTE_INTERVAL,
     FUTURE_CONTRACT_AUTHORITY,
     FUTURE_CONTRACT_CATALOG,
     TRADING_CALENDAR,
@@ -244,6 +250,8 @@ class _PlannedStrategy:
     expiry_schedule: dict[date, tuple[bool, datetime | None]]
     daily_clock: bool = False
     security: SecurityMarket | None = None
+    minute_interval: int = FUTURE_BAR_MINUTE_INTERVAL
+    warnings: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _merged_events(
@@ -1223,6 +1231,8 @@ def _run_batch(
                         raise BatchError(f"missing selection evidence for selector {selectors[0]}")
                 execution = None
                 daily_clock = False
+                minute_interval = FUTURE_BAR_MINUTE_INTERVAL
+                interval_warnings: list[dict[str, Any]] = []
                 if declaration is not None:
                     declaration.require_clock_demand(strategy_cells.keys())
                     if probe_execution is not None:
@@ -1271,6 +1281,8 @@ def _run_batch(
                         plan_execution_inputs(
                             config, strategy, products, sessions, uses_selector, demands
                         )
+                    minute_interval = framework_minute_interval(declaration.clock, strategy_cells)
+                    framework_minutes: list[CoverageCell] = []
                     for product in products:
                         for cell in _framework_cells(
                             history,
@@ -1278,8 +1290,20 @@ def _run_batch(
                             if uses_selector or daily_clock or settings.timing == "next_close"
                             else sessions,
                             product,
+                            minute_interval,
                         ):
                             demands.setdefault(cell.capability_id, set()).add(cell)
+                            if cell.interval is not None:
+                                framework_minutes.append(cell)
+                    if mismatch := minute_interval_warning(
+                        declaration.clock, strategy_cells, framework_minutes, klass
+                    ):
+                        interval_warnings.append(mismatch)
+                        print(
+                            f"joseph batch: warning: {mismatch['code']} for {klass}: "
+                            + json.dumps(mismatch["demands"], sort_keys=True),
+                            file=sys.stderr,
+                        )
             except _WeightDeclarationError as exc:
                 raise BatchError(str(exc)) from exc
             except BatchError:
@@ -1302,6 +1326,8 @@ def _run_batch(
                     expiry_schedule,
                     daily_clock,
                     security,
+                    minute_interval,
+                    interval_warnings,
                 )
             )
 
@@ -1514,7 +1540,9 @@ def _run_batch(
                 daily_open = bool(instance.daily_clock and instance.settings.timing == "next_open")
                 daily_close = instance.settings.timing == "next_close"
                 minute_cells = (
-                    _future_bar_minute_cells(strategy, session_days)
+                    _future_bar_minute_cells(
+                        strategy, session_days, interval=instance.minute_interval
+                    )
                     if not (daily_open or daily_close)
                     else set()
                 )
@@ -1643,6 +1671,7 @@ def _run_batch(
                         provenance,
                         daily_clock=instance.daily_clock,
                         security=instance.security,
+                        minute_interval=instance.minute_interval,
                     )
                     if instance.security is not None:
                         instance.security.load(strategy, events, declaration.clock)
@@ -1717,6 +1746,7 @@ def _run_batch(
                     decisions=list(strategy.decisions) if hasattr(strategy, "decisions") else [],
                     split_trace=instance.execution is not None
                     and "split" in instance.execution.features,
+                    warnings=instance.warnings,
                     **extra,
                 )
             )

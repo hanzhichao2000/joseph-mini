@@ -252,6 +252,15 @@ How orders travel:
   At every window end, unresolved orders cancel with `window end`; open positions are valued and
   retained without finalization orders, extra fills or fees. Each instance summary's deterministic
   `warnings` list identifies retained positions with `window_end_open_positions`, or is empty.
+- A weight strategy whose clock is `future-bar-minute` gets framework execution bars at the
+  clock's declared interval, and each replay bar starts one row interval before its end. Cells of
+  1-minute and 5-minute intervals of one product coexist in a batch as separate cells with separate
+  revisions and provenance. Selector, window and pinned admission demand the same interval. One
+  demand mixing intervals is refused at admission, before any session runs; rows of several
+  intervals inside one admitted cell fail as a data-integrity error naming the cell and intervals. When one instance's clock, framework bars
+  and strategy minute demands do not share one interval, the run completes and a
+  `minute_interval_mismatch` entry naming each capability, interval and demanding component is
+  added to that instance's `warnings` and printed to stderr; a single-interval instance has none.
 - The legs of a roll leave together, the closing legs first and the opening leg waiting for them;
   an opening leg whose closing leg did not fill is cancelled with `dependency unfilled`.
 - A cancelled order's published reason is the owner's when the risk re-check asked for the
