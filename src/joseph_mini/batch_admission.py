@@ -9,8 +9,8 @@ contexts into DAL admission requests and preserves Mini's diagnostics/provenance
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -23,13 +23,19 @@ from joseph_dal import (
     AdmissionResult,
     AdmittedWindow,
     AuthorityContext,
+    ContractBinding,
     CoverageCell,
+    is_selector,
+    parse_selector,
 )
 from joseph_dal.exceptions import DalHostError
 from joseph_dal.preflight import GapError, PreflightResult
 from joseph_dal.streaming import ScopedRevision
 
-from joseph_mini.batch_config import BatchConfig
+from joseph_mini.batch_config import (
+    BatchConfig,
+    is_canonical_product_symbol,
+)
 from joseph_mini.batch_pin import _provenance
 from joseph_mini.batch_providers import (
     BatchError,
@@ -57,6 +63,39 @@ from joseph_mini.capabilities import (
 )
 
 _UNSET = object()
+
+
+def _context_key(context: AdmissionContext | None) -> Any:
+    if context is None:
+        return None
+    binding = context.contract_binding
+    binding_key = (
+        None
+        if binding is None
+        else (
+            tuple(sorted(binding.by_product_day.items())),
+            tuple(sorted(binding.by_day.items())),
+        )
+    )
+    return (
+        context.instrument_kind,
+        context.authority_binding,
+        context.corporate_actions,
+        context.project_catalog_to_observation,
+        context.project_catalog_to_future_bar,
+        context.session_days,
+        tuple(
+            sorted(
+                (key, frozenset(days)) for key, days in (context.derived_session_days or {}).items()
+            )
+        ),
+        tuple(sorted(context.provider_policy_flags.items())),
+        context.selector,
+        context.previous_session,
+        context.cutoff,
+        context.scope,
+        binding_key,
+    )
 
 
 def scope_rows(cells: Any) -> list[dict[str, str | int | None]]:
@@ -235,9 +274,7 @@ class AdmissionState:
     pinned: dict[str, AdmittedWindow] = field(default_factory=dict)
     windows: dict[str, Any] = field(default_factory=dict)
     window_mode: bool = False
-    single: dict[tuple[str, frozenset[CoverageCell]], tuple[str, PreflightResult]] = field(
-        default_factory=dict
-    )
+    single: dict[tuple[Any, ...], tuple[str, PreflightResult]] = field(default_factory=dict)
     receipts: dict[str, _WindowReceipt] = field(default_factory=dict)
     declared: dict[str, Any] = field(default_factory=dict)
     admitted_results: list[tuple[str, str, PreflightResult]] = field(default_factory=list)
@@ -262,6 +299,62 @@ class AdmissionState:
             authority_binding=self._authority_binding(sources),
             corporate_actions=self.config.dal.corporate_actions is not None,
         )
+
+    def context_for(
+        self, session_days: Iterable[date] | None = None, **overrides: Any
+    ) -> AdmissionContext:
+        base = self._default_context(self.config.dal.sources)
+        if session_days is not None and "session_days" not in overrides:
+            overrides["session_days"] = frozenset(session_days)
+        return replace(base, **overrides)
+
+    def bar_context(
+        self, cells: Iterable[CoverageCell], session_days: Iterable[date]
+    ) -> AdmissionContext:
+        cell_list = tuple(cells)
+        catalog_available = (
+            FUTURE_CONTRACT_CATALOG in self.config.dal.sources
+            or FUTURE_CONTRACT_CATALOG in self.pinned
+            or FUTURE_CONTRACT_CATALOG in self.config.dal.revisions
+            or FUTURE_CONTRACT_CATALOG in self.manifests
+        )
+        if not catalog_available and any(
+            is_canonical_product_symbol(cell.symbol) for cell in cell_list
+        ):
+            return self.context_for(session_days, contract_binding=ContractBinding())
+        return self.context_for(session_days)
+
+    def cost_context(self, strategy: Any, cells: Iterable[CoverageCell]) -> AdmissionContext:
+        cell_list = tuple(cells)
+        history = {
+            *getattr(strategy, "warmup_dates", ()),
+            *getattr(strategy, "sessions", ()),
+            *(cell.day for cell in cell_list if cell.day is not None),
+        }
+        primary = getattr(strategy, "primary_instrument", None)
+        additional = getattr(strategy, "additional_instruments", ())
+        instruments = (
+            *((primary,) if isinstance(primary, str) else ()),
+            *(tuple(additional) if isinstance(additional, (list, tuple)) else ()),
+        )
+        selectors = tuple(item for item in instruments if is_selector(item))
+        selector_products = {parse_selector(item)[0] for item in selectors}
+        products = tuple(getattr(strategy, "products", ()) or ())
+        catalog_available = (
+            FUTURE_CONTRACT_CATALOG in self.config.dal.sources
+            or FUTURE_CONTRACT_CATALOG in self.pinned
+            or FUTURE_CONTRACT_CATALOG in self.config.dal.revisions
+            or FUTURE_CONTRACT_CATALOG in self.manifests
+        )
+        if (
+            selectors
+            and len(selector_products) == 1
+            and catalog_available
+            and products
+            and all(is_canonical_product_symbol(product) for product in products)
+        ):
+            return self.context_for(history, selector=selectors[0])
+        return self.context_for(history, contract_binding=ContractBinding())
 
     @staticmethod
     def _revision_paths(value: Any) -> tuple[Path, ...]:
@@ -291,7 +384,44 @@ class AdmissionState:
         revisions: Any = _UNSET,
         replay_manifests: Any = _UNSET,
     ) -> AdmissionRequest:
-        sources = self.config.dal.sources
+        all_sources = self.config.dal.sources
+        all_revisions = self.config.dal.revisions if revisions is _UNSET else revisions
+        all_manifests = self.manifests if replay_manifests is _UNSET else replay_manifests
+        sources = all_sources
+        rev_pins = all_revisions
+        man_pins = all_manifests
+        if len(demands) == 1:
+            target = next(iter(demands))
+            keep = {target, FUTURE_CONTRACT_AUTHORITY}
+            rev_pins = {c: v for c, v in all_revisions.items() if c in keep}
+            man_pins = {c: v for c, v in all_manifests.items() if c in keep}
+            target_pinned = target in rev_pins or target in man_pins
+            cells = tuple(demands[target])
+            has_explicit_binding = context is not None and context.contract_binding is not None
+            needs_binding = (
+                not target_pinned
+                and not has_explicit_binding
+                and (
+                    (
+                        (target == FUTURE_BAR or target == FUTURE_BAR_MINUTE)
+                        and any(is_canonical_product_symbol(cell.symbol) for cell in cells)
+                    )
+                    or (
+                        target == EXECUTION_COSTS
+                        and any(cell.symbol is None and cell.day is not None for cell in cells)
+                    )
+                )
+            )
+            if needs_binding and FUTURE_CONTRACT_CATALOG in all_sources:
+                if FUTURE_CONTRACT_CATALOG in all_revisions:
+                    rev_pins[FUTURE_CONTRACT_CATALOG] = all_revisions[FUTURE_CONTRACT_CATALOG]
+                if FUTURE_CONTRACT_CATALOG in all_manifests:
+                    man_pins[FUTURE_CONTRACT_CATALOG] = all_manifests[FUTURE_CONTRACT_CATALOG]
+            sources = {
+                c: v
+                for c, v in all_sources.items()
+                if c in keep or (c == FUTURE_CONTRACT_CATALOG and needs_binding)
+            }
         return AdmissionRequest(
             demands=demands,
             sources=sources,
@@ -299,8 +429,8 @@ class AdmissionState:
             work_dir=Path(work_dir),
             base_dir=self.base_dir,
             cache_dir=self.cache_dir if cache_dir is _UNSET else cache_dir,
-            revisions=self.config.dal.revisions if revisions is _UNSET else revisions,
-            replay_manifests=self.manifests if replay_manifests is _UNSET else replay_manifests,
+            revisions=rev_pins,
+            replay_manifests=man_pins,
             expected_records=expected_records,
             provider_settings=self.config.dal.providers,
             authority=self.authority,
@@ -498,6 +628,7 @@ class AdmissionState:
         work_dir: Path,
         cache_dir: Any = _UNSET,
         allow_manifest_subset: bool = False,
+        context: AdmissionContext | None = None,
     ) -> tuple[str, PreflightResult]:
         """Serve a demand from its pinned/window admission or admit and cache it once."""
         requested = frozenset(cells)
@@ -527,7 +658,7 @@ class AdmissionState:
                     f"{len(missing)} missing cells"
                 )
             requested = manifest_cells
-        key = (capability, requested)
+        key = (capability, requested, _context_key(context))
         if key in self.single:
             return self.single[key]
         admitted = self.admit_single(
@@ -535,6 +666,7 @@ class AdmissionState:
             requested,
             work_dir,
             cache_dir=cache_dir,
+            context=context,
         )
         self.single[key] = admitted
         return admitted

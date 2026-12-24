@@ -1,0 +1,624 @@
+"""Prepare-only selector resolution, product coverage and prepare_coverage boundaries."""
+
+import json
+import os
+import subprocess
+import sys
+from copy import deepcopy
+from datetime import UTC, date, datetime, time
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+import yaml
+from canonical_fixture import (
+    BASIC_CAPABILITIES,
+    CALLS_ENV,
+    CATALOG_CAPABILITY,
+    DAY1,
+    DAY2,
+    OBSERVATION_CAPABILITY,
+    OTHER,
+    PRIMARY,
+    PRODUCT,
+    SOURCE,
+    install_env,
+    make_data,
+    read_calls,
+)
+from weight_stub import WeightStub
+
+from joseph_mini.batch import BatchError, run_batch
+from joseph_mini.batch_cli import main
+from joseph_mini.batch_config import load_config
+from joseph_mini.batch_results import read_results
+
+ROOT = Path(__file__).resolve().parents[1]
+DAY3 = date(2025, 1, 6)
+PREV_DAY1 = date(2024, 12, 31)
+EXTRA = "CFFEX.IF2504"
+GONE = "CFFEX.IF2506"
+
+
+def _json_report(text: str) -> dict:
+    value, end = json.JSONDecoder().raw_decode(text.lstrip())
+    assert text.lstrip()[end:].strip() == ""
+    assert isinstance(value, dict)
+    return value
+
+
+def _stage_map(report: dict) -> dict[str, str]:
+    return {stage["name"]: stage["status"] for stage in report["stages"]}
+
+
+def _day_rows(rows: list[dict], day: date, field: str = "day") -> list[dict]:
+    return [row for row in rows if row.get(field) == day.isoformat()]
+
+
+def _copy_for_symbol(template: dict, symbol: str) -> dict:
+    row = deepcopy(template)
+    row["symbol"] = symbol
+    if row.get("subject") not in (None, PRODUCT):
+        row["subject"] = symbol
+    if "trading_date" in row:
+        row["trading_date"] = row["day"]
+    return row
+
+
+def add_contract(data: dict, symbol: str, days: list[date], *, oi: float = 500.0) -> None:
+    for day in days:
+        templates = {
+            cap: _day_rows(rows, day)
+            for cap, rows in data.items()
+            if cap != "trading-calendar" and cap != "example-bars"
+        }
+        bar_templates = [r for r in templates["future-bar"] if r["symbol"] == PRIMARY]
+        cat_templates = [r for r in templates[CATALOG_CAPABILITY] if r["symbol"] == PRIMARY]
+        if not cat_templates or not bar_templates:
+            raise AssertionError(f"missing template rows on {day}")
+        data[CATALOG_CAPABILITY].append(_copy_for_symbol(cat_templates[0], symbol))
+        for row in bar_templates:
+            data["future-bar"].append(_copy_for_symbol(row, symbol))
+        for row in templates["future-bar-minute"]:
+            if row["symbol"] == PRIMARY:
+                data["future-bar-minute"].append(_copy_for_symbol(row, symbol))
+        for row in templates["execution-costs"]:
+            if row["symbol"] == PRIMARY:
+                data["execution-costs"].append(_copy_for_symbol(row, symbol))
+        obs_templates = [r for r in templates[OBSERVATION_CAPABILITY] if r["symbol"] == PRIMARY]
+        if obs_templates:
+            obs = _copy_for_symbol(obs_templates[0], symbol)
+            obs["open_interest"]["value"] = oi
+            data[OBSERVATION_CAPABILITY].append(obs)
+
+
+def remove_contract(
+    data: dict, symbol: str, days: list[date], *, capabilities: tuple[str, ...]
+) -> None:
+    targets = set(days)
+    for cap in capabilities:
+        data[cap] = [
+            row
+            for row in data[cap]
+            if not (row.get("symbol") == symbol and date.fromisoformat(row["day"]) in targets)
+        ]
+
+
+def set_oi(data: dict, day: date, oi_by_symbol: dict[str, float]) -> None:
+    for row in data[OBSERVATION_CAPABILITY]:
+        if row["day"] == day.isoformat() and row["symbol"] in oi_by_symbol:
+            row["open_interest"]["value"] = oi_by_symbol[row["symbol"]]
+
+
+def _write_config(
+    tmp_path: Path,
+    monkeypatch,
+    data: dict,
+    *,
+    start: date = DAY1,
+    end: date = DAY2,
+    selectors: tuple[str, ...] = (f"{PRODUCT}%1",),
+    filter_options: dict | None = None,
+    prepare_coverage: list[str] | None = None,
+    strategy_class: str = "WeightStub",
+    plugins: list[str] | None = None,
+) -> Path:
+    install_env(tmp_path, monkeypatch, data)
+    strategy: dict = {
+        "id": "strategy-1",
+        "portfolio": "equal",
+        "accounts": ["main"],
+        "klass": strategy_class,
+        "params": {"weight": 0.6},
+    }
+    if prepare_coverage is not None:
+        strategy["prepare_coverage"] = prepare_coverage
+    config = {
+        "plugins": plugins or ["canonical_fixture"],
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "universe": {
+            "symbols": [{"symbol": selector} for selector in selectors],
+            "filters": {
+                "futures": filter_options if filter_options is not None else {"min_volume": 0}
+            },
+        },
+        "portfolios": [{"id": "equal", "klass": "ActiveEqualNotional"}],
+        "accounts": [{"id": "main", "initial_capital": 3_000_000, "fractional_diagnostic": True}],
+        "strategies": [strategy],
+        "trading_gateway": {"params": {"fill_timing": "same_close"}},
+        "dal": {
+            "cache_dir": "cache",
+            "sources": {
+                name: [SOURCE]
+                for name in (*BASIC_CAPABILITIES, CATALOG_CAPABILITY, OBSERVATION_CAPABILITY)
+            },
+        },
+    }
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def binding_probe(monkeypatch):
+    return _install_binding_probe(monkeypatch)
+
+
+def _install_binding_probe(monkeypatch):
+    import canonical_fixture as cf
+    from joseph_dal import current_contract_binding
+    from joseph_dal.futures_universe import FuturesUniverseFilter
+
+    records: dict = {"bindings": {}, "cells": [], "resolved": [], "catalog_days": []}
+    orig_acquire = cf.CanonicalFixtureProvider.acquire
+    orig_resolve = FuturesUniverseFilter.resolve
+
+    def acquire(self, cells, *, target_dir):
+        binding = current_contract_binding()
+        for cell in cells:
+            records["cells"].append(cell)
+            if binding is not None and binding.for_cell(cell) is not None:
+                records["bindings"][(cell.capability_id, cell.day)] = binding.for_cell(cell)
+        return orig_acquire(self, cells, target_dir=target_dir)
+
+    def resolve(self, day, previous_day, admitted_inputs, selector, instance, config):
+        result = orig_resolve(self, day, previous_day, admitted_inputs, selector, instance, config)
+        catalog_result = admitted_inputs.get("catalog")
+        obs_result = admitted_inputs.get("observations")
+        cat_days = sorted(
+            {scope_cell.day for item in catalog_result.revisions for scope_cell in item.scope}
+        )
+        obs_days = sorted(
+            {
+                scope_cell.day
+                for item in (obs_result.revisions if obs_result is not None else ())
+                for scope_cell in item.scope
+            }
+        )
+        records["catalog_days"].append((day, tuple(cat_days), tuple(obs_days)))
+        records["resolved"].append(
+            {
+                "day": day,
+                "previous_day": previous_day,
+                "selector": selector,
+                "instance": instance,
+                "contract": getattr(result, "contract", None),
+                "kind": type(result).__name__,
+                "cutoff": admitted_inputs.get("cutoff"),
+            }
+        )
+        return result
+
+    monkeypatch.setattr(cf.CanonicalFixtureProvider, "acquire", acquire)
+    monkeypatch.setattr(FuturesUniverseFilter, "resolve", resolve)
+    return records
+
+
+def _run_cli_prepare(path: Path, capsys) -> tuple[int, dict]:
+    code = main(["batch", "--path-config", str(path), "--prepare-only"])
+    captured = capsys.readouterr()
+    assert captured.out.strip(), f"code={code} stderr={captured.err}"
+    return code, _json_report(captured.out)
+
+
+def test_resolved_prepare_only_resolves_without_physical_fetches_and_warms_new_process(
+    tmp_path, monkeypatch, capsys, binding_probe
+):
+    data = make_data()
+    path = _write_config(tmp_path, monkeypatch, data, start=DAY1, end=DAY2)
+    calls = tmp_path / "prepare.calls"
+    monkeypatch.setenv(CALLS_ENV, str(calls))
+
+    code, report = _run_cli_prepare(path, capsys)
+    assert code == 0, report.get("error")
+    assert report["status"] == "prepared"
+    assert report["deferred"] == []
+    stages = _stage_map(report)
+    assert stages["observation-admission"] == "completed"
+    assert all(status in {"completed", "skipped"} for status in stages.values())
+    assert report["capabilities"][OBSERVATION_CAPABILITY]["status"] == "completed"
+    assert report["capabilities"][CATALOG_CAPABILITY]["status"] == "completed"
+    assert report["capabilities"]["future-bar"]["cells"] >= 2
+
+    by_day = {entry["day"]: entry for entry in binding_probe["resolved"]}
+    assert by_day[DAY1]["contract"] == PRIMARY
+    assert by_day[DAY2]["contract"] == PRIMARY
+    assert all(entry["kind"] == "Resolved" for entry in binding_probe["resolved"])
+    assert all(entry["instance"] == "strategy-1" for entry in binding_probe["resolved"])
+
+    for day in (PREV_DAY1, DAY1, DAY2):
+        day_entries = [entry for entry in binding_probe["catalog_days"] if entry[0] == day]
+        for entry_day, cat_days, obs_days in day_entries:
+            expected_prev = PREV_DAY1 if entry_day == DAY1 else DAY1
+            assert cat_days and set(cat_days) == {expected_prev}
+            assert all(day_value == expected_prev for day_value in obs_days)
+
+    bar_min_caps = ("future-bar", "future-bar-minute")
+    bar_min_fetches = [c for c in binding_probe["cells"] if c.capability_id in bar_min_caps]
+    assert bar_min_fetches
+    assert all(c.symbol == PRODUCT for c in bar_min_fetches)
+    assert binding_probe["bindings"][("future-bar-minute", DAY1)] == (PRIMARY, OTHER)
+    assert binding_probe["bindings"][("future-bar-minute", DAY2)] == (PRIMARY, OTHER)
+
+    warm_out = tmp_path / "warm-out"
+    warm_calls = tmp_path / "warm.calls"
+    env = os.environ.copy()
+    env[CALLS_ENV] = str(warm_calls)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(ROOT / "src"), str(ROOT / "tests"), env.get("PYTHONPATH", "")]
+    )
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from joseph_mini.batch_cli import main; raise SystemExit(main(sys.argv[1:]))",
+            "batch",
+            "--path-config",
+            str(path),
+            "--dir-output",
+            str(warm_out),
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert completed.returncode == 0, f"{completed.stdout}\n{completed.stderr}"
+    assert not warm_calls.exists(), warm_calls.read_text() if warm_calls.exists() else ""
+    warm = read_results(warm_out)
+
+    cold_dir = tmp_path / "cold"
+    cold_dir.mkdir()
+    cold_path = cold_dir / "config.yaml"
+    cold_path.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    cold_calls = tmp_path / "cold.calls"
+    monkeypatch.setenv(CALLS_ENV, str(cold_calls))
+    run_batch(load_config(cold_path), base_dir=cold_dir, output=cold_dir / "out")
+    assert read_calls(cold_calls)
+    cold = read_results(cold_dir / "out")
+    assert cold.instances == warm.instances
+    assert cold.run["strategies"][0]["universe"] == warm.run["strategies"][0]["universe"]
+    assert cold.run.get("account_daily") == warm.run.get("account_daily")
+    universe_contracts = {
+        entry["contract"]
+        for entry in warm.run["strategies"][0]["universe"]
+        if entry["contract"] is not None
+    }
+    assert universe_contracts == {PRIMARY}
+
+
+def test_normal_null_is_empty_selection_without_selected_contract_demand(
+    tmp_path, monkeypatch, capsys, binding_probe
+):
+    data = make_data()
+    path = _write_config(
+        tmp_path,
+        monkeypatch,
+        data,
+        filter_options={"min_open_interest": 100_000},
+    )
+    hooks = []
+    orig_decide = WeightStub.decide
+    monkeypatch.setattr(
+        WeightStub,
+        "decide",
+        lambda self, *a, **k: hooks.append("decide") or orig_decide(self, *a, **k),
+    )
+
+    code, report = _run_cli_prepare(path, capsys)
+    assert code == 0, report.get("error")
+    assert report["status"] == "prepared"
+    assert report["deferred"] == []
+    assert _stage_map(report)["observation-admission"] == "completed"
+    assert binding_probe["resolved"]
+    assert all(
+        entry["kind"] == "NormalNull" and entry["contract"] is None
+        for entry in binding_probe["resolved"]
+    )
+    assert hooks == []
+
+    bar_min_cells = [
+        c for c in binding_probe["cells"] if c.capability_id in ("future-bar", "future-bar-minute")
+    ]
+    assert bar_min_cells and all(c.symbol == PRODUCT for c in bar_min_cells)
+    obs_admitted = [c for c in binding_probe["cells"] if c.capability_id == OBSERVATION_CAPABILITY]
+    assert obs_admitted, "observations are still admitted before resolve returns NormalNull"
+
+    out = tmp_path / "normal-out"
+    run_batch(load_config(path), base_dir=tmp_path, output=out)
+    assert hooks
+    assert (out / "manifest.json").exists()
+
+
+def test_data_error_fails_without_substitution_or_hooks(tmp_path, monkeypatch, capsys):
+    data = make_data()
+    for row in data[OBSERVATION_CAPABILITY]:
+        if row["day"] == PREV_DAY1.isoformat() and row["symbol"] == PRIMARY:
+            row.pop("open_interest")
+    path = _write_config(tmp_path, monkeypatch, data)
+    hooks = []
+    orig_decide = WeightStub.decide
+    monkeypatch.setattr(
+        WeightStub,
+        "decide",
+        lambda self, *a, **k: hooks.append("decide") or orig_decide(self, *a, **k),
+    )
+
+    code, report = _run_cli_prepare(path, capsys)
+    assert code != 0
+    assert report["status"] in {"partial", "failed"}
+    assert report["deferred"] == []
+    stages = _stage_map(report)
+    assert stages["observation-admission"] in {"failed", "unresolved"}
+    assert stages["demand-admission"] == "completed"
+    assert hooks == []
+
+    with pytest.raises(BatchError):
+        run_batch(load_config(path), base_dir=tmp_path, output=tmp_path / "failed-out")
+    assert not (tmp_path / "failed-out" / "manifest.json").exists()
+
+
+def test_listing_day_uses_t_minus_1_for_selection_and_t_for_product_binding(
+    tmp_path, monkeypatch, capsys, binding_probe
+):
+    data = make_data()
+    add_contract(data, EXTRA, [DAY2], oi=9_999.0)
+    path = _write_config(tmp_path, monkeypatch, data, start=DAY1, end=DAY2)
+
+    code, report = _run_cli_prepare(path, capsys)
+    assert code == 0, report.get("error")
+    assert _stage_map(report)["observation-admission"] == "completed"
+
+    day2_resolved = [r for r in binding_probe["resolved"] if r["day"] == DAY2]
+    assert day2_resolved and all(r["contract"] == PRIMARY for r in day2_resolved)
+    assert all(r["previous_day"] == DAY1 for r in day2_resolved)
+
+    minute_roster_day2 = binding_probe["bindings"][("future-bar-minute", DAY2)]
+    assert minute_roster_day2 == tuple(sorted((PRIMARY, OTHER, EXTRA)))
+    cost_roster_day2 = binding_probe["bindings"][("execution-costs", DAY2)]
+    assert EXTRA in cost_roster_day2
+    bar_roster_day2 = binding_probe["bindings"][("future-bar", DAY2)]
+    assert EXTRA in bar_roster_day2
+    # Listing-day contract had no T-1 bar/selection cell of its own.
+    assert not [
+        c
+        for c in binding_probe["cells"]
+        if c.symbol == EXTRA and c.capability_id in ("future-bar", "future-bar-minute")
+    ]
+
+
+def test_roll_with_old_holding_keeps_previous_contract_in_product_cells(
+    tmp_path, monkeypatch, capsys, binding_probe
+):
+    data = make_data()
+    set_oi(data, PREV_DAY1, {PRIMARY: 2000.0, OTHER: 1000.0})
+    set_oi(data, DAY1, {PRIMARY: 1000.0, OTHER: 3000.0})
+    set_oi(data, DAY2, {PRIMARY: 1000.0, OTHER: 3000.0})
+    path = _write_config(tmp_path, monkeypatch, data, start=DAY1, end=DAY3)
+
+    code, report = _run_cli_prepare(path, capsys)
+    assert code == 0, report.get("error")
+    selected = {r["day"]: r["contract"] for r in binding_probe["resolved"]}
+    assert selected[DAY1] == PRIMARY
+    assert selected[DAY2] == OTHER
+    assert selected[DAY3] == OTHER
+
+    # Previously selected IF2502 is still listed on DAY3 and stays in DAY3 product binding.
+    assert set(binding_probe["bindings"][("future-bar-minute", DAY3)]) == {PRIMARY, OTHER}
+    assert set(binding_probe["bindings"][("future-bar", DAY3)]) == {PRIMARY, OTHER}
+    assert all(
+        c.symbol == PRODUCT
+        for c in binding_probe["cells"]
+        if c.capability_id in ("future-bar", "future-bar-minute")
+    )
+
+
+def test_expired_contract_does_not_roll_forward_into_later_demand(
+    tmp_path, monkeypatch, capsys, binding_probe
+):
+    data = make_data()
+    for row in data[CATALOG_CAPABILITY]:
+        if row["symbol"] == PRIMARY:
+            row["maturity_date"] = DAY1.isoformat()
+    # Expired after DAY1: absent from catalog and market/fee rows on DAY2.
+    remove_contract(
+        data,
+        PRIMARY,
+        [DAY2],
+        capabilities=("future-bar", "future-bar-minute", "execution-costs", CATALOG_CAPABILITY),
+    )
+    path = _write_config(tmp_path, monkeypatch, data, start=DAY1, end=DAY2)
+
+    code, report = _run_cli_prepare(path, capsys)
+    assert code == 0, report.get("error")
+    assert report["status"] == "prepared"
+    selected = {r["day"]: r["contract"] for r in binding_probe["resolved"]}
+    assert selected[DAY1] == PRIMARY
+    assert selected[DAY2] == OTHER
+
+    assert PRIMARY not in binding_probe["bindings"][("future-bar-minute", DAY2)]
+    assert PRIMARY not in binding_probe["bindings"][("future-bar", DAY2)]
+    assert PRIMARY not in binding_probe["bindings"][("execution-costs", DAY2)]
+    assert binding_probe["bindings"][("future-bar-minute", DAY2)] == (OTHER,)
+
+
+def test_prepare_coverage_deduplicates_and_stays_out_of_strategy_runtime(
+    tmp_path, monkeypatch, capsys, binding_probe
+):
+    data = make_data()
+    all_days = sorted(
+        {
+            date.fromisoformat(r["day"])
+            for r in data[CATALOG_CAPABILITY]
+            if date.fromisoformat(r["day"]) >= PREV_DAY1
+        }
+    )
+    add_contract(data, EXTRA, all_days, oi=100.0)
+
+    kwargs_seen: list[dict] = []
+    instances: list = []
+
+    class CoverageProbeStrategy(WeightStub):
+        def __init__(self, **kwargs):
+            kwargs_seen.append(dict(kwargs))
+            super().__init__(**kwargs)
+            instances.append(self)
+
+    plugin_name = "prepare_coverage_probe_plugin"
+    module = ModuleType(plugin_name)
+    module.STRATEGIES = {"CoverageProbeStrategy": CoverageProbeStrategy}
+    monkeypatch.setitem(sys.modules, plugin_name, module)
+
+    path = _write_config(
+        tmp_path,
+        monkeypatch,
+        data,
+        prepare_coverage=[EXTRA, EXTRA],
+        strategy_class="CoverageProbeStrategy",
+        plugins=[plugin_name, "canonical_fixture"],
+    )
+    loaded = load_config(path)
+    assert loaded.strategies[0].prepare_coverage == [EXTRA]
+    assert "prepare_coverage" not in loaded.strategies[0].params
+    assert all("prepare_coverage" not in kw for kw in kwargs_seen)
+
+    code, report = _run_cli_prepare(path, capsys)
+    assert code == 0, report.get("error")
+    assert report["status"] == "prepared"
+    assert hooks_empty(instances)
+    assert all("prepare_coverage" not in kw for kw in kwargs_seen)
+    assert all("prepare_coverage" not in vars(inst) for inst in instances)
+    assert EXTRA in binding_probe["bindings"][("future-bar-minute", DAY1)]
+    assert all(
+        c.symbol == PRODUCT
+        for c in binding_probe["cells"]
+        if c.capability_id in ("future-bar", "future-bar-minute")
+    )
+
+    # Empty default is a plain optional list and does not assert flat/no-order state.
+    default_path = _write_config(tmp_path / "default", monkeypatch, data)
+    raw_default = yaml.safe_load(default_path.read_text(encoding="utf-8"))
+    assert "prepare_coverage" not in raw_default["strategies"][0]
+    default_cfg = load_config(default_path)
+    assert default_cfg.strategies[0].prepare_coverage == []
+    assert "prepare_coverage" not in default_cfg.model_dump()["strategies"][0]
+
+    # Runtime never sees the declared supplement contract as a selected/held contract.
+    out = tmp_path / "normal-out"
+    run_batch(load_config(path), base_dir=tmp_path, output=out)
+    result = read_results(out)
+    universe_contracts = {
+        entry["contract"]
+        for entry in result.run["strategies"][0]["universe"]
+        if entry["contract"] is not None
+    }
+    assert universe_contracts == {PRIMARY}
+    fills = result.instances["strategy-1"].tables["fills"].to_pylist()
+    assert EXTRA not in {row["symbol"] for row in fills}
+
+
+def hooks_empty(instances: list) -> bool:
+    return all(not getattr(inst, "decisions", None) for inst in instances)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        ["IF2502"],
+        [f"{PRODUCT}"],
+        [f"{PRODUCT}%1"],
+        ["CFFEX.IF2502.CFE"],
+        ["shfe.rb2505"],
+        [""],
+    ],
+)
+def test_prepare_coverage_rejects_non_canonical_physical_symbols(tmp_path, monkeypatch, bad):
+    data = make_data()
+    path = _write_config(tmp_path, monkeypatch, data, prepare_coverage=bad)
+    with pytest.raises(ValueError):
+        load_config(path)
+
+
+def test_prepare_coverage_product_outside_scope_is_unresolved_and_nonzero(
+    tmp_path, monkeypatch, capsys
+):
+    data = make_data()
+    path = _write_config(tmp_path, monkeypatch, data, prepare_coverage=["SHFE.rb2505"])
+    code, report = _run_cli_prepare(path, capsys)
+    assert code != 0
+    assert report["status"] in {"partial", "failed"}
+    assert _stage_map(report)["observation-admission"] != "completed"
+
+
+def test_prepare_coverage_missing_from_catalog_is_conflict_and_nonzero(
+    tmp_path, monkeypatch, capsys
+):
+    data = make_data()
+    path = _write_config(tmp_path, monkeypatch, data, prepare_coverage=[GONE])
+    code, report = _run_cli_prepare(path, capsys)
+    assert code != 0
+    assert report["status"] in {"partial", "failed"}
+    assert _stage_map(report)["observation-admission"] != "completed"
+
+
+def test_selected_contract_missing_from_t_catalog_is_conflict_and_nonzero(
+    tmp_path, monkeypatch, capsys
+):
+    data = make_data()
+    # IF2502 is in T-1 catalog on DAY1 (selected on DAY2) but missing from T catalog on DAY2.
+    remove_contract(
+        data,
+        PRIMARY,
+        [DAY2],
+        capabilities=("future-bar", "future-bar-minute", CATALOG_CAPABILITY),
+    )
+    path = _write_config(tmp_path, monkeypatch, data, start=DAY1, end=DAY2)
+    code, report = _run_cli_prepare(path, capsys)
+    assert code != 0
+    assert report["status"] in {"partial", "failed"}
+    assert _stage_map(report)["observation-admission"] != "completed"
+
+
+def test_no_future_information_and_cutoff_mismatch_fails(
+    tmp_path, monkeypatch, capsys, binding_probe
+):
+    data = make_data()
+    # Make T-1 catalog completeness known_at later than any same-day selection cutoff by
+    # moving the catalog row's known_at to day T itself (future relative to T-1 admission).
+    for row in data[CATALOG_CAPABILITY]:
+        if row["day"] == PREV_DAY1.isoformat():
+            future_known = datetime.combine(DAY1, time(23, 0), tzinfo=UTC).isoformat()
+            row["known_at"] = future_known
+            row["timestamp"] = future_known
+            row["field_known_at"] = {
+                key: future_known for key in ("symbol", "product", "listing_date", "maturity_date")
+            }
+    # Also publish catalog completeness clock later than cutoff via coverage evidence:
+    # canonical fixture coverage derives known_at from row known_at, so row future clock suffices.
+    path = _write_config(tmp_path, monkeypatch, data, start=DAY1, end=DAY2)
+    code, report = _run_cli_prepare(path, capsys)
+    assert code != 0
+    assert _stage_map(report)["observation-admission"] != "completed"

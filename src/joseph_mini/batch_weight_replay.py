@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import closing
@@ -9,6 +10,7 @@ from copy import deepcopy
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 import joseph_exec
 from joseph_dal import CoverageCell
@@ -21,7 +23,12 @@ from joseph_mini.batch_admission import (
 from joseph_mini.batch_admission import (
     selector_manifest_scope as _selector_manifest_scope,
 )
-from joseph_mini.batch_config import AccountConfig, BatchConfig
+from joseph_mini.batch_config import (
+    AccountConfig,
+    BatchConfig,
+    canonical_physical_product,
+    is_canonical_product_symbol,
+)
 from joseph_mini.batch_providers import BatchError
 from joseph_mini.batch_replay import (
     EngineDay,
@@ -422,6 +429,7 @@ class WeightReplayPlanner:
                     work_dir=self.work_dir / day.isoformat() / "execution-bars",
                     cache_dir=self.cache,
                     allow_manifest_subset=True,
+                    context=self.admission_cache.bar_context(missing_cells, self.calendar),
                 )
             except BatchError as exc:
                 subject = f" for {names}" if names else ""
@@ -549,6 +557,238 @@ class WeightReplayPlanner:
             liquidation_bar_visible=liquidation_bar_visible,
         )
         return request, runtime_policy, runtime_sizing_inputs
+
+
+class SelectorPrepareError(BatchError):
+    def __init__(self, message: str, *, stage_status: str = "unresolved") -> None:
+        super().__init__(message)
+        self.stage_status = stage_status
+
+
+_CFE_RAW = re.compile(r"([A-Z]{1,3}\d{4})\.CFE")
+
+
+def _catalog_physical(symbol: str, product: str) -> str:
+    match = _CFE_RAW.fullmatch(symbol)
+    if match is not None:
+        return f"CFFEX.{match.group(1)}"
+    if "." not in symbol and "." in product:
+        return f"{product.split('.', 1)[0]}.{symbol}"
+    return symbol
+
+
+def prepare_selector_coverage(
+    config: BatchConfig,
+    instance: Any,
+    *,
+    instance_id: str,
+    prepare_coverage: Sequence[str] = (),
+    work_dir: Path,
+    admission_cache: AdmissionState,
+    universe_plugins: Mapping[str, Any],
+    cache: Path | None,
+) -> None:
+    """Admit T-1 catalog/observations and call DAL resolve per replay day without decisions."""
+    from joseph_dal.universe_filter import DataError, NormalNull, Resolved, require_filter
+
+    from joseph_mini.as_of import _trading_day
+    from joseph_mini.batch import _expiry_calendar, _merged_events
+
+    strategy = instance.strategy
+    declaration = instance.declaration
+    if declaration is None:
+        raise SelectorPrepareError("selector preparation requires a weight declaration")
+    days, calendar = replay_calendar(strategy, instance.security)
+    if not days:
+        raise SelectorPrepareError("selector preparation has no replay sessions")
+    observation_available = (
+        CONTRACT_OBSERVATION in config.dal.sources
+        or CONTRACT_OBSERVATION in admission_cache.pinned
+        or CONTRACT_OBSERVATION in admission_cache.windows
+    )
+    if not observation_available:
+        raise SelectorPrepareError(
+            "configure a source for contract-observation", stage_status="unresolved"
+        )
+    selectors = tuple(item for item in _instruments(strategy) if _is_selector(item))
+    if not selectors:
+        return
+    products = tuple(getattr(strategy, "products", ()) or ())
+    do_t_catalog_check = bool(products) and all(
+        is_canonical_product_symbol(product) for product in products
+    )
+    for symbol in prepare_coverage:
+        product = canonical_physical_product(symbol)
+        if product is None or product not in products:
+            raise SelectorPrepareError(
+                f"prepare_coverage contract {symbol} is outside prepared product scope",
+                stage_status="unresolved",
+            )
+
+    zone = ZoneInfo(getattr(strategy, "timezone", "Asia/Shanghai"))
+    clock = declaration.clock
+    clock_cells = tuple(instance.strategy_cells.get(clock, ()))
+    clock_context = admission_cache.bar_context(clock_cells, calendar)
+
+    for day in days:
+        index = calendar.index(day)
+        if index == 0:
+            raise SelectorPrepareError("a weight strategy requires a previous trading session")
+        previous_day = calendar[index - 1]
+        day_clock_cells = {cell for cell in clock_cells if cell.day == day}
+        cutoff: datetime | None = None
+        if day_clock_cells:
+            try:
+                _, clock_admitted = admission_cache.admit_cached(
+                    clock,
+                    day_clock_cells,
+                    work_dir=work_dir / day.isoformat() / "clock",
+                    cache_dir=cache,
+                    allow_manifest_subset=True,
+                    context=clock_context,
+                )
+            except BatchError as exc:
+                raise SelectorPrepareError(str(exc), stage_status="unresolved") from exc
+            with closing(stream := _merged_events(clock, clock_admitted, day_clock_cells)):
+                for stamp, row in stream:
+                    if isinstance(row, Mapping) and _trading_day(row.get("day"), clock) == day:
+                        cutoff = stamp
+                        break
+        if cutoff is None:
+            cutoff = datetime.combine(day, time.min, zone)
+
+        selection_by_selector: dict[str, str | None] = {}
+        for selector in selectors:
+            try:
+                plugin = require_filter(dict(universe_plugins), selector)
+            except ValueError as exc:
+                raise SelectorPrepareError(
+                    f"invalid or unregistered Universe selector {selector!r} for {instance_id}",
+                    stage_status="unresolved",
+                ) from exc
+            name = next(key for key, value in universe_plugins.items() if value is plugin)
+            options = config.filters.filters.get(name, {}) if config.filters else {}
+            try:
+                catalog_demand = plugin.expand([selector], [previous_day], options)
+                provider, catalog = admission_cache.admit_cached(
+                    FUTURE_CONTRACT_CATALOG,
+                    catalog_demand.items,
+                    work_dir=work_dir / day.isoformat() / "catalog",
+                    cache_dir=cache,
+                    allow_manifest_subset=True,
+                )
+            except BatchError as exc:
+                raise SelectorPrepareError(str(exc), stage_status="unresolved") from exc
+            except Exception as exc:
+                raise SelectorPrepareError(
+                    f"Universe catalog admission failed for {instance_id} on {day} ({selector})"
+                ) from exc
+            visible_catalog = (
+                _selector_manifest_scope(
+                    FUTURE_CONTRACT_CATALOG, provider, catalog, catalog_demand.items
+                )
+                if FUTURE_CONTRACT_CATALOG in admission_cache.manifests
+                else catalog
+            )
+            admitted_inputs: dict[str, Any] = {
+                "catalog": visible_catalog,
+                "calendar": (
+                    _expiry_calendar(
+                        day,
+                        cutoff,
+                        options["min_sessions_before_expiry"],
+                        instance.expiry_schedule,
+                    )
+                    if "min_sessions_before_expiry" in options
+                    else calendar
+                ),
+            }
+            try:
+                demand = plugin.observation_demand(
+                    day, previous_day, visible_catalog, cutoff, selector
+                )
+            except Exception as exc:
+                raise SelectorPrepareError(
+                    f"Universe catalog or observation admission failed for "
+                    f"{instance_id} on {day} ({selector})"
+                ) from exc
+            if demand.items:
+                try:
+                    provider, observations = admission_cache.admit_cached(
+                        CONTRACT_OBSERVATION,
+                        demand.items,
+                        work_dir=work_dir / day.isoformat() / "observations",
+                        cache_dir=cache,
+                        allow_manifest_subset=True,
+                    )
+                except BatchError as exc:
+                    raise SelectorPrepareError(str(exc), stage_status="unresolved") from exc
+                admitted_inputs["observations"] = (
+                    _selector_manifest_scope(
+                        CONTRACT_OBSERVATION, provider, observations, demand.items
+                    )
+                    if CONTRACT_OBSERVATION in admission_cache.manifests
+                    else observations
+                )
+            result = plugin.resolve(
+                day,
+                previous_day,
+                dict(admitted_inputs, cutoff=cutoff),
+                selector,
+                instance_id,
+                dict(options),
+            )
+            if isinstance(result, DataError):
+                raise SelectorPrepareError(
+                    f"Universe data error on {day} for {instance_id} {selector}: {result.cause}",
+                    stage_status="failed",
+                )
+            if isinstance(result, Resolved):
+                selection_by_selector[selector] = result.contract
+            elif isinstance(result, NormalNull):
+                selection_by_selector[selector] = None
+            else:
+                raise SelectorPrepareError("invalid Universe plugin result", stage_status="failed")
+
+        selected_today = {
+            contract for contract in selection_by_selector.values() if contract is not None
+        }
+        if do_t_catalog_check:
+            t_cells = {CoverageCell(FUTURE_CONTRACT_CATALOG, day, product) for product in products}
+            try:
+                _, t_admitted = admission_cache.admit_cached(
+                    FUTURE_CONTRACT_CATALOG,
+                    t_cells,
+                    work_dir=work_dir / day.isoformat() / "t-catalog",
+                    cache_dir=cache,
+                    allow_manifest_subset=True,
+                )
+            except BatchError as exc:
+                raise SelectorPrepareError(str(exc), stage_status="unresolved") from exc
+            roster: dict[str, set[str]] = {product: set() for product in products}
+            with closing(stream := _merged_events(FUTURE_CONTRACT_CATALOG, t_admitted, t_cells)):
+                for _, row in stream:
+                    if not isinstance(row, Mapping):
+                        continue
+                    row_product, row_symbol = row.get("product"), row.get("symbol")
+                    if isinstance(row_product, str) and isinstance(row_symbol, str):
+                        roster.setdefault(row_product, set()).add(
+                            _catalog_physical(row_symbol, row_product)
+                        )
+            for contract in sorted(selected_today):
+                product = canonical_physical_product(contract) or ""
+                if contract not in roster.get(product, set()):
+                    raise SelectorPrepareError(
+                        f"selected contract {contract} on {day} is not covered by "
+                        "T-dated catalog binding"
+                    )
+            for contract in prepare_coverage:
+                product = canonical_physical_product(contract) or ""
+                if contract not in roster.get(product, set()):
+                    raise SelectorPrepareError(
+                        f"prepare_coverage contract {contract} on {day} is not covered by "
+                        "T-dated catalog binding"
+                    )
 
 
 def _replay_weights(

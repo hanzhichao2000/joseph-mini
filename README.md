@@ -122,25 +122,38 @@ normal run needs before replay without running the batch. Do not pass
 Both combinations are checked as usage errors before any data access. The flag
 performs the same calendar planning, pinned and window pre-admissions, decision
 clock, per-instance demand and execution-cost admissions, plus whole-window
-catalog and minute cells that replay would otherwise admit day by day. It
-refuses uncached (`cache: false` or in-memory) providers because there is no
-cache to prepare, and it never reserves or publishes an output directory, runs
-strategy decisions or orders, or strips PIT availability markers.
+catalog and minute cells that replay would otherwise admit day by day. Product
+`future-bar`/`future-bar-minute` and day-only `execution-costs` admissions carry
+the planning `session_days` (warm-up plus formal sessions) on `AdmissionContext`
+so DAL can bind T-dated catalog contracts. It refuses uncached (`cache: false` or
+in-memory) providers because there is no cache to prepare, and it never reserves
+or publishes an output directory, runs strategy decisions or orders, or strips
+PIT availability markers.
 
 Standard output carries exactly one JSON report. It has `status` (`prepared`,
 `partial` or `failed`), `window`, ordered `stages` (`name` and `status`: `completed`,
 `skipped` for stages that do not apply, `deferred`, `failed` or `unresolved`),
 `capabilities` (cell count, revision IDs and status per admitted capability,
 summarized from calendar, pinned, window and demand admissions),
-`deferred` (replay-derived observation scopes for dynamic selectors that a later
-run can fetch, with counts and a reason, reported when observations cannot be
-enumerated up front) and `read_policy` (the single observed admission policy, or
-null when none or several policies were observed), plus DAL cache provenance when
-present. Only instances with a dynamic selector without selection evidence get
-an observation stage; pure fixed composites and fixed contracts never do. If a
-dynamic selector needs replay-derived observations but no observation source is
-configured (and no pinned or window admission provides them), `deferred` is empty,
-the observation stage is `unresolved` and `status` is not `prepared`.
+`deferred` (genuinely optional scopes left for a later run, with capability,
+count and reason; empty when none remain) and `read_policy` (the single observed
+admission policy, or null when none or several policies were observed), plus DAL
+cache provenance when present. Only instances with a dynamic selector without
+selection evidence get an `observation-admission` stage; pure fixed composites
+and fixed contracts never do. For such selectors, preparation admits T-1 catalog
+and T-1 observations at replay's cutoff on the replay calendar and calls DAL's
+`resolve` per day with the instance identity. `Resolved` contracts and the optional
+per-strategy `prepare_coverage` list of canonical physical contracts (such as
+initial-position, open-order or external-instrument declarations) are covered by
+the product bar/minute cells replay reads; `NormalNull` is an empty selection and
+`DataError` fails without substitution. `observation-admission` is `completed`
+only when observation admission and per-day `resolve` both finish. Missing required
+observation/selection scope or a coverage/catalog conflict is `unresolved` (or
+`failed`) with `status` not `prepared` and non-zero exit. `prepare_coverage`
+defaults to `[]`, is never passed to strategy factories/decisions or injected into
+trading state (and its empty value does not assert flat/no-order state), never
+triggers duplicate physical bar/minute fetches beyond DAL's T-dated product binding,
+and does not roll expired selections forward.
 
 When preflight manifests carry `source_counters`, each capability entry includes
 `source_counters` merged across that capability's admissions, and the report

@@ -1002,7 +1002,7 @@ def _shfe_selector_data():
         row["symbol"] = row["symbol"].replace("CFFEX.IF", "SHFE.rb")
     data["future-contract-catalog"] = []
     data["contract-observation"] = []
-    for day in ("2024-12-31", "2025-01-02"):
+    for day in ("2024-12-31", "2025-01-02", "2025-01-03"):
         known = f"{day}T07:00:00+00:00"
         for symbol, oi, volume, close, maturity in (
             ("SHFE.rb2502", 1000, 10, 3000, "2025-02-21"),

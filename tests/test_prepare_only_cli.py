@@ -265,18 +265,17 @@ def test_selector_without_observation_source_is_unresolved_and_nonzero(
         run_batch(load_config(path), base_dir=tmp_path, output=tmp_path / "normal-out")
 
 
-def test_selector_with_observation_source_lists_deferred_and_exits_zero(
-    tmp_path, monkeypatch, capsys
-):
+def test_selector_with_observation_source_resolves_and_exits_zero(tmp_path, monkeypatch, capsys):
     path = _selector_obs_config(tmp_path, monkeypatch, with_source=True)
     code = main(["batch", "--path-config", str(path), "--prepare-only"])
     captured = capsys.readouterr()
     report = _assert_single_json(captured.out)
     assert code == 0, captured.err
     assert report["status"] == "prepared"
-    assert len(report["deferred"]) == 1
-    assert report["deferred"][0]["capability"] == "contract-observation"
-    assert report["deferred"][0]["cells"] > 0
+    assert report["deferred"] == []
+    stages = {stage["name"]: stage["status"] for stage in report["stages"]}
+    assert stages["observation-admission"] == "completed"
+    assert report["capabilities"]["contract-observation"]["status"] == "completed"
 
 
 def test_fixed_contract_without_observation_source_still_prepared(tmp_path, monkeypatch, capsys):

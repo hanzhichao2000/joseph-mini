@@ -1,4 +1,4 @@
-"""Selector prepare-only reports deferred observations and runs no strategy or order hooks."""
+"""Selector prepare-only completes observation admission without strategy or order hooks."""
 
 import json
 import sys
@@ -98,9 +98,7 @@ def _selector_deferred_config(tmp_path: Path, monkeypatch) -> tuple[Path, list[s
     return path, hooks
 
 
-def test_selector_prepare_only_reports_deferred_observations_without_hooks(
-    tmp_path, monkeypatch, capsys
-):
+def test_selector_prepare_only_completes_observations_without_hooks(tmp_path, monkeypatch, capsys):
     path, hooks = _selector_deferred_config(tmp_path, monkeypatch)
     calls_file = tmp_path / "prepare.calls"
     monkeypatch.setenv(CALLS_ENV, str(calls_file))
@@ -128,19 +126,17 @@ def test_selector_prepare_only_reports_deferred_observations_without_hooks(
     assert code == 0, captured.err
     assert report["status"] == "prepared"
     assert report["window"] == {"start": DAY1.isoformat(), "end": DAY2.isoformat()}
-    assert len(report["deferred"]) == 1
-    deferred = report["deferred"][0]
-    assert deferred["capability"] == OBSERVATION_CAPABILITY
-    assert deferred["cells"] == 2
-    assert isinstance(deferred["reason"], str) and deferred["reason"].strip()
+    assert report["deferred"] == []
 
     stages = {stage["name"]: stage["status"] for stage in report["stages"]}
-    assert stages["observation-admission"] == "deferred"
+    assert stages["observation-admission"] == "completed"
     assert all(
-        status == "completed" for name, status in stages.items() if name != "observation-admission"
+        status in {"completed", "skipped"}
+        for name, status in stages.items()
+        if name != "observation-admission"
     )
-    assert OBSERVATION_CAPABILITY not in report["capabilities"]
-    assert report["capabilities"][CATALOG_CAPABILITY]["cells"] == 2
+    assert report["capabilities"][OBSERVATION_CAPABILITY]["status"] == "completed"
+    assert report["capabilities"][CATALOG_CAPABILITY]["cells"] >= 2
     assert report["capabilities"]["future-bar-minute"]["cells"] == 2
 
     fetched = read_calls(calls_file)
@@ -148,7 +144,7 @@ def test_selector_prepare_only_reports_deferred_observations_without_hooks(
     fetched_caps = {entry["capability"] for entry in fetched}
     assert CATALOG_CAPABILITY in fetched_caps
     assert "future-bar-minute" in fetched_caps
-    assert OBSERVATION_CAPABILITY not in fetched_caps
+    assert OBSERVATION_CAPABILITY in fetched_caps
     for capability in (CATALOG_CAPABILITY, "future-bar-minute"):
         related = [entry for entry in fetched if entry["capability"] == capability]
         assert all(entry["subjects"] == [PRODUCT] for entry in related)
