@@ -172,10 +172,8 @@ def test_pinned_capabilities_use_independent_trusted_records_through_stream(tmp_
         read("etf_daily_inputs", state)
 
 
-@pytest.mark.parametrize("explicit_context", [False, True])
-def test_calendar_admission_preserves_corporate_action_records(
-    tmp_path, monkeypatch, explicit_context
-):
+@pytest.mark.parametrize("context_kind", ["default", "explicit", "base_flag", "capability_flag"])
+def test_calendar_admission_preserves_corporate_action_records(tmp_path, monkeypatch, context_kind):
     day = date(2025, 1, 2)
     cells = {
         SPOT_BAR: CoverageCell(SPOT_BAR, day, "X"),
@@ -247,21 +245,40 @@ def test_calendar_admission_preserves_corporate_action_records(
         "expected_records": {
             capability: f"{provider_ids[capability]}.pin.json" for capability in cells
         },
-        **({} if explicit_context else {"corporate_actions": {"source": SPOT_BAR}}),
+        **({} if context_kind != "default" else {"corporate_actions": {"source": SPOT_BAR}}),
     }
     config = batch.BatchConfig.model_validate(data)
     state = _state(config, providers, base_dir=tmp_path)
-    context = AdmissionContext(corporate_actions=True) if explicit_context else None
-    provider, result = state.admit_single(
-        TRADING_CALENDAR,
-        {cells[TRADING_CALENDAR]},
-        tmp_path / "work",
-        context=context,
+    context = {
+        "explicit": AdmissionContext(corporate_actions=True),
+        "base_flag": AdmissionContext(
+            provider_policy_flags={"corporate_action_verification": True}
+        ),
+    }.get(context_kind)
+    capability_contexts = (
+        {SPOT_BAR: AdmissionContext(provider_policy_flags={"corporate_actions": True})}
+        if context_kind == "capability_flag"
+        else None
     )
+    if capability_contexts is None:
+        provider, result = state.admit_single(
+            TRADING_CALENDAR,
+            {cells[TRADING_CALENDAR]},
+            tmp_path / "work",
+            context=context,
+        )
+    else:
+        admission = state._admit_raw(
+            {TRADING_CALENDAR: {cells[TRADING_CALENDAR]}},
+            tmp_path / "work",
+            capability_contexts=capability_contexts,
+        )
+        window = admission.window(TRADING_CALENDAR)
+        provider, result = window.provider_id, window.result
     assert provider == "calendar"
     assert result.revisions[0].scope == frozenset({cells[TRADING_CALENDAR]})
 
-    if not explicit_context:
+    if context_kind == "default":
         del config.dal.expected_records[SPOT_BAR]
         with pytest.raises(BatchError, match="corporate actions require one pinned spot-bar"):
             _state(config, providers, base_dir=tmp_path).admit_single(
