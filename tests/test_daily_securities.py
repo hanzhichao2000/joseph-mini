@@ -892,6 +892,9 @@ def test_review_days_publish_at_the_last_warmup_close_and_none_plans_nothing(bas
         (DAYS[3], "SELL", 9995),
     ]
     assert [len(r.sizing) for _, r in captured] == [1, 0, 0, 1, 0]
+    assert result.run["account_daily"][0]["equity"] == pytest.approx(99_950.02)
+    assert result.run["account_daily"][0]["idle_capital"] == pytest.approx(0)
+    assert result.run["total_metrics"]["total_return"] == pytest.approx(-0.0009996)
     # Two warm-up closes are visible at the first review; three closes afterwards.
     assert [json.loads(r["payload"])["rows"] for r in tables["decisions"].to_pylist()] == [
         4,
@@ -926,6 +929,9 @@ def test_warmup_same_close_preserves_opening_execution_evidence(basket):
     daily = instance.tables["daily"].to_pylist()
     assert [str(row["trading_date"]) for row in daily] == list(DAYS)
     assert daily[0]["fees"] == 0
+    assert result.run["account_daily"][0]["equity"] == pytest.approx(99_950.02)
+    assert result.run["account_daily"][0]["idle_capital"] == pytest.approx(0)
+    assert result.run["total_metrics"]["total_return"] == pytest.approx(-0.0009996)
     sizing = instance.tables["sizing"].to_pylist()
     assert str(sizing[0]["trading_date"]) == WARM[1]
     assert sizing[0]["symbol"] == BASKET[0]

@@ -1220,7 +1220,7 @@ def _compose_results(
             if entry["entry_type"] in (EntryType.INIT, EntryType.PORTFOLIO_TRANSFER):
                 day = entry["trading_date"]
                 transfers[day] = transfers.get(day, 0.0) + entry["amount"]
-        funded = 0.0
+        funded = fsum(amount for day, amount in transfers.items() if day < instance.days[0][0])
         daily[instance.instance_id] = []
         for row, (day, result) in zip(rows["daily"], instance.days, strict=True):
             funded += transfers.get(day, 0.0)
