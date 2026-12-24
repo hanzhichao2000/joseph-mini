@@ -9,6 +9,17 @@ from types import ModuleType
 
 import pytest
 import yaml
+from canonical_fixture import (
+    CALLS_ENV,
+    SOURCE,
+    install_env,
+    make_data,
+    read_calls,
+    write_data,
+)
+from canonical_fixture import (
+    CAPABILITIES as SELECTOR_CAPABILITIES,
+)
 from joseph_dal import CoverageCell
 from joseph_dal.row_provider import RowProviderSpec
 from joseph_dal.row_store import iter_rows
@@ -460,3 +471,245 @@ def test_offline_pins_run_under_strict_local_with_zero_live_calls(tmp_path, case
     with pytest.raises((ConfigError, ValueError)):
         load_config(path)
     assert state.calls == []
+
+
+@pytest.fixture
+def selector_env(tmp_path, monkeypatch):
+    counter = 0
+    data_path = install_env(tmp_path, monkeypatch, make_data())
+
+    def make(
+        data: dict | None = None,
+        *,
+        cache_name: str = "cache",
+        start: date = DAY1,
+        end: date = DAY2,
+        calls_name: str | None = None,
+    ):
+        nonlocal counter
+        counter += 1
+        write_data(monkeypatch, data_path, data if data is not None else make_data())
+        calls_file = tmp_path / f"{calls_name or f'run-{counter}'}.calls"
+        monkeypatch.setenv(CALLS_ENV, str(calls_file))
+        config = {
+            "plugins": ["canonical_fixture"],
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "universe": {
+                "symbols": [{"symbol": f"{PRODUCT}%1"}],
+                "filters": {"futures": {"min_volume": 0}},
+            },
+            "portfolios": [{"id": "equal", "klass": "ActiveEqualNotional"}],
+            "accounts": [
+                {"id": "main", "initial_capital": 3_000_000, "fractional_diagnostic": True}
+            ],
+            "strategies": [
+                {
+                    "id": "strategy-1",
+                    "portfolio": "equal",
+                    "accounts": ["main"],
+                    "klass": "WeightStub",
+                    "params": {"weight": 0.6},
+                }
+            ],
+            "trading_gateway": {"params": {"fill_timing": "same_close"}},
+            "dal": {
+                "cache_dir": str(tmp_path / cache_name),
+                "sources": {name: [SOURCE] for name in SELECTOR_CAPABILITIES},
+            },
+        }
+        path = tmp_path / f"selector-case-{counter}.yaml"
+        path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        return path, calls_file
+
+    return make
+
+
+def test_selector_cold_then_warm_reuses_canonical_product_cache(selector_env, tmp_path):
+    path, cold_file = selector_env(calls_name="selector-cold")
+    cold = _run(path, tmp_path / "selector-cold", tmp_path)
+    cold_entries = read_calls(cold_file)
+    assert cold_entries and (tmp_path / "selector-cold.calls").exists()
+    bar_entries = [entry for entry in cold_entries if entry["capability"] == "future-bar"]
+    minute_entries = [entry for entry in cold_entries if entry["capability"] == "future-bar-minute"]
+    assert bar_entries and minute_entries
+    assert all(entry["subjects"] == [PRODUCT] for entry in (*bar_entries, *minute_entries))
+    fills = cold.instances["strategy-1"].tables["fills"]
+    assert fills.num_rows > 0
+    assert set(fills["symbol"].to_pylist()) <= {PRIMARY, OTHER}
+    universe = cold.run["strategies"][0]["universe"]
+    assert any(entry["receipt"]["selector"] == f"{PRODUCT}%1" for entry in universe)
+
+    warm_path, warm_file = selector_env(calls_name="selector-warm")
+    warm = _run(warm_path, tmp_path / "selector-warm", tmp_path)
+    assert read_calls(warm_file) == []
+    assert not warm_file.exists()
+    assert warm == cold
+
+
+def test_selector_partial_cache_fetches_only_missing_days(selector_env, tmp_path):
+    seed_path, _ = selector_env(cache_name="cache", start=DAY1, end=DAY1)
+    _run(seed_path, tmp_path / "selector-seed-out", tmp_path)
+
+    path, partial_file = selector_env(calls_name="selector-partial")
+    partial = _run(path, tmp_path / "selector-partial", tmp_path)
+    minute_calls = [
+        entry for entry in read_calls(partial_file) if entry["capability"] == "future-bar-minute"
+    ]
+    assert minute_calls
+    assert all(entry["days"] == [DAY2.isoformat()] for entry in minute_calls)
+    assert all(entry["subjects"] == [PRODUCT] for entry in minute_calls)
+
+    cold_path, _ = selector_env(cache_name="cold-cache")
+    cold = _run(cold_path, tmp_path / "selector-cold-full", tmp_path)
+    assert partial.instances["strategy-1"].tables["daily"].to_pylist() == (
+        cold.instances["strategy-1"].tables["daily"].to_pylist()
+    )
+    assert partial.instances["strategy-1"].tables["fills"].to_pylist() == (
+        cold.instances["strategy-1"].tables["fills"].to_pylist()
+    )
+
+
+def test_selector_conflicting_cache_revisions_fail_without_fetch(selector_env, tmp_path):
+    import shutil
+
+    _run(selector_env(cache_name="cache")[0], tmp_path / "selector-seed", tmp_path)
+    other_data = make_data()
+    for row in other_data["future-bar"]:
+        for name in ("open", "high", "low", "close"):
+            row[name] = 3999.0
+    _run(
+        selector_env(data=other_data, cache_name="other-cache")[0],
+        tmp_path / "selector-other-seed",
+        tmp_path,
+    )
+
+    def namespace(cache_root: Path, capability: str) -> Path:
+        for receipt in cache_root.rglob("receipt.json"):
+            if json.loads(receipt.read_text(encoding="utf-8"))["capability_id"] == capability:
+                return receipt.parent.parent
+        raise AssertionError(f"no receipt for {capability}")
+
+    source_ns = namespace(tmp_path / "other-cache", "future-bar")
+    target_ns = namespace(tmp_path / "cache", "future-bar")
+    for revision_dir in source_ns.iterdir():
+        if revision_dir.is_dir():
+            shutil.copytree(revision_dir, target_ns / revision_dir.name, dirs_exist_ok=True)
+
+    path, conflict_file = selector_env(cache_name="cache", calls_name="selector-conflict")
+    with pytest.raises(BatchError, match="overlap conflict"):
+        _run(path, tmp_path / "selector-conflict-out", tmp_path)
+    assert not conflict_file.exists()
+    assert not (tmp_path / "selector-conflict-out" / "manifest.json").exists()
+
+
+def test_selector_product_day_missing_demanded_contract_is_incomplete(selector_env, tmp_path):
+    data = make_data()
+    data["future-bar-minute"] = [
+        row
+        for row in data["future-bar-minute"]
+        if not (row["day"] == DAY2.isoformat() and row["symbol"] == PRIMARY)
+    ]
+    path, calls_file = selector_env(data=data, calls_name="selector-missing-contract")
+    with pytest.raises(BatchError, match="missing future-bar-minute") as caught:
+        _run(path, tmp_path / "selector-missing-contract-out", tmp_path)
+    assert PRIMARY in str(caught.value)
+    assert read_calls(calls_file)
+    assert not (tmp_path / "selector-missing-contract-out" / "manifest.json").exists()
+
+
+def test_selector_still_missing_after_fill_dispatches_once_and_fails(selector_env, tmp_path):
+    data = make_data()
+    data["future-bar"] = [row for row in data["future-bar"] if row["day"] != DAY2.isoformat()]
+    path, calls_file = selector_env(data=data, calls_name="selector-missing")
+    with pytest.raises(BatchError, match="insufficient coverage"):
+        _run(path, tmp_path / "selector-missing-out", tmp_path)
+    assert not (tmp_path / "selector-missing-out" / "manifest.json").exists()
+    bar_calls = [entry for entry in read_calls(calls_file) if entry["capability"] == "future-bar"]
+    assert len(bar_calls) == 1
+    assert DAY2.isoformat() in bar_calls[0]["days"]
+    assert (tmp_path / "selector-missing.calls").exists()
+
+
+def test_selector_offline_pins_run_under_strict_local_with_zero_live_calls(
+    selector_env, tmp_path, monkeypatch
+):
+    _run(
+        selector_env(cache_name="seed-cache")[0],
+        tmp_path / "selector-offline-seed",
+        tmp_path,
+    )
+    seed_cache = tmp_path / "seed-cache"
+    pins: dict[str, list[str]] = {}
+    for receipt in sorted(seed_cache.rglob("receipt.json")):
+        capability = json.loads(receipt.read_text(encoding="utf-8"))["capability_id"]
+        pins.setdefault(capability, []).append(str(receipt.parent))
+    assert set(pins) == set(SELECTOR_CAPABILITIES)
+
+    import joseph_dal.admission as dal_admission
+    import joseph_dal.preflight as dal_preflight
+
+    policies = []
+    for module in (dal_admission, dal_preflight):
+        original = module._preflight
+
+        def recording_preflight(requested, spec, *args, _original=original, **kwargs):
+            result = _original(requested, spec, *args, **kwargs)
+            policies.append(result.manifest["read_policy"])
+            return result
+
+        monkeypatch.setattr(module, "_preflight", recording_preflight)
+
+    path, offline_file = selector_env(calls_name="selector-offline")
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw["dal"].pop("cache_dir")
+    raw["dal"]["revisions"] = pins
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    result = _run(path, tmp_path / "selector-offline-out", tmp_path)
+    assert result.instances["strategy-1"].tables["fills"].num_rows > 0
+    assert read_calls(offline_file) == []
+    assert not offline_file.exists()
+    assert policies and set(policies) == {"strict_local"}
+
+    raw["dal"]["revisions"]["future-bar"] = []
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    from joseph_mini.batch_config import ConfigError
+
+    with pytest.raises((ConfigError, ValueError)):
+        load_config(path)
+    assert read_calls(offline_file) == []
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="until DAL enforces schema-required fields with a bounded re-query",
+)
+def test_selector_product_day_row_missing_required_field_is_incomplete(selector_env, tmp_path):
+    data = make_data()
+    for row in data["future-bar-minute"]:
+        row["close"] = None
+        row["missing"] = ["close"]
+    path, _ = selector_env(data=data)
+    with pytest.raises(BatchError, match="insufficient coverage"):
+        _run(path, tmp_path / "selector-field-gap-out", tmp_path)
+    assert not (tmp_path / "selector-field-gap-out" / "manifest.json").exists()
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="until DAL enforces schema-required fields with a bounded re-query",
+)
+def test_selector_missing_field_bounded_requery_still_fails_closed(selector_env, tmp_path):
+    data = make_data()
+    for row in data["future-bar-minute"]:
+        row["close"] = None
+        row["missing"] = ["close"]
+    path, calls_file = selector_env(data=data, calls_name="selector-field-requery")
+    with pytest.raises(BatchError, match="insufficient coverage"):
+        _run(path, tmp_path / "selector-field-requery-out", tmp_path)
+    minute_calls = [
+        entry for entry in read_calls(calls_file) if entry["capability"] == "future-bar-minute"
+    ]
+    assert 1 <= len(minute_calls) <= 2
+    assert not (tmp_path / "selector-field-requery-out" / "manifest.json").exists()
