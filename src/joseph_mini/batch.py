@@ -624,6 +624,14 @@ def _plan(
     return [source]
 
 
+def _dynamic_observation_instance(instance: _PlannedStrategy) -> bool:
+    return (
+        instance.uses_selector
+        and not _has_selector_evidence(instance.strategy)
+        and any(map(_is_selector, _instruments(instance.strategy)))
+    )
+
+
 def _build_prepare_report(
     *,
     config: BatchConfig,
@@ -666,7 +674,7 @@ def _build_prepare_report(
 
     deferred_count = 0
     for instance in instances:
-        if instance.uses_selector and not _has_selector_evidence(instance.strategy):
+        if _dynamic_observation_instance(instance):
             deferred_count += len(tuple(getattr(instance.strategy, "sessions", ())))
     observation_available = (
         CONTRACT_OBSERVATION in config.dal.sources
@@ -1201,12 +1209,14 @@ def _run_batch(
         if not pinned and FUTURE_CONTRACT_AUTHORITY in config.dal.sources:
             stage_order.append("window-admission")
         stage_order.extend(["decision-clock", "demand-admission", "execution-cost-admission"])
-        observation_needed = any(
+        enumerable_needed = any(
             instance.uses_selector and not _has_selector_evidence(instance.strategy)
             for instance in instances
         )
-        if prepare_only and observation_needed:
+        observation_needed = any(_dynamic_observation_instance(instance) for instance in instances)
+        if prepare_only and enumerable_needed:
             stage_order.append("enumerable-admission")
+        if prepare_only and observation_needed:
             stage_order.append("observation-admission")
         stage_statuses["calendar-planning"] = (
             "completed"
@@ -1312,33 +1322,48 @@ def _run_batch(
                     if not prepare_only:
                         admitted_inputs[capability] = admitted
                 provenance.append(source)
-            if prepare_only and _tracker is not None:
-                _tracker["current"] = "execution-cost-admission"
-            cost_inputs = _execution_cost_inputs(
-                config,
-                strategy,
-                start,
-                end,
-                providers,
-                admission_cache,
-                work_dir=Path(temp) / "replay" / instance_id / "cost-inputs",
-                cache_dir=cache,
-                manifests=manifests,
-                base_dir=base_dir,
-                provenance=provenance,
-                security=instance.security is not None,
-            )
-            if prepare_only and _tracker is not None:
-                _tracker["current"] = "demand-admission"
+            if not prepare_only:
+                cost_inputs = _execution_cost_inputs(
+                    config,
+                    strategy,
+                    start,
+                    end,
+                    providers,
+                    admission_cache,
+                    work_dir=Path(temp) / "replay" / instance_id / "cost-inputs",
+                    cache_dir=cache,
+                    manifests=manifests,
+                    base_dir=base_dir,
+                    provenance=provenance,
+                    security=instance.security is not None,
+                )
+                prepared.append(
+                    (instance_id, instance, events, admitted_inputs, provenance, cost_inputs)
+                )
             report(progress, "admission", index, len(instances))
-            prepared.append(
-                (instance_id, instance, events, admitted_inputs, provenance, cost_inputs)
-            )
 
         stage_statuses["decision-clock"] = (
             "completed" if any(i.declaration is not None for i in instances) else "skipped"
         )
         stage_statuses["demand-admission"] = "completed"
+        if prepare_only:
+            if _tracker is not None:
+                _tracker["current"] = "execution-cost-admission"
+            for index, instance in enumerate(instances):
+                _execution_cost_inputs(
+                    config,
+                    instance.strategy,
+                    start,
+                    end,
+                    providers,
+                    admission_cache,
+                    work_dir=Path(temp) / "replay" / config.strategies[index].id / "cost-inputs",
+                    cache_dir=cache,
+                    manifests=manifests,
+                    base_dir=base_dir,
+                    provenance=[],
+                    security=instance.security is not None,
+                )
         stage_statuses["execution-cost-admission"] = (
             "completed"
             if any(cap == EXECUTION_COSTS for cap, _, _ in admission_cache.admitted_results)

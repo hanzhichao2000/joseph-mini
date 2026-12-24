@@ -15,10 +15,12 @@ from test_batch_universe_wiring import (
 )
 from test_batch_weights import env_builder, rows
 from test_daily_securities import batch as _daily_batch_fixture
+from test_fixed_composite import configure_fixed_only
 
 from joseph_mini.batch import BatchError, run_batch
 from joseph_mini.batch_cli import main
 from joseph_mini.batch_config import load_config
+from joseph_mini.batch_results import read_results
 
 
 def _config(tmp_path, monkeypatch):
@@ -310,6 +312,39 @@ def test_no_cost_demand_reports_cost_stage_skipped(tmp_path, security_batch, cap
     assert report["status"] == "prepared"
     stages = {stage["name"]: stage["status"] for stage in report["stages"]}
     assert stages["execution-cost-admission"] == "skipped"
+
+
+@pytest.mark.parametrize("with_observation_source", [False, True])
+def test_pure_fixed_composite_has_no_observation_stage_or_deferred(
+    tmp_path, monkeypatch, capsys, with_observation_source
+):
+    path = configure_fixed_only(tmp_path, monkeypatch)
+    raw = yaml.safe_load(path.read_text())
+    raw["start"], raw["end"] = "2025-01-02", "2025-01-03"
+    if not with_observation_source:
+        del raw["dal"]["sources"]["contract-observation"]
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    prepare_calls = tmp_path / "prepare-fixed-composite.calls"
+    monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_CALLS", str(prepare_calls))
+    code = main(["batch", "--path-config", str(path), "--prepare-only"])
+    captured = capsys.readouterr()
+    report = _assert_single_json(captured.out)
+    assert code == 0, captured.err
+    assert report["status"] == "prepared"
+    assert report["deferred"] == []
+    assert all("observation" not in stage["name"] for stage in report["stages"])
+
+    normal_calls = tmp_path / "normal-fixed-composite.calls"
+    monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_CALLS", str(normal_calls))
+    normal_out = tmp_path / f"normal-fixed-composite-{with_observation_source}"
+    normal_code = main(["batch", "--path-config", str(path), "--dir-output", str(normal_out)])
+    normal_capture = capsys.readouterr()
+    assert normal_code == 0, normal_capture.err
+    assert not normal_calls.exists()
+    result = read_results(normal_out)
+    fills = result.instances["strategy-1"].tables["fills"].to_pylist()
+    assert {row["symbol"] for row in fills} == {"CFFEX.IF2502", "CFFEX.IF2503"}
 
 
 def test_uncached_providers_refused_with_batch_error(tmp_path, monkeypatch, capsys):

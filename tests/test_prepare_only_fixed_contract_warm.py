@@ -30,6 +30,27 @@ def _fixed_config(tmp_path, monkeypatch):
     return path
 
 
+def test_prepare_only_cost_failure_marks_earlier_demand_stages_completed(
+    tmp_path, monkeypatch, capsys
+):
+    config_path = _fixed_config(tmp_path, monkeypatch)
+    data_path = Path(os.environ["JOSEPH_BATCH_FIXTURE_DATA"])
+    data = json.loads(data_path.read_text(encoding="utf-8"))
+    data["execution-costs"] = []
+    data_path.write_text(json.dumps(data), encoding="utf-8")
+
+    code = main(["batch", "--path-config", str(config_path), "--prepare-only"])
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert code == 1
+    assert report["status"] != "prepared"
+    stages = {stage["name"]: stage["status"] for stage in report["stages"]}
+    assert stages["decision-clock"] == "completed"
+    assert stages["demand-admission"] == "completed"
+    assert stages["execution-cost-admission"] == "failed"
+    assert not (tmp_path / "out").exists()
+
+
 def test_prepare_only_then_separate_warm_process_matches_cold(tmp_path, monkeypatch, capsys):
     config_path = _fixed_config(tmp_path, monkeypatch)
     work = tmp_path / "prepare-work"
