@@ -114,6 +114,45 @@ and data errors fail the run.
 Calendar planning accepts a shorter leading history when the available calendar
 is contiguous and supplies every requested warm-up session.
 
+### Prepare the cache without replay
+
+Run `joseph batch --path-config config.yaml --prepare-only` to admit the data a
+normal run needs before replay without running the batch. Do not pass
+`--dir-output` with `--prepare-only`; `--dir-output` stays required without it.
+Both combinations are checked as usage errors before any data access. The flag
+performs the same calendar planning, pinned and window pre-admissions, decision
+clock, per-instance demand and execution-cost admissions, plus whole-window
+catalog and minute cells that replay would otherwise admit day by day. It
+refuses uncached (`cache: false` or in-memory) providers because there is no
+cache to prepare, and it never reserves or publishes an output directory, runs
+strategy decisions or orders, or strips PIT availability markers.
+
+Standard output carries exactly one JSON report. It has `status` (`prepared`,
+`partial` or `failed`), `window`, ordered `stages` (`name` and `status`: `completed`,
+`skipped` for stages that do not apply, `deferred`, `failed` or `unresolved`),
+`capabilities` (cell count, revision IDs and status per admitted capability,
+summarized from calendar, pinned, window and demand admissions),
+`deferred` (replay-derived observation scopes for dynamic selectors that a later
+run can fetch, with counts and a reason, reported when observations cannot be
+enumerated up front) and `read_policy` (the single observed admission policy, or
+null when none or several policies were observed), plus DAL cache provenance when
+present. Only instances with a dynamic selector without selection evidence get
+an observation stage; pure fixed composites and fixed contracts never do. If a
+dynamic selector needs replay-derived observations but no observation source is
+configured (and no pinned or window admission provides them), `deferred` is empty,
+the observation stage is `unresolved` and `status` is not `prepared`. DAL dispatch counts are not
+vendor-call counts. The command exits 0 when every applicable stage completed or
+only deferred stages remain, and non-zero when a stage failed or is unresolved.
+Uncached-provider refusal and usage errors exit non-zero with a diagnostic on
+standard error instead.
+
+Preparation is only complete when a separate normal process can reuse it. After
+`--prepare-only` exits 0, run `joseph batch --path-config config.yaml --dir-output warm/`
+in a new process against the same configuration and cache. Every stage marked
+`completed` reads from cache without fetching upstream data, and a fixed-contract
+configuration runs warm without source calls and produces the same economic
+results as a cold run.
+
 ## Replay an archived diagnostic capture
 
 Run the diagnostic tool from the repository root in the development environment.

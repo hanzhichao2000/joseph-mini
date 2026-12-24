@@ -1,0 +1,462 @@
+"""Fixed-contract baseline cases over six cache states with a row-provider fixture."""
+
+import json
+import sys
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+import yaml
+from joseph_dal import CoverageCell
+from joseph_dal.row_provider import RowProviderSpec
+from joseph_dal.row_store import iter_rows
+
+from joseph_mini.batch import BatchError, run_batch
+from joseph_mini.batch_config import load_config
+from joseph_mini.batch_replay import ReplayDay
+from joseph_mini.batch_results import read_results
+from joseph_mini.trading.models import Bar
+
+CAPABILITY = "spot-bar"
+COSTS = "execution-costs"
+PRODUCT = "CFFEX.IF"
+PRIMARY = "CFFEX.IF2502"
+OTHER = "CFFEX.IF2503"
+DAY1 = date(2025, 1, 2)
+DAY2 = date(2025, 1, 3)
+
+
+@dataclass
+class _RowState:
+    bars: dict[date, list[dict]] = field(default_factory=dict)
+    omit_bar_days: set[date] = field(default_factory=set)
+    missing_close: bool = False
+    calls_file: Path | None = None
+    calls: list[dict] = field(default_factory=list)
+
+    def log(self, provider: str, cells: frozenset[CoverageCell]) -> None:
+        entry = {
+            "provider": provider,
+            "days": sorted({cell.day.isoformat() for cell in cells if cell.day is not None}),
+            "cells": len(cells),
+        }
+        self.calls.append(entry)
+        if self.calls_file is not None:
+            with self.calls_file.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
+def _stamp(day: date) -> datetime:
+    return datetime.combine(day, time(7, 0), tzinfo=UTC)
+
+
+def _bar_row(day: date, symbol: str, close: float) -> dict:
+    return {
+        "day": day.isoformat(),
+        "product": PRODUCT,
+        "symbol": symbol,
+        "timestamp": _stamp(day),
+        "known_at": _stamp(day),
+        "open": close,
+        "high": close,
+        "low": close,
+        "close": close,
+        "volume": 100.0,
+    }
+
+
+def _default_bars(days=(DAY1, DAY2), contracts=(PRIMARY, OTHER)) -> dict[date, list[dict]]:
+    return {
+        day: [_bar_row(day, symbol, 3000.0 + index) for index, symbol in enumerate(contracts)]
+        for day in days
+    }
+
+
+def _cost_row(day: date) -> dict:
+    return {
+        "day": day.isoformat(),
+        "trading_date": day.isoformat(),
+        "symbol": PRIMARY,
+        "timestamp": _stamp(day - timedelta(days=1)),
+        "known_at": _stamp(day - timedelta(days=1)),
+        "rate": 0.0001,
+        "fixed_per_lot": 0.0,
+        "multiplier": 300.0,
+    }
+
+
+def _bar_cell(row: dict) -> CoverageCell:
+    return CoverageCell(CAPABILITY, date.fromisoformat(row["day"]), row["product"])
+
+
+def _cost_cell(row: dict) -> CoverageCell:
+    return CoverageCell(COSTS, date.fromisoformat(row["day"]), None)
+
+
+class RowCaseStrategy:
+    session_admission = False
+    decision_timing = "same_close"
+    product = PRODUCT
+
+    def __init__(self, *, primary_instrument: str):
+        self.primary_instrument = primary_instrument
+
+    def demands(self, start: date, end: date):
+        return [CoverageCell(CAPABILITY, day, self.product) for day in dict.fromkeys((start, end))]
+
+    def prepare(self, start: date, end: date, events):
+        plans = {}
+        for cell in self.demands(start, end):
+            day = cell.day
+            row = next(
+                (
+                    item
+                    for item in events[CAPABILITY]
+                    if date.fromisoformat(str(item.get("day"))) == day
+                    and item.get("symbol") == self.primary_instrument
+                ),
+                None,
+            )
+            if row is None or row.get("close") is None or row.get("missing"):
+                raise ValueError("demanded physical contract row or required field is incomplete")
+            close = float(row["close"])
+            stamp = _stamp(day)
+            bar = Bar(
+                symbol=self.primary_instrument,
+                timestamp=stamp,
+                open_time=stamp - timedelta(minutes=5),
+                trading_date=day,
+                open=close,
+                high=close,
+                low=close,
+                close=close,
+                volume=100,
+            )
+            plan = ReplayDay(
+                opportunities=[
+                    (
+                        self.primary_instrument,
+                        1,
+                        {self.primary_instrument},
+                        {self.primary_instrument: bar},
+                    )
+                ],
+                settlement_price={self.primary_instrument: close},
+                margin_rates={self.primary_instrument: 0.1},
+                multiplier={self.primary_instrument: 300},
+                settlement_timestamp=stamp,
+            )
+            plans[day] = lambda positions, plan=plan: plan
+        return plans
+
+
+def _make_module(name: str, state: _RowState) -> ModuleType:
+    def fetch_bars(cells):
+        state.log("rowbars", cells)
+        requested_days = {cell.day for cell in cells}
+        rows = []
+        for day in sorted(requested_days):
+            if day in state.omit_bar_days:
+                continue
+            for source in state.bars.get(day, ()):
+                row = dict(source)
+                if state.missing_close:
+                    row["close"] = None
+                    row["missing"] = ["close"]
+                if _bar_cell(row) in cells:
+                    rows.append(row)
+        return rows
+
+    def fetch_costs(cells):
+        state.log("rowcosts", cells)
+        days = sorted({cell.day for cell in cells if cell.day is not None})
+        return [_cost_row(day) for day in days if _cost_cell(_cost_row(day)) in cells]
+
+    specs = (
+        RowProviderSpec(
+            "rowbars",
+            CAPABILITY,
+            ("open", "high", "low", "close", "volume"),
+            ("close",),
+            _bar_cell,
+            fetch_bars,
+        ),
+        RowProviderSpec(
+            "rowcosts",
+            COSTS,
+            ("rate", "fixed_per_lot", "multiplier"),
+            (),
+            _cost_cell,
+            fetch_costs,
+        ),
+    )
+    module = ModuleType(name)
+    module.DAL_PROVIDERS = {spec.provider_id: spec for spec in specs}
+    module.STRATEGIES = {"RowCaseStrategy": RowCaseStrategy}
+    return module
+
+
+@pytest.fixture
+def case_env(tmp_path, monkeypatch):
+    counter = 0
+
+    def make(state: _RowState | None = None, *, cache_name: str = "cache", start=DAY1, end=DAY2):
+        nonlocal counter
+        counter += 1
+        state = state or _RowState()
+        module_name = f"row_case_plugin_{counter}"
+        module = _make_module(module_name, state)
+        monkeypatch.setitem(sys.modules, module_name, module)
+        cache = tmp_path / cache_name
+        data = {
+            "plugins": [module_name],
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "portfolios": [{"id": "equal", "klass": "EqualNotional"}],
+            "accounts": [{"id": "main", "initial_capital": 1_000_000}],
+            "strategies": [
+                {
+                    "id": "strategy-1",
+                    "portfolio": "equal",
+                    "accounts": ["main"],
+                    "klass": "RowCaseStrategy",
+                    "params": {"primary_instrument": PRIMARY},
+                }
+            ],
+            "trading_gateway": {
+                "klass": "NaiveBarGateway",
+                "params": {"fill_timing": "same_close"},
+            },
+            "dal": {
+                "cache_dir": str(cache),
+                "sources": {CAPABILITY: ["rowbars"], COSTS: ["rowcosts"]},
+            },
+        }
+        path = tmp_path / f"case-{counter}.yaml"
+        path.write_text(yaml.safe_dump(data), encoding="utf-8")
+        return path, state
+
+    return make
+
+
+def _run(path: Path, output: Path, base_dir: Path):
+    run_batch(load_config(path), base_dir=base_dir, output=output, date_source="config")
+    return read_results(output)
+
+
+def test_fixture_persists_missing_diagnostics(tmp_path, case_env):
+    from joseph_dal.row_registration import register_row_provider
+    from joseph_dal.schemas import default_registry
+    from joseph_dal.verify import admit_receipt_file
+
+    state = _RowState(bars=_default_bars(), missing_close=True)
+    path, _ = case_env(state)
+    raw = yaml.safe_load(path.read_text())
+    module = sys.modules[raw["plugins"][0]]
+    bars_spec = module.DAL_PROVIDERS["rowbars"]
+    cells = {_bar_cell(row) for row in state.bars[DAY1]}
+
+    wrapped = register_row_provider(bars_spec, registry=default_registry()).provider()
+    (tmp_path / "published").mkdir()
+    roots = list(wrapped.acquire(cells, target_dir=tmp_path / "published"))
+    assert len(roots) == 1
+    admitted = admit_receipt_file(roots[0], "receipt.json")
+    rows = [row for _, _, row in iter_rows(admitted, spec=bars_spec)]
+    assert rows and all(
+        row.get("missing") == ["close"] and row.get("close") is None for row in rows
+    )
+
+
+def test_product_day_missing_demanded_contract_is_incomplete(tmp_path, case_env):
+    state = _RowState(
+        bars={
+            day: [row for row in rows if row["symbol"] != PRIMARY]
+            for day, rows in _default_bars().items()
+        },
+        calls_file=tmp_path / "missing-contract.calls",
+    )
+    path, state = case_env(state)
+    with pytest.raises(BatchError, match="replay failed for strategy-1") as caught:
+        _run(path, tmp_path / "out", tmp_path)
+    assert isinstance(caught.value.__cause__, ValueError)
+    assert "demanded physical contract" in str(caught.value.__cause__)
+    bar_calls = [entry for entry in state.calls if entry["provider"] == "rowbars"]
+    assert len(bar_calls) == 1
+    logged = [
+        json.loads(line) for line in (tmp_path / "missing-contract.calls").read_text().splitlines()
+    ]
+    assert logged == state.calls
+    assert [entry for entry in logged if entry["provider"] == "rowbars"] == bar_calls
+    assert not (tmp_path / "out" / "manifest.json").exists()
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="until DAL enforces schema-required fields with a bounded re-query",
+)
+def test_product_day_row_missing_required_field_is_incomplete(tmp_path, case_env):
+    state = _RowState(bars=_default_bars(), missing_close=True)
+    path, _ = case_env(state)
+    with pytest.raises(BatchError, match="insufficient coverage"):
+        _run(path, tmp_path / "out", tmp_path)
+    assert not (tmp_path / "out" / "manifest.json").exists()
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="until DAL enforces schema-required fields with a bounded re-query",
+)
+def test_missing_field_bounded_requery_still_fails_closed(tmp_path, case_env):
+    state = _RowState(bars=_default_bars(), missing_close=True)
+    path, state = case_env(state)
+    with pytest.raises(BatchError, match="insufficient coverage"):
+        _run(path, tmp_path / "out", tmp_path)
+    bar_calls = [entry for entry in state.calls if entry["provider"] == "rowbars"]
+    assert 1 <= len(bar_calls) <= 2
+    assert not (tmp_path / "out" / "manifest.json").exists()
+
+
+def test_cold_then_warm_reuses_cache_without_fetch(tmp_path, case_env):
+    state = _RowState(bars=_default_bars(), calls_file=tmp_path / "cold.calls")
+    path, state = case_env(state)
+    cold = _run(path, tmp_path / "cold", tmp_path)
+    cold_calls = list(state.calls)
+    assert cold_calls
+    cold_file_lines = (tmp_path / "cold.calls").read_text().splitlines()
+    assert cold_file_lines
+
+    state.calls.clear()
+    state.calls_file = tmp_path / "warm.calls"
+    warm = _run(path, tmp_path / "warm", tmp_path)
+    assert state.calls == []
+    assert not (tmp_path / "warm.calls").exists()
+    assert warm == cold
+
+
+def test_partial_cache_fetches_only_missing_days(tmp_path, case_env):
+    seed_path, _ = case_env(
+        _RowState(bars=_default_bars()), cache_name="cache", start=DAY1, end=DAY1
+    )
+    _run(seed_path, tmp_path / "seed-out", tmp_path)
+
+    state = _RowState(bars=_default_bars(), calls_file=tmp_path / "partial.calls")
+    path, state = case_env(state, cache_name="cache")
+    partial = _run(path, tmp_path / "partial", tmp_path)
+    bar_calls = [entry for entry in state.calls if entry["provider"] == "rowbars"]
+    assert bar_calls == [{"provider": "rowbars", "days": [DAY2.isoformat()], "cells": 1}]
+    cold_state = _RowState(bars=_default_bars())
+    cold_path, _ = case_env(cold_state, cache_name="cold-cache")
+    cold = _run(cold_path, tmp_path / "cold-full", tmp_path)
+    assert partial.instances["strategy-1"].tables["daily"].to_pylist() == (
+        cold.instances["strategy-1"].tables["daily"].to_pylist()
+    )
+    assert partial.instances["strategy-1"].tables["fills"].to_pylist() == (
+        cold.instances["strategy-1"].tables["fills"].to_pylist()
+    )
+
+
+def test_conflicting_cache_revisions_fail_without_fetch(tmp_path, case_env):
+    _run(
+        case_env(_RowState(bars=_default_bars()), cache_name="cache")[0],
+        tmp_path / "seed",
+        tmp_path,
+    )
+
+    other_rows = _default_bars()
+    for rows in other_rows.values():
+        for row in rows:
+            row["close"] = 3999.0
+            row["open"] = 3999.0
+            row["high"] = 3999.0
+            row["low"] = 3999.0
+    other_cache = tmp_path / "other-cache"
+    _run(
+        case_env(_RowState(bars=other_rows), cache_name="other-cache")[0],
+        tmp_path / "other-seed",
+        tmp_path,
+    )
+    import hashlib
+    import shutil
+
+    namespace = f"provider-{hashlib.sha256(b'rowbars').hexdigest()}"
+    source_ns = other_cache / namespace
+    target_ns = tmp_path / "cache" / namespace
+    for revision_dir in source_ns.iterdir():
+        if revision_dir.is_dir():
+            shutil.copytree(revision_dir, target_ns / revision_dir.name, dirs_exist_ok=True)
+
+    state = _RowState(bars=_default_bars(), calls_file=tmp_path / "conflict.calls")
+    path, state = case_env(state, cache_name="cache")
+    with pytest.raises(BatchError, match="overlap conflict"):
+        _run(path, tmp_path / "conflict-out", tmp_path)
+    assert not (tmp_path / "conflict.calls").exists()
+    assert not (tmp_path / "conflict-out" / "manifest.json").exists()
+
+
+def test_still_missing_after_fill_dispatches_once_and_fails(tmp_path, case_env):
+    state = _RowState(
+        bars=_default_bars(), omit_bar_days={DAY2}, calls_file=tmp_path / "missing.calls"
+    )
+    path, state = case_env(state)
+    with pytest.raises(BatchError, match="insufficient coverage"):
+        _run(path, tmp_path / "out", tmp_path)
+    assert not (tmp_path / "out" / "manifest.json").exists()
+    bar_calls = [entry for entry in state.calls if entry["provider"] == "rowbars"]
+    assert len(bar_calls) == 1
+    lines = (tmp_path / "missing.calls").read_text().splitlines()
+    assert (
+        len([json.loads(line) for line in lines if json.loads(line)["provider"] == "rowbars"]) == 1
+    )
+
+
+def test_offline_pins_run_under_strict_local_with_zero_live_calls(tmp_path, case_env, monkeypatch):
+    _run(
+        case_env(_RowState(bars=_default_bars()), cache_name="seed-cache")[0],
+        tmp_path / "seed",
+        tmp_path,
+    )
+    seed_cache = tmp_path / "seed-cache"
+    pins = {}
+    for receipt in sorted(seed_cache.rglob("receipt.json")):
+        capability = json.loads(receipt.read_text())["capability_id"]
+        pins[capability] = [str(receipt.parent)]
+    assert set(pins) == {CAPABILITY, COSTS}
+
+    import joseph_dal.admission as dal_admission
+    import joseph_dal.preflight as dal_preflight
+
+    policies = []
+
+    for module in (dal_admission, dal_preflight):
+        original = module._preflight
+
+        def recording_preflight(requested, spec, *args, _original=original, **kwargs):
+            result = _original(requested, spec, *args, **kwargs)
+            policies.append(result.manifest["read_policy"])
+            return result
+
+        monkeypatch.setattr(module, "_preflight", recording_preflight)
+
+    state = _RowState(bars=_default_bars(), calls_file=tmp_path / "offline.calls")
+    path, state = case_env(state)
+    raw = yaml.safe_load(path.read_text())
+    raw["dal"].pop("cache_dir")
+    raw["dal"]["revisions"] = pins
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    result = _run(path, tmp_path / "offline-out", tmp_path)
+    assert result.instances["strategy-1"].tables["fills"].num_rows > 0
+    assert state.calls == []
+    assert not (tmp_path / "offline.calls").exists()
+    assert policies and set(policies) == {"strict_local"}
+
+    raw["dal"]["revisions"][CAPABILITY] = []
+    # An empty pin list is refused by configuration before any live call.
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    from joseph_mini.batch_config import ConfigError
+
+    with pytest.raises((ConfigError, ValueError)):
+        load_config(path)
+    assert state.calls == []
