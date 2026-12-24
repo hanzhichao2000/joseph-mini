@@ -485,7 +485,9 @@ class AdmissionState:
                 self.config.dal.sources if corporate_actions else normalized
             )
             if corporate_actions and SPOT_BAR not in expected_records:
-                raise BatchError("corporate actions require one pinned spot-bar expected record")
+                raise AdmissionError(
+                    "corporate actions require one pinned spot-bar expected record"
+                )
         request = self._request(
             normalized,
             work_dir,

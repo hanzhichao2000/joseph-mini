@@ -238,6 +238,14 @@ def test_calendar_admission_preserves_corporate_action_records(tmp_path, monkeyp
 
     monkeypatch.setitem(sys.modules, module.__name__, module)
     providers = discover_batch_providers([module])
+    requests = []
+    admit = joseph_dal.admit_capabilities
+
+    def capture(request):
+        requests.append(request)
+        return admit(request)
+
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", capture)
     data = _config(tmp_path, plugins=[module.__name__]).model_dump(mode="json")
     data["dal"] = {
         "sources": {capability: [provider_ids[capability]] for capability in cells},
@@ -277,21 +285,34 @@ def test_calendar_admission_preserves_corporate_action_records(tmp_path, monkeyp
         provider, result = window.provider_id, window.result
     assert provider == "calendar"
     assert result.revisions[0].scope == frozenset({cells[TRADING_CALENDAR]})
+    assert set(requests[-1].sources) == set(cells)
+    assert set(requests[-1].revisions) == set(cells)
+    assert set(requests[-1].expected_records) == set(cells)
 
     if context_kind == "default":
+        explicit = {
+            capability: tmp_path / f"{provider_ids[capability]}.pin.json" for capability in cells
+        }
+        state._admit_raw(
+            {TRADING_CALENDAR: {cells[TRADING_CALENDAR]}},
+            tmp_path / "explicit",
+            context=AdmissionContext(corporate_actions=True),
+            expected_records=explicit,
+        )
+        assert requests[-1].expected_records == explicit
         del config.dal.expected_records[SPOT_BAR]
         with pytest.raises(batch.BatchError) as missing:
             _state(config, providers, base_dir=tmp_path).admit_single(
                 TRADING_CALENDAR, {cells[TRADING_CALENDAR]}, tmp_path / "missing"
             )
-        assert "corporate actions require one pinned spot-bar" in str(missing.value.__cause__)
+        assert "corporate actions require one pinned spot-bar" in str(missing.value)
         config.dal.expected_records[SPOT_BAR] = tmp_path / "daily.pin.json"
         (tmp_path / "daily.pin.json").write_text(records[TRADING_CALENDAR].to_json())
         with pytest.raises(batch.BatchError) as conflict:
             _state(config, providers, base_dir=tmp_path).admit_single(
                 TRADING_CALENDAR, {cells[TRADING_CALENDAR]}, tmp_path / "conflict"
             )
-        assert "expected record capability mismatch" in str(conflict.value.__cause__)
+        assert "expected record capability mismatch" in str(conflict.value)
 
 
 def test_data_access_error_names_a_designed_dal_diagnostic(tmp_path, monkeypatch):
