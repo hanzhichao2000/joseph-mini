@@ -632,6 +632,84 @@ def _dynamic_observation_instance(instance: _PlannedStrategy) -> bool:
     )
 
 
+_PIT_ACQUISITION_CLOCK = "actual_acquisition_clock"
+
+
+def _merge_source_counters(summaries: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    total: dict[str, Any] = {
+        "attempts": 0,
+        "by_outcome": {"ok": 0, "failed": 0},
+        "by_endpoint": {},
+        "pages": 0,
+        "retries": 0,
+        "initial": 0,
+        "batch_sizes": {"min": 0, "max": 0, "sum": 0},
+        "live_client_constructions": 0,
+        "dispatches": 0,
+        "observed_dispatches": 0,
+        "measured": True,
+    }
+    minimums: list[int] = []
+    for summary in summaries:
+        for key in (
+            "attempts",
+            "pages",
+            "retries",
+            "initial",
+            "live_client_constructions",
+            "dispatches",
+            "observed_dispatches",
+        ):
+            total[key] += int(summary.get(key, 0))
+        outcome = summary.get("by_outcome") or {}
+        total["by_outcome"]["ok"] += int(outcome.get("ok", 0))
+        total["by_outcome"]["failed"] += int(outcome.get("failed", 0))
+        for endpoint, count in (summary.get("by_endpoint") or {}).items():
+            by_endpoint = total["by_endpoint"]
+            by_endpoint[endpoint] = by_endpoint.get(endpoint, 0) + int(count)
+        sizes = summary.get("batch_sizes") or {}
+        total["batch_sizes"]["sum"] += int(sizes.get("sum", 0))
+        if int(summary.get("attempts", 0)) > 0:
+            minimums.append(int(sizes.get("min", 0)))
+        maximum = int(sizes.get("max", 0))
+        total["batch_sizes"]["max"] = max(total["batch_sizes"]["max"], maximum)
+    if minimums:
+        total["batch_sizes"]["min"] = min(minimums)
+    total["measured"] = total["observed_dispatches"] == total["dispatches"]
+    return total
+
+
+def _pit_availability_summary(
+    capability: str, results: Sequence[PreflightResult]
+) -> dict[str, int] | None:
+    counts: dict[str, int] = {}
+    seen: set[tuple[str, CoverageCell]] = set()
+    found = False
+    for admitted in results:
+        for scoped in admitted.revisions:
+            revision_id = scoped.revision.record.revision_id
+            fresh = frozenset(cell for cell in scoped.scope if (revision_id, cell) not in seen)
+            if not fresh:
+                continue
+            seen.update((revision_id, cell) for cell in fresh)
+            stream: Stream[AdmittedRevision, Any] = open_stream(
+                (ScopedRevision(scoped.revision, fresh, scoped.provider),), capability
+            )
+            try:
+                while stream.peek() is not None:
+                    row = stream.next()
+                    if not isinstance(row, Mapping):
+                        continue
+                    if "availability_convention" in row:
+                        found = True
+                    convention = row.get("availability_convention")
+                    label = _PIT_ACQUISITION_CLOCK if convention is None else str(convention)
+                    counts[label] = counts.get(label, 0) + 1
+            finally:
+                stream.close()
+    return dict(sorted(counts.items())) if found else None
+
+
 def _build_prepare_report(
     *,
     config: BatchConfig,
@@ -648,6 +726,8 @@ def _build_prepare_report(
     revisions_by_capability: dict[str, set[str]] = {}
     statuses: dict[str, set[str]] = {}
     policies: set[str] = set()
+    results_by_capability: dict[str, list[PreflightResult]] = {}
+    counters_by_capability: dict[str, list[Mapping[str, Any]]] = {}
     cache_provenance: dict[str, Any] | None = None
     for capability, _, admitted in admission_cache.admitted_results:
         cells = cells_by_capability.setdefault(capability, set())
@@ -657,6 +737,10 @@ def _build_prepare_report(
         for row in admitted.manifest.get("revisions", ()):
             revisions.add(row["record"]["revision_id"])
         statuses.setdefault(capability, set()).add(admitted.manifest.get("status", "success"))
+        results_by_capability.setdefault(capability, []).append(admitted)
+        source_counters = admitted.manifest.get("source_counters")
+        if isinstance(source_counters, Mapping) and source_counters:
+            counters_by_capability.setdefault(capability, []).append(source_counters)
         policy = admitted.manifest.get("read_policy")
         if isinstance(policy, str):
             policies.add(policy)
@@ -666,11 +750,17 @@ def _build_prepare_report(
     capabilities: dict[str, Any] = {}
     for capability in sorted(cells_by_capability):
         entry_status = "completed" if statuses[capability] == {"success"} else "partial"
-        capabilities[capability] = {
+        entry: dict[str, Any] = {
             "cells": len(cells_by_capability[capability]),
             "revisions": sorted(revisions_by_capability[capability]),
             "status": entry_status,
         }
+        if counters_by_capability.get(capability):
+            entry["source_counters"] = _merge_source_counters(counters_by_capability[capability])
+        pit = _pit_availability_summary(capability, results_by_capability[capability])
+        if pit is not None:
+            entry["pit_availability"] = pit
+        capabilities[capability] = entry
 
     deferred_count = 0
     for instance in instances:
@@ -718,6 +808,11 @@ def _build_prepare_report(
         "deferred": deferred,
         "read_policy": next(iter(policies)) if len(policies) == 1 else None,
     }
+    all_counters = [
+        summary for summaries in counters_by_capability.values() for summary in summaries
+    ]
+    if all_counters:
+        report_dict["source_counters"] = _merge_source_counters(all_counters)
     if cache_provenance is not None:
         report_dict["cache"] = cache_provenance
     if error is not None:

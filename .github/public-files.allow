@@ -206,6 +206,7 @@ tests/test_prepare_only_cli.py
 tests/test_prepare_only_fixed_contract_warm.py
 tests/test_prepare_only_has_no_trading_side_effects.py
 tests/test_prepare_only_pin_rules.py
+tests/test_prepare_only_report_counters.py
 tests/test_prepare_only_selector_deferred.py
 tests/test_prepare_only_warmup_window.py
 tests/test_reference_owner.py

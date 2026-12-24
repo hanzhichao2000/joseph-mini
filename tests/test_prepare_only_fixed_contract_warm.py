@@ -75,7 +75,7 @@ def test_prepare_only_then_separate_warm_process_matches_cold(tmp_path, monkeypa
         "execution-costs",
     ):
         entry = report["capabilities"][capability]
-        assert set(entry) == {"cells", "revisions", "status"}
+        assert set(entry) == {"cells", "revisions", "status", "source_counters"}
         assert entry["cells"] > 0 and entry["status"] == "completed"
         assert entry["revisions"]
     assert report["read_policy"] == "local_first"

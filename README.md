@@ -140,8 +140,34 @@ present. Only instances with a dynamic selector without selection evidence get
 an observation stage; pure fixed composites and fixed contracts never do. If a
 dynamic selector needs replay-derived observations but no observation source is
 configured (and no pinned or window admission provides them), `deferred` is empty,
-the observation stage is `unresolved` and `status` is not `prepared`. DAL dispatch counts are not
-vendor-call counts. The command exits 0 when every applicable stage completed or
+the observation stage is `unresolved` and `status` is not `prepared`.
+
+When preflight manifests carry `source_counters`, each capability entry includes
+`source_counters` merged across that capability's admissions, and the report
+includes a top-level `source_counters` aggregate across all of them; both are
+omitted when no manifest reports them. `source_counters` comes only from the
+plugin transport sink and reports `attempts` (physical transport requests, with
+`by_outcome` `ok`/`failed` and `by_endpoint` counts), `pages`, `retries`,
+`initial`, `batch_sizes` (`min`, `max`, `sum`), `live_client_constructions`,
+`dispatches` and `observed_dispatches` (DAL-side sink counters, never vendor
+calls), and `measured`. `measured` is true only when every dispatch reported at
+least one transport attempt (`observed_dispatches == dispatches`); a warm
+preparation served from cache therefore reports `measured: true` with zero
+attempts, constructions and dispatches, while an uninstrumented provider
+reports `measured: false` rather than substituting dispatch counts as provider
+calls. `batch_sizes.min` is the smallest batch size among summaries with
+attempts (0 when no attempt was recorded).
+
+Capabilities whose admitted rows carry the row field `availability_convention`
+also report `pit_availability`, mapping each convention name to its admitted
+row count. Rows with `availability_convention` equal to `null` or missing are
+counted under `actual_acquisition_clock` whenever at least one row carries the
+field; `pit_availability` is omitted when no admitted row carries the field.
+Repeated admissions of the same revision cell count its rows once. This summary
+is data-quality metadata only: it never marks a field gap, triggers a re-query
+or rewrites row markers or provenance.
+
+The command exits 0 when every applicable stage completed or
 only deferred stages remain, and non-zero when a stage failed or is unresolved.
 Uncached-provider refusal and usage errors exit non-zero with a diagnostic on
 standard error instead.
