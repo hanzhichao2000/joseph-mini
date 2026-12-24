@@ -1,9 +1,11 @@
 """Installed command for batch replay."""
 
 import argparse
+import json
 import logging
 import os
 import sys
+from contextlib import redirect_stdout
 from pathlib import Path
 
 import yaml
@@ -19,12 +21,17 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     batch = commands.add_parser("batch", help="replay strategies from a JSON or YAML configuration")
     batch.add_argument("--path-config", required=True, type=Path)
-    batch.add_argument("--dir-output", required=True, type=Path)
+    batch.add_argument("--dir-output", type=Path)
+    batch.add_argument("--prepare-only", action="store_true")
     batch.add_argument("--start")
     batch.add_argument("--end")
     batch.add_argument("--no-progress", action="store_true")
     batch.add_argument("--progress-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.prepare_only and args.dir_output is not None:
+        batch.error("--dir-output cannot be combined with --prepare-only")
+    if not args.prepare_only and args.dir_output is None:
+        batch.error("--dir-output is required unless --prepare-only is set")
     log = logging.getLogger("joseph_mini")
     handler = None if log.hasHandlers() else logging.StreamHandler()
     if handler:
@@ -63,7 +70,7 @@ def _run(args: argparse.Namespace) -> int:
         print("joseph batch: runtime configuration failed", file=sys.stderr)
         return 1
 
-    enabled = not args.no_progress and not os.environ.get("CI")
+    enabled = not args.no_progress and not args.prepare_only and not os.environ.get("CI")
     stream = (
         os.fdopen(os.dup(args.progress_fd), "w", buffering=1)
         if enabled and args.progress_fd is not None
@@ -88,6 +95,29 @@ def _run(args: argparse.Namespace) -> int:
 
     succeeded = False
     try:
+        if args.prepare_only:
+            with redirect_stdout(sys.stderr):
+                report = run_batch(
+                    config,
+                    base_dir=args.path_config.absolute().parent,
+                    output=None,
+                    date_source="cli" if args.start is not None else "config",
+                    runtime=context,
+                    progress=None,
+                    prepare_only=True,
+                )
+            stages = report.get("stages", []) if isinstance(report, dict) else []
+            ok = (
+                isinstance(report, dict)
+                and report.get("status") == "prepared"
+                and all(stage.get("status") in {"completed", "deferred"} for stage in stages)
+            )
+            payload = report if isinstance(report, dict) else {"status": "failed"}
+            print(json.dumps(payload, sort_keys=True))
+            if payload.get("error"):
+                print(f"joseph batch: {payload['error']}", file=sys.stderr)
+            succeeded = ok
+            return 0 if ok else 1
         run_batch(
             config,
             base_dir=args.path_config.absolute().parent,
