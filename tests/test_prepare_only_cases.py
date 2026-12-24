@@ -303,10 +303,6 @@ def test_product_day_missing_demanded_contract_is_incomplete(tmp_path, case_env)
     assert not (tmp_path / "out" / "manifest.json").exists()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="until DAL enforces schema-required fields with a bounded re-query",
-)
 def test_product_day_row_missing_required_field_is_incomplete(tmp_path, case_env):
     state = _RowState(bars=_default_bars(), missing_close=True)
     path, _ = case_env(state)
@@ -315,10 +311,6 @@ def test_product_day_row_missing_required_field_is_incomplete(tmp_path, case_env
     assert not (tmp_path / "out" / "manifest.json").exists()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="until DAL enforces schema-required fields with a bounded re-query",
-)
 def test_missing_field_bounded_requery_still_fails_closed(tmp_path, case_env):
     state = _RowState(bars=_default_bars(), missing_close=True)
     path, state = case_env(state)
@@ -681,10 +673,6 @@ def test_selector_offline_pins_run_under_strict_local_with_zero_live_calls(
     assert read_calls(offline_file) == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="until DAL enforces schema-required fields with a bounded re-query",
-)
 def test_selector_product_day_row_missing_required_field_is_incomplete(selector_env, tmp_path):
     data = make_data()
     for row in data["future-bar-minute"]:
@@ -696,10 +684,6 @@ def test_selector_product_day_row_missing_required_field_is_incomplete(selector_
     assert not (tmp_path / "selector-field-gap-out" / "manifest.json").exists()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="until DAL enforces schema-required fields with a bounded re-query",
-)
 def test_selector_missing_field_bounded_requery_still_fails_closed(selector_env, tmp_path):
     data = make_data()
     for row in data["future-bar-minute"]:
