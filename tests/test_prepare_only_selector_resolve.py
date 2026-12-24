@@ -8,6 +8,7 @@ from copy import deepcopy
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 from types import ModuleType
+from zoneinfo import ZoneInfo
 
 import pytest
 import yaml
@@ -15,8 +16,10 @@ from canonical_fixture import (
     BASIC_CAPABILITIES,
     CALLS_ENV,
     CATALOG_CAPABILITY,
+    DAILY_SIGNAL_CAPABILITY,
     DAY1,
     DAY2,
+    FUTURES_OPEN_CAPABILITY,
     OBSERVATION_CAPABILITY,
     OTHER,
     PRIMARY,
@@ -25,7 +28,9 @@ from canonical_fixture import (
     install_env,
     make_data,
     read_calls,
+    shanghai,
 )
+from joseph_dal import CoverageCell
 from weight_stub import WeightStub
 
 from joseph_mini.batch import BatchError, run_batch
@@ -622,3 +627,365 @@ def test_no_future_information_and_cutoff_mismatch_fails(
     code, report = _run_cli_prepare(path, capsys)
     assert code != 0
     assert _stage_map(report)["observation-admission"] != "completed"
+
+
+ZONE = ZoneInfo("Asia/Shanghai")
+
+
+class DailyPhysicalSelector(WeightStub):
+    clock = "daily-signal"
+    decision_timing = "next_open"
+    warmup_sessions = 1
+
+    def demands(self, start, end):
+        return [CoverageCell(self.clock, day, "CFFEX.IF2502") for day in self.sessions]
+
+    def decide(self, as_of, view):
+        records = view.rows(self.clock)
+        day = date.fromisoformat(records[-1]["day"])
+        self.decisions.append(
+            {
+                "decision_id": f"{day.isoformat()}#0",
+                "trading_date": day,
+                "timestamp": as_of.astimezone(ZONE).replace(tzinfo=None),
+                "symbol": self.products[0],
+                "weight": self.weight,
+                "inputs": {},
+            }
+        )
+        return [(self.products[0], self.weight)]
+
+
+class DailySignalClockSelector(WeightStub):
+    clock = "daily-signal"
+    decision_timing = "same_close"
+
+    def demands(self, start, end):
+        return [CoverageCell(self.clock, day, "CFFEX.IF2502") for day in self.sessions]
+
+
+STRATEGIES = {
+    "DailyPhysicalSelector": DailyPhysicalSelector,
+    "DailySignalClockSelector": DailySignalClockSelector,
+}
+THIS_PLUGIN = Path(__file__).stem
+
+
+def test_midnight_cutoff_falls_back_to_execution_bars_like_replay(
+    tmp_path, monkeypatch, capsys, binding_probe
+):
+    from joseph_mini.batch_weight_replay import (
+        _prepare_clock_cutoffs,
+        resolve_with_cutoff_fallback,
+    )
+
+    # Direct unit contract of the shared cutoff/fallback helper.
+    events = []
+    prov = ["keep"]
+
+    def midnight_only_fail(stamp):
+        events.append(stamp)
+        if stamp.hour == 0 and stamp.minute == 0:
+            prov.append("transient")
+            raise BatchError("midnight catalog unavailable")
+        return "resolved-at-bar"
+
+    out = resolve_with_cutoff_fallback(
+        DAY1,
+        ZONE,
+        None,
+        uses_selector=True,
+        resolve_at=midnight_only_fail,
+        load_day_stamps=lambda: [
+            datetime.combine(DAY1, time(15, 0), tzinfo=ZONE),
+            datetime.combine(DAY1, time(9, 35), tzinfo=ZONE),
+        ],
+        provenance=prov,
+    )
+    assert out == "resolved-at-bar" and prov == ["keep"]
+    assert [s.time().isoformat() for s in events] == ["00:00:00", "09:35:00"]
+    called = []
+    assert (
+        resolve_with_cutoff_fallback(
+            DAY1,
+            ZONE,
+            datetime.combine(DAY1, time(10, 15), tzinfo=ZONE),
+            uses_selector=True,
+            resolve_at=lambda s: called.append(s) or "direct",
+            load_day_stamps=lambda: pytest.fail("bars must not load for non-None cutoff"),
+            provenance=[],
+        )
+        == "direct"
+    )
+    assert len(called) == 1
+
+    # Integration: first formal selection day gets a None clock cutoff and must retry at bar cutoff.
+    data = make_data(date(2024, 12, 10), date(2025, 1, 24))
+    for row in data["trading-calendar"]:
+        row["known_at"] = shanghai(DAY1, "08:00")
+    path = _write_config(
+        tmp_path,
+        monkeypatch,
+        data,
+        start=DAY1,
+        end=DAY2,
+        filter_options={"min_volume": 0, "min_sessions_before_expiry": 1},
+    )
+    import joseph_mini.batch as _batch_mod
+
+    def none_cutoffs(instances, admission_cache, **kwargs):
+        return {
+            index: {day: None for day in mapping}
+            for index, mapping in _prepare_clock_cutoffs(
+                instances, admission_cache, **kwargs
+            ).items()
+        }
+
+    monkeypatch.setattr(_batch_mod, "_prepare_clock_cutoffs", none_cutoffs, raising=True)
+    import joseph_mini.batch_weight_replay as _bwr
+
+    real_admit_sel = _bwr._admit_selector_inputs
+    attempts: list = []
+
+    def spy_admit_sel(selector, **kwargs):
+        attempts.append((kwargs["day"], kwargs["cutoff"]))
+        return real_admit_sel(selector, **kwargs)
+
+    monkeypatch.setattr(_bwr, "_admit_selector_inputs", spy_admit_sel)
+    code, report = _run_cli_prepare(path, capsys)
+    assert code == 0, report.get("error")
+    assert _stage_map(report)["observation-admission"] == "completed"
+    midnight = datetime.combine(DAY1, time.min, tzinfo=ZONE)
+    bar_cutoff = datetime.fromisoformat(shanghai(DAY1, "09:35"))
+    day1_attempts = [cut for day, cut in attempts if day == DAY1]
+    assert day1_attempts == [midnight, bar_cutoff], day1_attempts
+    day1_calls = [r for r in binding_probe["resolved"] if r["day"] == DAY1]
+    assert day1_calls and all(r["kind"] == "Resolved" for r in day1_calls)
+    assert all(r["cutoff"] == bar_cutoff for r in day1_calls)
+
+    # Normal replay with the same inputs also succeeds and selects the same contract.
+    out_normal = tmp_path / "normal-midnight"
+    run_batch(load_config(path), base_dir=tmp_path, output=out_normal)
+    result = read_results(out_normal)
+    contracts = {
+        e["contract"]
+        for e in result.run["strategies"][0]["universe"]
+        if e["day"] == DAY1.isoformat() and e["contract"]
+    }
+    assert contracts == {PRIMARY}
+
+
+def test_co_bound_instances_use_minimum_clock_cutoff(tmp_path, monkeypatch, capsys, binding_probe):
+    data = make_data()
+    install_env(tmp_path, monkeypatch, data)
+    config = {
+        "plugins": [THIS_PLUGIN, "canonical_fixture"],
+        "start": DAY1.isoformat(),
+        "end": DAY2.isoformat(),
+        "universe": {
+            "plugins": ["futures"],
+            "filters": {"futures": {"min_volume": 0}},
+        },
+        "portfolios": [{"id": "equal", "klass": "EqualNotional"}],
+        "accounts": [{"id": "main", "initial_capital": 3_000_000, "fractional_diagnostic": True}],
+        "strategies": [
+            {
+                "id": "strategy-1",
+                "portfolio": "equal",
+                "accounts": ["main"],
+                "klass": "DailySignalClockSelector",
+                "params": {
+                    "weight": 0.3,
+                    "products": [PRODUCT],
+                    "primary_instrument": f"{PRODUCT}%1",
+                },
+            },
+            {
+                "id": "strategy-2",
+                "portfolio": "equal",
+                "accounts": ["main"],
+                "klass": "WeightStub",
+                "params": {
+                    "weight": 0.3,
+                    "products": [PRODUCT],
+                    "primary_instrument": "CFFEX.IF2503",
+                },
+            },
+        ],
+        "trading_gateway": {"params": {"fill_timing": "same_close"}},
+        "dal": {
+            "cache_dir": "cache",
+            "sources": {
+                name: [SOURCE]
+                for name in (
+                    *BASIC_CAPABILITIES,
+                    CATALOG_CAPABILITY,
+                    OBSERVATION_CAPABILITY,
+                    DAILY_SIGNAL_CAPABILITY,
+                )
+            },
+        },
+    }
+    path = tmp_path / "co-bound.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    report = run_batch(load_config(path), base_dir=tmp_path, prepare_only=True)
+    assert report["status"] == "prepared", report.get("error")
+    expected_cutoff = datetime.fromisoformat(shanghai(DAY1, "09:35"))
+    day1_s1 = [
+        r for r in binding_probe["resolved"] if r["day"] == DAY1 and r["instance"] == "strategy-1"
+    ]
+    # strategy-1's own clock starts at 15:00 local; co-bound minimum clock cutoff is 09:35.
+    assert day1_s1 and all(r["cutoff"] == expected_cutoff for r in day1_s1), day1_s1
+
+    binding_probe["resolved"].clear()
+    out = tmp_path / "co-bound-normal"
+    run_batch(load_config(path), base_dir=tmp_path, output=out)
+    day1_normal = [
+        r for r in binding_probe["resolved"] if r["day"] == DAY1 and r["instance"] == "strategy-1"
+    ]
+    assert day1_normal and all(r["cutoff"] == expected_cutoff for r in day1_normal), day1_normal
+
+
+def test_daily_physical_prepare_and_new_process_warm_zero_calls(tmp_path, monkeypatch, capsys):
+    data = make_data()
+    # Roll from IF2502 to IF2503 on DAY2 by observation OI on DAY1, keep rolling on DAY3.
+    set_oi(data, PREV_DAY1, {"CFFEX.IF2502": 2000.0, "CFFEX.IF2503": 1000.0})
+    set_oi(data, DAY1, {"CFFEX.IF2502": 1000.0, "CFFEX.IF2503": 3000.0})
+    set_oi(data, DAY2, {"CFFEX.IF2502": 1000.0, "CFFEX.IF2503": 3000.0})
+    install_env(tmp_path, monkeypatch, data)
+    config = {
+        "plugins": ["canonical_fixture"],
+        "start": DAY1.isoformat(),
+        "end": DAY3.isoformat(),
+        "universe": {
+            "symbols": [{"symbol": f"{PRODUCT}%1"}],
+            "filters": {"futures": {"min_volume": 0}},
+        },
+        "portfolios": [{"id": "equal", "klass": "ActiveEqualNotional"}],
+        "accounts": [{"id": "main", "initial_capital": 3_000_000, "fractional_diagnostic": False}],
+        "strategies": [
+            {
+                "id": "strategy-1",
+                "portfolio": "equal",
+                "accounts": ["main"],
+                "klass": "DailyPhysicalSelector",
+                "params": {"weight": 0.6},
+            }
+        ],
+        "trading_gateway": {"params": {"participation": 1.0, "fill_timing": "next_open"}},
+        "dal": {
+            "cache_dir": "cache",
+            "sources": {
+                name: [SOURCE]
+                for name in (
+                    *BASIC_CAPABILITIES,
+                    CATALOG_CAPABILITY,
+                    OBSERVATION_CAPABILITY,
+                    DAILY_SIGNAL_CAPABILITY,
+                    FUTURES_OPEN_CAPABILITY,
+                )
+            },
+        },
+    }
+    # Use module plugin to load DailyPhysicalSelector in subprocess too.
+    config["plugins"] = [THIS_PLUGIN, "canonical_fixture"]
+    path = tmp_path / "daily-physical.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    prepare_calls = tmp_path / "daily-prepare.calls"
+    monkeypatch.setenv(CALLS_ENV, str(prepare_calls))
+    code, report = _run_cli_prepare(path, capsys)
+    assert code == 0, report.get("error") or report.get("stages")
+    assert report["status"] == "prepared"
+    assert _stage_map(report)["observation-admission"] == "completed"
+    # daily_open selector never reads product minute cells; prepare must not demand them.
+    assert "future-bar-minute" not in report["capabilities"]
+    fetched = read_calls(prepare_calls)
+    assert all(entry["capability"] != "future-bar-minute" for entry in fetched)
+    assert report["capabilities"]["futures_open"]["cells"] > 0
+    assert report["capabilities"][DAILY_SIGNAL_CAPABILITY]["cells"] > 0
+
+    warm_out = tmp_path / "daily-warm-out"
+    warm_calls = tmp_path / "daily-warm.calls"
+
+    env = os.environ.copy()
+    env[CALLS_ENV] = str(warm_calls)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(ROOT / "src"), str(ROOT / "tests"), env.get("PYTHONPATH", "")]
+    )
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from joseph_mini.batch_cli import main; raise SystemExit(main(sys.argv[1:]))",
+            "batch",
+            "--path-config",
+            str(path),
+            "--dir-output",
+            str(warm_out),
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert completed.returncode == 0, f"{completed.stdout}\n{completed.stderr}"
+    assert not warm_calls.exists(), warm_calls.read_text() if warm_calls.exists() else ""
+    warm = read_results(warm_out)
+
+    cold_dir = tmp_path / "daily-cold"
+    cold_dir.mkdir()
+    cold_path = cold_dir / "config.yaml"
+    cold_path.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    cold_calls = tmp_path / "daily-cold.calls"
+    monkeypatch.setenv(CALLS_ENV, str(cold_calls))
+    run_batch(load_config(cold_path), base_dir=cold_dir, output=cold_dir / "out")
+    assert read_calls(cold_calls)
+    cold = read_results(cold_dir / "out")
+    assert cold.instances == warm.instances
+    assert cold.run.get("account_daily") == warm.run.get("account_daily")
+
+
+def test_plugin_resolve_exception_emits_single_json_report(tmp_path, monkeypatch, capsys):
+    from joseph_dal.futures_universe import FuturesUniverseFilter
+
+    data = make_data()
+    path = _write_config(tmp_path, monkeypatch, data)
+
+    def boom(*args, **kwargs):
+        raise ValueError("plugin internal resolve failure")
+
+    monkeypatch.setattr(FuturesUniverseFilter, "resolve", boom)
+    code = main(["batch", "--path-config", str(path), "--prepare-only"])
+    captured = capsys.readouterr()
+    assert code != 0
+    report = _json_report(captured.out)
+    assert report["status"] != "prepared"
+    assert _stage_map(report)["observation-admission"] in {"failed", "unresolved"}
+
+
+def test_stream_decode_exception_emits_single_json_report(tmp_path, monkeypatch, capsys):
+    import joseph_mini.batch as batch_mod
+
+    data = make_data()
+    path = _write_config(tmp_path, monkeypatch, data)
+    real_merged = batch_mod._merged_events
+    calls = {"n": 0}
+
+    def flaky_merged(capability, result, cells=None):
+        if capability == CATALOG_CAPABILITY and cells and all(c.day == DAY2 for c in cells):
+            calls["n"] += 1
+            raise ValueError("catalog stream decode failure")
+        return real_merged(capability, result, cells)
+
+    monkeypatch.setattr(batch_mod, "_merged_events", flaky_merged)
+    code = main(["batch", "--path-config", str(path), "--prepare-only"])
+    captured = capsys.readouterr()
+    assert calls["n"] >= 1
+    assert code != 0
+    report = _json_report(captured.out)
+    assert report["status"] != "prepared"
+    assert _stage_map(report)["observation-admission"] in {"failed", "unresolved"}

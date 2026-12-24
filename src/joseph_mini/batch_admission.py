@@ -26,7 +26,6 @@ from joseph_dal import (
     ContractBinding,
     CoverageCell,
     is_selector,
-    parse_selector,
 )
 from joseph_dal.exceptions import DalHostError
 from joseph_dal.preflight import GapError, PreflightResult
@@ -94,6 +93,7 @@ def _context_key(context: AdmissionContext | None) -> Any:
         context.previous_session,
         context.cutoff,
         context.scope,
+        context.catalog_products,
         binding_key,
     )
 
@@ -312,6 +312,7 @@ class AdmissionState:
         self, cells: Iterable[CoverageCell], session_days: Iterable[date]
     ) -> AdmissionContext:
         cell_list = tuple(cells)
+        days = {*session_days, *(cell.day for cell in cell_list if cell.day is not None)}
         catalog_available = (
             FUTURE_CONTRACT_CATALOG in self.config.dal.sources
             or FUTURE_CONTRACT_CATALOG in self.pinned
@@ -321,8 +322,8 @@ class AdmissionState:
         if not catalog_available and any(
             is_canonical_product_symbol(cell.symbol) for cell in cell_list
         ):
-            return self.context_for(session_days, contract_binding=ContractBinding())
-        return self.context_for(session_days)
+            return self.context_for(days, contract_binding=ContractBinding())
+        return self.context_for(days)
 
     def cost_context(self, strategy: Any, cells: Iterable[CoverageCell]) -> AdmissionContext:
         cell_list = tuple(cells)
@@ -337,8 +338,7 @@ class AdmissionState:
             *((primary,) if isinstance(primary, str) else ()),
             *(tuple(additional) if isinstance(additional, (list, tuple)) else ()),
         )
-        selectors = tuple(item for item in instruments if is_selector(item))
-        selector_products = {parse_selector(item)[0] for item in selectors}
+        has_selector = any(is_selector(item) for item in instruments)
         products = tuple(getattr(strategy, "products", ()) or ())
         catalog_available = (
             FUTURE_CONTRACT_CATALOG in self.config.dal.sources
@@ -346,14 +346,17 @@ class AdmissionState:
             or FUTURE_CONTRACT_CATALOG in self.config.dal.revisions
             or FUTURE_CONTRACT_CATALOG in self.manifests
         )
+        day_only = bool(cell_list) and all(
+            cell.symbol is None and cell.day is not None for cell in cell_list
+        )
         if (
-            selectors
-            and len(selector_products) == 1
+            day_only
+            and has_selector
             and catalog_available
             and products
             and all(is_canonical_product_symbol(product) for product in products)
         ):
-            return self.context_for(history, selector=selectors[0])
+            return self.context_for(history, catalog_products=frozenset(products))
         return self.context_for(history, contract_binding=ContractBinding())
 
     @staticmethod

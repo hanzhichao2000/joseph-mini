@@ -125,7 +125,10 @@ clock, per-instance demand and execution-cost admissions, plus whole-window
 catalog and minute cells that replay would otherwise admit day by day. Product
 `future-bar`/`future-bar-minute` and day-only `execution-costs` admissions carry
 the planning `session_days` (warm-up plus formal sessions) on `AdmissionContext`
-so DAL can bind T-dated catalog contracts. It refuses uncached (`cache: false` or
+(and day-only costs carry `strategy.products` via `catalog_products`) so DAL can
+bind T-dated catalog contracts. Selector daily physical-execution strategies
+prepare their selected, still-listed and declared physical cells instead of
+unread product minute cells. It refuses uncached (`cache: false` or
 in-memory) providers because there is no cache to prepare, and it never reserves
 or publishes an output directory, runs strategy decisions or orders, or strips
 PIT availability markers.
@@ -145,8 +148,9 @@ and T-1 observations at replay's cutoff on the replay calendar and calls DAL's
 `resolve` per day with the instance identity. `Resolved` contracts and the optional
 per-strategy `prepare_coverage` list of canonical physical contracts (such as
 initial-position, open-order or external-instrument declarations) are covered by
-the product bar/minute cells replay reads; `NormalNull` is an empty selection and
-`DataError` fails without substitution. `observation-admission` is `completed`
+the product bar/minute cells replay reads (or standalone physical cells for
+physical-execution paths); `NormalNull` is an empty selection and `DataError`
+fails without substitution. `observation-admission` is `completed`
 only when observation admission and per-day `resolve` both finish. Missing required
 observation/selection scope or a coverage/catalog conflict is `unresolved` (or
 `failed`) with `status` not `prepared` and non-zero exit. `prepare_coverage`

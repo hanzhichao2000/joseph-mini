@@ -128,6 +128,7 @@ from joseph_mini.batch_weight_decisions import (
 )
 from joseph_mini.batch_weight_replay import (
     SelectorPrepareError,
+    _prepare_clock_cutoffs,
     _replay_weights,
     prepare_selector_coverage,
 )
@@ -1510,7 +1511,13 @@ def _run_batch(
                         cache_dir=cache,
                         allow_manifest_subset=True,
                     )
-                minute_cells = _future_bar_minute_cells(strategy, session_days)
+                daily_open = bool(instance.daily_clock and instance.settings.timing == "next_open")
+                daily_close = instance.settings.timing == "next_close"
+                minute_cells = (
+                    _future_bar_minute_cells(strategy, session_days)
+                    if not (daily_open or daily_close)
+                    else set()
+                )
                 if minute_cells:
                     admission_cache.admit_cached(
                         FUTURE_BAR_MINUTE,
@@ -1528,6 +1535,38 @@ def _run_batch(
             ]
             if observation_instances and _tracker is not None:
                 _tracker["current"] = "observation-admission"
+            try:
+                raw_cutoffs = _prepare_clock_cutoffs(
+                    instances,
+                    admission_cache,
+                    work_dir=Path(temp) / "prepare" / "clock",
+                    cache=cache,
+                )
+            except SelectorPrepareError as exc:
+                stage_statuses["observation-admission"] = exc.stage_status
+                raise BatchError(str(exc)) from exc
+            except BatchError as exc:
+                stage_statuses["observation-admission"] = "unresolved"
+                raise BatchError(str(exc)) from exc
+            except Exception as exc:
+                stage_statuses["observation-admission"] = "failed"
+                raise BatchError(f"selector preparation failed: {exc}") from exc
+            group_cutoffs: dict[int, dict[date, datetime | None]] = {}
+            for index, mapping in raw_cutoffs.items():
+                group_cutoffs[index] = {
+                    day: min(
+                        (
+                            stamp
+                            for other, stamps in raw_cutoffs.items()
+                            for other_day, stamp in stamps.items()
+                            if other_day == day
+                            and bindings[other] == bindings[index]
+                            and stamp is not None
+                        ),
+                        default=None,
+                    )
+                    for day in mapping
+                }
             for index, instance in observation_instances:
                 try:
                     prepare_selector_coverage(
@@ -1535,6 +1574,7 @@ def _run_batch(
                         instance,
                         instance_id=config.strategies[index].id,
                         prepare_coverage=config.strategies[index].prepare_coverage,
+                        day_cutoffs=group_cutoffs.get(index),
                         work_dir=Path(temp) / "prepare" / str(index) / "selector",
                         admission_cache=admission_cache,
                         universe_plugins=universe_plugins,
@@ -1544,8 +1584,11 @@ def _run_batch(
                     stage_statuses["observation-admission"] = exc.stage_status
                     raise BatchError(str(exc)) from exc
                 except BatchError as exc:
-                    stage_statuses["observation-admission"] = "unresolved"
+                    stage_statuses["observation-admission"] = "failed"
                     raise BatchError(str(exc)) from exc
+                except Exception as exc:
+                    stage_statuses["observation-admission"] = "failed"
+                    raise BatchError(f"selector preparation failed: {exc}") from exc
             if observation_instances:
                 stage_statuses["observation-admission"] = "completed"
             if _tracker is not None:

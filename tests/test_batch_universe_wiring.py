@@ -998,6 +998,9 @@ def _shfe_selector_data():
         row["symbol"] = row["symbol"].replace("CFFEX.IF", "SHFE.rb")
     for row in data["example-bars"]:
         row.update(subject="SHFE.rb", symbol="SHFE.rb")
+    data["execution-costs"] = [
+        row for row in data["execution-costs"] if row["symbol"] != "CFFEX.IH2502"
+    ]
     for row in data["execution-costs"]:
         row["symbol"] = row["symbol"].replace("CFFEX.IF", "SHFE.rb")
     data["future-contract-catalog"] = []
