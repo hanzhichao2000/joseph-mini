@@ -6,7 +6,7 @@ from decimal import Decimal
 from joseph_mini.trading.economics import AccountMarginBasis, account_collateral_margin
 from joseph_mini.trading.ledger import EntryType, LedgerStore
 from joseph_mini.trading.models import Fill, Position
-from joseph_mini.trading.position import PositionManager
+from joseph_mini.trading.position import MarginRate, PositionManager, margin_rate_values
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,7 +40,7 @@ class FuturesFillAccounting:
         fill: Fill,
         *,
         multiplier: float,
-        margin_rate: float,
+        margin_rate: MarginRate,
     ) -> FuturesAccountingResult:
         previous = self._applied.get(fill.fill_id)
         if previous is not None:
@@ -54,7 +54,7 @@ class FuturesFillAccounting:
             buying = fill.side == "BUY"
             if (
                 multiplier != 1
-                or margin_rate != 0
+                or any(margin_rate_values(margin_rate))
                 or not fill.fill_quantity.is_integer()
                 or buying != (fill.offset == "OPEN")
             ):

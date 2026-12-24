@@ -8,6 +8,7 @@ from cost_stub import Costs
 from joseph_mini.experimental.hard_risk import DefaultHardRiskPolicy
 from joseph_mini.oms.guards import owner_plugin_import_violations
 from joseph_mini.trading.day_engine import TradingDayEngine
+from joseph_mini.trading.position import MarginRates
 
 ROOT = Path(__file__).parents[1]
 ENGINE = ROOT / "src/joseph_mini/trading/day_engine.py"
@@ -160,7 +161,7 @@ def test_target_signature_annotations_unchanged():
         "opportunities": Sequence[tuple[str, float, set[str], Mapping[str, Bar]]] | None,
         "settlement_price": float | Mapping[str, float],
         "settlement_timestamp": datetime,
-        "margin_rates": Mapping[str, float] | None,
+        "margin_rates": Mapping[str, float | MarginRates] | None,
         "finalize": bool,
         "next_open": bool,
         "contract_bars": Sequence[Mapping[str, Bar]] | None,

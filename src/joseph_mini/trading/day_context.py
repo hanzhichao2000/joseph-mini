@@ -13,7 +13,12 @@ from joseph_mini.trading.economics import AccountMarginBasis
 from joseph_mini.trading.ledger import LedgerStore
 from joseph_mini.trading.models import Bar, Fill, Order, PhysicalAccount
 from joseph_mini.trading.oms import OrderSnapshot
-from joseph_mini.trading.position import Direction, FillQuantityTotal, PositionManager
+from joseph_mini.trading.position import (
+    Direction,
+    FillQuantityTotal,
+    MarginRate,
+    PositionManager,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,7 +73,7 @@ class MiniDayContext:
     positions: PositionManager
     accounting: FuturesFillAccounting
     multipliers: dict[str, float]
-    fill_rates: Mapping[str, float]
+    fill_rates: Mapping[str, MarginRate]
     cost_inputs: Any
     next_open: bool
     session_admission: bool

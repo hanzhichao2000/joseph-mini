@@ -663,6 +663,10 @@ def test_null_instance_and_opening_share(tmp_path, monkeypatch, weight, requeste
     data = _selector_data_with_null_on(None)
     for row in data["future-bar"]:
         row["margin_rate"] = 1.0
+        row["margin_rate_long"] = row["margin_rate"]
+        row["margin_rate_short"] = row["margin_rate"]
+        row["hedge_margin_rate_long"] = row["margin_rate"]
+        row["hedge_margin_rate_short"] = row["margin_rate"]
     for day in ("2024-12-31", "2025-01-02"):
         known = f"{day}T07:00:00+00:00"
         data["future-contract-catalog"].append(
@@ -843,6 +847,10 @@ def test_session_funding_moves_only_idle_principal(tmp_path, monkeypatch, first_
             data[capability].append(clone)
     for row in data["future-bar"]:
         row["margin_rate"] = 1.0
+        row["margin_rate_long"] = row["margin_rate"]
+        row["margin_rate_short"] = row["margin_rate"]
+        row["hedge_margin_rate_long"] = row["margin_rate"]
+        row["hedge_margin_rate_short"] = row["margin_rate"]
     for capability in ("example-bars", "future-bar-minute"):
         for row in data[capability]:
             if row["day"] == "2025-01-03" and row["subject"] == "IF":
@@ -953,6 +961,10 @@ def test_filled_flat_reopens_at_current_session_share(tmp_path, monkeypatch):
             data[capability].append(clone)
     for row in data["future-bar"]:
         row["margin_rate"] = 1.0
+        row["margin_rate_long"] = row["margin_rate"]
+        row["margin_rate_short"] = row["margin_rate"]
+        row["hedge_margin_rate_long"] = row["margin_rate"]
+        row["hedge_margin_rate_short"] = row["margin_rate"]
     config_path = _selector_config(build, data)
     config = yaml.safe_load(config_path.read_text())
     config["strategies"].append(

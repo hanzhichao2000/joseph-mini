@@ -4,7 +4,12 @@ from math import isfinite
 
 from joseph_mini.trading.ledger import EntryType, LedgerStore
 from joseph_mini.trading.models import Position
-from joseph_mini.trading.position import PositionManager
+from joseph_mini.trading.position import (
+    MarginRate,
+    PositionManager,
+    leg_margin_rate,
+    margin_rate_values,
+)
 
 
 def settle_day(
@@ -14,7 +19,7 @@ def settle_day(
     multipliers: Mapping[str, float],
     timestamp: datetime,
     *,
-    margin_rates: Mapping[str, float] | None = None,
+    margin_rates: Mapping[str, MarginRate] | None = None,
 ) -> float:
     """Settle PnL; explicitly supplied rates also revalue each gross position margin.
 
@@ -47,11 +52,12 @@ def settle_day(
         margin = None
         if margin_rates is not None:
             try:
-                rate = margin_rates[position.symbol]
+                pair = margin_rates[position.symbol]
             except KeyError as exc:
                 raise ValueError(f"missing margin rate for {position.symbol}") from exc
-            if not isfinite(rate) or not 0 < rate <= 1:
+            if any(not isfinite(value) or not 0 < value <= 1 for value in margin_rate_values(pair)):
                 raise ValueError("settlement margin rate must be finite and in (0, 1]")
+            rate = leg_margin_rate(pair, position.direction)
             margin = price * position.quantity * multiplier * rate
             if not isfinite(margin):
                 raise ValueError("settlement requires finite economics")

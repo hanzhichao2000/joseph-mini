@@ -127,6 +127,10 @@ def with_ih(data):
                 "volume": 10.0,
                 "multiplier": 300.0,
                 "margin_rate": 0.1,
+                "margin_rate_long": 0.1,
+                "margin_rate_short": 0.1,
+                "hedge_margin_rate_long": 0.1,
+                "hedge_margin_rate_short": 0.1,
                 "settle": 3000.0,
                 "maturity_date": "2025-02-21",
             }

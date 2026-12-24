@@ -134,6 +134,10 @@ def make_data(
                     "settle": 3000.0,
                     "multiplier": 300.0,
                     "margin_rate": 0.1,
+                    "margin_rate_long": 0.1,
+                    "margin_rate_short": 0.1,
+                    "hedge_margin_rate_long": 0.1,
+                    "hedge_margin_rate_short": 0.1,
                 }
             )
             for clock in ("09:35", "15:00"):

@@ -71,7 +71,8 @@ The former Mini allocation class path is rejected. Historical short policies
 inputs. Registered class paths are checked without importing arbitrary names.
 The reference owner uses whole lots and accepts
 an optional positive account `leverage_limit`. Only a virtual account can opt
-into `fractional_diagnostic: true`. These are hypothetical units.
+into `fractional_diagnostic: true`. These are hypothetical units. Futures accounts choose
+`margin_class` (`speculative` or `hedging`); see weight replay below.
 Each historical instance has a separate execution ledger, without order netting.
 A physical account here is a local simulation. Map each logical ID to a distinct
 simulation route via the JSON object `JOSEPH_MINI_SIMULATED_ROUTES`. Overlapping
@@ -459,9 +460,20 @@ do not extend replay or expose future bars.
 
 Weight replay uses the latest positive settlement published for that contract and trading day
 by the engine's settlement cutoff. If a required price is unavailable at that cutoff, replay
-reports a settlement gap. Settlement also requires the contract multiplier and margin rate
-visible at that cutoff. Intraday margin uses the rate already visible at the first replay
-event of the session. Contracts the engine does not use need no settlement inputs.
+reports a settlement gap. Settlement also requires the contract multiplier and the margin
+rates visible at that cutoff. Intraday margin uses the rates already visible at the first
+replay event of the session. Contracts the engine does not use need no settlement inputs.
+
+Margin is exact per contract, position direction and account class. Each account sets
+`margin_class: speculative` (default) or `hedging`. A speculative account reads the
+`future-bar` fields `margin_rate_long` and `margin_rate_short`; a hedging account reads
+`hedge_margin_rate_long` and `hedge_margin_rate_short`. Every field is a ratio of notional
+with its own availability clock. A long leg uses the long rate and a short leg the short
+rate when opening, reducing, closing, and revalued at settlement. A missing or not yet
+visible field fails the run with an error naming it; the generic `margin_rate` and the
+other direction's rate are never substituted. Engine callers that pass an explicit scalar
+or per-symbol `margin_rate` apply that value to both directions, and `MarginRates(long,
+short)` supplies a pair.
 
 ## Historical portfolio volatility
 

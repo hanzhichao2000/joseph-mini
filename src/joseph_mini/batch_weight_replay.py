@@ -63,6 +63,7 @@ from joseph_mini.portfolio import (
 )
 from joseph_mini.trading.day_engine import CostInputs, DayResult
 from joseph_mini.trading.models import Position
+from joseph_mini.trading.position import MarginRate
 from joseph_mini.weights import (
     CONTRACT_BARS,
     CONTRACT_DAY,
@@ -349,6 +350,7 @@ class WeightReplayPlanner:
             settlement_cutoffs=config.settlement_cutoffs,
             session_close=config.session_close,
             bar_interval=inputs.minute_interval,
+            margin_class=account.margin_class,
         )
         self.replay.load({CONTRACT_DAY: inputs.contract_day}, self.calendar)
         self.current_snapshots: dict[date, tuple[DailySnapshot, ...]] = {}
@@ -643,7 +645,7 @@ class WeightReplayPlanner:
         )
         funding_timestamp: datetime | None
         post_times: Sequence[datetime] | None
-        post_rates: Mapping[str, float] | None
+        post_rates: Mapping[str, MarginRate] | None
         post_resize: Any
         if self.daily_close:
             from joseph_mini.daily_futures import post_close_engine_options
@@ -651,7 +653,7 @@ class WeightReplayPlanner:
             options = post_close_engine_options(self.replay, plan, day)
             funding_timestamp = cast(datetime, options["funding_timestamp"])
             post_times = cast(Sequence[datetime], options["post_settlement_decision_times"])
-            post_rates = cast(Mapping[str, float], options["post_settlement_margin_rates"])
+            post_rates = cast(Mapping[str, MarginRate], options["post_settlement_margin_rates"])
             post_resize = options["post_settlement_resize_target"]
             resize = None
         else:

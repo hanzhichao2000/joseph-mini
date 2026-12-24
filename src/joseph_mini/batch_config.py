@@ -72,6 +72,10 @@ def _gateway_registration(name: str) -> str:
 Name = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", strict=True)]
 
 
+def _speculative(value: Any) -> bool:
+    return bool(value == "speculative")
+
+
 def _unset(value: Any) -> bool:
     """Leave composed-only fields out of recorded configurations that never used them."""
     return value is None or value == []
@@ -467,6 +471,9 @@ class AccountConfig(BaseModel):
     id: str = Field(min_length=1)
     initial_capital: float = Field(ge=0, strict=True)
     fractional_diagnostic: bool = Field(default=False, strict=True)
+    margin_class: Literal["speculative", "hedging"] = Field(
+        default="speculative", exclude_if=_speculative
+    )
     leverage_limit: float | None = Field(default=None, gt=0, strict=True)
     lot_size: int | None = Field(default=None, gt=0, strict=True, exclude_if=_unset)
     kind: Literal["virtual", "physical"] = "virtual"
