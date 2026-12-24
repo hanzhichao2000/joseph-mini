@@ -661,6 +661,17 @@ class DailyHistorySelector(DailyPhysicalSelector):
     lookback_sessions = 1
 
 
+class DailyDeepHistorySelector(DailyHistorySelector):
+    warmup_sessions = 3
+    lookback_sessions = 3
+
+    def demands(self, start, end):
+        return [
+            CoverageCell(self.clock, day, "CFFEX.IF2502")
+            for day in (*self.warmup_dates, *self.sessions)
+        ]
+
+
 class DailySignalClockSelector(WeightStub):
     clock = "daily-signal"
     decision_timing = "same_close"
@@ -672,6 +683,7 @@ class DailySignalClockSelector(WeightStub):
 STRATEGIES = {
     "DailyPhysicalSelector": DailyPhysicalSelector,
     "DailyHistorySelector": DailyHistorySelector,
+    "DailyDeepHistorySelector": DailyDeepHistorySelector,
     "DailySignalClockSelector": DailySignalClockSelector,
 }
 THIS_PLUGIN = Path(__file__).stem
@@ -853,7 +865,9 @@ def test_co_bound_instances_use_minimum_clock_cutoff(tmp_path, monkeypatch, caps
     assert day1_normal and all(r["cutoff"] == expected_cutoff for r in day1_normal), day1_normal
 
 
-@pytest.mark.parametrize("klass", ["DailyPhysicalSelector", "DailyHistorySelector"])
+@pytest.mark.parametrize(
+    "klass", ["DailyPhysicalSelector", "DailyHistorySelector", "DailyDeepHistorySelector"]
+)
 def test_daily_physical_prepare_and_new_process_warm_zero_calls(
     tmp_path, monkeypatch, capsys, klass
 ):

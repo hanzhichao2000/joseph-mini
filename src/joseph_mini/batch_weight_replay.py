@@ -795,7 +795,17 @@ def prepare_selector_coverage(
     )
     work_root = work_dir / instance_id
 
-    for day in days:
+    reads_history = (
+        getattr(strategy, "selection_history", False) is True
+        and is_physical_path
+        and not daily_close
+    )
+    prepare_days = list(days)
+    if reads_history:
+        window = history_positions(calendar, days[0], declaration.lookback_sessions)
+        prepare_days = [calendar[p] for p in window if calendar[p] not in days] + prepare_days
+
+    for day in prepare_days:
         index = calendar.index(day)
         if index == 0:
             raise SelectorPrepareError("a weight strategy requires a previous trading session")
@@ -870,6 +880,8 @@ def prepare_selector_coverage(
         )
         selected_today = {contract for contract in chosen.values() if contract is not None}
         selection_by_day[day] = selected_today
+        if day not in days:
+            continue
 
         roster: dict[str, set[str]] = {}
         if do_t_catalog_check or is_physical_path:
@@ -937,10 +949,11 @@ def prepare_selector_coverage(
                     (FUTURE_BAR,) if daily_close else (declaration.clock, OPEN_CAPABILITY)
                 )
             }
-            if getattr(strategy, "selection_history", False) is True and not daily_close:
+            if reads_history:
                 for position in history_positions(calendar, day, declaration.lookback_sessions):
                     physical_cells.update(
-                        (declaration.clock, calendar[position - 1], contract)
+                        (declaration.clock, history_day, contract)
+                        for history_day in (calendar[position - 1], calendar[position])
                         for contract in selection_by_day.get(calendar[position], ())
                     )
             for capability, cell_day, contract in sorted(physical_cells):
