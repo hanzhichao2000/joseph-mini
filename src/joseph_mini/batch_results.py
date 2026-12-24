@@ -225,6 +225,7 @@ class BatchInstanceResult:
     logical_orders: tuple[LogicalOrderSummary, ...] = ()
     remainders: tuple[RemainderRecord, ...] = ()
     physical_logical_ids: Mapping[str, str | None] = field(default_factory=dict)
+    initial_days: tuple[tuple[date, DayResult], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -500,7 +501,7 @@ def _files(
 
 
 def _has_sizing(instance: BatchInstanceResult) -> bool:
-    return any(result.sizing for _, result in instance.days)
+    return any(result.sizing for _, result in (*instance.initial_days, *instance.days))
 
 
 def _project(value: Any, base_dir: Path | None) -> Any:
@@ -625,7 +626,10 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
     }
     decision_records = _decision_records(instance.decisions) if trace else {}
     seen_entries: set[str] = set()
-    for day, result in instance.days:
+    for day, result, within_window in (
+        *((day, result, False) for day, result in instance.initial_days),
+        *((day, result, True) for day, result in instance.days),
+    ):
         fees: dict[str, float] = {}
         for entry in result.entries:
             if entry.entry_id in seen_entries:
@@ -645,22 +649,23 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
                     "symbol": entry.symbol,
                 }
             )
-        rows["daily"].append(
-            {
-                "trading_date": day,
-                "equity": result.capital,
-                "settlement_pnl": result.settlement_pnl,
-                "account_margin": result.account_margin,
-                "fees": fsum(fees.values()),
-                "fill_count": len(result.fills),
-                "cash": result.cash,
-                "receivable": result.receivables,
-                "positions_value": result.market_value,
-                "corporate_actions": _corporate_actions_json(
-                    day, getattr(result, "corporate_actions", None)
-                ),
-            }
-        )
+        if within_window:
+            rows["daily"].append(
+                {
+                    "trading_date": day,
+                    "equity": result.capital,
+                    "settlement_pnl": result.settlement_pnl,
+                    "account_margin": result.account_margin,
+                    "fees": fsum(fees.values()),
+                    "fill_count": len(result.fills),
+                    "cash": result.cash,
+                    "receivable": result.receivables,
+                    "positions_value": result.market_value,
+                    "corporate_actions": _corporate_actions_json(
+                        day, getattr(result, "corporate_actions", None)
+                    ),
+                }
+            )
         submitted = {snapshot.order_id: snapshot.submitted_at for snapshot in result.orders}
         for fill in result.fills:
             submitted_at = submitted.get(fill.order_id)
@@ -680,17 +685,18 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
                     "fee": fees[fill.fill_id],
                 }
             )
-        for position in result.positions:
-            rows["positions"].append(
-                {
-                    "trading_date": day,
-                    "symbol": position.symbol,
-                    "direction": position.direction,
-                    "quantity": position.quantity,
-                    "avg_price": position.avg_price,
-                    "margin": position.margin,
-                }
-            )
+        if within_window:
+            for position in result.positions:
+                rows["positions"].append(
+                    {
+                        "trading_date": day,
+                        "symbol": position.symbol,
+                        "direction": position.direction,
+                        "quantity": position.quantity,
+                        "avg_price": position.avg_price,
+                        "margin": position.margin,
+                    }
+                )
         if trace:
             for sizing_index, sizing in enumerate(result.sizing):
                 for target_index, (symbol, weight, held) in enumerate(sizing.targets):

@@ -1230,23 +1230,27 @@ def run_batch(
                 day = worker.send(allocation)
             except StopIteration as completed:
                 scheduled.pop(index, None)
-                days, replay = completed.value
+                days, replay, initial_days = completed.value
+                execution_days = (*initial_days, *days)
                 declaration = instances[index].declaration
                 assert declaration is not None
                 published[index] = replace(
                     published[index],
                     days=days,
+                    initial_days=initial_days,
                     logical_orders=tuple(
                         {
                             item.logical_order_id: item
-                            for _, result in days
+                            for _, result in execution_days
                             for item in result.logical_orders
                         }.values()
                     ),
-                    remainders=tuple(item for _, result in days for item in result.remainders),
+                    remainders=tuple(
+                        item for _, result in execution_days for item in result.remainders
+                    ),
                     physical_logical_ids={
                         key: value
-                        for _, result in days
+                        for _, result in execution_days
                         for key, value in result.physical_logical_ids.items()
                     },
                     universe=replay.universe,

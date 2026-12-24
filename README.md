@@ -567,7 +567,12 @@ in `trading_date`, `timestamp` and `execution_date`; the order is materialized a
 there with the same `as_of` and `submitted_at`. The configured `same_close` or `next_close`
 gateway then fills at that close or the following trading session's close. The command carries
 no fill-policy field. The result metadata remains `decision_timing` `next_close` with
-`look_ahead_sensitive` false. Direct `DailySecurity` strategies with `next_close` are unsupported and rejected
+`look_ahead_sensitive` false. A review at the last warmup close can establish opening holdings
+before the first configured session. Its decision, sizing, orders, fills and ledger entries retain
+their actual warmup dates in the execution tables; daily and position rows remain within the
+configured window. Opening fees contribute to `total_fees` once and are not charged again to the
+first window day. Execution-cost admission includes these actual pre-window review dates.
+Direct `DailySecurity` strategies with `next_close` are unsupported and rejected
 before replay. The owner reserves cash including estimated fees.
 Admission trims each target to affordable whole units. If an execution-day recheck finds a
 submitted buy order unaffordable at the latest execution price and fees, the owner cancels that

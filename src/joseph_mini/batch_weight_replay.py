@@ -577,7 +577,7 @@ def _replay_weights(
 ) -> Generator[
     date | datetime | SessionCapital | None,
     datetime | tuple[int, float] | None,
-    tuple[tuple[tuple[date, DayResult], ...], WeightReplay],
+    tuple[tuple[tuple[date, DayResult], ...], WeightReplay, tuple[tuple[date, DayResult], ...]],
 ]:
     """Drive one weight strategy through the shared daily scheduler."""
     from joseph_mini import batch as batch_module
@@ -617,6 +617,7 @@ def _replay_weights(
     )
     scheduler = ReplayScheduler(engine, multiplier, margin_rates)
     results: list[tuple[date, DayResult]] = []
+    initial_results: list[tuple[date, DayResult]] = []
     positions: tuple[Position, ...] = ()
     planner.prepare()
     previous_window: set[date] = set()
@@ -644,6 +645,7 @@ def _replay_weights(
                     )
                     planner.replay.recorded_decisions.extend(initial_records)
                     initial_result = scheduler.run_day(initial_request)
+                    initial_results.append((initial_review, initial_result))
                     results.append((initial_review, initial_result))
                     positions = initial_result.positions
                     transfer = 0.0
@@ -886,4 +888,8 @@ def _replay_weights(
         for day, _ in results:
             if recorded[day] != planner.replay.target_counts[day]:
                 raise BatchError(f"recorded decisions do not match targets on {day}")
-    return tuple((day, result) for day, result in results if day in planner.days), planner.replay
+    return (
+        tuple((day, result) for day, result in results if day in planner.days),
+        planner.replay,
+        tuple(initial_results),
+    )

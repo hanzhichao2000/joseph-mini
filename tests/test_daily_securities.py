@@ -672,6 +672,7 @@ def basket(tmp_path, monkeypatch):
         review_days=None,
         days=DAYS,
         fill_timing="next_close",
+        cost_source=False,
     ):
         Scripted.security_events = {
             (date.fromisoformat(k), s): action for (k, s), action in (events or {}).items()
@@ -705,6 +706,22 @@ def basket(tmp_path, monkeypatch):
                 or Scripted.security_events[(date.fromisoformat(day), symbol)].get("tradable", True)
             ],
         }
+        if cost_source:
+            data["execution-costs"] = [
+                {
+                    "day": day,
+                    "subject": None,
+                    "timestamp": local(day, "21:00"),
+                    "known_at": local(day, "21:00"),
+                    "symbol": symbol,
+                    "trading_date": day,
+                    "rate": 0.0001,
+                    "fixed_per_lot": 0,
+                    "multiplier": 1.0,
+                }
+                for day in (*WARM[:warmup], *days)
+                for symbol in BASKET
+            ]
         path = build(data, sources={key: ["fixture"] for key in data})
         config = yaml.safe_load(path.read_text())
         config.update(
@@ -882,6 +899,56 @@ def test_review_days_publish_at_the_last_warmup_close_and_none_plans_nothing(bas
         6,
         6,
     ]
+
+
+def test_warmup_same_close_preserves_opening_execution_evidence(basket):
+    reviews = (WARM[1], DAYS[1], DAYS[2])
+    decisions = {WARM[1]: [[BASKET[0], 1.0], [BASKET[1], 0.0]], DAYS[1]: None, DAYS[2]: []}
+    rc, result, _ = basket(decisions, {}, warmup=2, review_days=reviews, fill_timing="same_close")
+    assert rc == 0
+    instance = result.instances["strategy-1"]
+    fills = instance.tables["fills"].to_pylist()
+    assert [(str(row["trading_date"]), row["side"], row["fill_quantity"]) for row in fills] == [
+        (WARM[1], "BUY", 9995),
+        (DAYS[2], "SELL", 9995),
+    ]
+    assert fills[0]["fee"] == pytest.approx(49.98)
+    orders = instance.tables["orders"].to_pylist()
+    assert [str(row["trading_date"]) for row in orders] == [WARM[1], DAYS[2]]
+    assert orders[0]["submitted_at"] == WARM[1] + "T16:00:00"
+    ledger = instance.tables["ledger"].to_pylist()
+    opening_commission = next(
+        row
+        for row in ledger
+        if row["entry_type"] == "COMMISSION" and row["source_id"] == fills[0]["fill_id"]
+    )
+    assert str(opening_commission["trading_date"]) == WARM[1]
+    daily = instance.tables["daily"].to_pylist()
+    assert [str(row["trading_date"]) for row in daily] == list(DAYS)
+    assert daily[0]["fees"] == 0
+    sizing = instance.tables["sizing"].to_pylist()
+    assert str(sizing[0]["trading_date"]) == WARM[1]
+    assert sizing[0]["symbol"] == BASKET[0]
+    assert instance.summary["fill_count"] == 2
+    assert instance.summary["total_fees"] == pytest.approx(99.96)
+
+
+@pytest.mark.parametrize("fill_timing", ["same_close", "next_close"])
+def test_warmup_review_admits_execution_costs(basket, fill_timing):
+    reviews = (WARM[1], DAYS[1], DAYS[2])
+    decisions = {WARM[1]: [[BASKET[0], 1.0], [BASKET[1], 0.0]], DAYS[1]: None, DAYS[2]: []}
+    rc, result, captured = basket(
+        decisions,
+        {},
+        warmup=2,
+        review_days=reviews,
+        fill_timing=fill_timing,
+        cost_source=True,
+    )
+    assert rc == 0
+    assert result is not None
+    assert captured[0][0] == date.fromisoformat(WARM[1])
+    assert captured[0][1].sizing[0].fees
 
 
 def test_decisions_carry_the_real_review_trace(basket):
