@@ -242,6 +242,9 @@ class MiniReferenceOrderOwner:
         self._day_logical: dict[str, LogicalOrder] = {}
         self._day_logical_physicals: dict[str, list[str]] = {}
         self._day_logical_refusals: dict[str, str] = {}
+        self._deadlines: dict[str, datetime] = {}
+        self._wakeups: dict[str, datetime] = {}
+        self._timer_children: dict[str, PhysicalOrder] = {}
 
     def begin_day(self, context: MiniDayContext) -> None:
         if self._day is not None:
@@ -1133,6 +1136,170 @@ class MiniReferenceOrderOwner:
             return None
         return item.order.symbol, item.order.side, item.order.offset
 
+    def _timer_feature(self, feature: str) -> bool:
+        return self._day is not None and self._day.owner_timers and feature in self.features
+
+    def _timer_refusal(
+        self, orders: tuple[PhysicalOrder, ...], wakeup: datetime | None, at: datetime
+    ) -> str | None:
+        if any(child.deadline is not None for child in orders):
+            if not self._timer_feature("deadline-cancel"):
+                return "deadline-cancel is unsupported"
+            if any(child.deadline is not None and child.deadline <= at for child in orders):
+                return "deadline must be later than the admission time"
+        if wakeup is not None and wakeup <= at:
+            return "next_wakeup must be later than the current time"
+        if (
+            self._day is not None
+            and self._day.owner_timers
+            and self.planner is not None
+            and "gap-fill" in self.planner.features
+        ):
+            return "gap-fill is unsupported on the timer path"
+        return None
+
+    def _keep_timers(
+        self, logical_order_id: str, admitted: list[PhysicalOrder], wakeup: datetime | None
+    ) -> None:
+        for child in admitted:
+            self._timer_children[child.order_id] = child
+            if child.deadline is not None:
+                self._deadlines[child.order_id] = child.deadline
+        if wakeup is not None:
+            self._wakeups[logical_order_id] = wakeup
+
+    def _working(self, order_id: str) -> bool:
+        return order_id not in self._cancel_reasons and self._oms.snapshot(order_id).status in (
+            "ACCEPTED",
+            "PARTIAL",
+        )
+
+    def pending_wakeups(self) -> tuple[datetime, ...]:
+        """The times a timer-path host steps this owner at: the deadlines of working child
+        orders and the pending planner wake-ups. Derived from checkpointed state, so a
+        restored owner re-queues them."""
+        times = {deadline for key, deadline in self._deadlines.items() if self._working(key)}
+        times.update(map(self._wake_time, self._wakeups.values()))
+        return tuple(sorted(times))
+
+    def _wake_time(self, wakeup: datetime) -> datetime:
+        floor = self._day.wake_from if self._day is not None else None
+        return wakeup if floor is None else max(wakeup, floor)
+
+    def _day_decision(self, order: LogicalOrder) -> tuple[date, int]:
+        day_text, index_text = order.decision_id.rsplit("#", 1)
+        return date.fromisoformat(day_text), int(index_text)
+
+    def _step_timers(self, day: MiniDayContext, at: datetime, window_end: bool) -> None:
+        """Cancel working children whose deadline has come, then replan due wake-ups."""
+        cancelled = False
+        for order_id, deadline in sorted(self._deadlines.items(), key=lambda item: item[::-1]):
+            if deadline > at:
+                continue
+            del self._deadlines[order_id]
+            if not self._working(order_id):
+                continue
+            self.session.cancel(order_id)
+            self._cancel_reasons[order_id] = "deadline"
+            cancelled = True
+            decision_day, index = self._held_orders[order_id][2]
+            record = self._reserved_margins.get(order_id)
+            day.actions.append(
+                OrderAction(
+                    decision_day,
+                    at,
+                    order_id,
+                    f"{decision_day.isoformat()}#{index}",
+                    "cancel",
+                    "deadline",
+                    record.required_margin if record is not None else 0.0,
+                    record.available_margin if record is not None else 0.0,
+                )
+            )
+        if cancelled:
+            self.refresh_margins(at)
+            self.drain()
+        if window_end:
+            self._wakeups.clear()
+            return
+        for logical_order_id, wakeup in sorted(self._wakeups.items(), key=lambda item: item[::-1]):
+            if self._wake_time(wakeup) <= at:
+                del self._wakeups[logical_order_id]
+                self._wake(day, logical_order_id, at)
+
+    def _wake(self, day: MiniDayContext, logical_order_id: str, at: datetime) -> None:
+        order = self._day_logical[logical_order_id]
+        quantity = require_fixed_quantity(order.quantity)
+        ids = self._day_logical_physicals[logical_order_id]
+        states = {key: self._oms.snapshot(key) for key in ids}
+        filled = sum(state.filled_quantity for state in states.values())
+        working = [key for key in ids if self._working(key)]
+        in_flight = sum(states[key].quantity - states[key].filled_quantity for key in working)
+        state = PlanningState(
+            logical_order_id,
+            quantity,
+            filled,
+            quantity - filled - in_flight,
+            tuple(self._timer_children[key] for key in working if key in self._timer_children),
+            tuple(report for report in day.reports if report.order_id in states),
+        )
+        assert self.planner is not None
+        plan = self.planner.plan(order, trigger="wakeup", at=at, state=state, remainder=None)
+        children = plan.orders
+        child_ids = [child.order_id for child in children]
+        reason = None
+        if (timer_reason := self._timer_refusal(children, plan.next_wakeup, at)) is not None:
+            reason = timer_reason
+        elif any(child.logical_order_id != logical_order_id for child in children):
+            reason = "physical order has incorrect logical order id"
+        elif len(child_ids) != len(set(child_ids)) or any(
+            key in self._known_orders for key in child_ids
+        ):
+            reason = "duplicate physical order id"
+        elif any(child.quantity is None for child in children):
+            reason = "fixed quantity required"
+        elif (
+            sum(require_fixed_quantity(child.quantity) for child in children)
+            > state.remaining_quantity + 1e-9
+        ):
+            reason = "physical quantity exceeds logical quantity"
+        elif missing := sorted({c.symbol for c in children} - day.latest_bars.keys()):
+            reason = f"no visible mark for {missing[0]}"
+        decision = self._day_decision(order)
+        admitted: list[PhysicalOrder] = []
+        if reason is None:
+            for child in children:
+                result = self._place_day_physical(
+                    child,
+                    decision=decision,
+                    forced=False,
+                    mark=day.latest_bars[child.symbol].close,
+                )
+                ids.append(child.order_id)
+                admitted.extend(result.admitted)
+                if result.refused and reason is None:
+                    reason = result.refused[0].reason
+        if reason is None:
+            self._keep_timers(logical_order_id, admitted, plan.next_wakeup)
+        else:
+            self._day_logical_refusals[logical_order_id] = reason
+            for child in admitted:
+                self._timer_children[child.order_id] = child
+                if child.deadline is not None:
+                    self._deadlines[child.order_id] = child.deadline
+        day.actions.append(
+            OrderAction(
+                decision[0],
+                at,
+                logical_order_id,
+                order.decision_id,
+                "wakeup",
+                "next_wakeup" if reason is None else f"next_wakeup: {reason}",
+                0.0,
+                0.0,
+            )
+        )
+
     def submit_logical(
         self, order: LogicalOrder, *, marks: Mapping[str, float], at: datetime
     ) -> AdmissionResult:
@@ -1148,9 +1315,10 @@ class MiniReferenceOrderOwner:
                 plan = self.planner.plan(
                     order, trigger="decision", at=at, state=state, remainder=None
                 )
-                if plan.next_wakeup is not None:
+                if plan.next_wakeup is not None and not self._timer_feature("stepping"):
                     raise OrderOwnerError("stepping is unsupported")
                 orders = plan.orders
+                wakeup = plan.next_wakeup
             else:
                 orders = (
                     PhysicalOrder.model_validate(
@@ -1160,10 +1328,11 @@ class MiniReferenceOrderOwner:
                         }
                     ),
                 )
+                wakeup = None
             ids = [child.order_id for child in orders]
             reason = None
-            if any(child.deadline is not None for child in orders):
-                reason = "deadline-cancel is unsupported"
+            if (timer_reason := self._timer_refusal(orders, wakeup, at)) is not None:
+                reason = timer_reason
             elif any(child.logical_order_id != order.order_id for child in orders):
                 reason = "physical order has incorrect logical order id"
             elif len(ids) != len(set(ids)) or any(oid in self._known_orders for oid in ids):
@@ -1215,6 +1384,8 @@ class MiniReferenceOrderOwner:
                 refused.extend(result.refused)
             if refused:
                 self._day_logical_refusals[order.order_id] = refused[0].reason
+            elif self._day.owner_timers:
+                self._keep_timers(order.order_id, admitted, wakeup)
             return AdmissionResult(tuple(admitted), tuple(refused))
         if order.order_id in self.logical:
             raise OrderOwnerError(f"duplicate logical order {order.order_id}")
@@ -1275,6 +1446,8 @@ class MiniReferenceOrderOwner:
             landed = self.drain()
             if (landed or window_end) and self.recheck(at):
                 self.drain()
+            if day.owner_timers:
+                self._step_timers(day, at, window_end)
             day_actions = tuple(
                 OrderOwnerAction(
                     action.trading_date,
@@ -1433,14 +1606,15 @@ class MiniReferenceOrderOwner:
             ]
             inflight = sum(state.quantity - state.filled_quantity for state in working)
             refusal = self._day_logical_refusals.get(logical_order_id)
+            waiting = bool(working) or logical_order_id in self._wakeups
             status: LogicalOrderStatus
             if filled >= quantity:
                 status = "FILLED"
-            elif working and filled:
+            elif waiting and filled:
                 status = "PARTIAL"
             elif any(state.status in ("ACCEPTED", "PARTIAL") for state in working):
                 status = "ACCEPTED"
-            elif working or not states and not refusal:
+            elif waiting or not states and not refusal:
                 status = "PENDING"
             elif any(state.status == "CANCELLED" for state in states) or filled:
                 status = "CANCELLED"
@@ -1543,6 +1717,9 @@ class MiniReferenceOrderOwner:
             self._day_logical_refusals.copy(),
             self._sized.copy(),
             self._funded_target_orders.copy(),
+            self._deadlines.copy(),
+            self._wakeups.copy(),
+            self._timer_children.copy(),
         )
 
     def restore(self, checkpoint: object) -> None:
@@ -1565,6 +1742,9 @@ class MiniReferenceOrderOwner:
             day_refusals,
             sized,
             funded_target_orders,
+            deadlines,
+            wakeups,
+            timer_children,
         ) = cast(
             tuple[
                 dict[str, dict[str, float]],
@@ -1585,6 +1765,9 @@ class MiniReferenceOrderOwner:
                 dict[str, str],
                 dict[str, float],
                 set[str],
+                dict[str, datetime],
+                dict[str, datetime],
+                dict[str, PhysicalOrder],
             ],
             checkpoint,
         )
@@ -1606,3 +1789,6 @@ class MiniReferenceOrderOwner:
         self._day_logical_refusals = day_refusals.copy()
         self._sized = sized.copy()
         self._funded_target_orders = funded_target_orders.copy()
+        self._deadlines = deadlines.copy()
+        self._wakeups = wakeups.copy()
+        self._timer_children = timer_children.copy()

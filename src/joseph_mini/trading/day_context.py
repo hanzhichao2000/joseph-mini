@@ -96,6 +96,12 @@ class MiniDayContext:
     lot_size: int | None = None
     partial_close_id: str | None = None
     allocated_close_id: str | None = None
+    # Timer-path days let a capable owner keep child deadlines and planner wake-ups;
+    # the host then steps the owner once at each pending time.
+    owner_timers: bool = False
+    # The day's first own timeline stamp: a wake-up carried from an earlier day waits for it,
+    # so it replans after that stamp's bars and targets instead of before any visible bar.
+    wake_from: datetime | None = None
 
     def check_multiplier(self, symbol: str, trading_day: date, multiplier: float) -> None:
         if trading_day != self.trading_date:

@@ -373,7 +373,7 @@ plans from validated data. A strategy with `planning = "calendar"` and an intege
 `warmup_sessions` has its sessions derived from an admitted `trading-calendar` before
 its data demands. Mini owns date ordering, day replay, window-end valuation, retained-position warnings and result
 publication; a result records its run metadata and the orders, decisions and
-allocations behind each fill. The `actions` trace table records risk cancellations with
+allocations behind each fill. The `actions` trace table records risk cancellations, and on the timer path owner deadline cancels and wake-ups, with
 `trading_date`, `timestamp`, `order_id`, `decision_id`, `action`, `reason`,
 `required_margin`, and `available_margin`. The precomputed target path runs through the day
 engine with the configured lot policy; a weight strategy's `decision_timing` selects `same_close`,
@@ -640,6 +640,23 @@ names for the invocation; by default every symbol is a contract. With `target_in
 target also needs its contract's completed bar of that interval at the boundary. A cancel recorded
 in a restored `ledger` also applies to boundaries the ledger does not hold. A replay can
 therefore run window by window over one ledger.
+
+On the timer path of a batch run, the owner's own timers reuse the existing protocol fields:
+a planned child's `deadline` cancels it if still unfilled at that time (`deadline-cancel`), and a
+plan's `next_wakeup` asks the execution algorithm again at that time (`trigger="wakeup"`). Both
+need an owner declaring `stepping` and `deadline-cancel`; the bundled `mini-reference` owner and
+the Bar-only path keep refusing them. A deadline not later than the admission time, or a wake-up
+not later than the current time, is refused with that reason; a plan with gap-fill is refused.
+The host schedules each pending deadline and wake-up on the run's execution timeline, so the
+owner steps exactly once at that time even when no bar arrives then. At one instant, bars known
+by then are applied first, then the instant's strategy targets are admitted, then the owner steps
+and handles due deadlines (after window end and risk handling) and wake-ups. The owner marks only
+bars visible at or before that time, and a child placed at a wake-up never fills at a bar that
+opened before it. A deadline carried past the day's end cancels at its time on the next day,
+before that day's bars; a carried wake-up runs at the next day's first timeline time, after that
+time's bars and targets, in the same owner step. The `actions` table records each `cancel` with reason `deadline` and each
+`wakeup` with its time. Pending deadlines and wake-ups are part of the owner checkpoint, so a
+restore schedules them again without repeating a cancel.
 Vector digests live only in each packaged suite's `digests` field.
 
 Inspect installed owners and verify the packaged vectors; the compatibility check uses a minimal
