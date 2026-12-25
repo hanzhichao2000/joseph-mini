@@ -101,6 +101,7 @@ from joseph_mini.batch_signals import _demand_cells
 from joseph_mini.batch_timers import (
     TIMER_BARS,
     TimerHost,
+    WeightTimers,
     is_timer_strategy,
     validate_timer_strategy,
 )
@@ -133,6 +134,7 @@ from joseph_mini.batch_weight_decisions import (
     _cells_on,  # noqa: F401
     _ParsedWindow,  # noqa: F401
     _weight_decisions,  # noqa: F401
+    _weight_view,  # noqa: F401
     _WeightInputs,
     _window_days,  # noqa: F401
 )
@@ -1517,6 +1519,7 @@ def _run_batch(
                 raise BatchError("output directory must be new or empty") from exc
         published: list[BatchInstanceResult] = []
         pending_weights: list[tuple[int, Any, Any]] = []
+        timer_hosts: dict[int, WeightTimers] = {}
         # Each instance is budgeted within its own account.
         prepared = []
         for index, instance in enumerate(instances, start=1):
@@ -1842,6 +1845,16 @@ def _run_batch(
                         with closing(stream):
                             weight_inputs.contract_day = [row for _, row in stream]
                     assert instance.execution is not None
+                    weight_timers = None
+                    if instance.timer_calendar is not None:
+                        assert config.trading_sessions is not None
+                        weight_timers = WeightTimers(
+                            strategy,
+                            tuple(getattr(strategy, "timer_subscriptions", ())),
+                            config.trading_sessions.template(),
+                            instance.timer_calendar,
+                            instance.minute_interval or 1,
+                        )
                     worker = _replay_weights(
                         config,
                         cast(_WeightStrategy, strategy),
@@ -1864,7 +1877,10 @@ def _run_batch(
                         execution=instance.execution,
                         uses_selector=instance.uses_selector,
                         expiry_schedule=instance.expiry_schedule,
+                        timers=weight_timers,
                     )
+                    if weight_timers is not None:
+                        timer_hosts[len(published)] = weight_timers
                     pending_weights.append((len(published), worker, strategy))
                     days = ()
                 else:
@@ -1964,10 +1980,15 @@ def _run_batch(
                     },
                     decisions=replay.recorded_decisions
                     if instances[index].security is not None
+                    else timer_hosts[index].decisions
+                    if index in timer_hosts
                     else list(strategy.decisions)
                     if hasattr(strategy, "decisions")
                     else [],
+                    decisions_recorded=index in timer_hosts or published[index].decisions_recorded,
                 )
+                if index in timer_hosts:
+                    instances[index].warnings.extend(timer_hosts[index].warnings)
             except BatchError:
                 raise
             except Exception as exc:

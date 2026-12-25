@@ -243,6 +243,7 @@ tests/test_trading_sizing.py
 tests/test_trading_target_execution.py
 tests/test_universe_config.py
 tests/test_weight_daily_snapshot.py
+tests/test_weight_timers.py
 tests/test_window_admission.py
 tests/test_window_batch.py
 tests/test_window_dal_preview.py

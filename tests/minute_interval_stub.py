@@ -2,7 +2,7 @@
 
 import json
 import os
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import ClassVar
 
@@ -10,6 +10,8 @@ from batch_fixture import FixtureProvider, _Rows
 from joseph_dal import Window, publish_revision
 from joseph_dal.coverage import Coverage, CoverageCell
 from weight_stub import ZONE, WeightStub
+
+from joseph_mini.oms import InputRequirement, TimerSubscription
 
 MINUTE = {"spot-bar-minute", "future-bar-minute"}
 
@@ -144,7 +146,49 @@ class MixedDemandStub(MinuteClockStub):
     extra_demand = "spot-bar-minute"
 
 
+class WeightTimerStub(MinuteClockStub):
+    """Decides product weights only at session-relative timers; records no decisions itself.
+
+    ``timers`` maps a subscription id to ``[minutes from the close, weight or None]``; ``requires``
+    lists symbols whose completed bar must be visible; ``scope`` maps ids to managed symbols.
+    """
+
+    decision_timing = "next_open"
+    seen: ClassVar[list] = []
+
+    def __init__(self, timers=None, requires=(), on_missing="fail", scope=None, **params):
+        super().__init__(**params)
+        del self.decisions
+        self.timers = timers or {"entry": [-119, self.weight], "exit": [-5, 0.0]}
+        self.timer_subscriptions = tuple(
+            TimerSubscription(
+                name,
+                "session_relative",
+                anchor="close",
+                offset=timedelta(minutes=minutes),
+                requires=tuple(
+                    InputRequirement(symbol, timedelta(minutes=1)) for symbol in requires
+                ),
+                on_missing_input=on_missing,
+                scope=tuple((scope or {}).get(name, ())),
+            )
+            for name, (minutes, _) in self.timers.items()
+        )
+
+    def decide_timer(self, invocation, view):
+        at = invocation.boundary
+        bars = {
+            row["symbol"]: row["volume"]
+            for row in view.rows(self.clock)
+            if datetime.fromisoformat(row["timestamp"]) == at
+        }
+        type(self).seen.append((invocation.subscription_id, at, bars))
+        weight = self.timers[invocation.subscription_id][1]
+        return [] if weight is None else [(product, weight) for product in self.products]
+
+
 STRATEGIES = {
+    "WeightTimerStub": WeightTimerStub,
     "MinuteClockStub": MinuteClockStub,
     "FiveMinuteClockStub": FiveMinuteClockStub,
     "MixedDemandStub": MixedDemandStub,

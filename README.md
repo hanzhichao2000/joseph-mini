@@ -450,6 +450,37 @@ class EveryHalfHour:
         return {"CFFEX.IF2503": 1.0}  # target quantity per symbol; {} submits nothing
 ```
 
+A weight strategy with the `future-bar-minute` clock opts in the same way, with
+`decision_timing = "next_open"` and the same `trading_sessions` config. Its
+`timer_subscriptions` may be empty. The host asks `decide_timer(invocation, view)` only at
+fired boundaries, never at clock events. The `view` is the strategy's usual decision view as of
+the fire time, so it shows only rows visible by then. The call returns `(symbol, weight)`
+pairs, a mapping of symbol to weight or a `TimerDecision` whose `targets` are weights. A symbol
+may be a product, a Universe selector or a physical contract. Products and selectors resolve
+through the day's admitted selection, exactly as for clock decisions. A required input, a target
+and a scope symbol are checked against the contract they resolve to that day. No other contract
+substitutes it. Each target also needs its contract's clock bar ending at the boundary to be
+visible; otherwise `on_missing_input` applies. Every boundary must be a period end of the clock
+bars, so the decision fills at the next bar's open. For example, a 13:01 decision over one-minute
+bars fills at the open of the bar ending 13:02. An off-grid boundary such as 13:01:30 fails
+the run. All weights of one fire form one decision at the fire time. The host records one
+decision per weight with the timer times. The strategy must not define `decisions`,
+`decide_composite` or selection evidence. Security markets are not supported.
+
+```python
+class EntryExit:  # a weight strategy with clock = "future-bar-minute"
+    decision_timing = "next_open"
+    timer_subscriptions = (
+        TimerSubscription("entry", "session_relative", anchor="close",
+                          offset=-timedelta(hours=1, minutes=59)),  # 13:01
+        TimerSubscription("exit", "session_relative", anchor="close",
+                          offset=-timedelta(minutes=5)),  # 14:55
+    )
+
+    def decide_timer(self, invocation, view):
+        return [("IF", 0.5 if invocation.subscription_id == "entry" else 0.0)]
+```
+
 `python tools/timer_replay_benchmark.py --days 5` runs such a strategy and its Bar-only
 equivalent on seeded synthetic bars. It prints wall time, peak traced memory, fills and
 fired, skipped and duplicate boundary counts as JSON. It is a report, not a test.
@@ -569,7 +600,13 @@ boundary with the reason when `on_missing_input="skip"`. Another contract or an 
 never substitutes the required bar, also across a contract roll. Two rows for one symbol,
 interval and period end fail the replay; rows are not deduplicated. Each record states the scheduled,
 fired, event and visible times, and skips and cancellations state their reason. Two
-subscriptions targeting one symbol at the same instant fail the run.
+subscriptions whose targets or `scope` manage one contract at the same instant fail the run.
+A subscription's optional `scope` lists further symbols it manages beside its targets. An
+optional `resolve(symbol, invocation)` maps a required, target or scope symbol to the contract it
+names for the invocation; by default every symbol is a contract. With `target_interval`, each
+target also needs its contract's completed bar of that interval at the boundary. A cancel recorded
+in a restored `ledger` also applies to boundaries the ledger does not hold. A replay can
+therefore run window by window over one ledger.
 Vector digests live only in each packaged suite's `digests` field.
 
 Inspect installed owners and verify the packaged vectors; the compatibility check uses a minimal

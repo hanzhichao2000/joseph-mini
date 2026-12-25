@@ -1,4 +1,4 @@
-"""Opt-in timer subscriptions for direct-quantity batch strategies.
+"""Opt-in timer subscriptions for direct-quantity and weight batch strategies.
 
 A strategy opts in by declaring ``timer_subscriptions`` and ``decide_timer``. The host
 replays those subscriptions with :class:`joseph_mini.oms.TimerReplay` over the admitted
@@ -6,6 +6,10 @@ replays those subscriptions with :class:`joseph_mini.oms.TimerReplay` over the a
 the configured ``trading_sessions``. The strategy's ``prepare`` still supplies each day's
 economics and execution bars, with no opportunities; the host turns every submitted timer
 target into a next-open opportunity at the completed bar labelled with the decision time.
+
+A weight strategy opts in the same way: :class:`WeightTimers` asks it only at fired
+boundaries, over its decision view as of the fire time, and hands the returned weights to
+the existing weight replay as decisions at that time.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from joseph_mini.batch_replay import ReplayDay
 from joseph_mini.capabilities import FUTURE_BAR_MINUTE
 from joseph_mini.oms import (
     BarInput,
+    TimerDecision,
     TimerInvocation,
     TimerReplay,
     TimerReplayError,
@@ -30,6 +35,7 @@ from joseph_mini.oms import (
     TradingSessions,
 )
 from joseph_mini.trading.models import Bar, Position
+from joseph_mini.weights import WeightDecision
 
 TIMER_BARS = FUTURE_BAR_MINUTE
 
@@ -44,7 +50,9 @@ def validate_timer_strategy(
     strategy: Any, config: BatchConfig, *, timing: str, weights: bool
 ) -> tuple[TimerSubscription, ...]:
     """Check the opt-in declaration before planning or admission starts."""
-    if weights or hasattr(strategy, "on_opportunity") or hasattr(strategy, "decisions"):
+    if weights:
+        return _validate_weight_timers(strategy, config, timing=timing)
+    if hasattr(strategy, "on_opportunity") or hasattr(strategy, "decisions"):
         raise BatchError(
             "timer subscriptions require a direct-quantity strategy without on_opportunity "
             "or its own decision records"
@@ -60,6 +68,33 @@ def validate_timer_strategy(
     subscriptions = tuple(strategy.timer_subscriptions)
     if not subscriptions or not all(isinstance(s, TimerSubscription) for s in subscriptions):
         raise BatchError("timer_subscriptions must be a nonempty sequence of TimerSubscription")
+    return subscriptions
+
+
+def _validate_weight_timers(
+    strategy: Any, config: BatchConfig, *, timing: str
+) -> tuple[TimerSubscription, ...]:
+    if (
+        hasattr(strategy, "decisions")
+        or callable(getattr(strategy, "decide_composite", None))
+        or callable(getattr(strategy, "selection_evidence", None))
+        or getattr(strategy, "selection_history", False)
+    ):
+        raise BatchError(
+            "weight timer subscriptions require a strategy without its own decision records, "
+            "composite decisions or selection evidence"
+        )
+    if getattr(strategy, "clock", None) != TIMER_BARS:
+        raise BatchError(f"weight timer subscriptions require the {TIMER_BARS} clock")
+    if config.trading_sessions is None:
+        raise BatchError("timer subscriptions require trading_sessions in the run config")
+    if timing != "next_open":
+        raise BatchError("timer subscriptions require next_open decision timing")
+    if not callable(getattr(strategy, "decide_timer", None)):
+        raise BatchError("timer subscriptions require decide_timer")
+    subscriptions = tuple(strategy.timer_subscriptions)
+    if not all(isinstance(s, TimerSubscription) for s in subscriptions):
+        raise BatchError("timer_subscriptions must be a sequence of TimerSubscription")
     return subscriptions
 
 
@@ -303,3 +338,137 @@ def _summary(record: Mapping[str, Any]) -> dict[str, Any]:
         "status": record["status"],
         "reason": record["reason"],
     }
+
+
+Resolve = Callable[[str, TimerInvocation], str | None]
+
+
+def _weight_targets(result: Any) -> TimerDecision:
+    """A weight timer decision: a TimerDecision, a mapping or ``(symbol, weight)`` pairs."""
+    if isinstance(result, TimerDecision):
+        return result
+    if isinstance(result, Mapping):
+        return TimerDecision(result)
+    targets: dict[str, float] = {}
+    for symbol, weight in result:
+        if symbol in targets:
+            raise ValueError(f"duplicate weight for {symbol}")
+        targets[symbol] = weight
+    return TimerDecision(targets)
+
+
+def _cancels(record: Mapping[str, Any]) -> bool:
+    return record["status"] == "fired" and bool(record.get("cancel"))
+
+
+@dataclass
+class WeightTimers:
+    """Replay one weight strategy's timers day by day over its admitted clock rows.
+
+    Every boundary must be a period end of the clock bars, because the weight replay anchors
+    a decision on the completed bar labelled with its time; the order fills at the next bar's
+    open. A target resolves through the day's admitted selection and needs its contract's
+    bar ending at the boundary visible, else the boundary fails or is skipped with a reason.
+    """
+
+    strategy: Any
+    subscriptions: tuple[TimerSubscription, ...]
+    sessions: TradingSessions
+    calendar: Mapping[date, tuple[bool, datetime | None]]
+    interval: int
+    resolve: Resolve | None = None
+    ledger: dict[str, Mapping[str, Any]] = field(default_factory=dict)
+    decisions: list[dict[str, Any]] = field(default_factory=list)
+    not_executed: list[dict[str, Any]] = field(default_factory=list)
+    _counts: dict[date, int] = field(default_factory=dict, init=False, repr=False)
+    _carry: dict[str, Mapping[str, Any]] | None = field(default=None, init=False, repr=False)
+
+    @property
+    def warnings(self) -> list[dict[str, Any]]:
+        if not self.not_executed:
+            return []
+        return [{"code": "timer_boundaries_not_executed", "records": list(self.not_executed)}]
+
+    def day(
+        self, day: date, rows: Sequence[Any], view: Callable[[datetime], Any]
+    ) -> tuple[list[WeightDecision], dict[datetime, Any]]:
+        step = timedelta(minutes=self.interval)
+        views: dict[datetime, Any] = {}
+        submitted: list[tuple[datetime, tuple[tuple[TimerInvocation, Mapping[str, float]], ...]]]
+        submitted = []
+
+        def decide(invocation: TimerInvocation, _: Any) -> TimerDecision:
+            at = invocation.boundary
+            if at not in views:
+                views[at] = view(at)
+            return _weight_targets(self.strategy.decide_timer(invocation, views[at]))
+
+        bars = _bar_inputs(rows, {self.interval})
+
+        def replay_with(ledger: Mapping[str, Mapping[str, Any]]) -> TimerReplay:
+            return TimerReplay(
+                self.subscriptions,
+                sessions=self.sessions,
+                calendar=self.calendar,
+                start=day,
+                end=day,
+                decide=decide,
+                submit=lambda at, batch: submitted.append((at, batch)),
+                bars=bars,
+                ledger=ledger,
+                resolve=self.resolve,
+                target_interval=step,
+            )
+
+        # Hand the replay only the records it can read: fired records carrying cancels and
+        # records of this window's own boundaries, not the whole accumulated ledger.
+        if self._carry is None:
+            self._carry = {k: v for k, v in self.ledger.items() if _cancels(v)}
+        replay = replay_with(self._carry)
+        restored = {
+            identity: self.ledger[identity]
+            for identity in (planned.invocation.identity for planned in replay.plan)
+            if identity in self.ledger and identity not in self._carry
+        }
+        if restored:
+            replay = replay_with({**self._carry, **restored})
+        grid = set(replay.period_ends(step))
+        for planned in replay.plan:
+            boundary = planned.invocation.boundary
+            if planned.status == "scheduled" and boundary not in grid:
+                raise BatchError(
+                    f"timer {planned.invocation.identity}: {boundary.isoformat()} is not the end "
+                    f"of a {self.interval}-minute clock bar; weight timers fire on the clock grid"
+                )
+        try:
+            records = replay.run()
+        except TimerReplayError as exc:
+            raise BatchError(f"timer replay failed: {exc}") from exc
+        finally:
+            window = replay.ledger
+            self.ledger.update(window)
+            self._carry.update((k, v) for k, v in window.items() if _cancels(v))
+        self.not_executed.extend(_summary(r) for r in records if r["status"] != "fired")
+        zone = ZoneInfo(self.sessions.timezone)
+        decisions: list[WeightDecision] = []
+        for at, batch in submitted:
+            weights: list[tuple[str, float]] = []
+            for invocation, targets in batch:
+                record = self.ledger[invocation.identity]
+                for symbol, weight in sorted(targets.items()):
+                    index = self._counts.get(day, 0)
+                    self._counts[day] = index + 1
+                    self.decisions.append(
+                        {
+                            "decision_id": f"{day.isoformat()}#{index}",
+                            "trading_date": day,
+                            "timestamp": at.astimezone(zone).replace(tzinfo=None),
+                            "symbol": symbol,
+                            "weight": weight,
+                            "inputs": _times(record, zone),
+                        }
+                    )
+                    weights.append((symbol, weight))
+            if weights:
+                decisions.append(WeightDecision(at, tuple(weights)))
+        return decisions, views
