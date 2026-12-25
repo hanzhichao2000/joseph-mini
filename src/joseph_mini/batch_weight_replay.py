@@ -55,6 +55,7 @@ from joseph_mini.daily_securities import (
     session_capital,
 )
 from joseph_mini.futures_host import FuturesHost
+from joseph_mini.futures_terms import FuturesTerms
 from joseph_mini.portfolio import (
     EpisodeSizing,
     SessionCapital,
@@ -350,6 +351,7 @@ class WeightReplayPlanner:
             session_close=config.session_close,
             bar_interval=inputs.minute_interval,
             margin_class=account.margin_class,
+            futures_terms=cost_inputs if isinstance(cost_inputs, FuturesTerms) else None,
         )
         self.replay.load({CONTRACT_DAY: inputs.contract_day}, self.calendar)
         self.current_snapshots: dict[date, tuple[DailySnapshot, ...]] = {}

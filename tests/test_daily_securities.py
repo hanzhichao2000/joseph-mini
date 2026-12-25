@@ -147,6 +147,8 @@ def batch(tmp_path, monkeypatch):
         )
         config["strategies"][0].update(klass="DailyETF", params={"weight": weight})
         config["portfolios"][0]["klass"] = "EqualNotional"
+        if overrides.pop("futures_v2", False):
+            config["dal"]["futures_v2"] = True
         if overrides.pop("without_cost_source", False):
             del config["dal"]["sources"]["execution-costs"]
         config.update(overrides)
@@ -1589,3 +1591,11 @@ def test_renamed_daily_clock_keeps_funded_economics(batch, tmp_path):
     tables = result.instances["strategy-1"].tables
     assert [row["fill_quantity"] for row in tables["fills"].to_pylist()] == [50, 50]
     assert [row["equity"] for row in tables["daily"].to_pylist()] == [1000, 1000, 1000, 2000]
+
+
+def test_spot_costs_without_futures_terms(batch):
+    from joseph_dal import AdmissionRequest
+
+    if not hasattr(AdmissionRequest, "futures_v2"):
+        pytest.skip("requires versioned futures schemas")
+    assert batch(futures_v2=True) == 0

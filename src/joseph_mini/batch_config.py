@@ -18,6 +18,7 @@ import yaml
 from joseph_api.enums import Exchange
 from joseph_api.symbol_utils import extract_variety_and_date, validate_symbol_contract
 from joseph_dal import (
+    AdmissionRequest,
     UniverseItem,
     UniverseSymbolsConfig,
     is_selector,
@@ -572,6 +573,17 @@ class CorporateActionsConfig(BaseModel):
 class DalConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    futures_v2: bool = Field(default=False, strict=True, exclude_if=lambda enabled: not enabled)
+
+    @property
+    def schema_options(self) -> dict[str, Any]:
+        """Omit new keyword arguments entirely on the original locked host."""
+        if self.futures_v2:
+            if not hasattr(AdmissionRequest, "futures_v2"):
+                raise ConfigError("dal.futures_v2 requires a DAL with versioned futures support")
+            return {"futures_v2": True}
+        return {}
+
     sources: dict[Name, Annotated[list[Name], Field(min_length=1)]] = Field(min_length=1)
     cache_dir: Path | None = None
     corporate_actions: CorporateActionsConfig | None = Field(
@@ -585,6 +597,8 @@ class DalConfig(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def reject_removed_memory(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "lake_snapshots" in data:
+            raise ConfigError("dal.lake_snapshots requires LakePin support in Mini Batch")
         if isinstance(data, dict) and "memory" in data:
             raise ConfigError("dal.memory was removed; move dal.memory.providers to dal.providers")
         return data
@@ -601,6 +615,7 @@ class DalConfig(BaseModel):
                 cache_dir=self.cache_dir,
                 corporate_actions=self.corporate_actions is not None,
                 declared=declared,
+                **self.schema_options,
             )
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
@@ -821,6 +836,8 @@ class BatchConfig(BaseModel):
             names = ([primary] if isinstance(primary, str) else []) + list(additional)
             if len(names) != len(set(names)):
                 raise ValueError("instrument declarations must be unique")
+            if self.dal.futures_v2 and any(is_selector(value) for value in names):
+                raise ConfigError("dal.futures_v2 requires a fixed physical futures contract")
             if self.universe is None and any(is_selector(value) for value in names):
                 raise ValueError("selector requires an activated Universe plugin")
         if self.start is None or self.end is None:

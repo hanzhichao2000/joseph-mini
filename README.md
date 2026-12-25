@@ -1060,3 +1060,38 @@ Bind momentum to `adj_close` for the vendor's adjusted series. Fills use
 raw prices. The Tiingo adapter assumes session-close visibility and credits
 dividends on the ex-date. These assumptions do not establish historical
 receipt or actual payment times. Splits in traded symbols stop this run.
+
+### Versioned futures inputs in Batch
+
+Set `dal.futures_v2: true` only with a DAL that supports versioned futures
+admission. The default is false. Older DAL installations reject the opt-in at
+configuration time. Keep the existing calendar, strategy clock and minute
+sources. Configure these entries under `dal.sources` for a futures weight
+strategy with one fixed physical contract such as `CFFEX.IF2502` per instance.
+
+- `future-bar` v2 supplies daily prices and settlement for the physical contract.
+- `future-contract-catalog` v2 supplies session membership, multiplier and tick size.
+- `execution-terms` v1 supplies fees and directional margins for the account's
+  speculative or hedging class. These are trading inputs. Price reads alone
+  do not request them. Securities retain their existing commission or
+  `execution-costs` inputs.
+
+Preparation checks terms at the first admitted decision clock for each session.
+For intraday `next_open`, every session after the first can receive a pending
+order from the previous session. The session's fees and margins must also be
+available by the first physical execution bar's open, derived from its timestamp
+and admitted interval. For a five-minute bar ending at 09:35, inputs known at
+09:30 qualify and inputs known at 09:32 fail. Missing opening evidence fails
+preparation. Execution applies the same cutoff even when the gateway reports
+the fill at bar close. Intraday `next_open` requires a timezone-aware `timestamp`.
+When supplied, `bar_timestamp` must identify the same instant. Delayed bars
+are unsupported because their arrival time cannot establish the market open.
+Missing or late required fields fail
+without falling back to older daily fields or futures `execution-costs`.
+
+The supported intraday weight path covers `same_close` and `next_open`.
+Daily open execution needs a separate open-time visibility check because the
+daily decision row can arrive after the fill. Daily futures clocks, selectors,
+composite and direct-quantity futures strategies remain outside this opt-in.
+Batch also rejects `dal.lake_snapshots` pending LakePin support. Configured
+Lake providers still require DAL integrity checks.

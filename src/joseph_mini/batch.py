@@ -377,7 +377,7 @@ def batch_sources(
             modules,
             offline_config=offline,
             provider_ids=ids,
-            schemas=default_registry(),
+            schemas=default_registry(**dal.schema_options),
             provider_settings=dal.providers,
         )
         if ids - providers.keys():
@@ -466,15 +466,41 @@ def _execution_cost_inputs(
     base_dir: Path,
     provenance: list[dict[str, Any]],
     security: bool = False,
+    planned: _PlannedStrategy | None = None,
+    margin_class: str = "speculative",
 ) -> CostInputs:
     from joseph_dal.execution_costs import ExecutionCostInputs
 
     if security and (commission := security_commission(config)) is not None:
         return commission
     cost_cells = _execution_cost_cells(strategy, start, end)
-    context = admission_cache.cost_context(
-        strategy, cost_cells, work_dir=work_dir / FUTURE_CONTRACT_CATALOG, cache_dir=cache_dir
-    )
+    if config.dal.futures_v2 and not security:
+        from joseph_mini.batch_futures_v2 import admit_terms
+
+        if planned is None or planned.declaration is None:
+            raise BatchError("versioned futures require a planned weight strategy")
+        cutoffs = _prepare_clock_cutoffs(
+            [planned], admission_cache, work_dir=work_dir / "clock", cache=cache_dir
+        )[0]
+        return admit_terms(
+            planned,
+            margin_class,
+            admission_cache,
+            work_dir,
+            cache_dir,
+            provenance,
+            cutoffs,
+            cost_cells,
+        )
+    if config.dal.futures_v2 and security:
+        context = admission_cache.context_for(
+            {cell.day for cell in cost_cells if cell.day is not None},
+            instrument_kind="tradable_spot",
+        )
+    else:
+        context = admission_cache.cost_context(
+            strategy, cost_cells, work_dir=work_dir / FUTURE_CONTRACT_CATALOG, cache_dir=cache_dir
+        )
     provider, admitted = admission_cache.admit_cached(
         EXECUTION_COSTS,
         cost_cells,
@@ -1009,7 +1035,7 @@ def _run_batch(
         try:
             from joseph_dal.universe_filter import activate_filters
 
-            universe_plugins = activate_filters(plugin_names)
+            universe_plugins = activate_filters(plugin_names, **config.dal.schema_options)
         except Exception as exc:
             raise BatchError("cannot activate Universe plugins") from exc
     providers, memory = batch_sources(
@@ -1089,6 +1115,10 @@ def _run_batch(
                 raise BatchError(str(exc)) from exc
             except Exception as exc:
                 raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
+        if config.dal.futures_v2 and security is None:
+            from joseph_mini.batch_futures_v2 import validate_strategy
+
+            validate_strategy(config, strategy, declaration, timing)
         validated.append((entry.klass, strategy, declaration, _DecisionSettings(timing, callback)))
 
     if any(declaration is None for _, _, declaration, _ in validated) and config.execution_params:
@@ -1304,6 +1334,10 @@ def _run_batch(
                             ),
                         )
                         daily_clock = _is_daily_clock_stream(clock_admission, declaration.clock)
+                        if daily_clock and config.dal.futures_v2 and security is None:
+                            raise BatchError(
+                                "dal.futures_v2 requires an intraday clock for next_open"
+                            )
                     if security is None and (daily_clock or settings.timing == "next_close"):
                         from joseph_mini.daily_futures import plan_execution_inputs
 
@@ -1321,6 +1355,17 @@ def _run_batch(
                             product,
                             minute_interval,
                         ):
+                            if (
+                                config.dal.futures_v2
+                                and security is None
+                                and cell.capability_id == CONTRACT_DAY
+                                and not uses_selector
+                            ):
+                                for symbol in _instruments(strategy):
+                                    demands.setdefault(CONTRACT_DAY, set()).add(
+                                        CoverageCell(CONTRACT_DAY, cell.day, symbol)
+                                    )
+                                continue
                             demands.setdefault(cell.capability_id, set()).add(cell)
                             if cell.interval is not None:
                                 framework_minutes.append(cell)
@@ -1454,7 +1499,7 @@ def _run_batch(
             )
             for demand_index, (capability, cells) in enumerate(sorted(instance.demands.items())):
                 if declaration is not None and capability in admission_cache.windows:
-                    if capability == CONTRACT_DAY:
+                    if capability == CONTRACT_DAY and not config.dal.futures_v2:
                         provider, admitted = admission_cache.admit_cached(
                             capability,
                             cells,
@@ -1481,7 +1526,11 @@ def _run_batch(
                     allow_manifest_subset=instance.uses_selector,
                     context=admission_cache.bar_context(cells, planning_history),
                 )
-                if declaration is not None and capability == CONTRACT_DAY:
+                if (
+                    declaration is not None
+                    and capability == CONTRACT_DAY
+                    and not config.dal.futures_v2
+                ):
                     _validate_weight_margin_fields(
                         admitted,
                         {
@@ -1526,6 +1575,8 @@ def _run_batch(
                     base_dir=base_dir,
                     provenance=provenance,
                     security=instance.security is not None,
+                    planned=instance,
+                    margin_class=accounts[bindings[index - 1]].margin_class,
                 )
                 prepared.append(
                     (instance_id, instance, events, admitted_inputs, provenance, cost_inputs)
@@ -1553,10 +1604,15 @@ def _run_batch(
                     base_dir=base_dir,
                     provenance=[],
                     security=instance.security is not None,
+                    planned=instance,
+                    margin_class=accounts[bindings[index]].margin_class,
                 )
         stage_statuses["execution-cost-admission"] = (
             "completed"
-            if any(cap == EXECUTION_COSTS for cap, _, _ in admission_cache.admitted_results)
+            if any(
+                cap in (EXECUTION_COSTS, "execution-terms")
+                for cap, _, _ in admission_cache.admitted_results
+            )
             else "skipped"
         )
         if admission_cache.window_mode:
