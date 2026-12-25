@@ -18,16 +18,22 @@ SESSIONS = {
 }
 
 
-def minute_rows(late=None, clocks=CLOCKS, interval=1):
-    """Five contracts' bars; ``late`` maps (symbol, clock) to a later known_at."""
+def minute_rows(late=None, clocks=CLOCKS, interval=1, day=DAY, civil=None, drop=()):
+    """Five contracts' bars; ``late`` maps (symbol, clock) to a later known_at.
+
+    ``civil`` is the calendar date of the clocks when it differs from the trading ``day``;
+    ``drop`` lists (symbol, clock) pairs without a row.
+    """
     bars = []
     for number, clock in enumerate(clocks):
         for index, symbol in enumerate(CONTRACTS):
-            stamp = shanghai(DAY, clock)
+            if (symbol, clock) in drop:
+                continue
+            stamp = shanghai(civil or day, clock)
             known = (late or {}).get((symbol, clock), stamp)
             bars.append(
                 {
-                    "day": DAY,
+                    "day": day,
                     "subject": symbol,
                     "symbol": symbol,
                     "timestamp": stamp,
@@ -84,9 +90,9 @@ def build(
     return path
 
 
-def run(tmp_path, path, output="out"):
+def run(tmp_path, path, output="out", end=DAY):
     run_batch(
-        load_config(path, start=DAY, end=DAY),
+        load_config(path, start=DAY, end=end),
         base_dir=tmp_path / f"{output}-work",
         output=tmp_path / output,
         date_source="cli",
@@ -338,3 +344,163 @@ def test_one_fire_is_admitted_at_the_fire_time_against_prior_state_only(tmp_path
     _, perturbed_orders, perturbed_admitted = capital_run(tmp_path, monkeypatch, "late", closes)
     assert perturbed_orders == orders
     assert perturbed_admitted == admitted
+
+
+def outcome(instance):
+    decisions = sorted(
+        (r["timestamp"], r["symbol"], r["target_quantity"], r["payload"])
+        for r in instance.tables["decisions"].to_pylist()
+    )
+    return decisions, sorted(fills_of(instance))
+
+
+def test_contracts_admitted_in_separate_batches_decide_and_fill_as_one(tmp_path, monkeypatch):
+    whole = outcome(run(tmp_path, build(tmp_path, monkeypatch, late=LATE_OPEN), "whole"))
+    monkeypatch.setenv("JOSEPH_TIMER_SPLIT", "1")
+    path = build(tmp_path, monkeypatch, late=LATE_OPEN)
+    split = run(tmp_path, path, "split")
+    receipts = list((tmp_path / "split-work" / "cache").rglob("receipt.json"))
+    minute = [r for r in receipts if "future-bar-minute" in r.read_text()]
+    assert len(minute) == len(CONTRACTS)
+    assert outcome(split) == whole
+
+
+def test_duplicate_bar_rows_fail_with_reason(tmp_path, monkeypatch):
+    bars = minute_rows(LATE_OPEN)
+    bars.append(dict(bars[0]))
+    symbol = bars[0]["symbol"]
+    with pytest.raises(BatchError, match=f"duplicate bar for {symbol} .*not deduplicated"):
+        run(tmp_path, build(tmp_path, monkeypatch, bars=bars))
+
+
+def timer_warning(instance):
+    (warning,) = [w for w in instance.summary["warnings"] if w["code"].startswith("timer")]
+    return warning["records"]
+
+
+GAP = ("10:30", "10:31", "13:30", "13:31", "14:30", "14:31", "15:00")
+
+
+def test_feed_gap_fails_its_boundaries_by_default(tmp_path, monkeypatch):
+    path = build(tmp_path, monkeypatch, clocks=GAP)
+    with pytest.raises(BatchError, match=f"required input {CONTRACTS[0]}.*11:30.*missing"):
+        run(tmp_path, path)
+
+
+def test_feed_gap_skips_its_boundaries_with_reason_and_resumes_after(tmp_path, monkeypatch):
+    path = build(tmp_path, monkeypatch, clocks=GAP, params={"on_missing_input": "skip"})
+    instance = run(tmp_path, path)
+    stamps = {r["timestamp"] for r in instance.tables["decisions"].to_pylist()}
+    assert stamps == {local("10:30"), local("13:30"), local("14:30")}
+    (skipped,) = [r for r in timer_warning(instance) if "missing" in r["reason"]]
+    assert skipped["status"] == "skipped"
+    assert skipped["boundary"] == f"{DAY}T11:30:00+08:00"
+    orders = {r["order_id"]: r for r in instance.tables["orders"].to_pylist()}
+    filled = {
+        (orders[f["order_id"]]["submitted_at"], f["filled_at"])
+        for f in instance.tables["fills"].to_pylist()
+    }
+    assert filled == {
+        (local("10:30"), local("10:31")),
+        (local("13:30"), local("13:31")),
+        (local("14:30"), local("14:31")),
+    }
+
+
+def test_timed_flatten_during_a_feed_gap_is_submitted_at_fire_and_fills_at_next_open(
+    tmp_path, monkeypatch
+):
+    clocks = ("10:30", "10:31", "13:05", "15:00")
+    path = build(tmp_path, monkeypatch, clocks=clocks, params={"scenario": "flatten"})
+    instance = run(tmp_path, path)
+    flatten = [r for r in instance.tables["decisions"].to_pylist() if r["target_quantity"] == 0]
+    assert [r["timestamp"] for r in flatten] == [shanghai(DAY, "13:01:30")]
+    # No bar arrives between 10:31 and 13:05: the flatten is still submitted at the fire
+    # time and waits for the first later open instead of failing or being backfilled.
+    (close,) = [o for o in instance.tables["orders"].to_pylist() if o["offset"] == "CLOSE"]
+    assert close["submitted_at"] == local("13:01:30")
+    assert close["placed_at"] == close["filled_at"] == local("13:05")
+    assert fills_of(instance) == [
+        (CONTRACTS[0], local("10:31"), 1001.0),
+        (CONTRACTS[0], local("13:05"), 1002.0),
+    ]
+    assert instance.tables["positions"].num_rows == 0
+
+
+def test_timed_flatten_without_a_later_bar_is_not_placed_with_reason(tmp_path, monkeypatch):
+    clocks = ("10:30", "10:31")
+    path = build(tmp_path, monkeypatch, clocks=clocks, params={"scenario": "flatten"})
+    instance = run(tmp_path, path)
+    assert fills_of(instance) == [(CONTRACTS[0], local("10:31"), 1001.0)]
+    (record,) = [r for r in timer_warning(instance) if r["subscription_id"] == "flatten"]
+    assert record["status"] == "not_placed"
+    assert "not backfilled" in record["reason"]
+    held = instance.tables["positions"].to_pylist()
+    assert [(p["symbol"], p["quantity"]) for p in held] == [(CONTRACTS[0], 2.0)]
+
+
+def test_old_contract_stays_on_its_own_bars_after_a_roll(tmp_path, monkeypatch):
+    instance = run(tmp_path, build(tmp_path, monkeypatch, params={"scenario": "roll"}))
+    assert fills_of(instance) == [
+        (CONTRACTS[0], local("10:31"), 1001.0),
+        (CONTRACTS[4], local("13:31"), 1405.0),
+        (CONTRACTS[0], local("14:31"), 1007.0),
+    ]
+    held = [(p["symbol"], p["quantity"]) for p in instance.tables["positions"].to_pylist()]
+    assert held == [(CONTRACTS[4], 3.0)]
+
+
+def test_roll_signal_is_never_substituted_by_the_new_contract(tmp_path, monkeypatch):
+    # The old contract has no bars from 13:30 until its settlement bar; the new one trades.
+    drop = {(CONTRACTS[0], clock) for clock in ("13:30", "13:31", "14:30", "14:31")}
+    bars = minute_rows(drop=drop)
+    with pytest.raises(BatchError, match=f"required input {CONTRACTS[0]}.*13:30.*missing"):
+        run(tmp_path, build(tmp_path, monkeypatch, params={"scenario": "roll"}, bars=bars))
+    params = {"scenario": "roll", "on_missing_input": "skip"}
+    instance = run(tmp_path, build(tmp_path, monkeypatch, params=params, bars=bars), "skip")
+    records = {r["subscription_id"]: r for r in timer_warning(instance)}
+    assert records["roll"]["status"] == "skipped"
+    assert CONTRACTS[0] in records["roll"]["reason"]
+    # The old position closes at its own next bar, never at the new contract's 14:31 bar.
+    assert fills_of(instance) == [
+        (CONTRACTS[0], local("10:31"), 1001.0),
+        (CONTRACTS[0], local("15:00"), 1008.0),
+    ]
+    assert instance.tables["positions"].to_pylist() == []
+
+
+NEXT = "2025-01-03"
+NIGHT = {
+    "timezone": "Asia/Shanghai",
+    "windows": [
+        {"start": "21:00", "end": "23:00", "previous_evening": True},
+        {"start": "09:30", "end": "11:30"},
+        {"start": "13:00", "end": "15:00"},
+    ],
+}
+
+
+def test_evening_session_belongs_to_the_next_trading_day(tmp_path, monkeypatch):
+    bars = [
+        *minute_rows(clocks=("10:30", "15:00")),
+        *minute_rows(clocks=("22:00", "22:01", "23:00"), day=NEXT, civil=DAY),
+        *minute_rows(clocks=("10:30", "10:31", "15:00"), day=NEXT),
+    ]
+    path = build(tmp_path, monkeypatch, params={"scenario": "night"}, sessions=NIGHT, bars=bars)
+    instance = run(tmp_path, path, end=NEXT)
+    decisions = [
+        (r["trading_date"].isoformat(), r["timestamp"], r["target_quantity"])
+        for r in instance.tables["decisions"].to_pylist()
+    ]
+    assert decisions == [
+        (NEXT, local("22:00"), 1.0),
+        (NEXT, shanghai(NEXT, "10:30"), 0.0),
+    ]
+    fills = [
+        (f["trading_date"].isoformat(), f["filled_at"])
+        for f in instance.tables["fills"].to_pylist()
+    ]
+    assert fills == [(NEXT, local("22:01")), (NEXT, shanghai(NEXT, "10:31"))]
+    # The evening before the first day follows a market closure, so it is not held.
+    (closure,) = [r for r in timer_warning(instance) if "evening" in (r["reason"] or "")]
+    assert closure["boundary"] == "2024-12-31T21:00:00+08:00"

@@ -565,7 +565,9 @@ targets or a cancel naming an unknown subscription record the invocation as `fai
 restore fails again and submits nothing. Timers enter the run clock queue at rank 2, in declaration
 order at one instant. A declared `InputRequirement` must be met by the completed bar of that
 exact symbol and interval once the bucket closes; otherwise the run fails, or skips the
-boundary with the reason when `on_missing_input="skip"`. Each record states the scheduled,
+boundary with the reason when `on_missing_input="skip"`. Another contract or an aggregate
+never substitutes the required bar, also across a contract roll. Two rows for one symbol,
+interval and period end fail the replay; rows are not deduplicated. Each record states the scheduled,
 fired, event and visible times, and skips and cancellations state their reason. Two
 subscriptions targeting one symbol at the same instant fail the run.
 Vector digests live only in each packaged suite's `digests` field.
