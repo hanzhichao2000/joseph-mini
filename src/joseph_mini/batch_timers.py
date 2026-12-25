@@ -21,7 +21,7 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 from joseph_mini.as_of import _instant
-from joseph_mini.batch_config import BatchConfig
+from joseph_mini.batch_config import BatchConfig, TimerConfig
 from joseph_mini.batch_providers import BatchError
 from joseph_mini.batch_replay import ReplayDay
 from joseph_mini.capabilities import FUTURE_BAR_MINUTE
@@ -33,6 +33,7 @@ from joseph_mini.oms import (
     TimerReplayError,
     TimerSubscription,
     TradingSessions,
+    subscription_record,
 )
 from joseph_mini.trading.models import Bar, Position
 from joseph_mini.weights import WeightDecision
@@ -42,16 +43,77 @@ TIMER_BARS = FUTURE_BAR_MINUTE
 DayPlans = Mapping[date, Callable[[tuple[Position, ...]], ReplayDay]]
 
 
-def is_timer_strategy(strategy: Any) -> bool:
-    return getattr(strategy, "timer_subscriptions", None) is not None
+def is_timer_strategy(strategy: Any, configured: Sequence[TimerConfig] = ()) -> bool:
+    """Timers are on when the strategy declares ``timer_subscriptions`` or the config ``timers``."""
+    return getattr(strategy, "timer_subscriptions", None) is not None or bool(configured)
+
+
+@dataclass(frozen=True)
+class EffectiveTimers:
+    """The initial subscriptions of one strategy instance and where each comes from."""
+
+    subscriptions: tuple[TimerSubscription, ...]
+    sources: tuple[str, ...]
+
+    @property
+    def record(self) -> list[dict[str, Any]]:
+        return [
+            {**subscription_record(item), "source": source}
+            for item, source in zip(self.subscriptions, self.sources, strict=True)
+        ]
+
+
+def merge_timers(
+    declared: Sequence[TimerSubscription], configured: Sequence[TimerConfig]
+) -> EffectiveTimers:
+    """Merge configured timers into the declared ones by id.
+
+    A new id is appended in config order; a declared id is replaced in place only with
+    ``replace: true``, and ``replace`` must name a declared id.
+    """
+    merged: dict[str, tuple[TimerSubscription, str]] = {
+        item.subscription_id: (item, "strategy") for item in declared
+    }
+    for entry in configured:
+        name = entry.id
+        if entry.replace and name not in merged:
+            raise BatchError(f"configured timer {name} replaces no strategy timer")
+        if not entry.replace and name in merged:
+            raise BatchError(
+                f"configured timer {name} conflicts with a strategy timer; set replace: true"
+            )
+        merged[name] = (entry.subscription(), "config-replace" if entry.replace else "config")
+    items = tuple(merged.values())
+    return EffectiveTimers(tuple(item for item, _ in items), tuple(src for _, src in items))
 
 
 def validate_timer_strategy(
-    strategy: Any, config: BatchConfig, *, timing: str, weights: bool
+    strategy: Any,
+    config: BatchConfig,
+    *,
+    timing: str,
+    weights: bool,
+    configured: Sequence[TimerConfig] = (),
+) -> EffectiveTimers:
+    """Check the opt-in declaration before planning or admission starts.
+
+    The strategy's ``timer_subscriptions`` may be empty, but the effective initial set
+    after merging the configured ``timers`` must not be.
+    """
+    declared = (
+        _validate_weight_timers(strategy, config, timing=timing)
+        if weights
+        else _validate_direct_timers(strategy, config, timing=timing)
+    )
+    effective = merge_timers(declared, configured)
+    if not effective.subscriptions:
+        raise BatchError("timer subscriptions need at least one strategy or configured timer")
+    return effective
+
+
+def _validate_direct_timers(
+    strategy: Any, config: BatchConfig, *, timing: str
 ) -> tuple[TimerSubscription, ...]:
-    """Check the opt-in declaration before planning or admission starts."""
-    if weights:
-        return _validate_weight_timers(strategy, config, timing=timing)
     if hasattr(strategy, "on_opportunity") or hasattr(strategy, "decisions"):
         raise BatchError(
             "timer subscriptions require a direct-quantity strategy without on_opportunity "
@@ -65,9 +127,9 @@ def validate_timer_strategy(
         raise BatchError("timer subscriptions require next_open decision timing")
     if not callable(getattr(strategy, "decide_timer", None)):
         raise BatchError("timer subscriptions require decide_timer")
-    subscriptions = tuple(strategy.timer_subscriptions)
-    if not subscriptions or not all(isinstance(s, TimerSubscription) for s in subscriptions):
-        raise BatchError("timer_subscriptions must be a nonempty sequence of TimerSubscription")
+    subscriptions = tuple(getattr(strategy, "timer_subscriptions", None) or ())
+    if not all(isinstance(s, TimerSubscription) for s in subscriptions):
+        raise BatchError("timer_subscriptions must be a sequence of TimerSubscription")
     return subscriptions
 
 
@@ -92,7 +154,7 @@ def _validate_weight_timers(
         raise BatchError("timer subscriptions require next_open decision timing")
     if not callable(getattr(strategy, "decide_timer", None)):
         raise BatchError("timer subscriptions require decide_timer")
-    subscriptions = tuple(strategy.timer_subscriptions)
+    subscriptions = tuple(getattr(strategy, "timer_subscriptions", None) or ())
     if not all(isinstance(s, TimerSubscription) for s in subscriptions):
         raise BatchError("timer_subscriptions must be a sequence of TimerSubscription")
     return subscriptions
@@ -145,9 +207,11 @@ class TimerHost:
     decisions: list[dict[str, Any]] = field(default_factory=list)
     not_executed: list[dict[str, Any]] = field(default_factory=list)
 
+    requested: tuple[TimerSubscription, ...] = ()
+
     @property
     def _by_id(self) -> dict[str, TimerSubscription]:
-        return {item.subscription_id: item for item in self.subscriptions}
+        return {item.subscription_id: item for item in (*self.subscriptions, *self.requested)}
 
     @property
     def warnings(self) -> list[dict[str, Any]]:
@@ -173,6 +237,7 @@ class TimerHost:
             records = replay.run()
         except TimerReplayError as exc:
             raise BatchError(f"timer replay failed: {exc}") from exc
+        self.requested = replay.subscriptions[len(self.subscriptions) :]
         visible = {(bar.symbol, bar.timestamp): bar.visible_at for bar in inputs}
         for record in records:
             if record["status"] != "fired":
@@ -357,8 +422,9 @@ def _weight_targets(result: Any) -> TimerDecision:
     return TimerDecision(targets)
 
 
-def _cancels(record: Mapping[str, Any]) -> bool:
-    return record["status"] == "fired" and bool(record.get("cancel"))
+def _carried(record: Mapping[str, Any]) -> bool:
+    """Fired records whose cancels or requested timers reach later windows."""
+    return record["status"] == "fired" and bool(record.get("cancel") or record.get("schedule"))
 
 
 @dataclass
@@ -420,10 +486,10 @@ class WeightTimers:
                 target_interval=step,
             )
 
-        # Hand the replay only the records it can read: fired records carrying cancels and
-        # records of this window's own boundaries, not the whole accumulated ledger.
+        # Hand the replay only the records it can read: fired records carrying cancels or
+        # requests and records of this window's own boundaries, not the whole accumulated ledger.
         if self._carry is None:
-            self._carry = {k: v for k, v in self.ledger.items() if _cancels(v)}
+            self._carry = {k: v for k, v in self.ledger.items() if _carried(v)}
         replay = replay_with(self._carry)
         restored = {
             identity: self.ledger[identity]
@@ -447,7 +513,15 @@ class WeightTimers:
         finally:
             window = replay.ledger
             self.ledger.update(window)
-            self._carry.update((k, v) for k, v in window.items() if _cancels(v))
+            self._carry.update((k, v) for k, v in window.items() if _carried(v))
+        for _, batch in submitted:
+            # Timers requested at run time are held to the same clock grid.
+            for invocation, _ in batch:
+                if invocation.boundary not in grid:
+                    raise BatchError(
+                        f"timer {invocation.identity} is not the end of a {self.interval}-minute "
+                        "clock bar; weight timers fire on the clock grid"
+                    )
         self.not_executed.extend(_summary(r) for r in records if r["status"] != "fired")
         zone = ZoneInfo(self.sessions.timezone)
         decisions: list[WeightDecision] = []

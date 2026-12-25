@@ -201,3 +201,19 @@ def test_overlapping_managed_scopes_at_one_instant_fail(tmp_path, timer_config):
         BatchError, match=r"overlapping managed scope for CFFEX.IF2503 at 2025-01-03T13:01"
     ):
         run(tmp_path / "rolled", timer_config(timers=timers, scope={"risk": ["CFFEX.IF2503"]}))
+
+
+def test_a_weight_timer_schedules_a_later_day_exit_on_the_clock_grid(tmp_path, timer_config):
+    timers = {"entry": [-119, 0.3]}
+    request = ["exit", "2025-01-03T14:55:00+08:00", 0.0]
+    result = run(tmp_path, timer_config(timers=timers, request=request))
+    seen = importlib.import_module("minute_interval_stub").WeightTimerStub.seen
+    assert [(name, at.strftime("%d %H:%M")) for name, at, _ in seen] == [
+        ("entry", "02 13:01"),
+        ("entry", "03 13:01"),
+        ("exit", "03 14:55"),
+    ]
+    assert fills(result)[-1] == ("CFFEX.IF2503", "2025-01-03 14:56", 3004.0)
+    request = ["exit", "2025-01-03T14:55:30+08:00", 0.0]
+    with pytest.raises(BatchError, match=r"exit@.*14:55:30.* not the end of a 1-minute clock"):
+        run(tmp_path / "off", timer_config(timers=timers, request=request))

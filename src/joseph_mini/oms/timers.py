@@ -10,9 +10,10 @@ restore from :meth:`TimerReplay.ledger`. Boundaries outside trading sessions, on
 days or after cancellation are recorded with a reason instead of firing.
 """
 
+import re
 from bisect import bisect_right
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import date, datetime, time, timedelta
 from types import MappingProxyType
 from typing import Any, Literal
@@ -25,6 +26,7 @@ MissingInputPolicy = Literal["fail", "skip"]
 CalendarSchedule = Mapping[date, tuple[bool, datetime | None]]
 
 _PREVIOUS_DAY_SEARCH = 31
+_OUTSIDE = "outside replay window"
 
 
 class TimerReplayError(Exception):
@@ -169,8 +171,96 @@ class TimerView:
 
 @dataclass(frozen=True, slots=True)
 class TimerDecision:
+    """Targets to submit, subscriptions to cancel and new subscriptions to schedule.
+
+    Each ``schedule`` entry gets a run-unique id and only boundaries strictly after the
+    decision's clock; it cannot be cancelled by the decision that requests it.
+    """
+
     targets: Mapping[str, float] = field(default_factory=dict)
     cancel: tuple[str, ...] = ()
+    schedule: tuple[TimerSubscription, ...] = ()
+
+
+_DURATION = re.compile(
+    r"(-)?P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d{1,6})?)S)?)?", re.ASCII
+)
+
+
+def _parse_duration(text: Any, name: str) -> timedelta:
+    match = _DURATION.fullmatch(text) if isinstance(text, str) else None
+    if match is None or text.endswith(("P", "T")):
+        raise TimerReplayError(f"{name} must be an ISO 8601 duration such as PT30M: {text!r}")
+    days, hours, minutes, seconds = (float(part or 0) for part in match.groups()[1:])
+    value = timedelta(days=days, hours=hours, minutes=minutes, seconds=seconds)
+    return -value if match.group(1) else value
+
+
+def _format_duration(value: timedelta) -> str:
+    sign, value = ("-", -value) if value < timedelta(0) else ("", value)
+    hours, rest = divmod(value.seconds, 3600)
+    minutes, seconds = divmod(rest, 60)
+    text = f"{sign}P{value.days}D" if value.days else f"{sign}P"
+    clock = "".join(f"{amount}{unit}" for amount, unit in ((hours, "H"), (minutes, "M")) if amount)
+    if value.microseconds:
+        clock += f"{seconds}.{value.microseconds:06d}".rstrip("0") + "S"
+    elif seconds or (not clock and not value.days):
+        clock += f"{seconds}S"
+    return text + (f"T{clock}" if clock else "")
+
+
+def subscription_record(subscription: TimerSubscription) -> dict[str, Any]:
+    """JSON values of a subscription: ISO 8601 durations and timezone-aware instants."""
+    record: dict[str, Any] = {}
+    for item in fields(subscription):
+        value = getattr(subscription, item.name)
+        if isinstance(value, datetime):
+            value = value.isoformat()
+        elif isinstance(value, timedelta):
+            value = _format_duration(value)
+        elif item.name == "requires":
+            value = [
+                {"symbol": need.symbol, "interval": _format_duration(need.interval)}
+                for need in value
+            ]
+        elif isinstance(value, tuple):
+            value = list(value)
+        record["id" if item.name == "subscription_id" else item.name] = value
+    return record
+
+
+_INSTANTS = ("at", "expires_at")
+_DURATIONS = ("every", "offset")
+
+
+def subscription_from_record(record: Mapping[str, Any]) -> TimerSubscription:
+    """Inverse of :func:`subscription_record`; the record's times must be timezone-aware."""
+    values: dict[str, Any] = {}
+    names = {item.name for item in fields(TimerSubscription)} - {"subscription_id"}
+    for key, value in record.items():
+        if key not in names | {"id"}:
+            raise TimerReplayError(f"unknown timer field {key!r}")
+        if value is None:
+            continue
+        if key in _INSTANTS:
+            if isinstance(value, str):
+                try:
+                    value = datetime.fromisoformat(value)
+                except ValueError as exc:
+                    raise TimerReplayError(f"invalid timer {key}: {exc}") from None
+            if not isinstance(value, datetime) or value.utcoffset() is None:
+                raise TimerReplayError(f"timer {key} must be a timezone-aware instant")
+        elif key in _DURATIONS:
+            value = _parse_duration(value, key)
+        elif key == "requires":
+            value = tuple(
+                InputRequirement(str(need["symbol"]), _parse_duration(need["interval"], "interval"))
+                for need in value
+            )
+        elif isinstance(value, list):
+            value = tuple(value)
+        values["subscription_id" if key == "id" else key] = value
+    return TimerSubscription(**values)
 
 
 Decide = Callable[[TimerInvocation, TimerView], TimerDecision | Mapping[str, float]]
@@ -287,8 +377,11 @@ def plan_boundaries(
     calendar: CalendarSchedule,
     start: date,
     end: date,
+    first_order: int = 0,
 ) -> tuple[PlannedBoundary, ...]:
     """Derive every subscription boundary in ``[start, end]`` from the admitted calendar.
+
+    Orders count from ``first_order`` in declaration order.
 
     The trading calendar is not checked point-in-time: each boundary carries the ``known_at``
     of the calendar row it derives from as provenance only.
@@ -320,7 +413,7 @@ def plan_boundaries(
             PlannedBoundary(invocation, order, status, reason, known_at),
         )
 
-    for order, subscription in enumerate(subscriptions):
+    for order, subscription in enumerate(subscriptions, start=first_order):
         if subscription.kind == "once":
             assert subscription.at is not None
             point = subscription.at.astimezone(zone)
@@ -333,7 +426,7 @@ def plan_boundaries(
                 why = "outside trading session" if trading else "non-trading day"
                 add(order, subscription, point, None, why, known_at)
             else:
-                add(order, subscription, point, None, "outside replay window", None)
+                add(order, subscription, point, None, _OUTSIDE, None)
             continue
         for closure_day, at, reason, known_at in closures:
             add(order, subscription, at, closure_day, reason, known_at)
@@ -408,6 +501,13 @@ class TimerReplay:
     not contain, so a replay may be split into consecutive windows that share one ledger.
     With ``target_interval``, every decided target also needs its contract's completed bar
     of that interval visible at the boundary, under the subscription's missing-input policy.
+
+    A decision's ``schedule`` registers new subscriptions while the queue drains. Their
+    source sequence continues after the initial subscriptions in request order, so at one
+    instant initial timers run first. Only boundaries strictly after the requesting clock
+    enter the queue; a requested boundary outside the replay window is left to the window
+    that contains it. The requester's ``fired`` record keeps the request, and before
+    draining, requests in a restored ``ledger`` are registered again in record order.
     """
 
     def __init__(
@@ -425,10 +525,12 @@ class TimerReplay:
         resolve: Resolve | None = None,
         target_interval: timedelta | None = None,
     ) -> None:
-        self._subscriptions = tuple(subscriptions)
+        self._subscriptions = list(subscriptions)
         self._plan = plan_boundaries(
             self._subscriptions, sessions=sessions, calendar=calendar, start=start, end=end
         )
+        self._planned = list(self._plan)
+        self._window = (sessions, calendar, start, end)
         self._days, _ = _session_days(sessions, calendar, start, end)
         self._bars = tuple(bars)
         self._decide = decide
@@ -442,6 +544,7 @@ class TimerReplay:
 
     @property
     def plan(self) -> tuple[PlannedBoundary, ...]:
+        """Boundaries of the initial subscriptions."""
         return self._plan
 
     def period_ends(self, interval: timedelta) -> tuple[datetime, ...]:
@@ -450,6 +553,30 @@ class TimerReplay:
 
     def _physical(self, symbol: str, invocation: TimerInvocation) -> str | None:
         return symbol if self._resolve is None else self._resolve(symbol, invocation)
+
+    @property
+    def subscriptions(self) -> tuple[TimerSubscription, ...]:
+        """Initial subscriptions followed by those requested at run time, in request order."""
+        return tuple(self._subscriptions)
+
+    def _invalid(self, cancel: Sequence[str], schedule: Sequence[Any], at: datetime) -> str | None:
+        requested: list[str] = []
+        for item in schedule:
+            if not isinstance(item, TimerSubscription):
+                return f"schedule entry {item!r} is not a TimerSubscription"
+            name = item.subscription_id
+            if name in self._order or name in requested:
+                return f"schedules duplicate subscription id {name}"
+            requested.append(name)
+            if item.kind == "once" and item.at is not None and item.at <= at:
+                return (
+                    f"schedules once timer {name} at {item.at.isoformat()}, not strictly after "
+                    f"{at.isoformat()}"
+                )
+        if same := [name for name in cancel if name in requested]:
+            return f"cancels subscription {same[0]} requested by the same decision"
+        unknown = [name for name in cancel if name not in self._order]
+        return f"cancels unknown subscription {unknown[0]}" if unknown else None
 
     @property
     def ledger(self) -> Mapping[str, Mapping[str, Any]]:
@@ -515,6 +642,39 @@ class TimerReplay:
                     if name not in cancelled or fired_at < cancelled[name]:
                         cancelled[name] = fired_at
         pending: list[str] = []
+        sessions, calendar, start, end = self._window
+
+        def register(schedule: Sequence[TimerSubscription], at: datetime) -> None:
+            first = len(self._subscriptions)
+            planned = plan_boundaries(
+                schedule,
+                sessions=sessions,
+                calendar=calendar,
+                start=start,
+                end=end,
+                first_order=first,
+            )
+            for index, item in enumerate(schedule, start=first):
+                self._subscriptions.append(item)
+                self._order[item.subscription_id] = index
+            for boundary in planned:
+                if boundary.invocation.boundary <= at or boundary.reason == _OUTSIDE:
+                    continue
+                self._planned.append(boundary)
+                if boundary.status == "scheduled":
+                    queue.push(boundary.invocation.boundary, "timer", boundary.order, boundary)
+                elif boundary.invocation.identity not in self._ledger:
+                    self._record(boundary, boundary.status, reason=boundary.reason)
+
+        for identity, record in list(self._ledger.items()):
+            if record["status"] == "fired" and record.get("schedule"):
+                try:
+                    restored = [subscription_from_record(item) for item in record["schedule"]]
+                except (TimerReplayError, TypeError, KeyError) as exc:
+                    raise TimerReplayError(
+                        f"timer {identity}: invalid recorded schedule: {exc}"
+                    ) from exc
+                register(restored, datetime.fromisoformat(record["fired_time"]))
 
         def completed(
             name: str, interval: timedelta, invocation: TimerInvocation, at: datetime, what: str
@@ -592,11 +752,11 @@ class TimerReplay:
                 decision = result if isinstance(result, TimerDecision) else TimerDecision(result)
                 targets = {str(k): float(v) for k, v in decision.targets.items()}
                 cancel = [str(name) for name in decision.cancel]
+                schedule = tuple(decision.schedule)
             except (TypeError, ValueError, AttributeError) as exc:
                 invalid = f"invalid decision: {exc}"
             else:
-                unknown = [name for name in cancel if name not in self._order]
-                invalid = f"cancels unknown subscription {unknown[0]}" if unknown else None
+                invalid = self._invalid(cancel, schedule, event.clock)
             if invalid is not None:
                 self._record(payload, "failed", reason=invalid)
                 raise TimerReplayError(f"timer {identity}: {invalid}")
@@ -620,9 +780,16 @@ class TimerReplay:
                 visible_time=_iso(max((b.visible_at for b in found), default=None)),
                 targets=targets,
                 cancel=cancel,
+                **(
+                    {"schedule": [subscription_record(item) for item in schedule]}
+                    if schedule
+                    else {}
+                ),
             )
             for name in cancel:
                 cancelled.setdefault(name, event.clock)
+            if schedule:
+                register(schedule, event.clock)
             pending.append(identity)
 
         def on_step(at: datetime) -> None:
@@ -658,8 +825,9 @@ class TimerReplay:
             pending.clear()
 
         queue.drain(on_event, on_step)
+        ordered = sorted(self._planned, key=lambda p: (p.invocation.boundary, p.order))
         return tuple(
             dict(self._ledger[p.invocation.identity])
-            for p in self._plan
+            for p in ordered
             if p.invocation.identity in self._ledger
         )

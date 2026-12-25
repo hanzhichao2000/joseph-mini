@@ -55,6 +55,10 @@ class TimerStub:
                 ),
                 TimerSubscription("close_old", "once", at=_at(14, 30)),
             )
+        elif scenario == "empty":
+            self.timer_subscriptions = ()
+        elif scenario == "runtime":
+            self.timer_subscriptions = (TimerSubscription("open", "once", at=_at(10, 30)),)
         elif scenario == "flatten":
             self.timer_subscriptions = (
                 TimerSubscription("open", "once", at=_at(10, 30)),
@@ -110,7 +114,11 @@ class TimerStub:
                 "roll": {CONTRACTS[4]: 3.0},
                 "close_old": {CONTRACTS[0]: 0.0},
             }[invocation.subscription_id]
-        if self.scenario == "flatten":
+        if self.scenario == "runtime" and invocation.subscription_id == "open":
+            # The flatten time is chosen at run time.
+            later = TimerSubscription("flatten", "once", at=_at(13, 1, 30))
+            return TimerDecision(targets={CONTRACTS[0]: 2.0}, schedule=(later,))
+        if self.scenario in ("flatten", "runtime", "empty"):
             quantity = 2.0 if invocation.subscription_id == "open" else 0.0
             return {CONTRACTS[0]: quantity}
         if self.scenario == "night":
@@ -187,5 +195,11 @@ class SplitProvider(IntervalProvider):
         return tuple(destinations)
 
 
-STRATEGIES = {"TimerStub": TimerStub}
+class UndecidedStub(TimerStub):
+    """Declares no ``decide_timer``, so configured timers have nothing to call."""
+
+    decide_timer = None
+
+
+STRATEGIES = {"TimerStub": TimerStub, "UndecidedStub": UndecidedStub}
 DAL_PROVIDERS = {"fixture": SplitProvider}
