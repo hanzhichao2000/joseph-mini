@@ -8,7 +8,13 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from joseph_api import AuthDeclaration, Bar, RevisionFile, RevisionRecord, RevisionWindow
-from joseph_dal import CapabilityDeclaration, CoverageCell, Window, publish_revision
+from joseph_dal import (
+    CapabilityDeclaration,
+    CoverageCell,
+    Window,
+    current_contract_binding,
+    publish_revision,
+)
 from joseph_dal.coverage import CatalogCompleteness, Coverage
 from weight_stub import WeightStub
 
@@ -390,6 +396,14 @@ class CanonicalFixtureProvider:
             return ()
         rows.sort(key=lambda row: (row["timestamp"], row.get("symbol") or ""))
         if capability == "execution-costs":
+            # Like a binding-aware cost source, fetch only the bound contracts of each day.
+            binding = current_contract_binding()
+            if binding is not None and binding.by_day:
+                rows = [
+                    row
+                    for row in rows
+                    if row["symbol"] in (binding.for_day(date.fromisoformat(row["day"])) or ())
+                ]
             destinations = []
             for day in sorted({row["day"] for row in rows}):
                 batch = _JsonExport(

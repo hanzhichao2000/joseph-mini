@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import closing
@@ -715,18 +714,6 @@ class SelectorPrepareError(BatchError):
         self.stage_status = stage_status
 
 
-_CFE_RAW = re.compile(r"([A-Z]{1,3}\d{4})\.CFE")
-
-
-def _catalog_physical(symbol: str, product: str) -> str:
-    match = _CFE_RAW.fullmatch(symbol)
-    if match is not None:
-        return f"CFFEX.{match.group(1)}"
-    if "." not in symbol and "." in product:
-        return f"{product.split('.', 1)[0]}.{symbol}"
-    return symbol
-
-
 def prepare_selector_coverage(
     config: BatchConfig,
     instance: Any,
@@ -892,36 +879,15 @@ def prepare_selector_coverage(
 
         roster: dict[str, set[str]] = {}
         if do_t_catalog_check or is_physical_path:
-            t_cells = {
-                CoverageCell(FUTURE_CONTRACT_CATALOG, day, product) for product in roster_products
-            }
             try:
-                _, t_admitted = admission_cache.admit_cached(
-                    FUTURE_CONTRACT_CATALOG,
-                    t_cells,
+                roster = admission_cache.catalog_roster(
+                    day,
+                    roster_products,
                     work_dir=work_root / day.isoformat() / "t-catalog",
                     cache_dir=cache,
-                    allow_manifest_subset=True,
                 )
             except BatchError as exc:
                 raise SelectorPrepareError(str(exc), stage_status="unresolved") from exc
-            roster = {product: set() for product in roster_products}
-            try:
-                with closing(
-                    stream := _merged_events(FUTURE_CONTRACT_CATALOG, t_admitted, t_cells)
-                ):
-                    for _, row in stream:
-                        if not isinstance(row, Mapping):
-                            continue
-                        row_product, row_symbol = row.get("product"), row.get("symbol")
-                        if isinstance(row_product, str) and isinstance(row_symbol, str):
-                            roster.setdefault(row_product, set()).add(
-                                _catalog_physical(row_symbol, row_product)
-                            )
-            except Exception as exc:
-                raise SelectorPrepareError(
-                    f"catalog stream decoding failed on {day}", stage_status="unresolved"
-                ) from exc
             if do_t_catalog_check:
                 for contract in sorted(selected_today):
                     product = canonical_physical_product(contract) or ""

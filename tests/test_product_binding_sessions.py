@@ -14,6 +14,7 @@ from canonical_fixture import (
     CATALOG_CAPABILITY,
     DAY1,
     OBSERVATION_CAPABILITY,
+    PRIMARY,
     PRODUCT,
     SOURCE,
     install_env,
@@ -417,3 +418,96 @@ def test_batch_pin_provenance_forwards_catalog_binding(tmp_path, monkeypatch):
     assert lineage["binding"] == expected["binding"]
     assert lineage["catalog"]["revisions"] == expected["catalog"]["revisions"]
     assert lineage["catalog"]["revisions"]
+
+
+def _fixed_contract_config(tmp_path: Path, monkeypatch, data: dict) -> Path:
+    install_env(tmp_path, monkeypatch, data)
+    sources = (*BASIC_CAPABILITIES, CATALOG_CAPABILITY)
+    config = {
+        "plugins": ["canonical_fixture"],
+        "start": DAY1.isoformat(),
+        "end": T2.isoformat(),
+        "portfolios": [{"id": "equal", "klass": "ActiveEqualNotional"}],
+        "accounts": [{"id": "main", "initial_capital": 3_000_000, "fractional_diagnostic": True}],
+        "strategies": [
+            {
+                "id": "strategy-1",
+                "portfolio": "equal",
+                "accounts": ["main"],
+                "klass": "WeightStub",
+                "params": {"weight": 0.6, "products": [PRODUCT], "primary_instrument": PRIMARY},
+            }
+        ],
+        "trading_gateway": {"params": {"fill_timing": "same_close"}},
+        "dal": {"cache_dir": "cache", "sources": {name: [SOURCE] for name in sources}},
+    }
+    path = tmp_path / "fixed-contract.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    return path
+
+
+def _unlist_primary(data: dict, keep) -> None:
+    for capability in (CATALOG_CAPABILITY, FUTURE_BAR, FUTURE_BAR_MINUTE, EXECUTION_COSTS):
+        data[capability] = [
+            row
+            for row in data[capability]
+            if row.get("symbol") != PRIMARY or keep(date.fromisoformat(row["day"]))
+        ]
+
+
+def test_fixed_contract_cost_binding_is_t_catalog_checked_and_recorded(
+    tmp_path, monkeypatch, capsys, binding_probe
+):
+    from canonical_fixture import CALLS_ENV, read_calls
+
+    from joseph_mini.batch import run_batch
+    from joseph_mini.batch_results import read_results
+
+    path = _fixed_contract_config(tmp_path, monkeypatch, make_data())
+    contexts = []
+    real_admit = joseph_dal.admit_capabilities
+
+    def spy(request):
+        if set(request.demands) == {EXECUTION_COSTS}:
+            contexts.append(request.context)
+        return real_admit(request)
+
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", spy)
+    code = main(["batch", "--path-config", str(path), "--prepare-only"])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out
+
+    assert contexts
+    binding = contexts[0].contract_binding
+    # The binding domain is the cost days only, not the warm-up history in session_days.
+    assert PREV_DAY1 in contexts[0].session_days
+    assert dict(binding.by_product_day) == {(PRODUCT, DAY1): (PRIMARY,), (PRODUCT, T2): (PRIMARY,)}
+    assert {
+        day: roster
+        for (capability, day), roster in binding_probe["bindings"].items()
+        if capability == EXECUTION_COSTS
+    } == {DAY1: (PRIMARY,), T2: (PRIMARY,)}
+
+    out = tmp_path / "out"
+    calls = tmp_path / "warm.calls"
+    monkeypatch.setenv(CALLS_ENV, str(calls))
+    run_batch(load_config(path), base_dir=tmp_path, output=out)
+    assert read_calls(calls) == []
+    costs = [
+        entry
+        for entry in read_results(out).manifest["instances"][0]["provenance"]
+        if entry["capability"] == EXECUTION_COSTS
+    ]
+    assert costs and costs[0]["catalog_binding"]["binding"] == binding.summary()
+    assert costs[0]["catalog_binding"]["binding"]["binding_digest"]
+
+
+def test_fixed_contract_missing_from_t_catalog_fails_with_diagnostic(tmp_path, monkeypatch):
+    from joseph_mini.batch import run_batch
+
+    data = make_data()
+    _unlist_primary(data, lambda day: day != T2)
+    path = _fixed_contract_config(tmp_path, monkeypatch, data)
+    report = run_batch(load_config(path), base_dir=tmp_path, prepare_only=True)
+    assert report["status"] != "prepared"
+    assert f"fixed contract {PRIMARY} on {T2} is not listed" in report["error"]
