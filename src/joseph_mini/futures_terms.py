@@ -1,0 +1,131 @@
+"""Point-in-time physical futures economics shared by preparation, sizing and fills."""
+
+from collections.abc import Iterable, Mapping
+from copy import deepcopy
+from datetime import date, datetime
+from importlib import import_module
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from joseph_dal.execution_costs import CostRecord
+
+Row = Mapping[str, Any]
+
+
+def next_open_bar_end(row: Row) -> datetime:
+    """The intraday gateway cannot replay a delayed next-open bar at its historical open."""
+
+    def aware(value: Any) -> datetime:
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        if not isinstance(value, datetime) or value.utcoffset() is None:
+            raise ValueError("expected a timezone-aware bar clock")
+        return value
+
+    try:
+        stamp = aware(row.get("timestamp"))
+        end = aware(row.get("bar_timestamp", stamp))
+    except ValueError as exc:
+        raise ValueError(f"invalid timestamp or bar_timestamp for {row.get('symbol')}") from exc
+    if end != stamp:
+        raise ValueError(
+            f"dal.futures_v2 next_open requires bar_timestamp equal to timestamp "
+            f"for {row.get('symbol')} on {row.get('day')}"
+        )
+    return end
+
+
+def _index(rows: Iterable[Row]) -> dict[tuple[date, str], list[Row]]:
+    result: dict[tuple[date, str], list[Row]] = {}
+    for row in rows:
+        day = row.get("day")
+        if isinstance(day, str):
+            day = date.fromisoformat(day)
+        symbol = row.get("symbol")
+        if type(day) is not date or not isinstance(symbol, str) or not symbol:
+            raise ValueError("futures inputs require a session date and physical symbol")
+        result.setdefault((day, symbol), []).append(deepcopy(dict(row)))
+    return result
+
+
+def _known_at(rows: tuple[Row, Row], fields: dict[str, Any]) -> datetime:
+    clocks = []
+    for row in rows:
+        values = [row.get("known_at")]
+        for name in fields.keys() & row.keys():
+            values.append(
+                row.get("availability", {}).get(name, row.get("field_known_at", {}).get(name))
+            )
+        for stamp in values:
+            if stamp is not None:
+                clocks.append(datetime.fromisoformat(stamp) if isinstance(stamp, str) else stamp)
+    return max(clocks)
+
+
+class FuturesTerms:
+    """Resolve each held or selected contract against its own session's admitted rows."""
+
+    def __init__(
+        self,
+        catalog_rows: Iterable[Row],
+        terms_rows: Iterable[Row],
+        margin_class: str,
+        *,
+        timezone: str = "Asia/Shanghai",
+        opening_cutoffs: Mapping[date, datetime] | None = None,
+    ) -> None:
+        try:
+            self._lookup = import_module("joseph_dal.futures_schema").trading_inputs
+        except (ImportError, AttributeError) as exc:
+            raise ValueError("futures_v2 requires DAL futures_schema.trading_inputs") from exc
+        if margin_class not in ("speculative", "hedging"):
+            raise ValueError(f"invalid futures margin class {margin_class!r}")
+        self.margin_class = margin_class
+        self._account = "hedge" if margin_class == "hedging" else "speculative"
+        self._zone = ZoneInfo(timezone)
+        self._opening_cutoffs = dict(opening_cutoffs or {})
+        self._catalog = _index(catalog_rows)
+        self._terms = _index(terms_rows)
+
+    def _resolve(self, day: date, symbol: str, cutoff: datetime) -> tuple[dict[str, Any], datetime]:
+        # Session terms must already be known at the first possible overnight fill,
+        # even when a gateway reports the fill using the bar close timestamp.
+        if day in self._opening_cutoffs:
+            cutoff = min(cutoff, self._opening_cutoffs[day])
+        catalogs = self._catalog.get((day, symbol), [])
+        terms = self._terms.get((day, symbol), [])
+        kwargs = {"symbol": symbol, "day": day, "cutoff": cutoff, "account": self._account}
+        fields: dict[str, Any] = self._lookup(catalogs, terms, **kwargs)
+        # DAL returns the values only. Identify the same unique pair for its original
+        # availability clocks when later revisions are present.
+        for catalog in catalogs:
+            for term in terms:
+                if len(catalogs) > 1 or len(terms) > 1:
+                    try:
+                        self._lookup([catalog], [term], **kwargs)
+                    except ValueError:
+                        continue
+                return fields, _known_at((catalog, term), fields)
+        raise ValueError(f"no eligible trading inputs for {symbol} on {day}")
+
+    def validate(self, day: date, symbol: str, cutoff: datetime) -> dict[str, Any]:
+        """Check the entire parameter set before submitting any orders."""
+        return self._resolve(day, symbol, cutoff)[0]
+
+    def cost(self, symbol: str, trading_day: date, at: datetime) -> CostRecord:
+        """The gateway's naive clock is expressed in the strategy's venue zone."""
+        if at.utcoffset() is None:
+            at = at.replace(tzinfo=self._zone)
+        values, known_at = self._resolve(trading_day, symbol, at)
+        return CostRecord(
+            symbol=symbol,
+            trading_date=trading_day,
+            known_at=known_at.astimezone(self._zone),
+            rate=values["rate"],
+            fixed_per_lot=values["fixed_per_lot"],
+            multiplier=values["multiplier"],
+            close_rate=values["close_rate"],
+            close_fixed_per_lot=values["close_fixed_per_lot"],
+            close_today_rate=values["close_today_rate"],
+            close_today_fixed_per_lot=values["close_today_fixed_per_lot"],
+        )

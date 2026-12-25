@@ -301,7 +301,9 @@ class AdmissionState:
             self.declared = provider_declarations(self.providers)
 
     def _descriptor(self, capability: str) -> Any:
-        return descriptor(capability, declared=self.declared)
+        return descriptor(
+            capability, declared=self.declared, **getattr(self.config.dal, "schema_options", {})
+        )
 
     def _authority_binding(self, sources: Any = None) -> str | None:
         configured = self.config.dal.sources if sources is None else sources
@@ -532,6 +534,8 @@ class AdmissionState:
                     )
                 )
             )
+            if getattr(self.config.dal, "futures_v2", False) and target == FUTURE_BAR:
+                needs_binding = any(is_canonical_product_symbol(cell.symbol) for cell in cells)
             if needs_binding and FUTURE_CONTRACT_CATALOG in all_sources:
                 if FUTURE_CONTRACT_CATALOG in all_revisions:
                     rev_pins[FUTURE_CONTRACT_CATALOG] = all_revisions[FUTURE_CONTRACT_CATALOG]
@@ -560,6 +564,7 @@ class AdmissionState:
             allow_partial=allow_partial,
             required_demands=required_demands,
             persist_manifest=False,
+            **getattr(self.config.dal, "schema_options", {}),
         )
 
     def _admit_raw(
@@ -1072,7 +1077,9 @@ def resolve_authority_context(
     governed = frozenset(
         capability
         for capability in config.dal.sources
-        if descriptor(capability, declared=declared).policy.authority_governed
+        if descriptor(
+            capability, declared=declared, **getattr(config.dal, "schema_options", {})
+        ).policy.authority_governed
     )
     try:
         return joseph_dal.resolve_authority(

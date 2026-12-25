@@ -23,6 +23,7 @@ from joseph_mini.portfolio import Allocation
 if TYPE_CHECKING:
     from joseph_mini.batch import TargetBuilder
     from joseph_mini.batch_replay import ReplayDay
+    from joseph_mini.futures_terms import FuturesTerms
 from joseph_mini.trading.models import Bar, Position
 from joseph_mini.trading.position import MarginRates
 
@@ -279,6 +280,7 @@ class WeightReplay:
     session_close: Mapping[date, datetime] | None = None
     bar_interval: int = FUTURE_BAR_MINUTE_INTERVAL
     margin_class: Literal["speculative", "hedging"] = "speculative"
+    futures_terms: "FuturesTerms | None" = None
     zone: ZoneInfo = field(init=False)
     bars: dict[tuple[date, datetime, str], Bar] = field(default_factory=dict, init=False)
     _bar_rows: dict[tuple[date, datetime, str], Mapping[str, Any]] = field(
@@ -312,6 +314,8 @@ class WeightReplay:
     )
 
     def __post_init__(self) -> None:
+        if self.futures_terms is not None and self.futures_terms.margin_class != self.margin_class:
+            raise WeightStrategyError("execution terms and strategy margin classes disagree")
         try:
             self.zone = ZoneInfo(self.timezone)
         except Exception as exc:
@@ -591,7 +595,18 @@ class WeightReplay:
                     raise WeightStrategyError(f"invalid {CONTRACT_BARS} interval {interval!r}")
                 cell = (day, row.get("subject", row.get("product")))
                 cell_intervals.setdefault(cell, set()).add(interval)
-            key = (day, self._local(row["timestamp"]), row["symbol"])
+            stamp = row["timestamp"]
+            if (
+                self.futures_terms is not None
+                and getattr(self.builder, "decision_timing", None) == "next_open"
+            ):
+                from joseph_mini.futures_terms import next_open_bar_end
+
+                try:
+                    stamp = next_open_bar_end(row)
+                except ValueError as exc:
+                    raise WeightStrategyError(str(exc)) from exc
+            key = (day, self._local(stamp), row["symbol"])
             if key in seen:
                 raise WeightStrategyError("duplicate contract bar")
             seen.add(key)
@@ -1080,6 +1095,15 @@ class WeightReplay:
         settlement_cutoff = self._aware(settlement_timestamp)
         settlement_prices = self._settlement_prices(day_rows, required, day, settlement_cutoff)
         fill_cutoff = self._aware(min(stamps, default=settlement_timestamp))
+        if (
+            self.futures_terms is not None
+            and getattr(self.builder, "decision_timing", None) == "next_open"
+        ):
+            for name in unfinished_contracts:
+                bars = self.bars_by_day.get(day, {}).get(name)
+                if not bars:
+                    raise WeightStrategyError(f"missing opening bar for {name} on {day}")
+                fill_cutoff = min(fill_cutoff, self._aware(min(bar.open_time for bar in bars)))
         post_rates: dict[str, MarginRates] = {}
         if post_close and opportunity_times:
             index = self.calendar.index(day)
@@ -1144,6 +1168,11 @@ class WeightReplay:
         )
 
     def _economic_field(self, day: date, contract: str, name: str, as_of: datetime) -> Any:
+        if self.futures_terms is not None:
+            try:
+                return self.futures_terms.validate(day, contract, as_of)[name]
+            except ValueError as exc:
+                raise WeightStrategyError(str(exc)) from exc
         key = (day, contract, name)
         if key not in self._economic_index:
             previous = max(
