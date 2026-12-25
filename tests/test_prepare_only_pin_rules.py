@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from test_batch_weights import env_builder, rows
+from test_batch_futures_v2 import configure
 
 from joseph_mini.batch import run_batch
 from joseph_mini.batch_cli import main
@@ -18,8 +18,7 @@ DAY = "2025-01-02"
 
 @pytest.fixture
 def pinned_config(tmp_path, monkeypatch):
-    build = env_builder(tmp_path, monkeypatch)
-    path = build(rows(), universe=None)
+    path, _ = configure(tmp_path, monkeypatch)
     raw = yaml.safe_load(path.read_text())
     raw["start"] = raw["end"] = DAY
     raw["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF2502"

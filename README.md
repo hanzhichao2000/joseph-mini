@@ -1212,9 +1212,24 @@ receipt or actual payment times. Splits in traded symbols stop this run.
 
 ### Versioned futures inputs in Batch
 
-Set `dal.futures_v2: true` only with a DAL that supports versioned futures
-admission. The default is false. Older DAL installations reject the opt-in at
-configuration time. Keep the existing calendar, strategy clock and minute
+The candidate dependency lock selects DAL's versioned registry. Pin the original
+environment and configuration together for historical replay. The candidate
+rejects legacy futures observations and cost rows before acquisition.
+A local replay bundle uses an independently supplied SHA-256 of the file bytes.
+
+```yaml
+dal:
+  sources:
+    spot-bar: [prices]
+  manifest:
+    path: frozen.json
+    sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+```
+
+Use a verified digest in place of the example. The reference excludes
+`revisions`, `expected_records`, `lake_snapshots` and `replay_manifests`.
+
+Keep the existing calendar, strategy clock and minute
 sources. Configure these entries under `dal.sources` for a futures weight
 strategy with one fixed physical contract such as `CFFEX.IF2502` per instance.
 
@@ -1238,6 +1253,12 @@ are unsupported because their arrival time cannot establish the market open.
 Missing or late required fields fail
 without falling back to older daily fields or futures `execution-costs`.
 
+Direct-quantity futures strategies using these terms declare a fixed
+`primary_instrument`, the venue `timezone` and `execution_cutoff(day)`. The
+callback supplies the earliest possible execution time for the session as
+a timezone-aware datetime. Terms must already be visible at that instant.
+A market-only direct strategy without execution inputs cannot price orders.
+
 The supported intraday weight path covers `same_close` and `next_open`.
 Daily open execution needs a separate open-time visibility check because the
 daily decision row can arrive after the fill. Daily futures clocks, selectors,
@@ -1249,13 +1270,12 @@ composite and direct-quantity futures strategies remain outside this opt-in.
 
 ```yaml
 dal:
-  futures_v2: true
   sources:
     future-contract-catalog: [lake_future_contract_catalog]
     execution-terms: [lake_execution_terms]
   providers:
-    lake_future_contract_catalog: {root: /data/catalog, pin: <catalog-digest>, futures_v2: true}
-    lake_execution_terms: {root: /data/terms, pin: <terms-digest>, futures_v2: true}
+    lake_future_contract_catalog: {root: /data/catalog, pin: <catalog-digest>}
+    lake_execution_terms: {root: /data/terms, pin: <terms-digest>}
   lake_snapshots:
     future-contract-catalog: {root: /data/catalog, digest: <catalog-digest>}
     execution-terms: {root: /data/terms, digest: <terms-digest>}
@@ -1270,7 +1290,6 @@ snapshot root resolves from the batch base directory.
 
 Batch accepts the map only when all of these hold:
 
-- `dal.futures_v2` is enabled.
 - Every strategy has one fixed physical contract, with no universe, selector or
   additional instruments.
 - Only `future-bar`, `future-contract-catalog` and `execution-terms` are

@@ -27,12 +27,14 @@ from joseph_dal import (
     capability_descriptor,
     collect_capability_declarations,
 )
+from joseph_dal.capability_ids import EXECUTION_TERMS
 
 __all__ = [
     "CONTRACT_OBSERVATION",
     "CORPORATE_ACTION",
     "CUSTOMIZED_DATA",
     "EXECUTION_COSTS",
+    "EXECUTION_TERMS",
     "FUTURES_OPEN",
     "FUTURE_BAR",
     "FUTURE_BAR_MINUTE",

@@ -169,6 +169,30 @@
       "close": 1003
     }
   ],
+  "future-contract-catalog": [
+    {
+      "day": "2025-01-02",
+      "symbol": "CFFEX.IF2501",
+      "product": "CFFEX.IF",
+      "listing_date": "2024-11-18",
+      "maturity_date": "2025-01-17",
+      "multiplier": 10,
+      "tick_size": 0.2,
+      "timestamp": "2025-01-01T15:00:00+08:00",
+      "known_at": "2025-01-01T15:00:00+08:00"
+    },
+    {
+      "day": "2025-01-03",
+      "symbol": "CFFEX.IF2501",
+      "product": "CFFEX.IF",
+      "listing_date": "2024-11-18",
+      "maturity_date": "2025-01-17",
+      "multiplier": 10,
+      "tick_size": 0.2,
+      "timestamp": "2025-01-02T15:00:00+08:00",
+      "known_at": "2025-01-02T15:00:00+08:00"
+    }
+  ],
   "execution-costs": [
     {
       "day": "2025-01-02",
@@ -191,6 +215,44 @@
       "rate": 0.0001,
       "fixed_per_lot": 0,
       "multiplier": 10
+    }
+  ],
+  "execution-terms": [
+    {
+      "day": "2025-01-02",
+      "symbol": "CFFEX.IF2501",
+      "effective_from": "2025-01-02",
+      "effective_to": "2025-01-02",
+      "rate": 0.0001,
+      "fixed_per_lot": 0,
+      "close_rate": 0.0001,
+      "close_fixed_per_lot": 0,
+      "close_today_rate": 0.0001,
+      "close_today_fixed_per_lot": 0,
+      "margin_rate_long": 0.1,
+      "margin_rate_short": 0.1,
+      "hedge_margin_rate_long": 0.1,
+      "hedge_margin_rate_short": 0.1,
+      "timestamp": "2025-01-01T15:00:00+08:00",
+      "known_at": "2025-01-01T15:00:00+08:00"
+    },
+    {
+      "day": "2025-01-03",
+      "symbol": "CFFEX.IF2501",
+      "effective_from": "2025-01-03",
+      "effective_to": "2025-01-03",
+      "rate": 0.0001,
+      "fixed_per_lot": 0,
+      "close_rate": 0.0001,
+      "close_fixed_per_lot": 0,
+      "close_today_rate": 0.0001,
+      "close_today_fixed_per_lot": 0,
+      "margin_rate_long": 0.1,
+      "margin_rate_short": 0.1,
+      "hedge_margin_rate_long": 0.1,
+      "hedge_margin_rate_short": 0.1,
+      "timestamp": "2025-01-02T15:00:00+08:00",
+      "known_at": "2025-01-02T15:00:00+08:00"
     }
   ]
 }

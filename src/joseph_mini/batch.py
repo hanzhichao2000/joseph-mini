@@ -151,6 +151,7 @@ from joseph_mini.batch_weight_replay import (
 from joseph_mini.capabilities import (
     CONTRACT_OBSERVATION,
     EXECUTION_COSTS,
+    EXECUTION_TERMS,
     FUTURE_BAR_MINUTE,
     FUTURE_BAR_MINUTE_INTERVAL,
     FUTURE_CONTRACT_AUTHORITY,
@@ -400,7 +401,7 @@ def batch_sources(
             modules,
             offline_config=offline,
             provider_ids=ids,
-            schemas=default_registry(**dal.schema_options),
+            schemas=default_registry(),
             provider_settings=dal.providers,
         )
         if ids - providers.keys():
@@ -475,6 +476,13 @@ def _prepare_pinned_calendar(
     )
 
 
+class _NoExecutionInputs:
+    """Market-only requests have no authority to price orders."""
+
+    def cost(self, symbol: str, trading_day: date, at: datetime) -> Any:
+        raise BatchError(f"missing execution-terms for {symbol} on {trading_day}")
+
+
 def _execution_cost_inputs(
     config: BatchConfig,
     strategy: Strategy,
@@ -497,14 +505,26 @@ def _execution_cost_inputs(
     if security and (commission := security_commission(config)) is not None:
         return commission
     cost_cells = _execution_cost_cells(strategy, start, end)
-    if config.dal.futures_v2 and not security:
+    if not security and EXECUTION_TERMS in config.dal.sources:
         from joseph_mini.batch_futures_v2 import admit_terms
 
-        if planned is None or planned.declaration is None:
-            raise BatchError("versioned futures require a planned weight strategy")
-        cutoffs = _prepare_clock_cutoffs(
-            [planned], admission_cache, work_dir=work_dir / "clock", cache=cache_dir
-        )[0]
+        if planned is None:
+            raise BatchError("futures execution requires a planned strategy")
+        if planned.declaration is None:
+            clock = getattr(strategy, "execution_cutoff", None)
+            if not callable(clock):
+                raise BatchError("direct futures execution requires execution_cutoff(day)")
+            cutoffs: dict[date, datetime | None] = {}
+            for cell in cost_cells:
+                if cell.day is not None:
+                    stamp = clock(cell.day)
+                    if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+                        raise BatchError(f"invalid execution cutoff on {cell.day}")
+                    cutoffs[cell.day] = stamp
+        else:
+            cutoffs = _prepare_clock_cutoffs(
+                [planned], admission_cache, work_dir=work_dir / "clock", cache=cache_dir
+            )[0]
         return admit_terms(
             planned,
             margin_class,
@@ -515,15 +535,14 @@ def _execution_cost_inputs(
             cutoffs,
             cost_cells,
         )
-    if config.dal.futures_v2 and security:
-        context = admission_cache.context_for(
-            {cell.day for cell in cost_cells if cell.day is not None},
-            instrument_kind="tradable_spot",
-        )
-    else:
-        context = admission_cache.cost_context(
-            strategy, cost_cells, work_dir=work_dir / FUTURE_CONTRACT_CATALOG, cache_dir=cache_dir
-        )
+    if not security:
+        if EXECUTION_COSTS in config.dal.sources or planned and planned.declaration is not None:
+            raise BatchError("futures costs require execution-terms")
+        return _NoExecutionInputs()
+    context = admission_cache.context_for(
+        {cell.day for cell in cost_cells if cell.day is not None},
+        instrument_kind=getattr(strategy, "instrument_kind", None),
+    )
     provider, admitted = admission_cache.admit_cached(
         EXECUTION_COSTS,
         cost_cells,
@@ -782,37 +801,6 @@ def _missing_margin_field(row: Mapping[str, Any], name: str) -> bool:
         or (isinstance(value, float) and math.isnan(value))
         or name in (row.get("missing") or ())
     )
-
-
-def _validate_weight_margin_fields(
-    admitted: PreflightResult, cells: set[CoverageCell], margin_class: str
-) -> None:
-    if admitted.manifest.get("mode") == "memory":
-        return
-    prefix = "hedge_" if margin_class == "hedging" else ""
-    required = (f"{prefix}margin_rate_long", f"{prefix}margin_rate_short")
-    for scoped in admitted.revisions:
-        wanted = scoped.scope & cells
-        if not wanted:
-            continue
-        scoped_decoder = getattr(scoped.provider, "iter_events_scoped", None)
-        if callable(scoped_decoder):
-            events = scoped_decoder(scoped.revision, CONTRACT_DAY, cells=wanted)
-        else:
-            events = (
-                (cell, stamp, row)
-                for cell, stamp, row in scoped.provider.iter_events(scoped.revision, CONTRACT_DAY)
-                if cell in wanted
-            )
-        with closing(events):
-            for cell, _, row in events:
-                for name in required:
-                    if _missing_margin_field(row, name):
-                        raise _RequiredMarginFieldError(
-                            f"missing {name} for {row.get('symbol') or cell.symbol}: "
-                            f"capability={cell.capability_id}, symbol={row.get('symbol') or cell.symbol}, "
-                            f"day={cell.day.isoformat() if cell.day else None}, field={name}"
-                        )
 
 
 def _pit_availability_summary(
@@ -1076,7 +1064,7 @@ def _run_batch(
         try:
             from joseph_dal.universe_filter import activate_filters
 
-            universe_plugins = activate_filters(plugin_names, **config.dal.schema_options)
+            universe_plugins = activate_filters(plugin_names)
         except Exception as exc:
             raise BatchError("cannot activate Universe plugins") from exc
     providers, memory = batch_sources(
@@ -1162,7 +1150,15 @@ def _run_batch(
                 raise BatchError(str(exc)) from exc
             except Exception as exc:
                 raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
-        if config.dal.futures_v2 and security is None:
+        if (
+            security is None
+            and declaration is not None
+            and FUTURE_CONTRACT_CATALOG in config.dal.sources
+            and EXECUTION_COSTS in config.dal.sources
+            and EXECUTION_TERMS not in config.dal.sources
+        ):
+            raise BatchError("futures costs require execution-terms")
+        if security is None and declaration is not None and EXECUTION_TERMS in config.dal.sources:
             from joseph_mini.batch_futures_v2 import validate_strategy
 
             validate_strategy(config, strategy, declaration, timing)
@@ -1386,9 +1382,13 @@ def _run_batch(
                             ),
                         )
                         daily_clock = _is_daily_clock_stream(clock_admission, declaration.clock)
-                        if daily_clock and config.dal.futures_v2 and security is None:
+                        if (
+                            daily_clock
+                            and security is None
+                            and EXECUTION_TERMS in config.dal.sources
+                        ):
                             raise BatchError(
-                                "dal.futures_v2 requires an intraday clock for next_open"
+                                "futures execution requires an intraday clock for next_open"
                             )
                     if security is None and (daily_clock or settings.timing == "next_close"):
                         from joseph_mini.daily_futures import plan_execution_inputs
@@ -1408,8 +1408,8 @@ def _run_batch(
                             minute_interval,
                         ):
                             if (
-                                config.dal.futures_v2
-                                and security is None
+                                security is None
+                                and EXECUTION_TERMS in config.dal.sources
                                 and cell.capability_id == CONTRACT_DAY
                                 and not uses_selector
                             ):
@@ -1554,24 +1554,6 @@ def _run_batch(
             )
             for demand_index, (capability, cells) in enumerate(sorted(instance.demands.items())):
                 if declaration is not None and capability in admission_cache.windows:
-                    if capability == CONTRACT_DAY and not config.dal.futures_v2:
-                        provider, admitted = admission_cache.admit_cached(
-                            capability,
-                            cells,
-                            work_dir=Path(temp) / "replay" / instance_id / str(demand_index),
-                            cache_dir=cache,
-                            allow_manifest_subset=instance.uses_selector,
-                            context=admission_cache.bar_context(cells, planning_history),
-                        )
-                        _validate_weight_margin_fields(
-                            admitted,
-                            {
-                                cell
-                                for cell in cells
-                                if cell.day is not None and start <= cell.day <= end
-                            },
-                            accounts[bindings[index - 1]].margin_class,
-                        )
                     continue
                 provider, admitted = admission_cache.admit_cached(
                     capability,
@@ -1581,20 +1563,6 @@ def _run_batch(
                     allow_manifest_subset=instance.uses_selector,
                     context=admission_cache.bar_context(cells, planning_history),
                 )
-                if (
-                    declaration is not None
-                    and capability == CONTRACT_DAY
-                    and not config.dal.futures_v2
-                ):
-                    _validate_weight_margin_fields(
-                        admitted,
-                        {
-                            cell
-                            for cell in cells
-                            if cell.day is not None and start <= cell.day <= end
-                        },
-                        accounts[bindings[index - 1]].margin_class,
-                    )
                 if (
                     instance.security is not None
                     and declaration is not None
@@ -1665,7 +1633,7 @@ def _run_batch(
         stage_statuses["execution-cost-admission"] = (
             "completed"
             if any(
-                cap in (EXECUTION_COSTS, "execution-terms")
+                cap == EXECUTION_COSTS or cap == EXECUTION_TERMS
                 for cap, _, _ in admission_cache.admitted_results
             )
             else "skipped"

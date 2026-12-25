@@ -18,7 +18,7 @@ import yaml
 from joseph_api.enums import Exchange
 from joseph_api.symbol_utils import extract_variety_and_date, validate_symbol_contract
 from joseph_dal import (
-    AdmissionRequest,
+    ManifestRef,
     UniverseItem,
     UniverseSymbolsConfig,
     is_selector,
@@ -39,6 +39,7 @@ from pydantic import (
 
 from joseph_mini.capabilities import (
     EXECUTION_COSTS,
+    EXECUTION_TERMS,
     FUTURE_BAR,
     FUTURE_CONTRACT_AUTHORITY,
     FUTURE_CONTRACT_CATALOG,
@@ -654,7 +655,7 @@ def lake_capability(capability: str) -> bool:
     return (
         capability == FUTURE_BAR
         or capability == FUTURE_CONTRACT_CATALOG
-        or capability == "execution-terms"
+        or capability == EXECUTION_TERMS
     )
 
 
@@ -667,20 +668,28 @@ class LakeSnapshotConfig(BaseModel):
     digest: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$", strict=True)]
 
 
+class ManifestConfig(BaseModel):
+    """A local bundle authenticated by a separately configured byte digest."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    path: Path
+    sha256: Annotated[str, StringConstraints(pattern=r"^[0-9a-fA-F]{64}$", strict=True)]
+
+    def reference(self) -> ManifestRef:
+        return ManifestRef(path=self.path, sha256=self.sha256)
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_path(cls, data: Any) -> Any:
+        if isinstance(data, dict) and not str(data.get("path", "")).strip():
+            raise ConfigError("dal.manifest requires a nonempty path")
+        return data
+
+
 class DalConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    futures_v2: bool = Field(default=False, strict=True, exclude_if=lambda enabled: not enabled)
-
-    @property
-    def schema_options(self) -> dict[str, Any]:
-        """Omit new keyword arguments entirely on the original locked host."""
-        if self.futures_v2:
-            if not hasattr(AdmissionRequest, "futures_v2"):
-                raise ConfigError("dal.futures_v2 requires a DAL with versioned futures support")
-            return {"futures_v2": True}
-        return {}
-
+    manifest: ManifestConfig | None = Field(default=None, exclude_if=lambda v: v is None)
     sources: dict[Name, Annotated[list[Name], Field(min_length=1)]] = Field(min_length=1)
     cache_dir: Path | None = None
     corporate_actions: CorporateActionsConfig | None = Field(
@@ -703,19 +712,23 @@ class DalConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_sources(self) -> Self:
+        if self.manifest is not None and any(
+            (self.revisions, self.expected_records, self.replay_manifests, self.lake_snapshots)
+        ):
+            raise ConfigError("dal.manifest cannot be combined with other fixed inputs")
         if self.lake_snapshots is not None:
             self.check_lake_snapshots(self.lake_snapshots)
         declared = _DECLARED_CAPABILITIES.get()
         try:
             validate_admission_config(
                 sources=self.sources,
+                manifest=self.manifest.reference() if self.manifest else None,
                 revisions=self.revisions,
                 replay_manifests=self.replay_manifests,
                 expected_records=self.expected_records,
                 cache_dir=self.cache_dir,
                 corporate_actions=self.corporate_actions is not None,
                 declared=declared,
-                **self.schema_options,
             )
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
@@ -729,11 +742,6 @@ class DalConfig(BaseModel):
 
     def check_lake_snapshots(self, lake: dict[str, LakeSnapshotConfig]) -> None:
         """Refuse mixed or partial snapshot proof instead of dropping any configured input."""
-        if not self.futures_v2:
-            raise ConfigError(
-                "dal.lake_snapshots requires dal.futures_v2 and a single fixed physical "
-                "futures contract"
-            )
         if unsupported := sorted(c for c in lake if not lake_capability(c)):
             raise ConfigError(f"dal.lake_snapshots does not support {', '.join(unsupported)}")
         for capability in lake:
@@ -741,7 +749,7 @@ class DalConfig(BaseModel):
                 raise ConfigError(
                     f"dal.lake_snapshots.{capability} requires exactly one dal.sources provider"
                 )
-        if (FUTURE_CONTRACT_CATALOG in lake) != ("execution-terms" in lake):
+        if (FUTURE_CONTRACT_CATALOG in lake) != (EXECUTION_TERMS in lake):
             raise ConfigError(
                 "dal.lake_snapshots must pin future-contract-catalog and execution-terms "
                 "together; partial snapshot coverage is refused"
@@ -1009,8 +1017,6 @@ class BatchConfig(BaseModel):
             names = ([primary] if isinstance(primary, str) else []) + list(additional)
             if len(names) != len(set(names)):
                 raise ValueError("instrument declarations must be unique")
-            if self.dal.futures_v2 and any(is_selector(value) for value in names):
-                raise ConfigError("dal.futures_v2 requires a fixed physical futures contract")
             if self.dal.lake_snapshots is not None and (
                 self.universe is not None
                 or len(names) != 1
@@ -1018,8 +1024,7 @@ class BatchConfig(BaseModel):
                 or canonical_physical_product(primary) is None
             ):
                 raise ConfigError(
-                    "dal.lake_snapshots requires dal.futures_v2 and a single fixed physical "
-                    "futures contract"
+                    "dal.lake_snapshots requires a single fixed physical futures contract"
                 )
             if self.universe is None and any(is_selector(value) for value in names):
                 raise ValueError("selector requires an activated Universe plugin")
@@ -1262,6 +1267,9 @@ def validate_batch_config(data: Any) -> BatchConfig:
         return BatchConfig.model_validate(data)
     except ValidationError as exc:
         for error in exc.errors():
+            if error.get("loc", ())[:2] == ("dal", "manifest"):
+                config_error = ConfigError("invalid dal.manifest path or sha256")
+                break
             cause = error.get("ctx", {}).get("error")
             if isinstance(cause, ConfigError):
                 config_error = cause

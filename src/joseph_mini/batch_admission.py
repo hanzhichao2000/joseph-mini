@@ -136,6 +136,18 @@ def scope_rows(cells: Any) -> list[dict[str, str | int | None]]:
     ]
 
 
+def _describe_gap(capability: str, gap: GapError) -> str:
+    message = str(_insufficient_coverage(capability, gap.gaps))
+    for entry in gap.payload.get("field_gaps", ()) or ():
+        if not isinstance(entry, Mapping):
+            continue
+        fields = entry.get("missing_fields")
+        if not isinstance(fields, list) or not fields:
+            continue
+        return f"{message}: {entry.get('contract') or entry.get('symbol')} on {entry.get('day')} missing {', '.join(map(str, fields))}"
+    return message
+
+
 def _gap_cause(exc: BaseException) -> GapError | None:
     if isinstance(exc, GapError):
         return exc
@@ -302,9 +314,7 @@ class AdmissionState:
             self.declared = provider_declarations(self.providers)
 
     def _descriptor(self, capability: str) -> Any:
-        return descriptor(
-            capability, declared=self.declared, **getattr(self.config.dal, "schema_options", {})
-        )
+        return descriptor(capability, declared=self.declared)
 
     def _authority_binding(self, sources: Any = None) -> str | None:
         configured = self.config.dal.sources if sources is None else sources
@@ -522,21 +532,11 @@ class AdmissionState:
             cells = tuple(demands[target])
             has_explicit_binding = context is not None and context.contract_binding is not None
             needs_binding = (
-                not target_pinned
+                (target == FUTURE_BAR or target == FUTURE_BAR_MINUTE)
+                and not target_pinned
                 and not has_explicit_binding
-                and (
-                    (
-                        (target == FUTURE_BAR or target == FUTURE_BAR_MINUTE)
-                        and any(is_canonical_product_symbol(cell.symbol) for cell in cells)
-                    )
-                    or (
-                        target == EXECUTION_COSTS
-                        and any(cell.symbol is None and cell.day is not None for cell in cells)
-                    )
-                )
+                and any(is_canonical_product_symbol(cell.symbol) for cell in cells)
             )
-            if getattr(self.config.dal, "futures_v2", False) and target == FUTURE_BAR:
-                needs_binding = any(is_canonical_product_symbol(cell.symbol) for cell in cells)
             if needs_binding and FUTURE_CONTRACT_CATALOG in all_sources:
                 if FUTURE_CONTRACT_CATALOG in all_revisions:
                     rev_pins[FUTURE_CONTRACT_CATALOG] = all_revisions[FUTURE_CONTRACT_CATALOG]
@@ -563,7 +563,11 @@ class AdmissionState:
             # refuses that dispatch, so it applies once every pinned input has a manifest.
             if lake.keys() <= man_pins.keys():
                 read_policy = "strict_local"
+        bundle = getattr(self.config.dal, "manifest", None)
+        if bundle is not None:
+            read_policy = "strict_local"
         return AdmissionRequest(
+            manifest=bundle.reference() if bundle is not None else None,
             demands=demands,
             sources=sources,
             providers=self.providers,
@@ -582,7 +586,6 @@ class AdmissionState:
             required_demands=required_demands,
             persist_manifest=False,
             lake_snapshots=lake,
-            **getattr(self.config.dal, "schema_options", {}),
         )
 
     def _lake_pins(
@@ -648,7 +651,7 @@ class AdmissionState:
             gap = _gap_cause(exc)
             if gap is not None:
                 capability = _gap_capability(gap.gaps)
-                raise BatchError(_insufficient_coverage(capability, gap.gaps)) from exc
+                raise BatchError(_describe_gap(capability, gap)) from exc
             names = ", ".join(sorted(demands))
             raise BatchError(f"data access failed for {names}: {_safe_message(exc)}") from exc
         admitted = {}
@@ -776,11 +779,11 @@ class AdmissionState:
                 context=context,
             )
         except GapError as exc:
-            raise BatchError(_insufficient_coverage(capability, exc.gaps)) from exc
+            raise BatchError(_describe_gap(capability, exc)) from exc
         except Exception as exc:
             gap = _gap_cause(exc)
             if gap is not None:
-                raise BatchError(_insufficient_coverage(capability, gap.gaps)) from exc
+                raise BatchError(_describe_gap(capability, gap)) from exc
             raise BatchError(f"data access failed for {capability}: {_safe_message(exc)}") from exc
         window = result.window(capability)
         return window.provider_id, window.result
@@ -806,7 +809,7 @@ class AdmissionState:
         except Exception as exc:
             gap = _gap_cause(exc)
             if gap is not None:
-                raise BatchError(_insufficient_coverage(capability, gap.gaps)) from exc
+                raise BatchError(_describe_gap(capability, gap)) from exc
             raise BatchError(f"data access failed for {capability}: {_safe_message(exc)}") from exc
         window = result.window(capability)
         if capability in self.config.dal.revisions or capability in self.manifests:
@@ -821,12 +824,12 @@ class AdmissionState:
         except AdmissionError as exc:
             gap = _gap_cause(exc)
             if gap is not None:
-                raise BatchError(_insufficient_coverage(capability, gap.gaps)) from gap
+                raise BatchError(_describe_gap(capability, gap)) from gap
             if str(exc).startswith("invalid scoped demand for capability"):
                 raise BatchError(f"invalid scoped demand for {capability}") from exc
             raise BatchError(f"data access failed for {capability}: {_safe_message(exc)}") from exc
         except GapError as exc:
-            raise BatchError(_insufficient_coverage(capability, exc.gaps)) from exc
+            raise BatchError(_describe_gap(capability, exc)) from exc
 
     def _scope_window(
         self, capability: str, window: AdmittedWindow, cells: Any
@@ -1044,7 +1047,7 @@ def prepare_pinned_admissions(
         gap = _gap_cause(exc)
         if gap is not None:
             capability = _gap_capability(gap.gaps)
-            raise BatchError(_insufficient_coverage(capability, gap.gaps)) from exc
+            raise BatchError(_describe_gap(capability, gap)) from exc
         raise BatchError(_safe_message(exc)) from exc
     for capability in result.windows:
         state.pinned[capability] = result.window(capability)
@@ -1144,7 +1147,7 @@ def prepare_window_admissions(
         gap = _gap_cause(exc)
         if gap is not None:
             capability = _gap_capability(gap.gaps)
-            raise BatchError(_insufficient_coverage(capability, gap.gaps)) from exc
+            raise BatchError(_describe_gap(capability, gap)) from exc
         raise BatchError(detail) from exc
     unadmitted_derived = sorted(set(getattr(result, "derived_demands", {})) - set(result.windows))
     if unadmitted_derived:
@@ -1167,9 +1170,7 @@ def resolve_authority_context(
     governed = frozenset(
         capability
         for capability in config.dal.sources
-        if descriptor(
-            capability, declared=declared, **getattr(config.dal, "schema_options", {})
-        ).policy.authority_governed
+        if descriptor(capability, declared=declared).policy.authority_governed
     )
     try:
         return joseph_dal.resolve_authority(

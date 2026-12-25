@@ -16,5 +16,6 @@ dal:
   cache_dir: cache
   sources:
     example-bars: [fixture]
-    execution-costs: [fixture]
+    future-contract-catalog: [fixture-catalog]
+    execution-terms: [fixture-terms]
     trading-calendar: [fixture]

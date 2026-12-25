@@ -13,32 +13,31 @@ from joseph_mini.batch_providers import BatchError
 from joseph_mini.batch_universe import instruments
 from joseph_mini.capabilities import (
     CONTRACT_OBSERVATION,
+    EXECUTION_TERMS,
     FUTURE_BAR,
     FUTURE_BAR_MINUTE,
     FUTURE_CONTRACT_CATALOG,
 )
 from joseph_mini.futures_terms import FuturesTerms, next_open_bar_end
 
-TERMS = "execution-terms"
-
 
 def validate_strategy(config: BatchConfig, strategy: Any, declaration: Any, timing: str) -> None:
     if declaration is None or timing not in ("same_close", "next_open"):
         raise BatchError(
-            "dal.futures_v2 supports same_close or intraday next_open weight strategies"
+            "futures execution supports same_close or intraday next_open weight strategies"
         )
     if (
         len(instruments(strategy)) != 1
         or canonical_physical_product(strategy.primary_instrument) is None
         or callable(getattr(strategy, "decide_composite", None))
     ):
-        raise BatchError("dal.futures_v2 requires a single fixed physical futures contract")
+        raise BatchError("futures execution requires a single fixed physical futures contract")
     if declaration.clock == FUTURE_BAR:
-        raise BatchError("dal.futures_v2 requires an intraday decision clock")
+        raise BatchError("futures execution requires an intraday decision clock")
     if CONTRACT_OBSERVATION in config.dal.sources:
-        raise BatchError("dal.futures_v2 uses future-bar instead of contract-observation")
-    if TERMS not in config.dal.sources:
-        raise BatchError(f"dal.futures_v2 requires a source for {TERMS}")
+        raise BatchError("futures execution uses future-bar instead of contract-observation")
+    if EXECUTION_TERMS not in config.dal.sources:
+        raise BatchError(f"futures execution requires a source for {EXECUTION_TERMS}")
 
 
 def _overnight_opens(
@@ -110,13 +109,17 @@ def admit_terms(
     days = {cell.day for cell in cost_cells if cell.day is not None}
     config = state.config
     strategy = planned.strategy
-    opens = _overnight_opens(planned, state, work_dir, cache_dir, days)
+    opens = (
+        _overnight_opens(planned, state, work_dir, cache_dir, days)
+        if planned.declaration is not None
+        else {day: at for day, at in cutoffs.items() if at is not None}
+    )
     symbols = instruments(strategy)
     by_product: dict[str, tuple[str, ...]] = {}
     for symbol in symbols:
         product = canonical_physical_product(symbol)
         if product is None:
-            raise BatchError("dal.futures_v2 requires fixed physical futures contracts")
+            raise BatchError("futures execution requires fixed physical futures contracts")
         by_product[product] = (*by_product.get(product, ()), symbol)
     binding = ContractBinding(
         {(product, day): contracts for product, contracts in by_product.items() for day in days}
@@ -125,21 +128,23 @@ def admit_terms(
         CoverageCell(FUTURE_CONTRACT_CATALOG, day, product)
         for product, day in binding.by_product_day
     }
-    term_cells = {CoverageCell(TERMS, day, None) for day in days}
-    demands = {FUTURE_CONTRACT_CATALOG: cat_cells, TERMS: term_cells}
+    term_cells = {CoverageCell(EXECUTION_TERMS, day, None) for day in days}
+    demands = {FUTURE_CONTRACT_CATALOG: cat_cells}
+    demands[EXECUTION_TERMS] = term_cells
     admitted: dict[str, tuple[str, Any]] = {}
-    if TERMS in (config.dal.lake_snapshots or {}):
+    if EXECUTION_TERMS in (config.dal.lake_snapshots or {}):
         # DAL binds each session's contracts from the pinned catalog in the same request.
         admitted = state.admit_group(
             demands,
-            work_dir / TERMS,
+            work_dir / EXECUTION_TERMS,
             cache_dir=cache_dir,
             context=state.context_for(
                 days, instrument_kind="futures", catalog_products=frozenset(by_product)
             ),
         )
-    for capability, cells in demands.items():
-        if capability not in admitted:
+    if not admitted:
+        bindings = {EXECUTION_TERMS: binding}
+        for capability, cells in demands.items():
             admitted[capability] = state.admit_cached(
                 capability,
                 cells,
@@ -148,7 +153,7 @@ def admit_terms(
                 context=state.context_for(
                     days,
                     instrument_kind="futures",
-                    contract_binding=binding if capability == TERMS else None,
+                    contract_binding=bindings.get(capability),
                 ),
                 allow_manifest_subset=True,
             )
@@ -161,7 +166,7 @@ def admit_terms(
     try:
         result = FuturesTerms(
             rows[FUTURE_CONTRACT_CATALOG],
-            rows[TERMS],
+            rows[EXECUTION_TERMS],
             margin_class,
             timezone=strategy.timezone,
             opening_cutoffs=opens,

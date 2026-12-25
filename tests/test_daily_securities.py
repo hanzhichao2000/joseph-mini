@@ -18,6 +18,7 @@ DAYS = ("2024-12-30", "2024-12-31", "2025-01-02", "2025-01-03")
 
 
 class DailyETF:
+    instrument_kind = "etf"
     target_kind = "weights"
     clock = "spot-bar"
     decision_timing = "next_close"
@@ -147,8 +148,6 @@ def batch(tmp_path, monkeypatch):
         )
         config["strategies"][0].update(klass="DailyETF", params={"weight": weight})
         config["portfolios"][0]["klass"] = "EqualNotional"
-        if overrides.pop("futures_v2", False):
-            config["dal"]["futures_v2"] = True
         if overrides.pop("without_cost_source", False):
             del config["dal"]["sources"]["execution-costs"]
         config.update(overrides)
@@ -1594,8 +1593,26 @@ def test_renamed_daily_clock_keeps_funded_economics(batch, tmp_path):
 
 
 def test_spot_costs_without_futures_terms(batch):
-    from joseph_dal import AdmissionRequest
+    assert batch() == 0
 
-    if not hasattr(AdmissionRequest, "futures_v2"):
-        pytest.skip("requires versioned futures schemas")
-    assert batch(futures_v2=True) == 0
+
+@pytest.mark.parametrize("kind", ["tradable_spot", "etf", "index"])
+def test_securities_cost_context_matches_declared_kind(batch, monkeypatch, kind):
+    from joseph_mini.batch_admission import AdmissionState
+
+    if kind != "etf":
+        monkeypatch.setattr(DailyETF, "instrument_kind", kind)
+    original = AdmissionState.admit_cached
+    seen = []
+
+    def capture(self, capability, *args, **kwargs):
+        if capability == "execution-costs":
+            context = kwargs["context"]
+            seen.append(context.instrument_kind)
+            assert context.contract_binding is None
+        assert capability != "future-contract-catalog"
+        return original(self, capability, *args, **kwargs)
+
+    monkeypatch.setattr(AdmissionState, "admit_cached", capture)
+    assert batch() == 0
+    assert seen and set(seen) == {kind}

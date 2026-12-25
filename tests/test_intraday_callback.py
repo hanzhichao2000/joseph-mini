@@ -94,6 +94,9 @@ def test_frozen_strategy_defaults_to_next_open(example, tmp_path, monkeypatch):
     class Frozen:
         quantity: int
         session_admission = False
+        primary_instrument = batch_fixture.FixtureStrategy.primary_instrument
+        timezone = batch_fixture.FixtureStrategy.timezone
+        execution_cutoff = batch_fixture.FixtureStrategy.execution_cutoff
         demands = batch_fixture.FixtureStrategy.demands
         prepare = batch_fixture.FixtureStrategy.prepare
         _plan = batch_fixture.FixtureStrategy._plan

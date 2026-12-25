@@ -4,8 +4,9 @@ import pytest
 from cost_stub import Costs
 from joseph_exec import ChildOrder
 from joseph_exec_immediate import Immediate
+from test_batch_futures_v2 import configure
 from test_batch_next_open import engine_bar
-from test_batch_weights import env_builder, rows, run
+from test_batch_weights import run
 from test_execution_routing import RecordingGateway, replay_target
 from test_gateway_obligations import ScriptedSession, fill
 
@@ -45,7 +46,7 @@ def test_batch_refuses_bad_children_before_gateway(tmp_path, monkeypatch, alter)
     monkeypatch.setattr(joseph_trading_gw, "open_session", open_session)
     monkeypatch.setattr(joseph_exec, "open_execution", lambda name: joseph_exec.Execution(Bad()))
     with pytest.raises(BatchError) as error:
-        run(tmp_path, env_builder(tmp_path, monkeypatch)(rows()))
+        run(tmp_path, configure(tmp_path, monkeypatch)[0])
     cause = error.value.__cause__
     assert isinstance(cause, joseph_exec.ExecutionRefused)
     assert "bad-child" in str(cause) and "target-2025-01-02-0-0" in str(cause)

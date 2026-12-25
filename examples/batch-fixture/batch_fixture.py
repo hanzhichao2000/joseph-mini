@@ -4,8 +4,9 @@ import hashlib
 import json
 import os
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from joseph_api import AuthDeclaration, RevisionFile, RevisionRecord, RevisionWindow
 from joseph_dal import (
@@ -16,6 +17,8 @@ from joseph_dal import (
     publish_revision,
 )
 from joseph_dal.coverage import Coverage
+from joseph_dal.row_provider import RowProviderSpec
+from joseph_dal.schemas import default_registry
 
 from joseph_mini.batch import ReplayDay
 from joseph_mini.trading.models import Bar
@@ -25,6 +28,42 @@ def _count(event):
     if log := os.environ.get("JOSEPH_BATCH_FIXTURE_CALLS"):
         with Path(log).open("a", encoding="utf-8") as stream:
             stream.write(event + "\n")
+
+
+def _fixture_dataset(capability):
+    path = Path(os.environ["JOSEPH_BATCH_FIXTURE_DATA"])
+    return json.loads(path.read_text(encoding="utf-8")).get(capability, [])
+
+
+def _row_cell(capability, row):
+    day = date.fromisoformat(row["day"])
+    subject = row["product"] if capability == "future-contract-catalog" else None
+    return CoverageCell(capability, day, subject)
+
+
+def _terms_or_catalog_fetch(capability):
+    def fetch(cells):
+        _count("source")
+        rows = [row for row in _fixture_dataset(capability) if _row_cell(capability, row) in cells]
+        return sorted(rows, key=lambda row: row["day"])
+
+    return fetch
+
+
+def _row_spec(provider_id, capability):
+    schema = default_registry().for_capability(capability)
+    return RowProviderSpec(
+        provider_id=provider_id,
+        capability_id=capability,
+        fields=schema.fields,
+        pit_fields=schema.pit_fields,
+        cell_key=lambda row, cap=capability: _row_cell(cap, row),
+        fetch=_terms_or_catalog_fetch(capability),
+    )
+
+
+_CATALOG_SPEC = _row_spec("fixture-catalog", "future-contract-catalog")
+_TERMS_SPEC = _row_spec("fixture-terms", "execution-terms")
 
 
 def _cell(capability, row):
@@ -171,11 +210,16 @@ class FixtureStrategy:
     decision_timing = "same_close"
     planning = "calendar"
     warmup_sessions = 2
+    primary_instrument = "CFFEX.IF2501"
+    timezone = "Asia/Shanghai"
 
     def __init__(self, *, quantity):
         if type(quantity) is not int or quantity <= 0:
             raise ValueError("quantity must be a positive integer")
         self.quantity = quantity
+
+    def execution_cutoff(self, day: date) -> datetime:
+        return datetime.combine(day, time(14, 55), tzinfo=ZoneInfo(self.timezone))
 
     def demands(self, start, end):
         return [
@@ -245,5 +289,9 @@ class IntradayStrategy(FixtureStrategy):
         return quantity
 
 
-DAL_PROVIDERS = {"fixture": FixtureProvider}
+DAL_PROVIDERS = {
+    "fixture": FixtureProvider,
+    _CATALOG_SPEC.provider_id: _CATALOG_SPEC,
+    _TERMS_SPEC.provider_id: _TERMS_SPEC,
+}
 STRATEGIES = {"FixtureStrategy": FixtureStrategy, "IntradayStrategy": IntradayStrategy}

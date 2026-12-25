@@ -1,4 +1,4 @@
-"""Exercise the opt-in path with actual row provider admissions and an offline venue."""
+"""Exercise fixed futures with actual row provider admissions and an offline venue."""
 
 import json
 from datetime import date, datetime
@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import weight_stub
 import yaml
-from joseph_dal import AdmissionRequest, CoverageCell
+from joseph_dal import CoverageCell
 from joseph_dal.row_provider import RowFetchResult, RowProviderSpec
 from joseph_dal.schemas import default_registry
 from test_batch_weights import env_builder, rows, run, shanghai
@@ -16,8 +16,6 @@ from test_prepare_only_margin_fields import _prepare
 from joseph_mini.batch import BatchError
 from joseph_mini.batch_config import ConfigError, load_config
 
-SUPPORTED = hasattr(AdmissionRequest, "futures_v2")
-candidate = pytest.mark.skipif(not SUPPORTED, reason="requires versioned futures schemas")
 BAR = "future-bar"
 CAT = "future-contract-catalog"
 TERMS = "execution-terms"
@@ -48,7 +46,7 @@ def sample_row(cap, day, symbol="CFFEX.IF2502"):
             "multiplier": 300.0,
             "tick_size": 0.2,
         }, stamp
-    row = dict.fromkeys(default_registry(futures_v2=True).for_capability(cap).fields, 0.0)
+    row = dict.fromkeys(default_registry().for_capability(cap).fields, 0.0)
     other = symbol != "CFFEX.IF2502"
     row.update(
         effective_from=day,
@@ -75,7 +73,7 @@ def stamped(row, day, symbol, subject, stamp):
 
 
 def sample_spec(provider_id, cap, key, fetch, **extra):
-    schema = default_registry(futures_v2=True).for_capability(cap)
+    schema = default_registry().for_capability(cap)
     return RowProviderSpec(
         provider_id=provider_id,
         capability_id=cap,
@@ -120,7 +118,6 @@ def configure(
         ]
     path = env_builder(tmp_path, monkeypatch)(data)
     doc = yaml.safe_load(path.read_text())
-    doc["dal"]["futures_v2"] = True
     doc["accounts"][0]["margin_class"] = margin_class
     doc["dal"]["sources"].pop("execution-costs")
     calls = []
@@ -154,25 +151,16 @@ def configure(
 
         return sample_spec("sample-" + cap, cap, key, fetch)
 
-    if SUPPORTED:
-        plugins = {}
-        for cap in (CAT, BAR, TERMS):
-            reg = registration(cap)
-            plugins[reg.provider_id] = reg
-            doc["dal"]["sources"][cap] = [reg.provider_id]
-        monkeypatch.setattr(weight_stub, "DAL_PROVIDERS", plugins, raising=False)
+    plugins = {}
+    for cap in (CAT, BAR, TERMS):
+        reg = registration(cap)
+        plugins[reg.provider_id] = reg
+        doc["dal"]["sources"][cap] = [reg.provider_id]
+    monkeypatch.setattr(weight_stub, "DAL_PROVIDERS", plugins, raising=False)
     path.write_text(yaml.safe_dump(doc))
     return path, calls
 
 
-@pytest.mark.skipif(SUPPORTED, reason="locked host diagnostic")
-def test_requires_new_dal(tmp_path, monkeypatch):
-    path, _ = configure(tmp_path, monkeypatch)
-    with pytest.raises(ConfigError, match="requires.*DAL"):
-        load_config(path)
-
-
-@candidate
 @pytest.mark.parametrize("margin_class", ["speculative", "hedging"])
 @pytest.mark.parametrize("timing", ["same_close", "next_open"])
 def test_prepare_execute(tmp_path, monkeypatch, margin_class, timing):
@@ -195,7 +183,6 @@ def test_prepare_execute(tmp_path, monkeypatch, margin_class, timing):
     assert all(cap != "contract-observation" for cap, _ in calls)
 
 
-@candidate
 @pytest.mark.parametrize("bad", ["margin_rate_short", "late"])
 @pytest.mark.parametrize("prepare_only", [True, False])
 def test_refuse(tmp_path, monkeypatch, bad, prepare_only):
@@ -203,12 +190,15 @@ def test_refuse(tmp_path, monkeypatch, bad, prepare_only):
     if prepare_only:
         report = _prepare(tmp_path, path)
         assert report["status"] != "prepared" and "IF2502" in report["error"]
+        if bad == "margin_rate_short":
+            assert bad in report["error"]
         return
-    with pytest.raises(BatchError, match="IF2502"):
+    with pytest.raises(BatchError, match="IF2502") as error:
         run(tmp_path, path)
+    if bad == "margin_rate_short":
+        assert bad in str(error.value)
 
 
-@candidate
 @pytest.mark.parametrize("mode", ["selector", "lake", "lake_selector", "lake_empty", "legacy_cost"])
 def test_unsupported_paths_before_acquisition(tmp_path, monkeypatch, mode):
     path, calls = configure(tmp_path, monkeypatch)
@@ -216,8 +206,10 @@ def test_unsupported_paths_before_acquisition(tmp_path, monkeypatch, mode):
     lake = {cap: {"root": "lake", "digest": "0" * 64} for cap in (CAT, TERMS)}
     if mode in {"selector", "lake_selector"}:
         doc["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF%1"
+    if mode == "selector":
+        doc["universe"] = {"plugins": ["futures"], "filters": {}}
     if mode == "lake":
-        doc["dal"]["futures_v2"] = False
+        lake["spot-bar"] = {"root": "lake", "digest": "0" * 64}
     if mode.startswith("lake"):
         doc["dal"]["lake_snapshots"] = {} if mode == "lake_empty" else lake
     if mode == "legacy_cost":
@@ -225,7 +217,8 @@ def test_unsupported_paths_before_acquisition(tmp_path, monkeypatch, mode):
         doc["dal"]["sources"]["execution-costs"] = ["fixture"]
     path.write_text(yaml.safe_dump(doc))
     match = {
-        "lake": "lake_snapshots requires dal.futures_v2",
+        "lake": "lake_snapshots does not support spot-bar",
+        "selector": "single fixed physical futures contract",
         "lake_selector": "fixed physical futures contract",
     }.get(mode, "fixed physical|lake_snapshots|execution-terms")
     with pytest.raises((BatchError, ValueError), match=match):
@@ -233,7 +226,6 @@ def test_unsupported_paths_before_acquisition(tmp_path, monkeypatch, mode):
     assert not calls
 
 
-@candidate
 def test_daily_decision_clock_refused_before_acquisition(tmp_path, monkeypatch):
     monkeypatch.setattr(weight_stub.WeightStub, "clock", BAR)
     monkeypatch.setattr(weight_stub.WeightStub, "decision_timing", "next_open")
@@ -243,7 +235,6 @@ def test_daily_decision_clock_refused_before_acquisition(tmp_path, monkeypatch):
     assert not calls
 
 
-@candidate
 @pytest.mark.parametrize(
     "timing,known", [("next_open", "09:30"), ("next_open", "09:32"), ("same_close", "09:32")]
 )
@@ -268,7 +259,6 @@ def test_overnight_fill_clock(tmp_path, monkeypatch, timing, known):
         assert fills[0]["fee"] == pytest.approx(180.0)
 
 
-@candidate
 def test_missing_open_evidence(tmp_path, monkeypatch):
     monkeypatch.setattr(weight_stub.WeightStub, "decision_timing", "next_open")
     path, _ = configure(tmp_path, monkeypatch, overnight="09:30", missing_open=True)
@@ -278,7 +268,6 @@ def test_missing_open_evidence(tmp_path, monkeypatch):
         run(tmp_path, path)
 
 
-@candidate
 def test_delayed_overnight_bar_refused(tmp_path, monkeypatch):
     monkeypatch.setattr(weight_stub.WeightStub, "decision_timing", "next_open")
     path, _ = configure(tmp_path, monkeypatch, overnight="09:32", delayed=True)
@@ -302,7 +291,7 @@ def publish_lake(root, cap, contracts, days):
     from joseph_dal.lake_snapshot import Cutover, LakeExport, publish_snapshot
     from joseph_dal.row_registration import register_row_provider
 
-    registry = default_registry(futures_v2=True)
+    registry = default_registry()
     subject = {BAR: "CFFEX.IF2502", CAT: "CFFEX.IF", TERMS: None}[cap]
 
     def fetch(cells):
@@ -352,7 +341,6 @@ def publish_lake(root, cap, contracts, days):
         symbols=[subject] if subject else None,
         sources={"trading-calendar": [calendar.provider_id]},
         lake_dir=root / "batch",
-        futures_v2=True,
         contract_binding=(
             ContractBinding({("CFFEX.IF", day): tuple(contracts) for day in days})
             if cap == TERMS
@@ -380,10 +368,14 @@ def lake_reader(cap):
 
     name = "lake_" + cap.replace("-", "_")
 
-    def create(*, root, pin, futures_v2=False):
+    def create(*, root, pin):
         path = Path(root).resolve(strict=True)
-        fields, interval = snapshot_layout(path, pin, cap, futures_v2=futures_v2)
-        schema = default_registry(futures_v2=futures_v2).for_capability(cap)
+        fields, interval = snapshot_layout(
+            path,
+            pin,
+            cap,
+        )
+        schema = default_registry().for_capability(cap)
         return RowProviderSpec(
             provider_id=name,
             capability_id=cap,
@@ -392,7 +384,10 @@ def lake_reader(cap):
             source_identity=f"{name}.{pin}",
             transports=("file",),
             supported_intervals=(interval,) if interval is not None else (),
-            cell_key=partial(snapshot_cell, cap, futures_v2=futures_v2),
+            cell_key=partial(
+                snapshot_cell,
+                cap,
+            ),
             fetch=LakeRows(path, pin),
         )
 
@@ -414,7 +409,6 @@ def configure_lake(tmp_path, monkeypatch, *, contracts=None, days=None, **kwargs
         doc["dal"].setdefault("providers", {})[reader.provider_id] = {
             "root": str(root),
             "pin": pin,
-            "futures_v2": True,
         }
         lake[cap] = {"root": str(root), "digest": pin}
     doc["dal"]["lake_snapshots"] = lake
@@ -430,7 +424,6 @@ def ledger(result):
     return {name: tables[name].to_pylist() for name in ("fills", "positions")}
 
 
-@candidate
 def test_lake_fixed_contract_replays_offline(tmp_path, monkeypatch):
     import joseph_dal
 
@@ -500,7 +493,6 @@ def test_lake_fixed_contract_replays_offline(tmp_path, monkeypatch):
     assert not calls
 
 
-@candidate
 @pytest.mark.parametrize(
     "contracts,match",
     [
@@ -519,7 +511,6 @@ def test_lake_refuses_missing_target_contract(tmp_path, monkeypatch, contracts, 
     assert not calls
 
 
-@candidate
 @pytest.mark.parametrize(
     "mix,match",
     [
@@ -550,7 +541,6 @@ def test_lake_refuses_mixed_config(tmp_path, monkeypatch, mix, match):
     assert not calls
 
 
-@candidate
 def test_lake_refuses_explicit_binding_and_unpinned_inputs(tmp_path, monkeypatch):
     from joseph_dal import AdmissionContext, ContractBinding
 
@@ -585,10 +575,83 @@ def test_lake_refuses_explicit_binding_and_unpinned_inputs(tmp_path, monkeypatch
     }
 
 
-@candidate
 def test_lake_refuses_demand_outside_snapshot(tmp_path, monkeypatch):
     days = {BAR: (date(2025, 1, 2), date(2025, 1, 3))}
     path, calls = configure_lake(tmp_path, monkeypatch, days=days)
     report = _prepare(tmp_path, path)
     assert report["status"] != "prepared" and "future-bar" in report["error"]
     assert not calls
+
+
+@pytest.mark.parametrize("encode", [yaml.safe_dump, json.dumps])
+def test_manifest_reference(tmp_path, monkeypatch, encode):
+    path = env_builder(tmp_path, monkeypatch)(rows())
+    doc = yaml.safe_load(path.read_text())
+    ref = {"path": "bundle.json", "sha256": "aB" * 32}
+    doc["dal"]["manifest"] = ref
+    path.write_text(encode(doc))
+    config = load_config(path, start="2025-01-02", end="2025-01-03")
+    assert config.dal.manifest.path == Path(ref["path"])
+    assert config.dal.manifest.sha256 == ref["sha256"]
+    from joseph_mini.batch_admission import AdmissionState
+
+    state = AdmissionState(
+        config=config, providers={}, base_dir=tmp_path, cache_dir=None, manifests={}
+    )
+    req = state._request(
+        {BAR: (CoverageCell(BAR, date(2025, 1, 2), "CFFEX.IF2502"),)},
+        tmp_path,
+        allow_partial=False,
+        required_demands=None,
+        context=None,
+        capability_contexts=None,
+        cache_dir=None,
+        expected_records={},
+    )
+    assert req.manifest.path == Path(ref["path"])
+    assert req.manifest.sha256 == ref["sha256"]
+    assert req.read_policy == "strict_local"
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"manifest": {"path": "", "sha256": "a" * 64}},
+        {"manifest": {"path": "x", "sha256": "z" * 64}},
+        {"revisions": {BAR: ["rev"]}},
+        {"expected_records": {BAR: "record"}},
+        {"replay_manifests": {BAR: "manifest"}},
+        {"lake_snapshots": {BAR: {"root": "lake", "digest": "0" * 64}}},
+    ],
+)
+def test_invalid_combined_manifest(tmp_path, monkeypatch, invalid):
+    path = env_builder(tmp_path, monkeypatch)(rows())
+    doc = yaml.safe_load(path.read_text())
+    doc["dal"]["manifest"] = {"path": "bundle.json", "sha256": "a" * 64}
+    doc["dal"].update(invalid)
+    path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(ConfigError):
+        load_config(path, start="2025-01-02", end="2025-01-03")
+
+
+def test_direct_terms_recheck_declared_and_actual_clocks():
+    from joseph_mini.futures_terms import FuturesTerms
+
+    day = date(2025, 1, 2)
+    symbol = "CFFEX.IF2502"
+    catalog, known = sample_row(CAT, day, symbol)
+    terms, _ = sample_row(TERMS, day, symbol)
+    catalog = stamped(catalog, day, symbol, "CFFEX.IF", known)
+    terms = stamped(terms, day, symbol, None, known)
+    declared = datetime.fromisoformat(shanghai(day.isoformat(), "09:30"))
+    inputs = FuturesTerms([catalog], [terms], "speculative", opening_cutoffs={day: declared})
+    inputs.validate(day, symbol, declared)
+    inputs.cost(symbol, day, datetime.fromisoformat(shanghai(day.isoformat(), "10:00")))
+    with pytest.raises(ValueError):
+        inputs.cost(symbol, day, datetime.fromisoformat(shanghai(day.isoformat(), "08:59")))
+
+    later = datetime.fromisoformat(shanghai(day.isoformat(), "09:45"))
+    terms = stamped(sample_row(TERMS, day, symbol)[0], day, symbol, None, later)
+    inputs = FuturesTerms([catalog], [terms], "speculative", opening_cutoffs={day: declared})
+    with pytest.raises(ValueError):
+        inputs.cost(symbol, day, datetime.fromisoformat(shanghai(day.isoformat(), "10:00")))

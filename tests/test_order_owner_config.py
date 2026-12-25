@@ -5,7 +5,8 @@ from pathlib import Path
 import pytest
 import yaml
 from execution_golden import digest, example_same_close
-from test_batch_weights import env_builder, rows, run
+from test_batch_futures_v2 import configure
+from test_batch_weights import run
 
 from joseph_mini.batch import BatchError, run_batch
 from joseph_mini.batch_config import ConfigError, load_config
@@ -93,7 +94,7 @@ def test_configured_custom_order_owner_attached_via_discovery(tmp_path, monkeypa
     monkeypatch.setattr(host, "discover_order_owners", discover_custom)
     monkeypatch.setattr("joseph_mini.batch_config.discover_order_owners", discover_custom)
     monkeypatch.setattr("joseph_mini.batch.discover_order_owners", discover_custom)
-    path = env_builder(tmp_path, monkeypatch)(rows())
+    path = configure(tmp_path, monkeypatch)[0]
     config = yaml.safe_load(path.read_text())
     config["order_owner"] = "custom-probe"
     path.write_text(yaml.safe_dump(config))

@@ -195,7 +195,7 @@ def has_uncached_source(config: BatchConfig, providers: dict[str, Any]) -> bool:
     try:
         modes: set[bool] = set()
         for capability, priority in dal.sources.items():
-            descriptor = capability_descriptor(capability, declared=declared, **dal.schema_options)
+            descriptor = capability_descriptor(capability, declared=declared)
             for name in priority:
                 registration = providers[name]
                 policy = resolve_cache_policy(registration, dal.providers)
