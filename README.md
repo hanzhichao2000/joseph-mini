@@ -1242,5 +1242,60 @@ The supported intraday weight path covers `same_close` and `next_open`.
 Daily open execution needs a separate open-time visibility check because the
 daily decision row can arrive after the fill. Daily futures clocks, selectors,
 composite and direct-quantity futures strategies remain outside this opt-in.
-Batch also rejects `dal.lake_snapshots` pending LakePin support. Configured
-Lake providers still require DAL integrity checks.
+
+#### Pinned lake snapshots
+
+`dal.lake_snapshots` maps a capability to a published lake snapshot:
+
+```yaml
+dal:
+  futures_v2: true
+  sources:
+    future-contract-catalog: [lake_future_contract_catalog]
+    execution-terms: [lake_execution_terms]
+  providers:
+    lake_future_contract_catalog: {root: /data/catalog, pin: <catalog-digest>, futures_v2: true}
+    lake_execution_terms: {root: /data/terms, pin: <terms-digest>, futures_v2: true}
+  lake_snapshots:
+    future-contract-catalog: {root: /data/catalog, digest: <catalog-digest>}
+    execution-terms: {root: /data/terms, digest: <terms-digest>}
+```
+
+Add `joseph_dal_lake` to the existing plugins list. Replace each placeholder
+with the corresponding 64-character hexadecimal snapshot digest in both
+sections. The reader uses `providers` to open the snapshot. Batch checks that
+identity against `lake_snapshots`. Use absolute paths as shown. A relative
+provider root resolves from the process working directory, while a relative
+snapshot root resolves from the batch base directory.
+
+Batch accepts the map only when all of these hold:
+
+- `dal.futures_v2` is enabled.
+- Every strategy has one fixed physical contract, with no universe, selector or
+  additional instruments.
+- Only `future-bar`, `future-contract-catalog` and `execution-terms` are
+  configured. The catalog and terms must be configured together.
+
+Batch reads the catalog and terms in one admission request. It passes the
+session days and catalog products but no explicit contract binding, so DAL
+binds contracts from the pinned catalog. Only the fixed contract's terms are
+settled. Other catalog contracts are ignored. Each request pins a snapshot to
+that request's demand cells exactly, which can narrow the snapshot but never
+widen it. A demand outside the snapshot fails preparation.
+
+The first read uses `local_first` through the file-only reader. DAL's
+`strict_local` policy refuses that dispatch. To replay offline, record the
+admission manifests in `dal.replay_manifests` and drop `dal.cache_dir`. Lake
+requests then run under `strict_local` with no cache.
+
+Batch refuses rather than drops these combinations with lake snapshots:
+
+- `dal.revisions` or `dal.expected_records`
+- a `future-contract-authority` source
+- an explicit contract binding
+- partial coverage, such as terms without the catalog, or a lake request that
+  also needs an input without a snapshot
+- a catalog or terms snapshot that lacks the fixed contract
+
+Without `dal.lake_snapshots`, behavior is unchanged. Configured lake providers
+still require DAL integrity checks.

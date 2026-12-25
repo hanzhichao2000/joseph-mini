@@ -15,7 +15,7 @@ from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import joseph_dal
 from joseph_dal import (
@@ -30,6 +30,7 @@ from joseph_dal import (
     is_selector,
 )
 from joseph_dal.exceptions import DalHostError
+from joseph_dal.lake_admission import LakePin
 from joseph_dal.preflight import GapError, PreflightResult
 from joseph_dal.streaming import ScopedRevision
 
@@ -546,6 +547,22 @@ class AdmissionState:
                 for c, v in all_sources.items()
                 if c in keep or (c == FUTURE_CONTRACT_CATALOG and needs_binding)
             }
+        lake = self._lake_pins(
+            demands,
+            sources if len(demands) == 1 else {c: v for c, v in sources.items() if c in demands},
+            allow_partial=allow_partial,
+            contexts=(context, *(capability_contexts or {}).values()),
+            revisions=rev_pins,
+            expected_records=expected_records,
+        )
+        read_policy: Literal["local_first", "strict_local"] = "local_first"
+        if lake:
+            sources = {c: all_sources[c] for c in demands}
+            man_pins = {c: v for c, v in man_pins.items() if c in lake}
+            # A first read dispatches to the file-only lake reader; DAL's strict_local
+            # refuses that dispatch, so it applies once every pinned input has a manifest.
+            if lake.keys() <= man_pins.keys():
+                read_policy = "strict_local"
         return AdmissionRequest(
             demands=demands,
             sources=sources,
@@ -560,12 +577,85 @@ class AdmissionState:
             authority=self.authority,
             context=context if context is not None else self._default_context(sources),
             capability_contexts=capability_contexts or {},
-            read_policy="local_first",
+            read_policy=read_policy,
             allow_partial=allow_partial,
             required_demands=required_demands,
             persist_manifest=False,
+            lake_snapshots=lake,
             **getattr(self.config.dal, "schema_options", {}),
         )
+
+    def _lake_pins(
+        self,
+        demands: Mapping[str, Any],
+        sources: Mapping[str, Any],
+        *,
+        allow_partial: bool,
+        contexts: Iterable[AdmissionContext | None],
+        revisions: Mapping[str, Any],
+        expected_records: Mapping[str, Any],
+    ) -> dict[str, LakePin]:
+        """Pin each lake input to exactly this request's demand, never beyond the snapshot."""
+        configured = getattr(self.config.dal, "lake_snapshots", None)
+        if not configured or not (configured.keys() & (demands.keys() | sources.keys())):
+            return {}
+        missing = sorted((demands.keys() | sources.keys()) - configured.keys())
+        if missing:
+            raise BatchError(
+                "dal.lake_snapshots must cover every input of a lake admission; "
+                f"partial snapshot coverage for {', '.join(missing)}"
+            )
+        if unrequested := sorted(sources.keys() - demands.keys()):
+            raise BatchError(
+                f"dal.lake_snapshots requires an explicit demand for {', '.join(unrequested)}"
+            )
+        if self.authority is not None:
+            raise BatchError("dal.lake_snapshots cannot be combined with a contract authority")
+        if revisions or expected_records:
+            raise BatchError(
+                "dal.lake_snapshots cannot be combined with revisions or expected records"
+            )
+        if allow_partial:
+            raise BatchError("dal.lake_snapshots requires complete coverage of each demand")
+        if any(item is not None and item.contract_binding is not None for item in contexts):
+            raise BatchError(
+                "dal.lake_snapshots binds contracts from the pinned catalog; "
+                "an explicit contract binding is refused"
+            )
+        return {
+            capability: LakePin(
+                self.base_dir / configured[capability].root,
+                configured[capability].digest,
+                frozenset(cells),
+            )
+            for capability, cells in demands.items()
+        }
+
+    def admit_group(
+        self,
+        demands: dict[str, Any],
+        work_dir: Path,
+        *,
+        cache_dir: Any = _UNSET,
+        context: AdmissionContext | None = None,
+    ) -> dict[str, tuple[str, PreflightResult]]:
+        """Admit related capabilities in one DAL request, e.g. a catalog and its terms."""
+        try:
+            result = self._admit_raw(demands, work_dir, cache_dir=cache_dir, context=context)
+        except BatchError:
+            raise
+        except Exception as exc:
+            gap = _gap_cause(exc)
+            if gap is not None:
+                capability = _gap_capability(gap.gaps)
+                raise BatchError(_insufficient_coverage(capability, gap.gaps)) from exc
+            names = ", ".join(sorted(demands))
+            raise BatchError(f"data access failed for {names}: {_safe_message(exc)}") from exc
+        admitted = {}
+        for capability in demands:
+            window = result.window(capability)
+            admitted[capability] = (window.provider_id, window.result)
+        return admitted
 
     def _admit_raw(
         self,

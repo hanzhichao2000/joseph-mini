@@ -39,6 +39,9 @@ from pydantic import (
 
 from joseph_mini.capabilities import (
     EXECUTION_COSTS,
+    FUTURE_BAR,
+    FUTURE_CONTRACT_AUTHORITY,
+    FUTURE_CONTRACT_CATALOG,
     SPOT_BAR,
     TRADING_CALENDAR,
     plugin_declarations,
@@ -646,6 +649,24 @@ class CorporateActionsConfig(BaseModel):
         return canonical
 
 
+def lake_capability(capability: str) -> bool:
+    """Whether Batch can pin this capability to a DAL lake snapshot."""
+    return (
+        capability == FUTURE_BAR
+        or capability == FUTURE_CONTRACT_CATALOG
+        or capability == "execution-terms"
+    )
+
+
+class LakeSnapshotConfig(BaseModel):
+    """One immutable DAL lake snapshot; Mini narrows its scope to each request's demand."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    root: Path
+    digest: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$", strict=True)]
+
+
 class DalConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -669,18 +690,21 @@ class DalConfig(BaseModel):
     replay_manifests: dict[Name, Path] = Field(default_factory=dict)
     expected_records: dict[Name, Path] = Field(default_factory=dict)
     providers: dict[Name, dict[str, Any]] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    lake_snapshots: Annotated[dict[Name, LakeSnapshotConfig], Field(min_length=1)] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
     @model_validator(mode="before")
     @classmethod
     def reject_removed_memory(cls, data: Any) -> Any:
-        if isinstance(data, dict) and "lake_snapshots" in data:
-            raise ConfigError("dal.lake_snapshots requires LakePin support in Mini Batch")
         if isinstance(data, dict) and "memory" in data:
             raise ConfigError("dal.memory was removed; move dal.memory.providers to dal.providers")
         return data
 
     @model_validator(mode="after")
     def check_sources(self) -> Self:
+        if self.lake_snapshots is not None:
+            self.check_lake_snapshots(self.lake_snapshots)
         declared = _DECLARED_CAPABILITIES.get()
         try:
             validate_admission_config(
@@ -702,6 +726,35 @@ class DalConfig(BaseModel):
             if "cache" in settings and type(settings["cache"]) is not bool:
                 raise ConfigError(f"dal.providers.{name}.cache must be a boolean")
         return self
+
+    def check_lake_snapshots(self, lake: dict[str, LakeSnapshotConfig]) -> None:
+        """Refuse mixed or partial snapshot proof instead of dropping any configured input."""
+        if not self.futures_v2:
+            raise ConfigError(
+                "dal.lake_snapshots requires dal.futures_v2 and a single fixed physical "
+                "futures contract"
+            )
+        if unsupported := sorted(c for c in lake if not lake_capability(c)):
+            raise ConfigError(f"dal.lake_snapshots does not support {', '.join(unsupported)}")
+        for capability in lake:
+            if len(self.sources.get(capability, ())) != 1:
+                raise ConfigError(
+                    f"dal.lake_snapshots.{capability} requires exactly one dal.sources provider"
+                )
+        if (FUTURE_CONTRACT_CATALOG in lake) != ("execution-terms" in lake):
+            raise ConfigError(
+                "dal.lake_snapshots must pin future-contract-catalog and execution-terms "
+                "together; partial snapshot coverage is refused"
+            )
+        if self.revisions:
+            raise ConfigError("dal.lake_snapshots cannot be combined with dal.revisions")
+        if self.expected_records:
+            raise ConfigError("dal.lake_snapshots cannot be combined with dal.expected_records")
+        if FUTURE_CONTRACT_AUTHORITY in self.sources:
+            raise ConfigError(
+                f"dal.lake_snapshots cannot be combined with a {FUTURE_CONTRACT_AUTHORITY} "
+                "authority"
+            )
 
 
 WallClock = Annotated[str, StringConstraints(pattern=r"^[0-2][0-9]:[0-5][0-9]$", strict=True)]
@@ -958,6 +1011,16 @@ class BatchConfig(BaseModel):
                 raise ValueError("instrument declarations must be unique")
             if self.dal.futures_v2 and any(is_selector(value) for value in names):
                 raise ConfigError("dal.futures_v2 requires a fixed physical futures contract")
+            if self.dal.lake_snapshots is not None and (
+                self.universe is not None
+                or len(names) != 1
+                or not isinstance(primary, str)
+                or canonical_physical_product(primary) is None
+            ):
+                raise ConfigError(
+                    "dal.lake_snapshots requires dal.futures_v2 and a single fixed physical "
+                    "futures contract"
+                )
             if self.universe is None and any(is_selector(value) for value in names):
                 raise ValueError("selector requires an activated Universe plugin")
         if self.start is None or self.end is None:
