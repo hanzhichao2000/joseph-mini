@@ -369,6 +369,26 @@ def _run_scenario_case(
                         f"case {name}: report {report.report_id} at {scheduled.key!r} matches "
                         f"order {report.order_id} not placed before the event (retroactive fill)"
                     )
+            bar = item.get("bar")
+            if bar is not None:
+                if scheduled.category != "bar-known-at":
+                    raise OrderOwnerError(f"case {name}: {item['id']} declares a bar")
+                symbols = {command.order_id: command.symbol for command in session.submitted}
+                opened = datetime.fromisoformat(bar["open_time"])
+                for report in reports:
+                    if symbols.get(report.order_id) != bar["symbol"]:
+                        continue
+                    if placed_at[report.order_id] > opened:
+                        raise OrderOwnerError(
+                            f"case {name}: report {report.report_id} fills order "
+                            f"{report.order_id} at the open of a bar that opened before the "
+                            "order was placed (open eligibility)"
+                        )
+                    if bar.get("fill_at") == "open" and report.price != bar["open"]:
+                        raise OrderOwnerError(
+                            f"case {name}: report {report.report_id} price {report.price} is not "
+                            f"the bar open {bar['open']}"
+                        )
             pending.extend(reports)
             delivered.extend(reports)
             at = scheduled.clock

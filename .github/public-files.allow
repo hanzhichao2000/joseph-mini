@@ -60,6 +60,7 @@ src/joseph_mini/oms/__init__.py
 src/joseph_mini/oms/protocols.py
 src/joseph_mini/oms/py.typed
 src/joseph_mini/oms/run_clock.py
+src/joseph_mini/oms/timers.py
 src/joseph_mini/oms/vectors/baseline.json
 src/joseph_mini/oms/vectors/extensions.json
 src/joseph_mini/oms/vectors.py
@@ -197,6 +198,7 @@ tests/test_oms_guard.py
 tests/test_oms_host.py
 tests/test_oms_protocols.py
 tests/test_oms_runner.py
+tests/test_oms_timers.py
 tests/test_oms_vectors.py
 tests/test_order_owner_config.py
 tests/test_order_owner_invariants.py

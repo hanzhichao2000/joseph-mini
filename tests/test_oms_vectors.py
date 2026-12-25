@@ -12,6 +12,10 @@ RUN_CLOCK_CASES = (
     "run_clock_timer_with_tick_no_retroactive_fill",
     "run_clock_future_events_do_not_change_past",
     "run_clock_period_end_at_last_tick",
+    "run_clock_signal_then_next_bar_open_fill",
+    "run_clock_mid_bar_timer_waits_for_next_open",
+    "run_clock_late_bar_on_traded_contract",
+    "run_clock_two_timers_disjoint_targets",
 )
 
 
@@ -362,6 +366,33 @@ def test_fill_before_placement_outside_schedule_is_refused(tmp_path, variant):
 
     case = _late_placement_cases()[variant]
     with pytest.raises(OrderOwnerError, match="retroactive"):
+        run_owner_vectors(_single_case_suite(tmp_path, case, expect={}), make_capable_owner)
+
+
+def _bar_item(case, item_id):
+    schedule = case["input"]["events"][0]["schedule"]
+    return next(item for item in schedule if item["id"] == item_id)
+
+
+def test_mid_bar_order_filled_at_earlier_bar_open_is_refused(tmp_path):
+    from joseph_mini.oms import OrderOwnerError, run_owner_vectors
+
+    case = json.loads(json.dumps(_baseline_case("run_clock_mid_bar_timer_waits_for_next_open")))
+    early = _bar_item(case, "bar-IF2506-13:02")
+    later = _bar_item(case, "bar-IF2506-13:03")
+    report = later.pop("reports")[0]
+    early["reports"] = [{**report, "venue_clock": early["clock"], "price": early["bar"]["open"]}]
+    with pytest.raises(OrderOwnerError, match="open eligibility"):
+        run_owner_vectors(_single_case_suite(tmp_path, case, expect={}), make_capable_owner)
+
+
+def test_next_open_fill_at_bar_close_is_refused(tmp_path):
+    from joseph_mini.oms import OrderOwnerError, run_owner_vectors
+
+    case = json.loads(json.dumps(_baseline_case("run_clock_signal_then_next_bar_open_fill")))
+    fill_bar = _bar_item(case, "bar-IF2506-13:02")
+    fill_bar["reports"][0]["price"] = fill_bar["bar"]["close"]
+    with pytest.raises(OrderOwnerError, match="not the bar open"):
         run_owner_vectors(_single_case_suite(tmp_path, case, expect={}), make_capable_owner)
 
 
