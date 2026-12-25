@@ -188,6 +188,79 @@ def test_cancel_and_expiry_stop_later_boundaries_with_reason():
     assert ("c", "14:30", "subscription expired") in cancelled
 
 
+def test_cancel_carries_into_a_later_window_sharing_the_ledger():
+    first, second = date(2025, 1, 2), date(2025, 1, 3)
+    subs = [
+        TimerSubscription("a", "once", at=at(first, 10)),
+        TimerSubscription("b", "periodic", every=timedelta(hours=1)),
+    ]
+    recorder = Recorder(
+        lambda inv: TimerDecision(cancel=("b",)) if inv.subscription_id == "a" else {}
+    )
+    rows = calendar(first - timedelta(days=7), second)
+    window = replay(subs, recorder, rows=rows, start=first, end=first)
+    window.run()
+    records = replay(
+        subs, recorder, rows=rows, start=second, end=second, ledger=window.ledger
+    ).run()
+    assert [name for name, _, _ in by_status(records, "fired")] == ["a"]
+    assert recorder.decisions == ["a@2025-01-02T10:00:00+08:00"]
+    assert {reason for _, _, reason in by_status(records, "cancelled")} == {
+        "cancelled at 2025-01-02T10:00:00+08:00"
+    }
+
+
+def test_resolved_symbols_gate_readiness_targets_and_scope():
+    day = date(2025, 1, 2)
+    contract = {"IF": "IF2503"}
+
+    def resolve(symbol, invocation):
+        return contract.get(symbol, symbol)
+
+    entry = TimerSubscription(
+        "entry", "once", at=at(day, 13, 1), requires=(InputRequirement("IF", MINUTE),)
+    )
+    bars = [BarInput("IF2506", MINUTE, at(day, 13, 1), 1.0, 1.0)]
+    with pytest.raises(TimerReplayError, match=r"required input IF \(IF2503\)"):
+        replay([entry], Recorder(), start=day, end=day, bars=bars, resolve=resolve).run()
+    bars.append(BarInput("IF2503", MINUTE, at(day, 13, 1), 1.0, 1.0, at(day, 13, 2)))
+    with pytest.raises(TimerReplayError, match=r"required input IF \(IF2503\)"):
+        replay([entry], Recorder(), start=day, end=day, bars=bars, resolve=resolve).run()
+    bars[-1] = BarInput("IF2503", MINUTE, at(day, 13, 1), 1.0, 1.0)
+    target = TimerSubscription("entry", "once", at=at(day, 13, 1), on_missing_input="skip")
+    recorder = Recorder(lambda inv: {"IF": 0.5, "IH": 0.5})
+    records = replay(
+        [target],
+        recorder,
+        start=day,
+        end=day,
+        bars=bars,
+        resolve=resolve,
+        target_interval=MINUTE,
+    ).run()
+    assert by_status(records, "skipped") == [
+        (
+            "entry",
+            "2025-01-02T13:01:00+08:00",
+            "target IH 0:01:00 ending 2025-01-02T13:01:00+08:00 missing at 2025-01-02T13:01:00+08:00",
+        )
+    ]
+    assert recorder.submits == []
+    subs = [
+        TimerSubscription("entry", "once", at=at(day, 13, 1)),
+        TimerSubscription("risk", "once", at=at(day, 13, 1), scope=("IF2503",)),
+    ]
+    recorder = Recorder(lambda inv: {"IF": 1.0} if inv.subscription_id == "entry" else {})
+    with pytest.raises(TimerReplayError, match="overlapping managed scope for IF2503"):
+        replay(subs, recorder, start=day, end=day, resolve=resolve).run()
+    subs[1] = TimerSubscription("risk", "once", at=at(day, 13, 1), scope=("IF2506",))
+    recorder = Recorder(lambda inv: {"IF": 1.0} if inv.subscription_id == "entry" else {})
+    replay(subs, recorder, start=day, end=day, resolve=resolve).run()
+    assert [batch for _, batch in recorder.submits] == [
+        [("entry@2025-01-02T13:01:00+08:00", {"IF": 1.0}), ("risk@2025-01-02T13:01:00+08:00", {})]
+    ]
+
+
 def test_cancel_survives_restart_before_submission():
     day = date(2025, 1, 2)
     subs = [

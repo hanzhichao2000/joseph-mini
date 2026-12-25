@@ -82,6 +82,8 @@ class TimerSubscription:
     endpoints fire according to ``include_open`` and ``include_close``; the open defaults to
     excluded for periodic timers and included otherwise. Boundaries inside a session break
     are skipped unless ``fire_in_breaks``. Boundaries after ``expires_at`` are cancelled.
+    ``scope`` lists further symbols, physical or logical, that the subscription manages besides
+    its targets; two subscriptions firing at one instant must not manage one contract.
     """
 
     subscription_id: str
@@ -96,6 +98,7 @@ class TimerSubscription:
     requires: tuple[InputRequirement, ...] = ()
     on_missing_input: MissingInputPolicy = "fail"
     expires_at: datetime | None = None
+    scope: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         name = self.subscription_id
@@ -116,6 +119,10 @@ class TimerSubscription:
             raise TimerReplayError(f"timer {name} has unknown on_missing_input")
         if self.expires_at is not None and self.expires_at.utcoffset() is None:
             raise TimerReplayError(f"timer {name} needs a timezone-aware expires_at")
+        if isinstance(self.scope, str) or not all(
+            isinstance(item, str) and item for item in self.scope
+        ):
+            raise TimerReplayError(f"timer {name} scope must be a sequence of symbols")
 
     @property
     def opens(self) -> bool:
@@ -168,6 +175,7 @@ class TimerDecision:
 
 Decide = Callable[[TimerInvocation, TimerView], TimerDecision | Mapping[str, float]]
 Submit = Callable[[datetime, tuple[tuple[TimerInvocation, Mapping[str, float]], ...]], None]
+Resolve = Callable[[str, TimerInvocation], str | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,8 +399,15 @@ class TimerReplay:
     after the bucket at the boundary closes: a missing completed bar fails the run by
     default or, with ``on_missing_input="skip"``, skips the boundary with the reason. No
     other symbol or interval substitutes it. Targets of all invocations at one clock are
-    submitted together at the owner step; two subscriptions targeting one symbol at the
-    same clock fail the run.
+    submitted together at the owner step; two subscriptions whose targets or ``scope``
+    manage one contract at the same clock fail the run.
+
+    ``resolve`` maps a required, target or scope symbol to the physical contract it names
+    for an invocation, or ``None`` when it names none; by default every symbol is physical.
+    Cancellations recorded in a restored ``ledger`` apply also to boundaries the ledger does
+    not contain, so a replay may be split into consecutive windows that share one ledger.
+    With ``target_interval``, every decided target also needs its contract's completed bar
+    of that interval visible at the boundary, under the subscription's missing-input policy.
     """
 
     def __init__(
@@ -407,6 +422,8 @@ class TimerReplay:
         submit: Submit,
         bars: Iterable[BarInput] = (),
         ledger: Mapping[str, Mapping[str, Any]] | None = None,
+        resolve: Resolve | None = None,
+        target_interval: timedelta | None = None,
     ) -> None:
         self._subscriptions = tuple(subscriptions)
         self._plan = plan_boundaries(
@@ -420,10 +437,19 @@ class TimerReplay:
             key: dict(value) for key, value in (ledger or {}).items()
         }
         self._order = {s.subscription_id: i for i, s in enumerate(self._subscriptions)}
+        self._resolve = resolve
+        self._target_interval = target_interval
 
     @property
     def plan(self) -> tuple[PlannedBoundary, ...]:
         return self._plan
+
+    def period_ends(self, interval: timedelta) -> tuple[datetime, ...]:
+        """Every period end of ``interval`` bars in the replayed sessions."""
+        return tuple(_period_ends(self._days, interval))
+
+    def _physical(self, symbol: str, invocation: TimerInvocation) -> str | None:
+        return symbol if self._resolve is None else self._resolve(symbol, invocation)
 
     @property
     def ledger(self) -> Mapping[str, Mapping[str, Any]]:
@@ -482,22 +508,42 @@ class TimerReplay:
         visible: dict[tuple[str, timedelta, datetime], BarInput] = {}
         ends: dict[timedelta, list[datetime]] = {}
         cancelled: dict[str, datetime] = {}
+        for record in self._ledger.values():
+            if record["status"] == "fired":
+                fired_at = datetime.fromisoformat(record["fired_time"])
+                for name in record.get("cancel", ()):
+                    if name not in cancelled or fired_at < cancelled[name]:
+                        cancelled[name] = fired_at
         pending: list[str] = []
+
+        def completed(
+            name: str, interval: timedelta, invocation: TimerInvocation, at: datetime, what: str
+        ) -> tuple[str | None, BarInput | None]:
+            grid = ends.setdefault(interval, _period_ends(self._days, interval))
+            index = bisect_right(grid, at)
+            if index == 0:
+                return f"{what} {name} {interval} has no period end", None
+            symbol = self._physical(name, invocation)
+            if symbol is None:
+                return f"{what} {name} resolves to no contract", None
+            named = name if symbol == name else f"{name} ({symbol})"
+            bar = visible.get((symbol, interval, grid[index - 1]))
+            if bar is None:
+                reason = (
+                    f"{what} {named} {interval} ending "
+                    f"{grid[index - 1].isoformat()} missing at {at.isoformat()}"
+                )
+                return reason, None
+            return None, bar
 
         def ready(planned: PlannedBoundary, at: datetime) -> tuple[str | None, list[BarInput]]:
             subscription = self._subscriptions[planned.order]
             found: list[BarInput] = []
             for need in subscription.requires:
-                grid = ends.setdefault(need.interval, _period_ends(self._days, need.interval))
-                index = bisect_right(grid, at)
-                if index == 0:
-                    return f"required input {need.symbol} {need.interval} has no period end", []
-                bar = visible.get((need.symbol, need.interval, grid[index - 1]))
+                reason, bar = completed(
+                    need.symbol, need.interval, planned.invocation, at, "required input"
+                )
                 if bar is None:
-                    reason = (
-                        f"required input {need.symbol} {need.interval} ending "
-                        f"{grid[index - 1].isoformat()} missing at {at.isoformat()}"
-                    )
                     return reason, []
                 found.append(bar)
             return None, found
@@ -554,6 +600,18 @@ class TimerReplay:
             if invalid is not None:
                 self._record(payload, "failed", reason=invalid)
                 raise TimerReplayError(f"timer {identity}: {invalid}")
+            if self._target_interval is not None:
+                for symbol in sorted(targets):
+                    reason, bar = completed(
+                        symbol, self._target_interval, invocation, event.clock, "target"
+                    )
+                    if bar is None:
+                        if self._subscriptions[payload.order].on_missing_input == "skip":
+                            self._record(payload, "skipped", reason=reason)
+                            return
+                        self._record(payload, "failed", reason=reason)
+                        raise TimerReplayError(f"timer {identity}: {reason}")
+                    found.append(bar)
             self._record(
                 payload,
                 "fired",
@@ -570,22 +628,29 @@ class TimerReplay:
         def on_step(at: datetime) -> None:
             if not pending:
                 return
-            owners: dict[str, str] = {}
+            owners: dict[str, tuple[str, bool]] = {}
             batch: list[tuple[TimerInvocation, Mapping[str, float]]] = []
             for identity in pending:
                 record = self._ledger[identity]
-                for symbol in record["targets"]:
-                    if symbol in owners:
-                        raise TimerReplayError(
-                            f"overlapping targets for {symbol} at {at.isoformat()} from "
-                            f"subscriptions {owners[symbol]} and {record['subscription_id']}"
-                        )
-                    owners[symbol] = record["subscription_id"]
+                name = record["subscription_id"]
                 invocation = TimerInvocation(
-                    record["subscription_id"],
+                    name,
                     datetime.fromisoformat(record["boundary"]),
                     date.fromisoformat(record["trading_day"]) if record["trading_day"] else None,
                 )
+                scope = self._subscriptions[self._order[name]].scope
+                claims = [(symbol, True) for symbol in record["targets"]]
+                claims += [(symbol, False) for symbol in scope]
+                for symbol, targeted in claims:
+                    physical = self._physical(symbol, invocation) or symbol
+                    owner = owners.get(physical)
+                    if owner is not None and owner[0] != name:
+                        what = "targets" if targeted and owner[1] else "managed scope"
+                        raise TimerReplayError(
+                            f"overlapping {what} for {physical} at {at.isoformat()} from "
+                            f"subscriptions {owner[0]} and {name}"
+                        )
+                    owners.setdefault(physical, (name, targeted))
                 batch.append((invocation, MappingProxyType(dict(record["targets"]))))
             self._submit(at, tuple(batch))
             for identity in pending:

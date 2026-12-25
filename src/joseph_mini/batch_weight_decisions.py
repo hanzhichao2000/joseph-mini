@@ -200,18 +200,16 @@ def _call_weight_decision(strategy: Any, stamp: datetime, view: Any) -> WeightDe
         raise BatchError("weight strategy decision failed") from exc
 
 
-def _weight_decisions(
-    strategy: Any,
-    declaration: _WeightDecisionDeclaration,
+def _weight_view(
     inputs: _WeightInputs,
+    declaration: _WeightDecisionDeclaration,
     day: date,
     calendar: tuple[date, ...],
     stamp: datetime,
     cache: dict[date, _ParsedWindow],
     verified_clock: str | None = None,
-    views: dict[datetime, AsOfView] | None = None,
-    selection_history: list[Any] | None = None,
-) -> WeightDecision:
+) -> AsOfView:
+    """The decision view of the strategy's admitted inputs as of ``stamp`` on ``day``."""
     from joseph_mini import batch as batch_module
 
     window = _window_days(day, calendar, declaration.lookback_sessions)
@@ -230,9 +228,26 @@ def _weight_decisions(
                     ):
                         raise ValueError("subject does not match an admitted cell")
         cache[day] = _ParsedWindow(events, window)
-    view = batch_module._decision_view(
+    return batch_module._decision_view(
         cache[day].view_at(stamp, dated_capabilities={CONTRACT_DAY}, verified_clock=verified_clock)
     )
+
+
+def _weight_decisions(
+    strategy: Any,
+    declaration: _WeightDecisionDeclaration,
+    inputs: _WeightInputs,
+    day: date,
+    calendar: tuple[date, ...],
+    stamp: datetime,
+    cache: dict[date, _ParsedWindow],
+    verified_clock: str | None = None,
+    views: dict[datetime, AsOfView] | None = None,
+    selection_history: list[Any] | None = None,
+) -> WeightDecision:
+    from joseph_mini import batch as batch_module
+
+    view = _weight_view(inputs, declaration, day, calendar, stamp, cache, verified_clock)
     if selection_history is not None:
         object.__setattr__(view, "_selection_history", tuple(selection_history))
     recorded = len(getattr(strategy, "decisions", ()))

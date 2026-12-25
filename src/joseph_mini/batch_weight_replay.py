@@ -296,6 +296,7 @@ class WeightReplayPlanner:
         execution: joseph_exec.Execution,
         uses_selector: bool,
         expiry_schedule: Mapping[date, tuple[bool, datetime | None]],
+        timers: Any = None,
     ) -> None:
         from joseph_mini.batch import _window
 
@@ -319,6 +320,7 @@ class WeightReplayPlanner:
         self.execution = execution
         self.uses_selector = uses_selector
         self.expiry_schedule = expiry_schedule
+        self.timers = timers
         start, end = _window(config)
         self.security = inputs.security
         self.days, self.calendar = replay_calendar(strategy, self.security)
@@ -329,6 +331,10 @@ class WeightReplayPlanner:
         self.daily_open = inputs.daily_clock and decision_timing == "next_open"
         self.daily_close = decision_timing == "next_close"
         self.selection_hooks = uses_selector and _has_selector_evidence(strategy)
+        if timers is not None and (self.security is not None or self.selection_hooks):
+            raise BatchError(
+                "weight timer subscriptions do not support security markets or selection evidence"
+            )
         if (self.daily_open or self.daily_close) and account.fractional_diagnostic:
             raise BatchError(f"daily {decision_timing} requires whole lots")
         self.policy = EpisodeSizing(weight_capital)
@@ -389,8 +395,26 @@ class WeightReplayPlanner:
                 keep_views=self.selection_hooks or bool(self.execution.capabilities),
                 selection_history=self.history_view,
                 verify_clock_grid=self.config.verify_clock_grid,
+                timers=self.timers,
             )
+            if self.timers is not None:
+                self.timers.resolve = self._resolve_timer_symbol
         self.replay._incremental_bars = True
+
+    def _resolve_timer_symbol(self, symbol: str, invocation: Any) -> str | None:
+        """The contract a timer symbol names on its day: a product or selector resolves through
+        the day's admitted selection, any other symbol is a physical contract."""
+        from joseph_mini.weights import _Context
+
+        day = invocation.trading_day
+        snapshot = self.replay._daily_snapshots.get(day)
+        at = invocation.boundary
+        contract = _Context(self.replay, day, at, snapshot).main(symbol, at)
+        if contract is not None:
+            return contract
+        if symbol in self.replay.products or (snapshot is not None and symbol == snapshot.selector):
+            return None
+        return symbol
 
     def _fixed_catalogs(self, day: date, previous_day: date) -> list[tuple[Any, Any]]:
         from joseph_dal.universe_filter import require_filter
@@ -973,6 +997,7 @@ def _replay_weights(
     execution: joseph_exec.Execution,
     uses_selector: bool,
     expiry_schedule: Mapping[date, tuple[bool, datetime | None]],
+    timers: Any = None,
 ) -> Generator[
     date | datetime | SessionCapital | None,
     datetime | tuple[int, float] | None,
@@ -1005,6 +1030,7 @@ def _replay_weights(
         execution=execution,
         uses_selector=uses_selector,
         expiry_schedule=expiry_schedule,
+        timers=timers,
     )
     engine, multiplier, margin_rates = create_replay_engine(
         initial_capital=0.0,

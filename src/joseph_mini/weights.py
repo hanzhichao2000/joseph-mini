@@ -1506,8 +1506,13 @@ def _ordered_weight_days(
     keep_views: bool = False,
     selection_history: list[Any] | None = None,
     verify_clock_grid: bool = True,
+    timers: Any = None,
 ) -> Generator[datetime | tuple[list[WeightDecision], dict[datetime, Any]] | None, None, None]:
-    """Deliver each trading day's decisions to the settled-day engine in session order."""
+    """Deliver each trading day's decisions to the settled-day engine in session order.
+
+    With ``timers``, the strategy decides only at its fired timer boundaries, each over the
+    view as of the fire time, instead of at every clock event.
+    """
     from contextlib import closing
     from itertools import chain
 
@@ -1525,7 +1530,12 @@ def _ordered_weight_days(
     history = None
     window_clock_provenance: list[dict[str, Any]] = []
     clock_request = getattr(strategy, "incremental_clock_request", None)
-    if clock_request is not None and selection_history is None and verify_clock_grid:
+    if (
+        clock_request is not None
+        and selection_history is None
+        and verify_clock_grid
+        and timers is None
+    ):
         from joseph_mini._clock_admission import _admit_incremental_clock
 
         try:
@@ -1620,7 +1630,23 @@ def _ordered_weight_days(
             first = next(day_events, None)
             yield first[0] if first is not None else None
             try:
-                for stamp, row in chain((first,) if first is not None else (), day_events):
+                if timers is not None:
+                    rows = [row for _, row in chain((first,) if first else (), day_events)]
+                    decisions, timer_views = timers.day(
+                        day,
+                        rows,
+                        lambda at, day=day: host._weight_view(
+                            inputs, declaration, day, calendar, at, cache, verified_clock
+                        ),
+                    )
+                    if keep_views:
+                        day_views.update(timer_views)
+                clock_events = (
+                    chain((first,) if first is not None else (), day_events)
+                    if timers is None
+                    else ()
+                )
+                for stamp, row in clock_events:
                     if shared:
                         known = host._instant(row.get("known_at"))
                         observed = host._instant(row.get("timestamp"))
