@@ -482,6 +482,49 @@ other direction's rate are never substituted. Engine callers that pass an explic
 or per-symbol `margin_rate` apply that value to both directions, and `MarginRates(long,
 short)` supplies a pair.
 
+## Order owner contract
+
+`joseph_mini.oms` provides the order owner contract, discovery in the `joseph_oms.owners`
+entry-point group, and baseline and extension admission vectors. It depends only on `joseph-api`
+among Joseph packages, plus `rfc8785` for canonicalization, and imports no owner plugin or other
+`joseph_mini` module. The host-owned `RunClockQueue` orders backtest tick, bar-known-at and timer
+events by `(clock, category_rank, source_sequence)`, steps the owner after each clock and never
+moves the run clock backwards. The authoritative protocol, including the run clock and event
+queue rules, is `contracts/order-owner-protocol.md` in the public documentation repository.
+Vector digests live only in each packaged suite's `digests` field.
+
+Inspect installed owners and verify the packaged vectors; the compatibility check uses a minimal
+owner descriptor, so it needs no installed plugin:
+
+```python
+from types import SimpleNamespace
+from joseph_mini.oms import (
+    discover_order_owners,
+    load_vector_suite,
+    validate_compatibility,
+    verify_vector_digests,
+)
+
+print("owners:", sorted(discover_order_owners()))
+for name in ("baseline", "extensions"):
+    suite = load_vector_suite(name)
+    verify_vector_digests(suite)
+    print(name, len(suite["cases"]))
+owner = SimpleNamespace(owner_id="example", features=(), admitted_gateways=("example",))
+validate_compatibility(
+    owner=owner,
+    gateway_id="example",
+    algo_id="example",
+    algo_features=("single-physical",),
+    algo_owner_needs=(),
+)
+print("compatible")
+```
+
+```sh
+python -c 'from joseph_mini.oms import load_vector_suite, verify_vector_digests; [verify_vector_digests(load_vector_suite(s)) for s in ("baseline", "extensions")]; print("vector digests verified")'
+```
+
 ## Historical portfolio volatility
 
 Declare one fixed portfolio per consumer. Supply the ordered session calendar, decision date,
