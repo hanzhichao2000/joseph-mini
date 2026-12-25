@@ -98,6 +98,7 @@ def configure(
     overnight=None,
     missing_open=False,
     delayed=False,
+    rate=None,
 ):
     data = rows()
     if overnight:
@@ -138,6 +139,8 @@ def configure(
                 if cap == CAT:
                     evidence[cell] = stamp
                 elif cap == TERMS:
+                    if rate is not None:
+                        row["rate"] = rate
                     if overnight and day == date(2025, 1, 3):
                         row["rate"] = 0.0002
                         stamp = datetime.fromisoformat(shanghai(day.isoformat(), overnight))
@@ -436,9 +439,20 @@ def test_lake_fixed_contract_replays_offline(tmp_path, monkeypatch):
     plain.mkdir()
     baseline = ledger(run(plain, configure(plain, monkeypatch)[0]))
 
+    # Seed the shared cache with vendor revisions whose fee rate differs from the lake.
+    seed_path, seed_calls = configure(tmp_path, monkeypatch, rate=0.0005)
+    assert _prepare(tmp_path, seed_path)["status"] == "prepared"
+    assert {cap for cap, _ in seed_calls} >= {BAR, CAT, TERMS}
+    assert any((tmp_path / "prepare-work" / "cache").rglob("*"))
+
     path, calls = configure_lake(tmp_path, monkeypatch)
+    pins = {
+        cap: v["digest"]
+        for cap, v in yaml.safe_load(path.read_text())["dal"]["lake_snapshots"].items()
+    }
     admitted = {}
     requests = []
+    served = {}
     original = joseph_dal.admit_capabilities
 
     def spy(request):
@@ -447,6 +461,8 @@ def test_lake_fixed_contract_replays_offline(tmp_path, monkeypatch):
             admitted.setdefault(cap, window.candidates[0].result.manifest)
         if request.lake_snapshots:
             requests.append(request)
+            for cap in request.lake_snapshots:
+                served.setdefault(cap, set()).add(result.provenance[cap]["lake_snapshot"])
         return result
 
     monkeypatch.setattr(joseph_dal, "admit_capabilities", spy)
@@ -462,6 +478,7 @@ def test_lake_fixed_contract_replays_offline(tmp_path, monkeypatch):
     assert {c.day for c in terms.lake_snapshots[TERMS].scope} == days
     assert {c.day for c in terms.lake_snapshots[CAT].scope} == days
     assert all(r.read_policy == "local_first" and r.authority is None for r in requests)
+    assert served == {cap: {pins[cap]} for cap in (BAR, CAT, TERMS)}
 
     doc = yaml.safe_load(path.read_text())
     manifests = {}
@@ -478,6 +495,8 @@ def test_lake_fixed_contract_replays_offline(tmp_path, monkeypatch):
     assert all(r.cache_dir is None for r in requests)
     assert replayed == baseline
     assert replayed["fills"] and replayed["positions"]
+    assert served == {cap: {pins[cap]} for cap in (BAR, CAT, TERMS)}
+    # The seeded vendor providers stay registered but are never fetched in lake mode.
     assert not calls
 
 
