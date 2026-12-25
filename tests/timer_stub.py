@@ -23,8 +23,21 @@ class TimerStub:
 
     def __init__(self, *, on_missing_input="fail", scenario="hourly"):
         self.scenario = scenario
-        self.interval = 5 if scenario == "five_minute" else 1
-        if scenario == "mid_bar":
+        self.intervals = dict.fromkeys(CONTRACTS, 5 if scenario == "five_minute" else 1)
+        self.demand = self.intervals
+        if scenario == "capital":
+            # One fire targets a one-minute and a five-minute contract, after a held position.
+            # Both are admitted as minute rows; the strategy reads the second as five-minute bars.
+            self.intervals = {CONTRACTS[0]: 1, CONTRACTS[1]: 5}
+            self.demand = dict.fromkeys(self.intervals, 1)
+            hold = TimerSubscription(
+                "hold", "once", at=datetime.combine(DAY, time(10, 36), tzinfo=ZONE)
+            )
+            mid = TimerSubscription(
+                "mid", "once", at=datetime.combine(DAY, time(13, 1, 30), tzinfo=ZONE)
+            )
+            self.timer_subscriptions = (hold, mid)
+        elif scenario == "mid_bar":
             mid = TimerSubscription(
                 "mid",
                 "once",
@@ -57,9 +70,9 @@ class TimerStub:
 
     def demands(self, start, end):
         return [
-            CoverageCell("future-bar-minute", day, s, self.interval)
+            CoverageCell("future-bar-minute", day, s, interval)
             for day in self.sessions
-            for s in CONTRACTS
+            for s, interval in self.demand.items()
         ]
 
     def decide_timer(self, invocation, view):
@@ -67,6 +80,10 @@ class TimerStub:
         if invocation.subscription_id == "minutely":
             first = invocation.boundary.time() == time(10, 31)
             return {CONTRACTS[0]: 1.0} if first else {}
+        if invocation.subscription_id == "hold":
+            return {CONTRACTS[0]: 1000.0}
+        if invocation.subscription_id == "mid" and self.scenario == "capital":
+            return {CONTRACTS[0]: 1500.0, CONTRACTS[1]: 100000.0}
         if invocation.subscription_id == "mid":
             return {CONTRACTS[0]: 1.0}
         if invocation.subscription_id == "late":
@@ -82,7 +99,7 @@ class TimerStub:
                 Bar(
                     symbol=row["symbol"],
                     timestamp=stamp,
-                    open_time=stamp - timedelta(minutes=row["interval"]),
+                    open_time=stamp - timedelta(minutes=self.intervals[row["symbol"]]),
                     trading_date=date.fromisoformat(row["day"]),
                     open=row["open"],
                     high=max(row["open"], row["close"]),

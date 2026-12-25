@@ -423,9 +423,12 @@ The host replays the timers (described under the order owner below) over the adm
 `future-bar-minute` rows of the strategy's own demands and the admitted trading calendar. A row
 is visible at its `known_at`, or at its `timestamp` when it has no `known_at`. A missing required
 input fails the run unless the subscription sets `on_missing_input="skip"`. Each submitted target
-becomes a next-open order submitted at the fire time. The order is anchored on the latest
-completed bar of that contract visible at or before the fire time, and fills at the open of the
-first bar whose open time is at or after the fire time; an earlier open is never backfilled. For
+becomes a next-open order submitted at the fire time. Bars reach the replay at the time they
+become visible. All targets of one fire are admitted together at the fire time, against only the
+bars visible by then. Each order is anchored on the latest completed bar of its contract visible
+at or before the fire time. It is handed to the gateway only after every bar that opened before
+the fire time, so it fills at the open of the first bar whose open time is at or after the fire
+time; an earlier open is never backfilled. For
 example, a 13:01:30 timer over one-minute bars fills at the open of the bar ending 13:03, not
 at the 13:01 open. When no such bar exists that day, the target is recorded as not placed. A
 contract without any visible bar at the fire time follows `on_missing_input`. Decision records carry the subscription, boundary, and the

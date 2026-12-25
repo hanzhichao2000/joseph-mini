@@ -45,10 +45,18 @@ def minute_rows(late=None, clocks=CLOCKS, interval=1):
 
 
 def build(
-    tmp_path, monkeypatch, *, late=None, params=None, sessions=SESSIONS, clocks=CLOCKS, interval=1
+    tmp_path,
+    monkeypatch,
+    *,
+    late=None,
+    params=None,
+    sessions=SESSIONS,
+    clocks=CLOCKS,
+    interval=1,
+    bars=None,
 ):
     data = rows()
-    data["future-bar-minute"] = minute_rows(late, clocks, interval)
+    data["future-bar-minute"] = bars or minute_rows(late, clocks, interval)
     data["execution-costs"] = [
         {
             "day": day,
@@ -251,3 +259,66 @@ def test_trading_sessions_config_rejects_unquoted_or_invalid_times(tmp_path, mon
     path.write_text(yaml.safe_dump(config))
     with pytest.raises(ConfigError, match="trading_sessions"):
         load_config(path, start=DAY, end=DAY)
+
+
+def capital_rows(closes=None):
+    """A one-minute and a five-minute contract; ``closes`` overrides (symbol, clock) closes."""
+    series = {
+        CONTRACTS[0]: (1, ("10:31", "13:01", "13:02", "13:03", "15:00")),
+        CONTRACTS[1]: (5, ("10:35", "13:05", "13:10", "15:00")),
+    }
+    bars = []
+    for symbol, (_, clocks) in series.items():
+        for number, clock in enumerate(clocks):
+            stamp = shanghai(DAY, clock)
+            bars.append(
+                {
+                    "day": DAY,
+                    "subject": symbol,
+                    "symbol": symbol,
+                    "timestamp": stamp,
+                    "known_at": stamp,
+                    "open": 1000.0 + number,
+                    "high": 6000.0,
+                    "low": 5.0,
+                    "close": (closes or {}).get((symbol, clock), 1000.5 + number),
+                    "volume": 100.0,
+                    "interval": 1,
+                }
+            )
+    return bars
+
+
+def capital_run(tmp_path, monkeypatch, name, closes=None):
+    (tmp_path / name).mkdir()
+    path = build(
+        tmp_path / name, monkeypatch, params={"scenario": "capital"}, bars=capital_rows(closes)
+    )
+    instance = run(tmp_path / name, path)
+    orders = [
+        (o["symbol"], o["quantity"], o["submitted_at"])
+        for o in instance.tables["orders"].to_pylist()
+    ]
+    admitted = [
+        (a["decision_id"], a["requested_quantity"], a["admitted_quantity"])
+        for a in instance.tables["allocations"].to_pylist()
+    ]
+    return instance, orders, admitted
+
+
+def test_one_fire_is_admitted_at_the_fire_time_against_prior_state_only(tmp_path, monkeypatch):
+    instance, orders, admitted = capital_run(tmp_path, monkeypatch, "base")
+    fire = shanghai(DAY, "13:01:30")
+    mid = [order for order in orders if order[2] == fire]
+    # Mixed one-minute and five-minute targets of one fire are admitted together at the fire.
+    assert sorted(symbol for symbol, _, _ in mid) == sorted(CONTRACTS[:2])
+    quantities = {symbol: quantity for symbol, quantity, _ in mid}
+    assert quantities[CONTRACTS[0]] == 500.0
+    assert 0 < quantities[CONTRACTS[1]] < 100000.0
+    fills = {(s, at) for s, at, _ in fills_of(instance)}
+    assert fills == {(CONTRACTS[0], local("13:01")), (CONTRACTS[0], local("13:03"))}
+    # Bars that close after the fire, before each order's release, cannot change admission.
+    closes = {(CONTRACTS[0], "13:02"): 10.0, (CONTRACTS[1], "13:05"): 5000.0}
+    _, perturbed_orders, perturbed_admitted = capital_run(tmp_path, monkeypatch, "late", closes)
+    assert perturbed_orders == orders
+    assert perturbed_admitted == admitted

@@ -181,11 +181,22 @@ class TimerHost:
             for group in prepared.bars:
                 for bar in group.values():
                     series.setdefault(bar.symbol, {})[_aware(bar.timestamp, zone)] = bar
+            # Each bar reaches the replay when it becomes visible, never before an earlier bar.
+            arrived: dict[tuple[str, datetime], datetime] = {}
+            arrivals: dict[tuple[str, datetime], datetime] = {}
+            for symbol, by_stamp in series.items():
+                latest: datetime | None = None
+                for stamp in sorted(by_stamp):
+                    at = max(stamp, visible.get((symbol, stamp), stamp))
+                    latest = at if latest is None else max(latest, at)
+                    arrived[(symbol, stamp)] = latest
+                    bar = by_stamp[stamp]
+                    arrivals[(symbol, bar.timestamp)] = _like(latest, bar.timestamp, zone)
             opportunities: list[tuple[str, float, set[str], Mapping[str, Bar]]] = []
             submissions: list[tuple[datetime, datetime]] = []
             for item in pending:
                 for symbol, quantity in item.targets:
-                    placed = self._place(day, item, symbol, series.get(symbol, {}), visible)
+                    placed = self._place(day, item, symbol, series.get(symbol, {}), arrived)
                     if placed is None:
                         continue
                     anchor, release = placed
@@ -202,7 +213,12 @@ class TimerHost:
                     )
                     opportunities.append((symbol, quantity, {symbol}, {symbol: anchor}))
                     submissions.append((_like(release, clock, zone), _like(item.at, clock, zone)))
-            return replace(prepared, opportunities=opportunities, submissions=submissions)
+            return replace(
+                prepared,
+                opportunities=opportunities,
+                submissions=submissions,
+                arrivals=arrivals if submissions else {},
+            )
 
         return plan
 
@@ -212,17 +228,15 @@ class TimerHost:
         item: _Pending,
         symbol: str,
         bars: Mapping[datetime, Bar],
-        visible: Mapping[tuple[str, datetime], datetime],
+        arrived: Mapping[tuple[str, datetime], datetime],
     ) -> tuple[Bar, datetime] | None:
-        """Anchor a target on its latest visible bar and release it after every earlier open.
+        """Anchor a target on its latest arrived bar and release it after every earlier open.
 
-        The order is submitted at the fire time and fills only at a bar that opens at or
+        The order is admitted at the fire time and fills only at a bar that opens at or
         after it; an open that already passed is never used.
         """
         at = item.at
-        seen = [
-            stamp for stamp in bars if (symbol, stamp) in visible and visible[(symbol, stamp)] <= at
-        ]
+        seen = [stamp for stamp in bars if arrived[(symbol, stamp)] <= at]
         if not seen:
             reason = f"no visible completed {symbol} bar at or before {at.isoformat()}"
             subscription = self._by_id[item.invocation.subscription_id]
@@ -239,7 +253,9 @@ class TimerHost:
             )
             self._note(item, symbol, "not_placed", reason)
             return None
-        release = max([at, *(stamp for stamp, start in opened.items() if start < at)])
+        release = max(
+            [at, *(arrived[(symbol, stamp)] for stamp, start in opened.items() if start < at)]
+        )
         return bars[max(seen)], release
 
     def _note(self, item: _Pending, symbol: str, status: str, reason: str) -> None:
