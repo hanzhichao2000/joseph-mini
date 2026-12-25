@@ -2,6 +2,8 @@
 
 The run record excludes ``configuration.execution`` and ``configuration.order_owner``
 metadata and ``versions.python``, since the fixture was frozen on another interpreter.
+The ``legacy_*`` scenarios pin Bar-only clocks (five-minute next-open, daily fixed contract,
+one-minute fixed contract) so that clock and trigger changes can prove legacy runs unchanged.
 """
 
 import argparse
@@ -20,6 +22,7 @@ from test_batch_universe_wiring import (
     _selector_data_with_null_on,
 )
 from test_batch_weights import _decision_rows, env_builder, rows, run, shanghai
+from test_daily_futures_clock import run_daily_batch
 
 from joseph_mini.batch import run_batch
 from joseph_mini.batch_config import load_config
@@ -277,6 +280,55 @@ def partial_fill_failure(tmp_path, monkeypatch):
     raise AssertionError("partial target order did not fail")
 
 
+def minute_clock(tmp_path, monkeypatch, *, interval):
+    """Bar-only fixed-contract clock: one-minute same-close, five-minute next-open."""
+    build = env_builder(tmp_path, monkeypatch)
+    import minute_interval_stub
+
+    klass = "MinuteClockStub" if interval == 1 else "FiveMinuteClockStub"
+    timing = "same_close" if interval == 1 else "next_open"
+    if interval == 5:
+        stub = type("FiveMinuteClockStub", (minute_interval_stub.FiveMinuteClockStub,), {})
+        stub.decision_timing = timing
+        monkeypatch.setitem(minute_interval_stub.STRATEGIES, klass, stub)
+    clocks = ("09:35", "09:40", "15:00")
+    data = rows()
+    data["future-bar-minute"] = [
+        {
+            "day": day,
+            "subject": "IF",
+            "symbol": symbol,
+            "timestamp": shanghai(day, clock),
+            "open": 3000.0 + 10 * index,
+            "high": 3030.0,
+            "low": 2990.0,
+            "close": 3005.0 + 10 * index,
+            "volume": 100.0,
+            "interval": interval,
+        }
+        for day in ("2025-01-02", "2025-01-03")
+        for symbol in ("CFFEX.IF2502", "CFFEX.IF2503")
+        for index, clock in enumerate(clocks)
+    ]
+    config_path = build(data, weight=0.3)
+    config = yaml.safe_load(config_path.read_text())
+    config["plugins"] = ["minute_interval_stub"]
+    config["strategies"][0]["klass"] = klass
+    config["trading_gateway"] = {"params": {"fill_timing": timing}}
+    config_path.write_text(yaml.safe_dump(config))
+    result = run(tmp_path, config_path)
+    decision, _, _, (fill,) = _decision_rows(result, "2025-01-02#0")
+    assert decision[0]["timestamp"] == "2025-01-02T09:35:00"
+    expected = ("2025-01-02T09:40:00", 3010.0) if interval == 5 else ("2025-01-02T09:35:00", 3005.0)
+    assert (fill["filled_at"], fill["fill_price"]) == expected
+    return tmp_path / "out"
+
+
+def daily_fixed(tmp_path, monkeypatch, timing):
+    run_daily_batch(tmp_path, monkeypatch, timing=timing)
+    return tmp_path / "out"
+
+
 def scenarios():
     return {
         "example_same_close": example_same_close,
@@ -291,6 +343,10 @@ def scenarios():
         "order_pending": lambda p, m: direct(p, "order_pending"),
         "margin_rejection": margin_rejection,
         "partial_fill_failure": partial_fill_failure,
+        "legacy_five_minute_breakout_style": lambda p, m: minute_clock(p, m, interval=5),
+        "legacy_daily_fixed_next_open": lambda p, m: daily_fixed(p, m, "next_open"),
+        "legacy_daily_fixed_next_close": lambda p, m: daily_fixed(p, m, "next_close"),
+        "legacy_one_minute_fixed_contract": lambda p, m: minute_clock(p, m, interval=1),
     }
 
 
