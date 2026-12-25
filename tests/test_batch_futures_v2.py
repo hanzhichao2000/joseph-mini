@@ -1,6 +1,8 @@
 """Exercise the opt-in path with actual row provider admissions and an offline venue."""
 
+import json
 from datetime import date, datetime
+from pathlib import Path
 
 import pytest
 import weight_stub
@@ -19,6 +21,72 @@ candidate = pytest.mark.skipif(not SUPPORTED, reason="requires versioned futures
 BAR = "future-bar"
 CAT = "future-contract-catalog"
 TERMS = "execution-terms"
+
+
+def sample_row(cap, day, symbol="CFFEX.IF2502"):
+    """One unstamped v2 row and its availability clock."""
+    stamp = datetime.fromisoformat(shanghai(day.isoformat(), "09:00"))
+    if cap == BAR:
+        row = {
+            "open": 3000.0,
+            "high": 3001.0,
+            "low": 2999.0,
+            "close": 3000.0,
+            "settle": 3000.0,
+            "volume": 100.0,
+            "amount": 90000000.0,
+            "amount_basis": "vendor_reported",
+            "open_interest": 2000.0,
+            "product": "CFFEX.IF",
+        }
+        return row, datetime.fromisoformat(shanghai(day.isoformat(), "15:00"))
+    if cap == CAT:
+        return {
+            "product": "CFFEX.IF",
+            "listing_date": date(2024, 6, 1),
+            "maturity_date": date(2025, 2, 21) if symbol == "CFFEX.IF2502" else date(2025, 3, 21),
+            "multiplier": 300.0,
+            "tick_size": 0.2,
+        }, stamp
+    row = dict.fromkeys(default_registry(futures_v2=True).for_capability(cap).fields, 0.0)
+    other = symbol != "CFFEX.IF2502"
+    row.update(
+        effective_from=day,
+        effective_to=day,
+        rate=0.0009 if other else 0.0001,
+        margin_rate_long=0.3 if other else 0.1,
+        margin_rate_short=0.12,
+        hedge_margin_rate_long=0.3 if other else 0.08,
+        hedge_margin_rate_short=0.09,
+    )
+    return row, stamp
+
+
+def stamped(row, day, symbol, subject, stamp):
+    row.update(
+        day=day.isoformat(),
+        symbol=symbol,
+        subject=subject,
+        known_at=stamp,
+        timestamp=stamp,
+        field_known_at=dict.fromkeys([*row, "symbol"], stamp),
+    )
+    return row
+
+
+def sample_spec(provider_id, cap, key, fetch, **extra):
+    schema = default_registry(futures_v2=True).for_capability(cap)
+    return RowProviderSpec(
+        provider_id=provider_id,
+        capability_id=cap,
+        fields=tuple(
+            f for f in schema.fields if f not in schema.conditional_fields or f == "amount_basis"
+        ),
+        pit_fields=schema.pit_fields,
+        cell_key=key,
+        fetch=fetch,
+        **extra,
+    )
 
 
 def configure(
@@ -57,8 +125,6 @@ def configure(
     calls = []
 
     def registration(cap):
-        schema = default_registry(futures_v2=True).for_capability(cap)
-
         def key(row):
             return CoverageCell(cap, date.fromisoformat(str(row["day"])), row["subject"])
 
@@ -68,42 +134,10 @@ def configure(
             evidence = {}
             for cell in cells:
                 day = cell.day
-                symbol = "CFFEX.IF2502"
-                stamp = datetime.fromisoformat(shanghai(day.isoformat(), "09:00"))
-                if cap == BAR:
-                    row = {
-                        "open": 3000.0,
-                        "high": 3001.0,
-                        "low": 2999.0,
-                        "close": 3000.0,
-                        "settle": 3000.0,
-                        "volume": 100.0,
-                        "amount": 90000000.0,
-                        "amount_basis": "vendor_reported",
-                        "open_interest": 2000.0,
-                        "product": "CFFEX.IF",
-                    }
-                    stamp = datetime.fromisoformat(shanghai(day.isoformat(), "15:00"))
-                elif cap == CAT:
-                    row = {
-                        "product": "CFFEX.IF",
-                        "listing_date": date(2024, 6, 1),
-                        "maturity_date": date(2025, 2, 21),
-                        "multiplier": 300.0,
-                        "tick_size": 0.2,
-                    }
+                row, stamp = sample_row(cap, day)
+                if cap == CAT:
                     evidence[cell] = stamp
-                else:
-                    row = dict.fromkeys(schema.fields, 0.0)
-                    row.update(
-                        effective_from=day,
-                        effective_to=day,
-                        rate=0.0001,
-                        margin_rate_long=0.1,
-                        margin_rate_short=0.12,
-                        hedge_margin_rate_long=0.08,
-                        hedge_margin_rate_short=0.09,
-                    )
+                elif cap == TERMS:
                     if overnight and day == date(2025, 1, 3):
                         row["rate"] = 0.0002
                         stamp = datetime.fromisoformat(shanghai(day.isoformat(), overnight))
@@ -112,29 +146,10 @@ def configure(
                     elif bad:
                         row[bad] = None
                         row["missing"] = [bad]
-                row.update(
-                    day=day.isoformat(),
-                    symbol=symbol,
-                    subject=cell.symbol,
-                    known_at=stamp,
-                    timestamp=stamp,
-                    field_known_at=dict.fromkeys([*row, "symbol"], stamp),
-                )
-                output.append(row)
+                output.append(stamped(row, day, "CFFEX.IF2502", cell.symbol, stamp))
             return RowFetchResult(output, completeness=evidence)
 
-        return RowProviderSpec(
-            provider_id="sample-" + cap,
-            capability_id=cap,
-            fields=tuple(
-                f
-                for f in schema.fields
-                if f not in schema.conditional_fields or f == "amount_basis"
-            ),
-            pit_fields=schema.pit_fields,
-            cell_key=key,
-            fetch=fetch,
-        )
+        return sample_spec("sample-" + cap, cap, key, fetch)
 
     if SUPPORTED:
         plugins = {}
@@ -191,21 +206,26 @@ def test_refuse(tmp_path, monkeypatch, bad, prepare_only):
 
 
 @candidate
-@pytest.mark.parametrize("mode", ["selector", "lake", "legacy_cost"])
+@pytest.mark.parametrize("mode", ["selector", "lake", "lake_selector", "lake_empty", "legacy_cost"])
 def test_unsupported_paths_before_acquisition(tmp_path, monkeypatch, mode):
     path, calls = configure(tmp_path, monkeypatch)
     doc = yaml.safe_load(path.read_text())
-    if mode == "selector":
+    lake = {cap: {"root": "lake", "digest": "0" * 64} for cap in (CAT, TERMS)}
+    if mode in {"selector", "lake_selector"}:
         doc["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF%1"
-    elif mode == "lake":
-        doc["dal"]["lake_snapshots"] = {}
-    else:
+    if mode == "lake":
+        doc["dal"]["futures_v2"] = False
+    if mode.startswith("lake"):
+        doc["dal"]["lake_snapshots"] = {} if mode == "lake_empty" else lake
+    if mode == "legacy_cost":
         doc["dal"]["sources"].pop(TERMS)
         doc["dal"]["sources"]["execution-costs"] = ["fixture"]
     path.write_text(yaml.safe_dump(doc))
-    with pytest.raises(
-        (BatchError, ValueError), match="fixed physical|lake_snapshots|execution-terms"
-    ):
+    match = {
+        "lake": "lake_snapshots requires dal.futures_v2",
+        "lake_selector": "fixed physical futures contract",
+    }.get(mode, "fixed physical|lake_snapshots|execution-terms")
+    with pytest.raises((BatchError, ValueError), match=match):
         _prepare(tmp_path, path)
     assert not calls
 
@@ -263,3 +283,293 @@ def test_delayed_overnight_bar_refused(tmp_path, monkeypatch):
     assert report["status"] != "prepared" and "bar_timestamp" in report["error"]
     with pytest.raises(BatchError, match="bar_timestamp"):
         run(tmp_path, path)
+
+
+LAKE_DAYS = {
+    BAR: (date(2024, 12, 31), date(2025, 1, 2), date(2025, 1, 3)),
+    CAT: (date(2024, 12, 31), date(2025, 1, 2), date(2025, 1, 3)),
+    TERMS: (date(2024, 12, 31), date(2025, 1, 2), date(2025, 1, 3)),
+}
+
+
+def publish_lake(root, cap, contracts, days):
+    """Export sample rows through DAL and publish one immutable snapshot."""
+    from joseph_dal.contract_binding import ContractBinding
+    from joseph_dal.export import export_window
+    from joseph_dal.lake_snapshot import Cutover, LakeExport, publish_snapshot
+    from joseph_dal.row_registration import register_row_provider
+
+    registry = default_registry(futures_v2=True)
+    subject = {BAR: "CFFEX.IF2502", CAT: "CFFEX.IF", TERMS: None}[cap]
+
+    def fetch(cells):
+        output, evidence = [], {}
+        for cell in cells:
+            for symbol in contracts:
+                row, stamp = sample_row(cap, cell.day, symbol)
+                output.append(stamped(row, cell.day, symbol, cell.symbol, stamp))
+            if cap == CAT:
+                evidence[cell] = sample_row(cap, cell.day)[1]
+        return RowFetchResult(output, completeness=evidence)
+
+    def key(row):
+        return CoverageCell(cap, date.fromisoformat(str(row["day"])), row["subject"])
+
+    def sessions(cells):
+        return [
+            {
+                "day": c.day.isoformat(),
+                "symbol": None,
+                "is_trading": c.day.isoformat() in {d.isoformat() for d in days},
+                "known_at": c.day.isoformat() + "T00:00:00+00:00",
+            }
+            for c in cells
+        ]
+
+    calendar = RowProviderSpec(
+        provider_id="lake-calendar",
+        capability_id="trading-calendar",
+        fields=("is_trading",),
+        pit_fields=(),
+        cell_key=lambda row: CoverageCell("trading-calendar", date.fromisoformat(row["day"]), None),
+        fetch=sessions,
+    )
+    source = sample_spec("vendor-" + cap, cap, key, fetch)
+    providers = {
+        spec.provider_id: register_row_provider(spec, registry=registry)
+        for spec in (calendar, source)
+    }
+    root.mkdir()
+    doc = export_window(
+        source.provider_id,
+        cap,
+        start=days[0],
+        end=days[-1],
+        providers=providers,
+        symbols=[subject] if subject else None,
+        sources={"trading-calendar": [calendar.provider_id]},
+        lake_dir=root / "batch",
+        futures_v2=True,
+        contract_binding=(
+            ContractBinding({("CFFEX.IF", day): tuple(contracts) for day in days})
+            if cap == TERMS
+            else None
+        ),
+    )
+    fetched = datetime.fromisoformat("2025-01-04T00:00:00+00:00")
+    times = {r["record"]["revision_id"]: fetched for c in doc["chunks"] for r in c["revisions"]}
+    return publish_snapshot(
+        root,
+        [LakeExport(doc, times, "UTC", "units", "v1", "identity")],
+        [CoverageCell(cap, day, subject) for day in days],
+        cutover=Cutover("CFFEX", cap, None, days[-1], source.provider_id, "unused"),
+        parent=None,
+    )
+
+
+def lake_reader(cap):
+    """File-only reader matching DAL's lake reader identity checks."""
+    from functools import partial
+
+    from joseph_dal.lake_admission import LakeRows
+    from joseph_dal.lake_snapshot import snapshot_cell, snapshot_layout
+    from joseph_dal.row_provider import RowProviderFactory
+
+    name = "lake_" + cap.replace("-", "_")
+
+    def create(*, root, pin, futures_v2=False):
+        path = Path(root).resolve(strict=True)
+        fields, interval = snapshot_layout(path, pin, cap, futures_v2=futures_v2)
+        schema = default_registry(futures_v2=futures_v2).for_capability(cap)
+        return RowProviderSpec(
+            provider_id=name,
+            capability_id=cap,
+            fields=fields,
+            pit_fields=tuple(f for f in schema.pit_fields if f in fields),
+            source_identity=f"{name}.{pin}",
+            transports=("file",),
+            supported_intervals=(interval,) if interval is not None else (),
+            cell_key=partial(snapshot_cell, cap, futures_v2=futures_v2),
+            fetch=LakeRows(path, pin),
+        )
+
+    return RowProviderFactory(name, cap, create)
+
+
+def configure_lake(tmp_path, monkeypatch, *, contracts=None, days=None, **kwargs):
+    """Serve the fixed contract's bars, catalog and terms only from pinned lake snapshots."""
+    path, calls = configure(tmp_path, monkeypatch, **kwargs)
+    doc = yaml.safe_load(path.read_text())
+    contracts = {BAR: ("CFFEX.IF2502",), CAT: CONTRACTS, TERMS: CONTRACTS} | (contracts or {})
+    lake = {}
+    for cap in (BAR, CAT, TERMS):
+        root = tmp_path / ("lake-" + cap)
+        pin = publish_lake(root, cap, contracts[cap], (days or {}).get(cap, LAKE_DAYS[cap]))
+        reader = lake_reader(cap)
+        weight_stub.DAL_PROVIDERS[reader.provider_id] = reader
+        doc["dal"]["sources"][cap] = [reader.provider_id]
+        doc["dal"].setdefault("providers", {})[reader.provider_id] = {
+            "root": str(root),
+            "pin": pin,
+            "futures_v2": True,
+        }
+        lake[cap] = {"root": str(root), "digest": pin}
+    doc["dal"]["lake_snapshots"] = lake
+    path.write_text(yaml.safe_dump(doc))
+    return path, calls
+
+
+CONTRACTS = ("CFFEX.IF2502", "CFFEX.IF2503")
+
+
+def ledger(result):
+    tables = result.instances["strategy-1"].tables
+    return {name: tables[name].to_pylist() for name in ("fills", "positions")}
+
+
+@candidate
+def test_lake_fixed_contract_replays_offline(tmp_path, monkeypatch):
+    import joseph_dal
+
+    monkeypatch.setattr(weight_stub.WeightStub, "decision_timing", "next_open")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    baseline = ledger(run(plain, configure(plain, monkeypatch)[0]))
+
+    path, calls = configure_lake(tmp_path, monkeypatch)
+    admitted = {}
+    requests = []
+    original = joseph_dal.admit_capabilities
+
+    def spy(request):
+        result = original(request)
+        for cap, window in result.windows.items():
+            admitted.setdefault(cap, window.candidates[0].result.manifest)
+        if request.lake_snapshots:
+            requests.append(request)
+        return result
+
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", spy)
+    report = _prepare(tmp_path, path)
+    assert report["status"] == "prepared", report.get("error")
+    assert {BAR, CAT, TERMS} <= set(admitted)
+    terms = next(r for r in requests if TERMS in r.demands)
+    assert set(terms.lake_snapshots) == {CAT, TERMS} == set(terms.sources)
+    assert terms.context.contract_binding is None
+    assert terms.context.catalog_products == frozenset({"CFFEX.IF"})
+    days = {date(2025, 1, 2), date(2025, 1, 3)}
+    # Each pin is narrowed to the request's demand within the wider snapshot.
+    assert {c.day for c in terms.lake_snapshots[TERMS].scope} == days
+    assert {c.day for c in terms.lake_snapshots[CAT].scope} == days
+    assert all(r.read_policy == "local_first" and r.authority is None for r in requests)
+
+    doc = yaml.safe_load(path.read_text())
+    manifests = {}
+    for cap, manifest in admitted.items():
+        target = tmp_path / f"{cap}.manifest.json"
+        target.write_text(json.dumps(manifest, default=str))
+        manifests[cap] = str(target)
+    doc["dal"]["replay_manifests"] = manifests
+    doc["dal"].pop("cache_dir", None)
+    path.write_text(yaml.safe_dump(doc))
+    requests.clear()
+    replayed = ledger(run(tmp_path, path, "lake-replay"))
+    assert requests and all(r.read_policy == "strict_local" for r in requests)
+    assert all(r.cache_dir is None for r in requests)
+    assert replayed == baseline
+    assert replayed["fills"] and replayed["positions"]
+    assert not calls
+
+
+@candidate
+@pytest.mark.parametrize(
+    "contracts,match",
+    [
+        # The catalog binds only the wrong contract, so terms validation lacks the target.
+        ({CAT: ("CFFEX.IF2503",), TERMS: ("CFFEX.IF2503",)}, "IF2502"),
+        # The catalog binds the target but the terms snapshot does not hold its rows.
+        ({TERMS: ("CFFEX.IF2503",)}, "lake_execution_terms"),
+    ],
+)
+def test_lake_refuses_missing_target_contract(tmp_path, monkeypatch, contracts, match):
+    path, calls = configure_lake(tmp_path, monkeypatch, contracts=contracts)
+    report = _prepare(tmp_path, path)
+    assert report["status"] != "prepared" and match in report["error"]
+    with pytest.raises(BatchError, match=match):
+        run(tmp_path, path)
+    assert not calls
+
+
+@candidate
+@pytest.mark.parametrize(
+    "mix,match",
+    [
+        ("authority", "authority"),
+        ("revisions", "dal.revisions"),
+        ("expected_records", "dal.expected_records"),
+        ("terms_only", "partial snapshot coverage"),
+        ("two_contracts", "single fixed physical"),
+    ],
+)
+def test_lake_refuses_mixed_config(tmp_path, monkeypatch, mix, match):
+    path, calls = configure_lake(tmp_path, monkeypatch)
+    doc = yaml.safe_load(path.read_text())
+    dal = doc["dal"]
+    if mix == "authority":
+        dal["sources"]["future-contract-authority"] = ["fixture"]
+    elif mix == "revisions":
+        dal["revisions"] = {"future-bar-minute": [str(tmp_path)]}
+    elif mix == "expected_records":
+        dal["expected_records"] = {"future-bar-minute": str(tmp_path / "record.json")}
+    elif mix == "terms_only":
+        dal["lake_snapshots"].pop(CAT)
+    else:
+        doc["strategies"][0]["params"]["additional_instruments"] = ["CFFEX.IF2503"]
+    path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(ConfigError, match=match):
+        load_config(path, start="2025-01-02", end="2025-01-03")
+    assert not calls
+
+
+@candidate
+def test_lake_refuses_explicit_binding_and_unpinned_inputs(tmp_path, monkeypatch):
+    from joseph_dal import AdmissionContext, ContractBinding
+
+    from joseph_mini.batch_admission import AdmissionState
+
+    path, _ = configure_lake(tmp_path, monkeypatch)
+    state = AdmissionState(
+        config=load_config(path, start="2025-01-02", end="2025-01-03"),
+        providers={},
+        base_dir=tmp_path,
+        cache_dir=None,
+        manifests={},
+    )
+    day = date(2025, 1, 2)
+    demands = {CAT: (CoverageCell(CAT, day, "CFFEX.IF"),), TERMS: (CoverageCell(TERMS, day, None),)}
+    options = {
+        "allow_partial": False,
+        "required_demands": None,
+        "capability_contexts": None,
+        "cache_dir": None,
+        "expected_records": {},
+    }
+    bound = AdmissionContext(contract_binding=ContractBinding({("CFFEX.IF", day): ("X",)}))
+    with pytest.raises(BatchError, match="explicit contract binding"):
+        state._request(demands, tmp_path, context=bound, **options)
+    mixed = {**demands, "future-bar-minute": (CoverageCell("future-bar-minute", day, "IF", 5),)}
+    with pytest.raises(BatchError, match="partial snapshot coverage for future-bar-minute"):
+        state._request(mixed, tmp_path, context=None, **options)
+    request = state._request(demands, tmp_path, context=None, **options)
+    assert {cap: pin.scope for cap, pin in request.lake_snapshots.items()} == {
+        cap: frozenset(cells) for cap, cells in demands.items()
+    }
+
+
+@candidate
+def test_lake_refuses_demand_outside_snapshot(tmp_path, monkeypatch):
+    days = {BAR: (date(2025, 1, 2), date(2025, 1, 3))}
+    path, calls = configure_lake(tmp_path, monkeypatch, days=days)
+    report = _prepare(tmp_path, path)
+    assert report["status"] != "prepared" and "future-bar" in report["error"]
+    assert not calls

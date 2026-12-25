@@ -108,6 +108,7 @@ def admit_terms(
     from joseph_mini.batch import _merged_events
 
     days = {cell.day for cell in cost_cells if cell.day is not None}
+    config = state.config
     strategy = planned.strategy
     opens = _overnight_opens(planned, state, work_dir, cache_dir, days)
     symbols = instruments(strategy)
@@ -125,23 +126,37 @@ def admit_terms(
         for product, day in binding.by_product_day
     }
     term_cells = {CoverageCell(TERMS, day, None) for day in days}
-    rows = {}
-    for capability, cells in ((FUTURE_CONTRACT_CATALOG, cat_cells), (TERMS, term_cells)):
-        context = state.context_for(
-            days,
-            instrument_kind="futures",
-            contract_binding=binding if capability == TERMS else None,
-        )
-        provider, admitted = state.admit_cached(
-            capability,
-            cells,
-            work_dir=work_dir / capability,
+    demands = {FUTURE_CONTRACT_CATALOG: cat_cells, TERMS: term_cells}
+    admitted: dict[str, tuple[str, Any]] = {}
+    if TERMS in (config.dal.lake_snapshots or {}):
+        # DAL binds each session's contracts from the pinned catalog in the same request.
+        admitted = state.admit_group(
+            demands,
+            work_dir / TERMS,
             cache_dir=cache_dir,
-            context=context,
-            allow_manifest_subset=True,
+            context=state.context_for(
+                days, instrument_kind="futures", catalog_products=frozenset(by_product)
+            ),
         )
-        provenance.append(state.read_provenance(capability, provider, admitted))
-        with closing(_merged_events(capability, admitted, cells)) as stream:
+    for capability, cells in demands.items():
+        if capability not in admitted:
+            admitted[capability] = state.admit_cached(
+                capability,
+                cells,
+                work_dir=work_dir / capability,
+                cache_dir=cache_dir,
+                context=state.context_for(
+                    days,
+                    instrument_kind="futures",
+                    contract_binding=binding if capability == TERMS else None,
+                ),
+                allow_manifest_subset=True,
+            )
+    rows = {}
+    for capability, cells in demands.items():
+        provider, result = admitted[capability]
+        provenance.append(state.read_provenance(capability, provider, result))
+        with closing(_merged_events(capability, result, cells)) as stream:
             rows[capability] = [row for _, row in stream]
     try:
         result = FuturesTerms(
