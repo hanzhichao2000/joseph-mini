@@ -407,17 +407,24 @@ def test_feed_gap_skips_its_boundaries_with_reason_and_resumes_after(tmp_path, m
     }
 
 
-def test_timed_flatten_during_a_feed_gap_uses_the_last_visible_bar(tmp_path, monkeypatch):
+def test_timed_flatten_during_a_feed_gap_is_submitted_at_fire_and_fills_at_next_open(
+    tmp_path, monkeypatch
+):
     clocks = ("10:30", "10:31", "13:05", "15:00")
     path = build(tmp_path, monkeypatch, clocks=clocks, params={"scenario": "flatten"})
     instance = run(tmp_path, path)
     flatten = [r for r in instance.tables["decisions"].to_pylist() if r["target_quantity"] == 0]
     assert [r["timestamp"] for r in flatten] == [shanghai(DAY, "13:01:30")]
-    # No bar is visible between 10:31 and 13:05; the close waits for the first later open.
+    # No bar arrives between 10:31 and 13:05: the flatten is still submitted at the fire
+    # time and waits for the first later open instead of failing or being backfilled.
+    (close,) = [o for o in instance.tables["orders"].to_pylist() if o["offset"] == "CLOSE"]
+    assert close["submitted_at"] == local("13:01:30")
+    assert close["placed_at"] == close["filled_at"] == local("13:05")
     assert fills_of(instance) == [
         (CONTRACTS[0], local("10:31"), 1001.0),
         (CONTRACTS[0], local("13:05"), 1002.0),
     ]
+    assert instance.tables["positions"].num_rows == 0
 
 
 def test_timed_flatten_without_a_later_bar_is_not_placed_with_reason(tmp_path, monkeypatch):
