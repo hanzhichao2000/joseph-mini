@@ -519,3 +519,40 @@ def test_failed_event_stops_the_run_clock():
     ):
         with pytest.raises(RunClockError, match="stopped: event .* failed"):
             operation()
+
+
+def test_weight_timers_carry_cancels_and_number_decisions_per_day():
+    from joseph_mini.batch_timers import WeightTimers
+
+    days = [date(2025, 1, 2), date(2025, 1, 3)]
+    seen = []
+
+    class Strategy:
+        def decide_timer(self, invocation, view):
+            seen.append(invocation.identity)
+            if invocation.subscription_id == "a":
+                return TimerDecision(cancel=("b",))
+            return {"IF": 0.1, "IH": 0.2}
+
+    host = WeightTimers(
+        Strategy(),
+        (
+            TimerSubscription("a", "once", at=at(days[0], 10, 30)),
+            TimerSubscription("b", "periodic", every=timedelta(hours=1)),
+        ),
+        DAY_SESSIONS,
+        calendar(days[0] - timedelta(days=7), days[1]),
+        1,
+    )
+    rows = [
+        {"symbol": symbol, "timestamp": at(days[0], 10, 30), "open": 1.0, "close": 1.0}
+        for symbol in ("IF", "IH")
+    ]
+    for day in days:
+        host.day(day, rows if day == days[0] else [], lambda at: None)
+    assert seen == ["a@2025-01-02T10:30:00+08:00", "b@2025-01-02T10:30:00+08:00"]
+    assert [item["decision_id"] for item in host.decisions] == ["2025-01-02#0", "2025-01-02#1"]
+    assert {r["reason"] for r in host.not_executed if r["status"] == "cancelled"} == {
+        "cancelled at 2025-01-02T10:30:00+08:00"
+    }
+    assert any(r["boundary"].startswith("2025-01-03") for r in host.not_executed)

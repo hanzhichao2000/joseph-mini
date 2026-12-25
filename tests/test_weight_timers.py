@@ -144,6 +144,12 @@ def test_weight_timers_enter_and_exit_a_daily_resolved_product_at_the_next_open(
         ("IF", 0.3),
         ("IF", 0.0),
     ]
+    assert [d["decision_id"] for d in decisions] == [
+        "2025-01-02#0",
+        "2025-01-02#1",
+        "2025-01-03#0",
+        "2025-01-03#1",
+    ]
     first = json.loads(decisions[0]["payload"])
     assert first["subscription_id"] == "entry"
     assert first["scheduled_time"] == first["fired_time"] == "2025-01-02T13:01:00+08:00"

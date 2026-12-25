@@ -357,6 +357,10 @@ def _weight_targets(result: Any) -> TimerDecision:
     return TimerDecision(targets)
 
 
+def _cancels(record: Mapping[str, Any]) -> bool:
+    return record["status"] == "fired" and bool(record.get("cancel"))
+
+
 @dataclass
 class WeightTimers:
     """Replay one weight strategy's timers day by day over its admitted clock rows.
@@ -376,6 +380,8 @@ class WeightTimers:
     ledger: dict[str, Mapping[str, Any]] = field(default_factory=dict)
     decisions: list[dict[str, Any]] = field(default_factory=list)
     not_executed: list[dict[str, Any]] = field(default_factory=list)
+    _counts: dict[date, int] = field(default_factory=dict, init=False, repr=False)
+    _carry: dict[str, Mapping[str, Any]] | None = field(default=None, init=False, repr=False)
 
     @property
     def warnings(self) -> list[dict[str, Any]]:
@@ -397,19 +403,35 @@ class WeightTimers:
                 views[at] = view(at)
             return _weight_targets(self.strategy.decide_timer(invocation, views[at]))
 
-        replay = TimerReplay(
-            self.subscriptions,
-            sessions=self.sessions,
-            calendar=self.calendar,
-            start=day,
-            end=day,
-            decide=decide,
-            submit=lambda at, batch: submitted.append((at, batch)),
-            bars=_bar_inputs(rows, {self.interval}),
-            ledger=self.ledger,
-            resolve=self.resolve,
-            target_interval=step,
-        )
+        bars = _bar_inputs(rows, {self.interval})
+
+        def replay_with(ledger: Mapping[str, Mapping[str, Any]]) -> TimerReplay:
+            return TimerReplay(
+                self.subscriptions,
+                sessions=self.sessions,
+                calendar=self.calendar,
+                start=day,
+                end=day,
+                decide=decide,
+                submit=lambda at, batch: submitted.append((at, batch)),
+                bars=bars,
+                ledger=ledger,
+                resolve=self.resolve,
+                target_interval=step,
+            )
+
+        # Hand the replay only the records it can read: fired records carrying cancels and
+        # records of this window's own boundaries, not the whole accumulated ledger.
+        if self._carry is None:
+            self._carry = {k: v for k, v in self.ledger.items() if _cancels(v)}
+        replay = replay_with(self._carry)
+        restored = {
+            identity: self.ledger[identity]
+            for identity in (planned.invocation.identity for planned in replay.plan)
+            if identity in self.ledger and identity not in self._carry
+        }
+        if restored:
+            replay = replay_with({**self._carry, **restored})
         grid = set(replay.period_ends(step))
         for planned in replay.plan:
             boundary = planned.invocation.boundary
@@ -423,7 +445,9 @@ class WeightTimers:
         except TimerReplayError as exc:
             raise BatchError(f"timer replay failed: {exc}") from exc
         finally:
-            self.ledger = dict(replay.ledger)
+            window = replay.ledger
+            self.ledger.update(window)
+            self._carry.update((k, v) for k, v in window.items() if _cancels(v))
         self.not_executed.extend(_summary(r) for r in records if r["status"] != "fired")
         zone = ZoneInfo(self.sessions.timezone)
         decisions: list[WeightDecision] = []
@@ -432,7 +456,8 @@ class WeightTimers:
             for invocation, targets in batch:
                 record = self.ledger[invocation.identity]
                 for symbol, weight in sorted(targets.items()):
-                    index = sum(item["trading_date"] == day for item in self.decisions)
+                    index = self._counts.get(day, 0)
+                    self._counts[day] = index + 1
                     self.decisions.append(
                         {
                             "decision_id": f"{day.isoformat()}#{index}",
