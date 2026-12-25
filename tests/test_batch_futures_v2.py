@@ -199,28 +199,31 @@ def test_refuse(tmp_path, monkeypatch, bad, prepare_only):
         assert bad in str(error.value)
 
 
-@pytest.mark.parametrize("mode", ["selector", "lake", "lake_selector", "lake_empty", "legacy_cost"])
+@pytest.mark.parametrize(
+    "mode", ["unpinned_selector", "retired_field", "retired_field_empty", "legacy_cost"]
+)
 def test_unsupported_paths_before_acquisition(tmp_path, monkeypatch, mode):
     path, calls = configure(tmp_path, monkeypatch)
     doc = yaml.safe_load(path.read_text())
-    lake = {cap: {"root": "lake", "digest": "0" * 64} for cap in (CAT, TERMS)}
-    if mode in {"selector", "lake_selector"}:
+    if mode == "unpinned_selector":
         doc["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF%1"
-    if mode == "selector":
-        doc["universe"] = {"plugins": ["futures"], "filters": {}}
-    if mode == "lake":
-        lake["spot-bar"] = {"root": "lake", "digest": "0" * 64}
-    if mode.startswith("lake"):
-        doc["dal"]["lake_snapshots"] = {} if mode == "lake_empty" else lake
-    if mode == "legacy_cost":
+    elif mode == "retired_field":
+        doc["dal"]["lake_snapshots"] = {
+            CAT: {"root": "snap", "digest": "0" * 64},
+            TERMS: {"root": "snap", "digest": "0" * 64},
+        }
+    elif mode == "retired_field_empty":
+        doc["dal"]["lake_snapshots"] = {}
+    elif mode == "legacy_cost":
         doc["dal"]["sources"].pop(TERMS)
         doc["dal"]["sources"]["execution-costs"] = ["fixture"]
     path.write_text(yaml.safe_dump(doc))
     match = {
-        "lake": "lake_snapshots does not support spot-bar",
-        "selector": "single fixed physical futures contract",
-        "lake_selector": "fixed physical futures contract",
-    }.get(mode, "fixed physical|lake_snapshots|execution-terms")
+        "unpinned_selector": "selector requires an activated Universe plugin",
+        "retired_field": "Extra inputs are not permitted",
+        "retired_field_empty": "Extra inputs are not permitted",
+        "legacy_cost": "fixed physical|execution-terms",
+    }[mode]
     with pytest.raises((BatchError, ValueError), match=match):
         _prepare(tmp_path, path)
     assert not calls
@@ -358,23 +361,22 @@ def publish_lake(root, cap, contracts, days):
     )
 
 
-def lake_reader(cap):
-    """File-only reader matching DAL's lake reader identity checks."""
+CONTRACTS = ("CFFEX.IF2502", "CFFEX.IF2503")
+
+
+def snap_reader(cap):
+    """File-only snapshot reader factory with explicit snapshot evidence metadata."""
     from functools import partial
 
     from joseph_dal.lake_admission import LakeRows
     from joseph_dal.lake_snapshot import snapshot_cell, snapshot_layout
     from joseph_dal.row_provider import RowProviderFactory
 
-    name = "lake_" + cap.replace("-", "_")
+    name = "snap_" + cap.replace("-", "_")
 
     def create(*, root, pin):
         path = Path(root).resolve(strict=True)
-        fields, interval = snapshot_layout(
-            path,
-            pin,
-            cap,
-        )
+        fields, interval = snapshot_layout(path, pin, cap)
         schema = default_registry().for_capability(cap)
         return RowProviderSpec(
             provider_id=name,
@@ -384,39 +386,222 @@ def lake_reader(cap):
             source_identity=f"{name}.{pin}",
             transports=("file",),
             supported_intervals=(interval,) if interval is not None else (),
-            cell_key=partial(
-                snapshot_cell,
-                cap,
-            ),
+            cell_key=partial(snapshot_cell, cap),
             fetch=LakeRows(path, pin),
+            evidence_type="snapshot",
+            evidence_ref={"root": str(path), "pin": pin},
         )
 
     return RowProviderFactory(name, cap, create)
 
 
-def configure_lake(tmp_path, monkeypatch, *, contracts=None, days=None, **kwargs):
-    """Serve the fixed contract's bars, catalog and terms only from pinned lake snapshots."""
-    path, calls = configure(tmp_path, monkeypatch, **kwargs)
-    doc = yaml.safe_load(path.read_text())
-    contracts = {BAR: ("CFFEX.IF2502",), CAT: CONTRACTS, TERMS: CONTRACTS} | (contracts or {})
-    lake = {}
+def _merge_receipt_roles(manifests):
+    from joseph_dal.manifest_replay import role_from_preflight_manifest
+
+    from joseph_mini.batch_admission import scope_rows
+
+    grouped = {}
+    claimed = set()
+    for manifest in manifests:
+        if manifest.get("status") != "success":
+            continue
+        for ref in role_from_preflight_manifest(manifest)["revisions"]:
+            key = (ref["root"], ref["revision_id"], ref["content_digest"])
+            cells = set()
+            for item in ref["scope"]:
+                cells.add(
+                    CoverageCell(
+                        item["capability_id"],
+                        date.fromisoformat(item["day"]) if item["day"] else None,
+                        item.get("symbol"),
+                        item.get("interval"),
+                    )
+                )
+            fresh = cells - claimed
+            if not fresh:
+                continue
+            claimed.update(fresh)
+            grouped.setdefault(key, set()).update(fresh)
+    return {
+        "revisions": [
+            {
+                "root": root,
+                "revision_id": revision_id,
+                "content_digest": digest,
+                "scope": scope_rows(cells),
+            }
+            for (root, revision_id, digest), cells in sorted(grouped.items())
+        ]
+    }
+
+
+def _write_bundle(path, roles):
+    from joseph_dal.manifest_replay import write_bundle_manifest
+
+    ref = write_bundle_manifest(path, roles)
+    return ref, {"path": str(ref.path), "sha256": ref.sha256}
+
+
+def configure_bundle(
+    tmp_path,
+    monkeypatch,
+    *,
+    contracts=None,
+    days=None,
+    label="bundle",
+    **kwargs,
+):
+    """Pin BAR/CAT/TERMS to snapshot roles and other capabilities to local receipt roles."""
+    root_dir = tmp_path / f"work-{label}"
+    root_dir.mkdir(parents=True, exist_ok=True)
+    base_path, _ = configure(root_dir, monkeypatch, **kwargs)
+    path = root_dir / "config.yaml"
+    doc = yaml.safe_load(base_path.read_text())
+
+    seed_dir = tmp_path / f"seed-{label}"
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    seed_path, _ = configure(seed_dir, monkeypatch, **kwargs)
+
+    import joseph_dal
+
+    seed_manifests = {}
+    original = joseph_dal.admit_capabilities
+
+    def seed_spy(request):
+        result = original(request)
+        for cap, window in result.windows.items():
+            for candidate in window.candidates:
+                seed_manifests.setdefault(cap, []).append(candidate.result.manifest)
+        return result
+
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", seed_spy)
+    try:
+        report = _prepare(seed_dir, seed_path)
+        assert report["status"] == "prepared", report.get("error")
+        run(seed_dir, seed_path)
+    finally:
+        monkeypatch.setattr(joseph_dal, "admit_capabilities", original)
+
+    monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_DATA", str(tmp_path / "rows.json"))
+
+    selected_contracts = {
+        BAR: ("CFFEX.IF2502",),
+        CAT: CONTRACTS,
+        TERMS: CONTRACTS,
+    }
+    for cap, symbols in (contracts or {}).items():
+        selected_contracts[cap] = symbols
+
+    roles = {
+        cap: _merge_receipt_roles(items)
+        for cap, items in seed_manifests.items()
+        if cap not in (BAR, CAT, TERMS)
+    }
+
+    fbm = "future-bar-minute"
+
+    def minute_key(row):
+        return CoverageCell(fbm, date.fromisoformat(str(row["day"])), row["symbol"], 5)
+
+    def minute_fetch(cells):
+        out = []
+        for cell in cells:
+            symbol = cell.symbol if "." in (cell.symbol or "") else "CFFEX.IF2502"
+            for clock in ("09:35", "15:00"):
+                stamp_iso = shanghai(cell.day.isoformat(), clock)
+                row = {
+                    "bar_timestamp": stamp_iso,
+                    "instrument": symbol,
+                    "open": 3000.0,
+                    "high": 3000.0,
+                    "low": 3000.0,
+                    "close": 3000.0,
+                    "volume": 100.0,
+                    "interval": 5,
+                }
+                stamped_row = stamped(
+                    row, cell.day, symbol, symbol, datetime.fromisoformat(stamp_iso)
+                )
+                stamped_row["bar_timestamp"] = stamp_iso
+                out.append(stamped_row)
+        return RowFetchResult(out)
+
+    minute_spec = sample_spec(
+        "sample-physical-minute",
+        fbm,
+        minute_key,
+        minute_fetch,
+        supported_intervals=(5,),
+    )
+    weight_stub.DAL_PROVIDERS[minute_spec.provider_id] = minute_spec
+    doc["dal"]["sources"][fbm] = [minute_spec.provider_id]
+
+    from importlib import import_module
+
+    from joseph_mini.batch import batch_sources
+    from joseph_mini.batch_admission import AdmissionState
+
+    direct_doc = dict(doc)
+    direct_doc["dal"] = {k: v for k, v in doc["dal"].items() if k != "manifest"}
+    direct_doc["dal"]["cache_dir"] = str(tmp_path / f"minute-cache-{label}")
+    direct_yaml = tmp_path / f"direct-minute-{label}.yaml"
+    direct_yaml.write_text(yaml.safe_dump(direct_doc), encoding="utf-8")
+    direct_cfg = load_config(direct_yaml, start="2025-01-02", end="2025-01-03")
+    modules = [import_module(name) for name in direct_cfg.plugins]
+    direct_providers, _ = batch_sources(direct_cfg, modules, None)
+    minute_state = AdmissionState(
+        config=direct_cfg,
+        providers=direct_providers,
+        base_dir=tmp_path,
+        cache_dir=direct_cfg.dal.cache_dir,
+        manifests={},
+    )
+    physical_minute_days = (date(2024, 12, 31), date(2025, 1, 2), date(2025, 1, 3))
+    physical_minute_cells = {
+        CoverageCell(fbm, day, "CFFEX.IF2502", 5) for day in physical_minute_days
+    }
+    _, minute_preflight = minute_state.admit_single(
+        fbm, physical_minute_cells, tmp_path / f"minute-seed-{label}"
+    )
+    roles[fbm] = _merge_receipt_roles([minute_preflight.manifest])
+
+    pins = {}
+    doc["dal"]["providers"] = dict(doc["dal"].get("providers", {}))
+    doc["dal"]["sources"][fbm] = [minute_spec.provider_id]
     for cap in (BAR, CAT, TERMS):
-        root = tmp_path / ("lake-" + cap)
-        pin = publish_lake(root, cap, contracts[cap], (days or {}).get(cap, LAKE_DAYS[cap]))
-        reader = lake_reader(cap)
+        cap_days = (days or {}).get(cap, LAKE_DAYS[cap])
+        subject = {BAR: "CFFEX.IF2502", CAT: "CFFEX.IF", TERMS: None}[cap]
+        snap_root = tmp_path / f"snapshot-{label}-{cap}"
+        pin = publish_lake(snap_root, cap, selected_contracts[cap], cap_days)
+        reader = snap_reader(cap)
         weight_stub.DAL_PROVIDERS[reader.provider_id] = reader
+        roles[cap] = {
+            "root": str(snap_root),
+            "pin": pin,
+            "scope": [
+                {
+                    "capability_id": cap,
+                    "day": day.isoformat(),
+                    "symbol": subject,
+                }
+                for day in cap_days
+            ],
+        }
+        pins[cap] = pin
         doc["dal"]["sources"][cap] = [reader.provider_id]
-        doc["dal"].setdefault("providers", {})[reader.provider_id] = {
-            "root": str(root),
+        doc["dal"]["providers"][reader.provider_id] = {
+            "root": str(snap_root),
             "pin": pin,
         }
-        lake[cap] = {"root": str(root), "digest": pin}
-    doc["dal"]["lake_snapshots"] = lake
-    path.write_text(yaml.safe_dump(doc))
-    return path, calls
 
-
-CONTRACTS = ("CFFEX.IF2502", "CFFEX.IF2503")
+    ref, manifest_ref = _write_bundle(
+        tmp_path / f"bundle-{label}.json",
+        {cap: roles[cap] for cap in sorted(roles)},
+    )
+    doc["dal"]["manifest"] = manifest_ref
+    doc["dal"].pop("cache_dir", None)
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    return path, ref, pins
 
 
 def ledger(result):
@@ -424,7 +609,21 @@ def ledger(result):
     return {name: tables[name].to_pylist() for name in ("fills", "positions")}
 
 
-def test_lake_fixed_contract_replays_offline(tmp_path, monkeypatch):
+def test_src_has_no_legacy_snapshot_special_cases():
+    import joseph_mini
+    from joseph_mini.batch_config import DalConfig
+
+    root = Path(joseph_mini.__file__).resolve().parent
+    sources = list(root.glob("*.py"))
+    assert sources
+    for file in sources:
+        text = file.read_text(encoding="utf-8")
+        for forbidden in ("lake_snapshots", "LakePin", "LakeRows"):
+            assert forbidden not in text, f"{file.name} references {forbidden}"
+    assert "lake_snapshots" not in DalConfig.model_fields
+
+
+def test_manifest_snapshot_fixed_contract_replays_offline(tmp_path, monkeypatch):
     import joseph_dal
 
     monkeypatch.setattr(weight_stub.WeightStub, "decision_timing", "next_open")
@@ -432,161 +631,173 @@ def test_lake_fixed_contract_replays_offline(tmp_path, monkeypatch):
     plain.mkdir()
     baseline = ledger(run(plain, configure(plain, monkeypatch)[0]))
 
-    # Seed the shared cache with vendor revisions whose fee rate differs from the lake.
-    seed_path, seed_calls = configure(tmp_path, monkeypatch, rate=0.0005)
-    assert _prepare(tmp_path, seed_path)["status"] == "prepared"
-    assert {cap for cap, _ in seed_calls} >= {BAR, CAT, TERMS}
-    assert any((tmp_path / "prepare-work" / "cache").rglob("*"))
+    path, ref, pins = configure_bundle(tmp_path, monkeypatch)
+    digest_before = Path(ref.path).read_bytes()
 
-    path, calls = configure_lake(tmp_path, monkeypatch)
-    pins = {
-        cap: v["digest"]
-        for cap, v in yaml.safe_load(path.read_text())["dal"]["lake_snapshots"].items()
-    }
-    admitted = {}
     requests = []
     served = {}
     original = joseph_dal.admit_capabilities
 
     def spy(request):
         result = original(request)
-        for cap, window in result.windows.items():
-            admitted.setdefault(cap, window.candidates[0].result.manifest)
-        if request.lake_snapshots:
-            requests.append(request)
-            for cap in request.lake_snapshots:
-                served.setdefault(cap, set()).add(result.provenance[cap]["lake_snapshot"])
+        requests.append(request)
+        for cap in (BAR, CAT, TERMS):
+            if cap in result.windows:
+                snapshot = result.provenance[cap].get("lake_snapshot")
+                if snapshot is not None:
+                    served.setdefault(cap, set()).add(snapshot)
         return result
 
     monkeypatch.setattr(joseph_dal, "admit_capabilities", spy)
     report = _prepare(tmp_path, path)
     assert report["status"] == "prepared", report.get("error")
-    assert {BAR, CAT, TERMS} <= set(admitted)
-    terms = next(r for r in requests if TERMS in r.demands)
-    assert set(terms.lake_snapshots) == {CAT, TERMS} == set(terms.sources)
-    assert terms.context.contract_binding is None
-    assert terms.context.catalog_products == frozenset({"CFFEX.IF"})
-    days = {date(2025, 1, 2), date(2025, 1, 3)}
-    # Each pin is narrowed to the request's demand within the wider snapshot.
-    assert {c.day for c in terms.lake_snapshots[TERMS].scope} == days
-    assert {c.day for c in terms.lake_snapshots[CAT].scope} == days
-    assert all(r.read_policy == "local_first" and r.authority is None for r in requests)
+    assert {BAR, CAT, TERMS} <= set(report["capabilities"])
+    assert report["capabilities"][TERMS]["cells"] == 2
+
+    bundle_requests = [r for r in requests if r.manifest is not None]
+    assert bundle_requests
+    terms_requests = [r for r in bundle_requests if TERMS in r.demands]
+    assert terms_requests
+    for terms_req in terms_requests:
+        assert set(terms_req.demands) == {CAT, TERMS}
+        assert terms_req.context.contract_binding is None
+        assert terms_req.context.instrument_kind == "futures"
+        assert terms_req.context.catalog_products == frozenset({"CFFEX.IF"})
+        assert terms_req.context.session_days >= {date(2025, 1, 2), date(2025, 1, 3)}
+    for request in bundle_requests:
+        assert request.manifest.sha256 == ref.sha256
+        assert request.read_policy == "strict_local"
+        assert request.authority is None
+        assert not request.lake_snapshots
+        assert not request.revisions and not request.replay_manifests
     assert served == {cap: {pins[cap]} for cap in (BAR, CAT, TERMS)}
 
-    doc = yaml.safe_load(path.read_text())
-    manifests = {}
-    for cap, manifest in admitted.items():
-        target = tmp_path / f"{cap}.manifest.json"
-        target.write_text(json.dumps(manifest, default=str))
-        manifests[cap] = str(target)
-    doc["dal"]["replay_manifests"] = manifests
-    doc["dal"].pop("cache_dir", None)
-    path.write_text(yaml.safe_dump(doc))
+    prepared_demands = {
+        cap: frozenset(cell for request in bundle_requests for cell in request.demands.get(cap, ()))
+        for cap in (BAR, CAT, TERMS)
+    }
     requests.clear()
-    replayed = ledger(run(tmp_path, path, "lake-replay"))
-    assert requests and all(r.read_policy == "strict_local" for r in requests)
-    assert all(r.cache_dir is None for r in requests)
+    replayed = ledger(run(tmp_path, path, "manifest-run"))
+    runtime_requests = [request for request in requests if request.manifest is not None]
+    assert runtime_requests
+    runtime_demands = {
+        cap: frozenset(
+            cell for request in runtime_requests for cell in request.demands.get(cap, ())
+        )
+        for cap in (BAR, CAT, TERMS)
+    }
+    assert prepared_demands == runtime_demands
     assert replayed == baseline
     assert replayed["fills"] and replayed["positions"]
-    assert served == {cap: {pins[cap]} for cap in (BAR, CAT, TERMS)}
-    # The seeded vendor providers stay registered but are never fetched in lake mode.
-    assert not calls
+    assert Path(ref.path).read_bytes() == digest_before
 
 
 @pytest.mark.parametrize(
-    "contracts,match",
+    "contracts",
     [
-        # The catalog binds only the wrong contract, so terms validation lacks the target.
-        ({CAT: ("CFFEX.IF2503",), TERMS: ("CFFEX.IF2503",)}, "IF2502"),
-        # The catalog binds the target but the terms snapshot does not hold its rows.
-        ({TERMS: ("CFFEX.IF2503",)}, "lake_execution_terms"),
+        {CAT: ("CFFEX.IF2503",), TERMS: ("CFFEX.IF2503",)},
+        {TERMS: ("CFFEX.IF2503",)},
     ],
 )
-def test_lake_refuses_missing_target_contract(tmp_path, monkeypatch, contracts, match):
-    path, calls = configure_lake(tmp_path, monkeypatch, contracts=contracts)
+def test_manifest_refuses_missing_target_contract(tmp_path, monkeypatch, contracts):
+    path, _, _ = configure_bundle(tmp_path, monkeypatch, contracts=contracts)
     report = _prepare(tmp_path, path)
-    assert report["status"] != "prepared" and match in report["error"]
-    with pytest.raises(BatchError, match=match):
-        run(tmp_path, path)
-    assert not calls
+    assert report["status"] != "prepared" and "IF2502" in report["error"], report.get("error")
+    with pytest.raises(BatchError, match="IF2502"):
+        run(tmp_path, path, "missing-target-run")
 
 
 @pytest.mark.parametrize(
-    "mix,match",
-    [
-        ("authority", "authority"),
-        ("revisions", "dal.revisions"),
-        ("expected_records", "dal.expected_records"),
-        ("terms_only", "partial snapshot coverage"),
-        ("two_contracts", "single fixed physical"),
-    ],
+    "mix", ["revisions", "expected_records", "replay_manifests", "two_sources"]
 )
-def test_lake_refuses_mixed_config(tmp_path, monkeypatch, mix, match):
-    path, calls = configure_lake(tmp_path, monkeypatch)
+def test_manifest_refuses_mixed_config(tmp_path, monkeypatch, mix):
+    path, _, _ = configure_bundle(tmp_path, monkeypatch, label=f"mix-{mix}")
     doc = yaml.safe_load(path.read_text())
     dal = doc["dal"]
-    if mix == "authority":
-        dal["sources"]["future-contract-authority"] = ["fixture"]
-    elif mix == "revisions":
+    if mix == "revisions":
         dal["revisions"] = {"future-bar-minute": [str(tmp_path)]}
     elif mix == "expected_records":
         dal["expected_records"] = {"future-bar-minute": str(tmp_path / "record.json")}
-    elif mix == "terms_only":
-        dal["lake_snapshots"].pop(CAT)
+    elif mix == "replay_manifests":
+        dal["replay_manifests"] = {BAR: str(tmp_path / "old-manifest.json")}
     else:
-        doc["strategies"][0]["params"]["additional_instruments"] = ["CFFEX.IF2503"]
-    path.write_text(yaml.safe_dump(doc))
-    with pytest.raises(ConfigError, match=match):
-        load_config(path, start="2025-01-02", end="2025-01-03")
-    assert not calls
+        dal["sources"][CAT] = dal["sources"][CAT] + ["fixture"]
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    if mix != "two_sources":
+        with pytest.raises(ConfigError):
+            load_config(path, start="2025-01-02", end="2025-01-03")
+    else:
+        report = _prepare(tmp_path, path)
+        assert report["status"] != "prepared" and "source" in report["error"].lower()
 
 
-def test_lake_refuses_explicit_binding_and_unpinned_inputs(tmp_path, monkeypatch):
-    from joseph_dal import AdmissionContext, ContractBinding
+def test_manifest_refuses_demand_outside_bundle_scope(tmp_path, monkeypatch):
+    short_days = {BAR: (date(2025, 1, 2), date(2025, 1, 3))}
+    path, _, _ = configure_bundle(tmp_path, monkeypatch, days=short_days)
+    report = _prepare(tmp_path, path)
+    assert report["status"] != "prepared" and "future-bar" in report["error"]
+
+
+def test_manifest_request_keeps_all_role_sources_and_strict_local(tmp_path):
+    from pydantic import ValidationError
 
     from joseph_mini.batch_admission import AdmissionState
 
-    path, _ = configure_lake(tmp_path, monkeypatch)
+    path = tmp_path / "manifest-only.yaml"
+    doc = {
+        "plugins": ["weight_stub"],
+        "portfolios": [{"id": "equal", "klass": "ActiveEqualNotional"}],
+        "accounts": [{"id": "main", "initial_capital": 1000000}],
+        "strategies": [
+            {
+                "id": "s1",
+                "portfolio": "equal",
+                "accounts": ["main"],
+                "klass": "WeightStub",
+                "params": {},
+            }
+        ],
+        "trading_gateway": {"params": {"fill_timing": "same_close"}},
+        "dal": {
+            "sources": {BAR: ["bar-src"], CAT: ["cat-src"], TERMS: ["terms-src"]},
+            "manifest": {"path": "bundle.json", "sha256": "a" * 64},
+        },
+        "start": "2025-01-02",
+        "end": "2025-01-03",
+    }
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    config = load_config(path, start="2025-01-02", end="2025-01-03")
     state = AdmissionState(
-        config=load_config(path, start="2025-01-02", end="2025-01-03"),
-        providers={},
-        base_dir=tmp_path,
-        cache_dir=None,
-        manifests={},
+        config=config, providers={}, base_dir=tmp_path, cache_dir=None, manifests={}
     )
     day = date(2025, 1, 2)
-    demands = {CAT: (CoverageCell(CAT, day, "CFFEX.IF"),), TERMS: (CoverageCell(TERMS, day, None),)}
-    options = {
-        "allow_partial": False,
-        "required_demands": None,
-        "capability_contexts": None,
-        "cache_dir": None,
-        "expected_records": {},
-    }
-    bound = AdmissionContext(contract_binding=ContractBinding({("CFFEX.IF", day): ("X",)}))
-    with pytest.raises(BatchError, match="explicit contract binding"):
-        state._request(demands, tmp_path, context=bound, **options)
-    mixed = {**demands, "future-bar-minute": (CoverageCell("future-bar-minute", day, "IF", 5),)}
-    with pytest.raises(BatchError, match="partial snapshot coverage for future-bar-minute"):
-        state._request(mixed, tmp_path, context=None, **options)
-    request = state._request(demands, tmp_path, context=None, **options)
-    assert {cap: pin.scope for cap, pin in request.lake_snapshots.items()} == {
-        cap: frozenset(cells) for cap, cells in demands.items()
-    }
+    single = {BAR: (CoverageCell(BAR, day, "CFFEX.IF2502"),)}
+    request = state._request(
+        single,
+        tmp_path,
+        allow_partial=False,
+        required_demands=None,
+        context=None,
+        capability_contexts=None,
+        cache_dir=None,
+        expected_records={},
+    )
+    assert request.manifest == config.dal.manifest.reference()
+    assert request.read_policy == "strict_local"
+    assert set(request.sources) == {BAR, CAT, TERMS}
+    assert not request.lake_snapshots
 
-
-def test_lake_refuses_demand_outside_snapshot(tmp_path, monkeypatch):
-    days = {BAR: (date(2025, 1, 2), date(2025, 1, 3))}
-    path, calls = configure_lake(tmp_path, monkeypatch, days=days)
-    report = _prepare(tmp_path, path)
-    assert report["status"] != "prepared" and "future-bar" in report["error"]
-    assert not calls
+    doc["dal"]["lake_snapshots"] = {CAT: {"root": "x", "digest": "0" * 64}}
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        load_config(path, start="2025-01-02", end="2025-01-03")
 
 
 @pytest.mark.parametrize("encode", [yaml.safe_dump, json.dumps])
 def test_manifest_reference(tmp_path, monkeypatch, encode):
     path = env_builder(tmp_path, monkeypatch)(rows())
     doc = yaml.safe_load(path.read_text())
+    doc["dal"]["sources"] = {BAR: doc["dal"]["sources"][BAR]}
     ref = {"path": "bundle.json", "sha256": "aB" * 32}
     doc["dal"]["manifest"] = ref
     path.write_text(encode(doc))
@@ -621,7 +832,6 @@ def test_manifest_reference(tmp_path, monkeypatch, encode):
         {"revisions": {BAR: ["rev"]}},
         {"expected_records": {BAR: "record"}},
         {"replay_manifests": {BAR: "manifest"}},
-        {"lake_snapshots": {BAR: {"root": "lake", "digest": "0" * 64}}},
     ],
 )
 def test_invalid_combined_manifest(tmp_path, monkeypatch, invalid):
@@ -632,6 +842,290 @@ def test_invalid_combined_manifest(tmp_path, monkeypatch, invalid):
     path.write_text(yaml.safe_dump(doc))
     with pytest.raises(ConfigError):
         load_config(path, start="2025-01-02", end="2025-01-03")
+
+
+def _selector_bundle(tmp_path):
+    """Build a local bundle of V2 T-1 catalog and physical daily-bar roles for two contracts."""
+    from types import SimpleNamespace
+
+    from joseph_dal.row_registration import register_row_provider
+
+    from joseph_mini.batch_admission import AdmissionState
+    from joseph_mini.batch_config import DalConfig
+
+    days = (date(2024, 12, 27), date(2024, 12, 30), date(2024, 12, 31), date(2025, 1, 2))
+    syms = ("CFFEX.IF2502", "CFFEX.IF2503")
+    product = "CFFEX.IF"
+
+    def cat_key(row):
+        return CoverageCell(CAT, date.fromisoformat(str(row["day"])), row["product"])
+
+    def cat_fetch(cells):
+        output, evidence = [], {}
+        for cell in cells:
+            stamp = datetime.fromisoformat(shanghai(cell.day.isoformat(), "09:00"))
+            for symbol in syms:
+                row, _ = sample_row(CAT, cell.day, symbol)
+                output.append(stamped(row, cell.day, symbol, cell.symbol, stamp))
+            evidence[cell] = stamp
+        return RowFetchResult(output, completeness=evidence)
+
+    def bar_key(row):
+        return CoverageCell(BAR, date.fromisoformat(str(row["day"])), row["symbol"])
+
+    def bar_fetch(cells):
+        output = []
+        for cell in cells:
+            row, stamp = sample_row(BAR, cell.day, cell.symbol)
+            row["open_interest"] = 5000.0 if cell.symbol == "CFFEX.IF2503" else 1000.0
+            row["close"] = 3100.0 if cell.symbol == "CFFEX.IF2503" else 3000.0
+            output.append(stamped(row, cell.day, cell.symbol, cell.symbol, stamp))
+        return RowFetchResult(output)
+
+    cat_spec = sample_spec("sel-cat", CAT, cat_key, cat_fetch)
+    bar_spec = sample_spec("sel-bar", BAR, bar_key, bar_fetch)
+    registered = {
+        spec.provider_id: register_row_provider(spec, registry=default_registry())
+        for spec in (cat_spec, bar_spec)
+    }
+    cat_cells = {CoverageCell(CAT, d, product) for d in days}
+    bar_cells = {CoverageCell(BAR, d, s) for d in days for s in syms}
+
+    seed_dal = DalConfig.model_validate(
+        {
+            "sources": {CAT: ["sel-cat"], BAR: ["sel-bar"]},
+            "cache_dir": str(tmp_path / "seed-cache"),
+        }
+    )
+    seed_state = AdmissionState(
+        config=SimpleNamespace(dal=seed_dal),
+        providers=registered,
+        base_dir=tmp_path,
+        cache_dir=seed_dal.cache_dir,
+        manifests={},
+    )
+    seed_result = seed_state._admit_raw(
+        {
+            CAT: sorted(cat_cells, key=lambda c: (c.day, c.symbol or "")),
+            BAR: sorted(bar_cells, key=lambda c: (c.day, c.symbol or "")),
+        },
+        tmp_path / "seed-work",
+    )
+    roles = {}
+    for cap, window in seed_result.windows.items():
+        roles[cap] = _merge_receipt_roles(
+            [candidate.result.manifest for candidate in window.candidates]
+        )
+    _, manifest_ref = _write_bundle(tmp_path / "selector-bundle.json", roles)
+    manifest_dal = DalConfig.model_validate(
+        {
+            "sources": {CAT: ["sel-cat"], BAR: ["sel-bar"]},
+            "manifest": manifest_ref,
+        }
+    )
+    state = AdmissionState(
+        config=SimpleNamespace(dal=manifest_dal),
+        providers=registered,
+        base_dir=tmp_path,
+        cache_dir=None,
+        manifests={},
+    )
+    return state, days
+
+
+def test_manifest_selector_uses_t1_daily_bars_without_observation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from joseph_dal.universe_filter import DataError, NormalNull, Resolved, activate_filters
+
+    from joseph_mini.batch_weight_replay import _admit_selector_inputs, _resolve_snapshot
+    from joseph_mini.portfolio import EpisodeSizing
+    from joseph_mini.weights import WeightReplay
+
+    state, days = _selector_bundle(tmp_path)
+    plugins = activate_filters(["futures"])
+    calendar = list(days)
+    formal_day = days[3]
+    previous_day = days[2]
+    cutoff = datetime.fromisoformat(shanghai(formal_day.isoformat(), "09:35"))
+
+    import joseph_dal
+
+    original = joseph_dal.admit_capabilities
+    seen_requests = []
+
+    def spy(request):
+        seen_requests.append(request)
+        assert "contract-observation" not in request.demands
+        return original(request)
+
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", spy)
+
+    for selector in ("CFFEX.IF%1", "CFFEX.IF*1"):
+        seen_requests.clear()
+        cfg = SimpleNamespace(filters=SimpleNamespace(filters={}))
+        plugin, admitted_inputs, options, _ = _admit_selector_inputs(
+            selector,
+            day=formal_day,
+            previous_day=previous_day,
+            cutoff=cutoff,
+            config=cfg,
+            instance_id="s1",
+            universe_plugins=plugins,
+            admission_cache=state,
+            work_dir=tmp_path / "selector" / selector,
+            cache=None,
+            manifests={},
+            calendar=calendar,
+            expiry_schedule={},
+            provenance=[],
+        )
+        outcome = plugin.resolve(
+            formal_day,
+            previous_day,
+            {**admitted_inputs, "cutoff": cutoff},
+            selector,
+            "s1",
+            dict(options),
+        )
+        assert isinstance(outcome, Resolved), outcome
+        assert outcome.contract == "CFFEX.IF2503"
+
+        bar_requests = [r for r in seen_requests if BAR in r.demands]
+        if selector.endswith("*1"):
+            assert not bar_requests
+        else:
+            assert bar_requests
+        for request in bar_requests:
+            assert request.context.cutoff == cutoff
+            assert request.context.instrument_kind == "futures"
+            assert set(days) <= request.context.session_days
+            for cell in request.demands[BAR]:
+                assert cell.day == previous_day
+                assert cell.symbol in ("CFFEX.IF2502", "CFFEX.IF2503")
+                assert cell.interval is None
+
+    seen_requests.clear()
+    maturity_plugin, maturity_inputs, maturity_options, _ = _admit_selector_inputs(
+        "CFFEX.IF@1",
+        day=formal_day,
+        previous_day=previous_day,
+        cutoff=cutoff,
+        config=SimpleNamespace(filters=SimpleNamespace(filters={})),
+        instance_id="s1",
+        universe_plugins=plugins,
+        admission_cache=state,
+        work_dir=tmp_path / "selector" / "maturity",
+        cache=None,
+        manifests={},
+        calendar=calendar,
+        expiry_schedule={},
+        provenance=[],
+    )
+    assert all(BAR not in r.demands for r in seen_requests)
+    maturity_outcome = maturity_plugin.resolve(
+        formal_day,
+        previous_day,
+        {**maturity_inputs, "cutoff": cutoff},
+        "CFFEX.IF@1",
+        "s1",
+        dict(maturity_options),
+    )
+    assert isinstance(maturity_outcome, Resolved)
+    assert maturity_outcome.contract == "CFFEX.IF2502"
+
+    null_cfg = SimpleNamespace(
+        filters=SimpleNamespace(filters={"futures": {"min_open_interest": 100000}})
+    )
+    null_plugin, null_inputs, null_options, _ = _admit_selector_inputs(
+        "CFFEX.IF%1",
+        day=formal_day,
+        previous_day=previous_day,
+        cutoff=cutoff,
+        config=null_cfg,
+        instance_id="s1",
+        universe_plugins=plugins,
+        admission_cache=state,
+        work_dir=tmp_path / "selector" / "null",
+        cache=None,
+        manifests={},
+        calendar=calendar,
+        expiry_schedule={},
+        provenance=[],
+    )
+    assert null_options["min_open_interest"] == 100000
+    null_replay = WeightReplay(
+        ("CFFEX.IF",), "Asia/Shanghai", EpisodeSizing(1.0), 1.0, "s1", None, instance="s1"
+    )
+    null_snapshot = _resolve_snapshot(
+        null_replay,
+        formal_day,
+        previous_day,
+        cutoff,
+        "CFFEX.IF%1",
+        null_plugin,
+        null_inputs,
+        null_options,
+    )
+    assert null_snapshot.contract is None
+    assert isinstance(
+        null_plugin.resolve(
+            formal_day,
+            previous_day,
+            {**null_inputs, "cutoff": cutoff},
+            "CFFEX.IF%1",
+            "s1",
+            dict(null_options),
+        ),
+        NormalNull,
+    )
+
+    filter_cls = type(next(iter(plugins.values())))
+    monkeypatch.setattr(
+        filter_cls,
+        "resolve",
+        lambda self, *args: DataError(formal_day, "s1", "CFFEX.IF%1", "forced daily input gap"),
+    )
+    with pytest.raises(BatchError, match="forced daily input gap|Universe data error"):
+        _resolve_snapshot(
+            WeightReplay(
+                ("CFFEX.IF",), "Asia/Shanghai", EpisodeSizing(1.0), 1.0, "s2", None, instance="s2"
+            ),
+            formal_day,
+            previous_day,
+            cutoff,
+            "CFFEX.IF%1",
+            null_plugin,
+            null_inputs,
+            {},
+        )
+
+
+def test_selector_admission_without_session_days_fails_explicitly(tmp_path):
+    from types import SimpleNamespace
+
+    from joseph_dal import AdmissionContext
+
+    from joseph_mini.batch_admission import AdmissionState
+    from joseph_mini.batch_config import DalConfig
+
+    state, days = _selector_bundle(tmp_path)
+    registered = state.providers
+    dal_cfg = DalConfig.model_validate({"sources": {CAT: ["sel-cat"], BAR: ["sel-bar"]}})
+    direct_state = AdmissionState(
+        config=SimpleNamespace(dal=dal_cfg),
+        providers=registered,
+        base_dir=tmp_path,
+        cache_dir=None,
+        manifests={},
+    )
+    product_cells = [CoverageCell(BAR, days[1], "CFFEX.IF")]
+    with pytest.raises(BatchError, match="session_days"):
+        direct_state.admit_group(
+            {BAR: product_cells},
+            tmp_path / "missing-session-days",
+            context=AdmissionContext(instrument_kind="futures", session_days=None),
+        )
 
 
 def test_direct_terms_recheck_declared_and_actual_clocks():
@@ -655,3 +1149,127 @@ def test_direct_terms_recheck_declared_and_actual_clocks():
     inputs = FuturesTerms([catalog], [terms], "speculative", opening_cutoffs={day: declared})
     with pytest.raises(ValueError):
         inputs.cost(symbol, day, datetime.fromisoformat(shanghai(day.isoformat(), "10:00")))
+
+
+def test_prepare_only_bundle_scope_shortfall_reports_partial_and_exits_nonzero(
+    tmp_path, monkeypatch, capsys
+):
+    from joseph_mini.batch_cli import main
+
+    path, ref, _ = configure_bundle(tmp_path, monkeypatch, label="shortfall")
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    bundle_path = Path(ref.path)
+    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    bundle["roles"][BAR]["scope"] = [
+        item for item in bundle["roles"][BAR]["scope"] if item["day"] == "2025-01-02"
+    ]
+    bundle_path.write_text(json.dumps(bundle, sort_keys=True), encoding="utf-8")
+    import hashlib
+
+    doc["dal"]["manifest"]["sha256"] = hashlib.sha256(bundle_path.read_bytes()).hexdigest()
+    doc["start"] = "2025-01-02"
+    doc["end"] = "2025-01-03"
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+
+    code = main(["batch", "--path-config", str(path), "--prepare-only"])
+    captured = capsys.readouterr()
+    assert code != 0
+    report = json.loads(captured.out)
+    assert report["status"] == "partial", report
+    stages = {stage["name"]: stage["status"] for stage in report["stages"]}
+    assert stages["calendar-planning"] == "completed"
+    assert stages["demand-admission"] == "failed"
+    assert stages["execution-cost-admission"] == "unresolved"
+    assert report["error"] and "future-bar" in report["error"]
+
+    normal_out = tmp_path / "shortfall-normal-out"
+    normal_code = main(["batch", "--path-config", str(path), "--dir-output", str(normal_out)])
+    capsys.readouterr()
+    assert normal_code != 0
+    assert not (normal_out / "manifest.json").exists()
+
+
+@pytest.mark.parametrize(
+    "term_clock, row_clock, accepted",
+    [("09:00", "09:00", True), ("09:31", "09:00", False), ("09:00", "09:31", False)],
+)
+def test_host_member_terms_are_scoped_and_checked_at_open(
+    tmp_path, monkeypatch, term_clock, row_clock, accepted
+):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch_futures_v2
+
+    day = date(2025, 1, 2)
+    decision = datetime.fromisoformat(shanghai(day.isoformat(), "10:00"))
+    opening = datetime.fromisoformat(shanghai(day.isoformat(), "09:30"))
+    stamp = datetime.fromisoformat(shanghai(day.isoformat(), "09:00"))
+    symbols = {"CFFEX.IF2502", "CFFEX.IF2503"}
+    opening_by_symbol = {
+        "CFFEX.IF2502": opening,
+        "CFFEX.IF2503": datetime.fromisoformat(shanghai(day.isoformat(), "09:35")),
+    }
+    rows_by_symbol = []
+    proofs = {}
+    for symbol in symbols:
+        raw, _ = sample_row(TERMS, day, symbol)
+        term_stamp = datetime.fromisoformat(shanghai(day.isoformat(), term_clock))
+        rows_by_symbol.append(stamped(raw, day, symbol, "CFFEX.IF", term_stamp))
+        clocks = dict.fromkeys(
+            ("product", "symbol", "listing_date", "maturity_date", "multiplier", "tick_size"),
+            stamp,
+        )
+        proofs[(day, "CFFEX.IF", symbol, opening_by_symbol[symbol])] = SimpleNamespace(
+            day=day,
+            product="CFFEX.IF",
+            symbol=symbol,
+            listing_date=date(2024, 6, 1),
+            maturity_date=date(2025, 3, 21),
+            multiplier=300.0,
+            tick_size=0.2,
+            field_clocks=clocks,
+            known_at=datetime.fromisoformat(shanghai(day.isoformat(), row_clock)),
+            source="source",
+            revision_id="revision",
+            content_digest="digest",
+        )
+
+    class State:
+        def context_for(self, days, **kwargs):
+            return kwargs
+
+        def read_provenance(self, *args):
+            return {"capability": TERMS}
+
+        def _admit_raw(self, demands, work_dir, **kwargs):
+            assert set(demands) == {TERMS}
+            assert {item.symbol for item in kwargs["physical_member_demands"]} == symbols
+            assert all(
+                item.cutoff == opening_by_symbol[item.symbol]
+                for item in kwargs["physical_member_demands"]
+            )
+            window = SimpleNamespace(
+                provider_id="fixture", result=None, events=lambda: iter(rows_by_symbol)
+            )
+            return SimpleNamespace(window=lambda _: window, physical_member_proofs=proofs)
+
+    def opens(planned, state, work_dir, cache_dir, days, physical, decisions):
+        assert physical == {day: symbols}
+        assert decisions.keys() == {day}
+        return {(day, symbol): opening_by_symbol[symbol] for symbol in symbols}
+
+    monkeypatch.setattr(batch_futures_v2, "_host_opening_cutoffs", opens)
+    planned = SimpleNamespace(strategy=SimpleNamespace(timezone="Asia/Shanghai"))
+    inputs = batch_futures_v2._HostMemberTerms(planned, "speculative", State(), tmp_path, None, [])
+    if accepted:
+        inputs.admit_day(day, symbols, decision)
+        assert inputs.prepare_candidates(date(2025, 1, 3)) == symbols
+        assert not inputs.prepare_candidates(date(2025, 3, 22))
+        with pytest.raises(BatchError, match="later than the decision clock"):
+            inputs.admit_day(day, symbols, opening)
+        assert inputs.cost("CFFEX.IF2502", day, decision).multiplier == 300.0
+        with pytest.raises(ValueError):
+            inputs.validate(day, "CFFEX.IF2504", decision)
+    else:
+        with pytest.raises(BatchError, match="physical execution terms admission failed"):
+            inputs.admit_day(day, symbols, decision)

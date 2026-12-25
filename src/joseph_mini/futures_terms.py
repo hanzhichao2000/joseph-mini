@@ -72,7 +72,7 @@ class FuturesTerms:
         margin_class: str,
         *,
         timezone: str = "Asia/Shanghai",
-        opening_cutoffs: Mapping[date, datetime] | None = None,
+        opening_cutoffs: Mapping[Any, datetime] | None = None,
     ) -> None:
         try:
             self._lookup = import_module("joseph_dal.futures_schema").trading_inputs
@@ -92,8 +92,9 @@ class FuturesTerms:
     def _resolve(self, day: date, symbol: str, cutoff: datetime) -> tuple[dict[str, Any], datetime]:
         # Session terms must already be known at the first possible overnight fill,
         # even when a gateway reports the fill using the bar close timestamp.
-        if day in self._opening_cutoffs:
-            cutoff = min(cutoff, self._opening_cutoffs[day])
+        opening = self._opening_cutoffs.get((day, symbol), self._opening_cutoffs.get(day))
+        if opening is not None:
+            cutoff = min(cutoff, opening)
         catalogs = self._catalog.get((day, symbol), [])
         terms = self._terms.get((day, symbol), [])
         kwargs = {"symbol": symbol, "day": day, "cutoff": cutoff, "account": self._account}

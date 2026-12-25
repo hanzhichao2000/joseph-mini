@@ -172,3 +172,37 @@ def test_pinned_prepare_report_summarizes_every_pinned_capability(pinned_config)
         assert entry["status"] == "completed"
         assert entry["cells"] > 0
         assert receipt["revision_id"] in entry["revisions"]
+
+
+@pytest.mark.parametrize("kind", ["manifest_with_revisions", "retired_snapshot_key"])
+def test_removed_or_mixed_pin_fields_fail_both_modes_before_data_access(
+    tmp_path, monkeypatch, capsys, kind
+):
+    base_path, _ = configure(tmp_path, monkeypatch)
+    raw = yaml.safe_load(base_path.read_text(encoding="utf-8"))
+    if kind == "manifest_with_revisions":
+        raw["dal"]["manifest"] = {"path": "bundle.json", "sha256": "a" * 64}
+        raw["dal"]["revisions"] = {"future-bar": ["rev-one"]}
+    else:
+        raw["dal"]["lake_snapshots"] = {
+            "future-contract-catalog": {"root": "snap", "digest": "0" * 64}
+        }
+    path = tmp_path / f"{kind}.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        load_config(path, start=DAY, end=DAY)
+
+    monkeypatch.setattr("joseph_mini.batch_cli.run_batch", pytest.fail)
+    monkeypatch.setattr("joseph_mini.batch._load_plugins", pytest.fail)
+    capsys.readouterr()
+
+    normal_out = tmp_path / f"{kind}-normal-out"
+    normal_code = main(["batch", "--path-config", str(path), "--dir-output", str(normal_out)])
+    normal_capture = capsys.readouterr()
+    prepare_code = main(["batch", "--path-config", str(path), "--prepare-only"])
+    prepare_capture = capsys.readouterr()
+
+    assert normal_code != 0 and prepare_code != 0
+    assert normal_capture.out == "" and prepare_capture.out == ""
+    assert not normal_out.exists()

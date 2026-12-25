@@ -28,10 +28,10 @@ class _ClockHistory:
     def window(self, first: date, day: date) -> tuple[int, int]:
         return bisect_left(self.days, first), bisect_right(self.days, day)
 
-    def view(self, clock: str, stamp: datetime, left: int, right: int) -> AsOfView:
+    def view(self, clock: str, stamp: datetime, left: int, right: int, day: date) -> AsOfView:
         end = bisect_right(self.timestamps, stamp, left, right)
         return AsOfView._verified_clock_slice(
-            clock, stamp, self.rows[left:end], self.timestamps[left:end]
+            clock, stamp, self.rows[left:end], self.timestamps[left:end], day
         )
 
 

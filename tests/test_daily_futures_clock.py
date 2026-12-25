@@ -1199,7 +1199,7 @@ def test_native_decision_mapping_rejects_missing_held_selector_before_recording(
             }
         },
     )
-    decision = WeightDecision(cutoff, (), ({"selector": "SHFE.ag%1"},))
+    decision = WeightDecision(cutoff, (), ({"selector": "SHFE.ag%1"}, {"selector": "SHFE.au%1"}))
     snapshots = {}
     with pytest.raises(ValueError, match=r"SHFE\.au%1"):
         selection_day_decisions(
@@ -1213,6 +1213,16 @@ def test_native_decision_mapping_rejects_missing_held_selector_before_recording(
             snapshots,
         )
     assert snapshots == {} and replay._daily_snapshots == {}
+    assert replay._selector_snapshots == {(previous, old.selector): old}
+
+    # A carried old contract with no new target does not require a new mapping.
+    only_ag = WeightDecision(cutoff, (), ({"selector": "SHFE.ag%1"},))
+    selected = selection_day_decisions(
+        day, (previous, day), cutoff, strategy, replay, ([only_ag], {}), {"SHFE.au2502"}, snapshots
+    )
+    assert selected.selector == "SHFE.ag%1" and selected.contract == "SHFE.ag2502"
+    assert snapshots[day] == (selected,)
+    assert replay._selector_snapshots[(previous, old.selector)] is old
 
 
 def test_research_data_plane_entry_points_are_retired():
@@ -2702,30 +2712,6 @@ def test_native_mapping_rejects_undeclared_extra_selector_before_recording():
             day, (previous, day), cutoff, strategy, replay, ([decision], {}), set(), snapshots
         )
     assert not snapshots and not replay._daily_snapshots
-
-
-def test_unknown_held_contract_fails_with_declared_selector_name():
-    from types import SimpleNamespace
-
-    from joseph_mini.daily_futures import selection_day_decisions
-    from joseph_mini.weights import WeightDecision
-
-    previous, day = date(2025, 1, 2), date(2025, 1, 3)
-    cutoff = datetime.fromisoformat("2025-01-03T07:00:00+00:00")
-    selector = "SHFE.ag%1"
-    strategy = SimpleNamespace(
-        products=("SHFE.ag",),
-        universe=(selector,),
-        selector_evidence={
-            selector: {"selector": selector, "product": "SHFE.ag", "physical_symbol": "SHFE.ag2503"}
-        },
-    )
-    replay = SimpleNamespace(_selector_snapshots={}, _daily_snapshots={})
-    decision = WeightDecision(cutoff, (), ({"selector": selector},))
-    with pytest.raises(ValueError, match=r"SHFE\.ag%1"):
-        selection_day_decisions(
-            day, (previous, day), cutoff, strategy, replay, ([decision], {}), {"SHFE.ag2502"}, {}
-        )
 
 
 def test_dal_registry_retired_ids_absent_from_production():

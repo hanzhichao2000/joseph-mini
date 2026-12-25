@@ -37,8 +37,9 @@ def test_malformed_universe_selector_is_rejected(tmp_path, monkeypatch, symbol):
 
 
 def test_fixed_primary_runs_without_universe_plugin(tmp_path, monkeypatch):
-    build = env_builder(tmp_path, monkeypatch)
-    config_path = build(rows(), universe=None)
+    from test_batch_futures_v2 import configure
+
+    config_path, _ = configure(tmp_path, monkeypatch)
     config = yaml.safe_load(config_path.read_text())
     config["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF2502"
     config_path.write_text(yaml.safe_dump(config))

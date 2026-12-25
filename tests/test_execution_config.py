@@ -3,7 +3,8 @@ from pathlib import Path
 
 import pytest
 import yaml
-from test_batch_weights import env_builder, rows, run
+from test_batch_futures_v2 import configure
+from test_batch_weights import run
 
 from joseph_mini.batch_config import ConfigError, load_config
 
@@ -45,6 +46,6 @@ def test_unknown_execution_fails_before_data_access(tmp_path, monkeypatch):
 
 
 def test_run_record_contains_execution(tmp_path, monkeypatch):
-    run(tmp_path, env_builder(tmp_path, monkeypatch)(rows()))
+    run(tmp_path, configure(tmp_path, monkeypatch)[0])
     record = json.loads((tmp_path / "out" / "run.json").read_text())
     assert record["configuration"]["execution"] == "immediate"

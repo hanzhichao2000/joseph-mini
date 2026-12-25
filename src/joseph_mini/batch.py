@@ -149,9 +149,9 @@ from joseph_mini.batch_weight_replay import (
     prepare_selector_coverage,
 )
 from joseph_mini.capabilities import (
-    CONTRACT_OBSERVATION,
     EXECUTION_COSTS,
     EXECUTION_TERMS,
+    FUTURE_BAR,
     FUTURE_BAR_MINUTE,
     FUTURE_BAR_MINUTE_INTERVAL,
     FUTURE_CONTRACT_AUTHORITY,
@@ -177,7 +177,7 @@ from joseph_mini.daily_securities import (
 )
 from joseph_mini.decision_host import build_decision_hosts, decision_registries, registered_factory
 from joseph_mini.futures_host import (
-    FuturesHost,  # noqa: F401
+    FuturesHost,
     _read_selection_evidence,  # noqa: F401
     _record_selection_evidence,  # noqa: F401
     bind_futures,
@@ -871,9 +871,9 @@ def _build_prepare_report(
         capabilities[capability] = entry
 
     observation_available = (
-        CONTRACT_OBSERVATION in config.dal.sources
-        or CONTRACT_OBSERVATION in admission_cache.pinned
-        or CONTRACT_OBSERVATION in admission_cache.windows
+        FUTURE_BAR in config.dal.sources
+        or FUTURE_BAR in admission_cache.pinned
+        or FUTURE_BAR in admission_cache.windows
     )
     deferred: list[dict[str, Any]] = []
 
@@ -1398,9 +1398,24 @@ def _run_batch(
                         )
                     minute_interval = framework_minute_interval(declaration.clock, strategy_cells)
                     framework_minutes: list[CoverageCell] = []
+                    framework_history = history
+                    if (
+                        uses_selector
+                        and isinstance(strategy, FuturesHost)
+                        and declaration.clock != CONTRACT_DAY
+                        and not any(
+                            getattr(child, "selection_history", False)
+                            for child in strategy.children.values()
+                        )
+                    ):
+                        # Declared signal warmup remains in strategy_cells. Framework
+                        # execution history includes the prior session so the
+                        # replay can verify the first resolved contract's product.
+                        first = history.index(sessions[0]) if sessions else len(history)
+                        framework_history = history[max(0, first - 1) :]
                     for product in products:
                         for cell in _framework_cells(
-                            history,
+                            framework_history,
                             ()
                             if uses_selector or daily_clock or settings.timing == "next_close"
                             else sessions,
@@ -1410,10 +1425,36 @@ def _run_batch(
                             if (
                                 security is None
                                 and EXECUTION_TERMS in config.dal.sources
-                                and cell.capability_id == CONTRACT_DAY
                                 and not uses_selector
+                                and (
+                                    cell.capability_id == CONTRACT_DAY
+                                    or (
+                                        config.dal.manifest is not None
+                                        and cell.capability_id == FUTURE_BAR_MINUTE
+                                    )
+                                )
                             ):
                                 for symbol in _instruments(strategy):
+                                    physical = CoverageCell(
+                                        cell.capability_id, cell.day, symbol, cell.interval
+                                    )
+                                    demands.setdefault(cell.capability_id, set()).add(physical)
+                                    if physical.interval is not None:
+                                        framework_minutes.append(physical)
+                                continue
+                            if (
+                                uses_selector
+                                and config.dal.manifest is not None
+                                and cell.capability_id == CONTRACT_DAY
+                                and cell.day is not None
+                            ):
+                                roster = admission_cache.catalog_roster(
+                                    cell.day,
+                                    (product,),
+                                    work_dir=Path(temp) / "plan-catalog" / cell.day.isoformat(),
+                                    cache_dir=cache,
+                                ).get(product, set())
+                                for symbol in sorted(roster):
                                     demands.setdefault(CONTRACT_DAY, set()).add(
                                         CoverageCell(CONTRACT_DAY, cell.day, symbol)
                                     )
@@ -1569,9 +1610,11 @@ def _run_batch(
                     and capability == declaration.clock
                 ):
                     source = _provenance(capability, provider, admitted)
-                    if not prepare_only:
+                    if not prepare_only or instance.security.manifest_mode:
                         with closing(stream := _merged_events(capability, admitted)):
                             events[capability] = daily_at_close_rows(stream)
+                        if prepare_only:
+                            instance.security.load(strategy, events, capability)
                 elif declaration is None:
                     if prepare_only:
                         source = _provenance(capability, provider, admitted)
@@ -1610,11 +1653,12 @@ def _run_batch(
             "completed" if any(i.declaration is not None for i in instances) else "skipped"
         )
         stage_statuses["demand-admission"] = "completed"
+        prepare_costs: dict[int, CostInputs] = {}
         if prepare_only:
             if _tracker is not None:
                 _tracker["current"] = "execution-cost-admission"
             for index, instance in enumerate(instances):
-                _execution_cost_inputs(
+                prepare_costs[index] = _execution_cost_inputs(
                     config,
                     instance.strategy,
                     start,
@@ -1679,7 +1723,7 @@ def _run_batch(
                     _future_bar_minute_cells(
                         strategy, session_days, interval=instance.minute_interval
                     )
-                    if not (daily_open or daily_close)
+                    if not (daily_open or daily_close) and config.dal.manifest is None
                     else set()
                 )
                 if minute_cells:
@@ -1743,6 +1787,11 @@ def _run_batch(
                         admission_cache=admission_cache,
                         universe_plugins=universe_plugins,
                         cache=cache,
+                        futures_terms=(
+                            prepare_costs.get(index)
+                            if isinstance(instance.strategy, FuturesHost)
+                            else None
+                        ),
                     )
                 except SelectorPrepareError as exc:
                     stage_statuses["observation-admission"] = exc.stage_status
@@ -1755,6 +1804,8 @@ def _run_batch(
                     raise BatchError(f"selector preparation failed: {exc}") from exc
             if observation_instances:
                 stage_statuses["observation-admission"] = "completed"
+            if any(cap == EXECUTION_TERMS for cap, _, _ in admission_cache.admitted_results):
+                stage_statuses["execution-cost-admission"] = "completed"
             if _tracker is not None:
                 _tracker["in_admission"] = False
             return _build_prepare_report(

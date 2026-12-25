@@ -62,6 +62,9 @@ class _ParsedWindow:
     def __init__(
         self, events: Mapping[str, Sequence[tuple[datetime, Any]]], window: tuple[date, ...]
     ) -> None:
+        if not window:
+            raise ValueError("decision window requires a session")
+        self._session_day = window[-1]
         self._rows: dict[str, list[_ParsedRow]] = {}
         self._arrivals: dict[str, list[datetime]] = {}
         self._frozen: dict[int, tuple[tuple[object, ...], Mapping[str, object]]] = {}
@@ -151,6 +154,7 @@ class _ParsedWindow:
         result = object.__new__(AsOfView)
         object.__setattr__(result, "as_of", stamp)
         object.__setattr__(result, "verified_clock", verified_clock)
+        object.__setattr__(result, "session_day", self._session_day)
         object.__setattr__(result, "_ordered_clock", None)
         object.__setattr__(
             result,

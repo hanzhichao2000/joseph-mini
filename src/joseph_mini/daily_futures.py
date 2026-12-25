@@ -298,6 +298,42 @@ def validate_fixed_contract(symbol: str, product: str) -> None:
         raise ValueError("daily next_open requires a physical contract of the declared product")
 
 
+def _physical_matches_product(symbol: str, product: str) -> bool:
+    try:
+        validate_fixed_contract(symbol, product)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _evidence_relevance(
+    contract: str, products: Mapping[str, str], current: Mapping[str, str]
+) -> set[str]:
+    """Name the selectors whose contribution evidence stays relevant for one account obligation.
+
+    This never attributes fills or drives positions and allocation. Today's in-run selection
+    only marks the legs that currently name the contract. An old contract outside today's
+    selection is an account obligation closed by product; its single declared leg keeps its
+    evidence, while no leg is declared the owner when the product has several legs and a
+    live selection. Several legs without any current selection are indistinguishable.
+    """
+    relevant = {selector for selector, symbol in current.items() if symbol == contract}
+    if relevant:
+        return relevant
+    legs = [
+        selector
+        for selector, product in products.items()
+        if _physical_matches_product(contract, product)
+    ]
+    if not legs:
+        raise ValueError(f"held contract {contract} has no declared product")
+    if len(legs) > 1:
+        if not any(selector in current for selector in legs):
+            raise ValueError(f"held contract {contract} requires explicit physical ownership")
+        return set()
+    return set(legs)
+
+
 def validate_selector_mappings(
     selectors: Mapping[str, str], evidence: Mapping[str, Any]
 ) -> dict[str, str]:
@@ -394,33 +430,25 @@ def selection_day_decisions(
             targets.add(by_product[product][0])
     if not targets and not carried:
         return None
-    held = getattr(strategy, "held_selectors", None)
-    previous = [
-        snapshot
-        for (snapshot_day, snapshot_selector), snapshot in replay._selector_snapshots.items()
-        if snapshot_day < day
-        and snapshot.contract in carried
-        and (held is None or snapshot_selector in held)
-    ]
-    unknown = carried - {item.contract for item in previous}
-    if unknown:
-        contract = min(unknown)
-        candidates = []
-        for selector, product in products.items():
-            try:
-                validate_fixed_contract(contract, product)
-            except (TypeError, ValueError):
-                continue
-            candidates.append(selector)
-        names = ", ".join(sorted(candidates or products))
-        raise ValueError(f"held contract {contract} has no mapping for selector {names}")
-    required = targets | {item.selector for item in previous}
+    # Account old positions and unfinished orders are closed by product; they never
+    # require a current mapping and are not attributed to any same-product leg.
+    for contract in carried:
+        if not any(_physical_matches_product(contract, product) for product in products.values()):
+            raise ValueError(f"held contract {contract} has no declared product")
+    claims = evidence if evidence is not None else strategy.selector_evidence
+    if not isinstance(claims, Mapping):
+        if not targets:
+            return None
+        raise ValueError(f"missing mapping for selector {min(targets)}")
+    # Only actual strategy targets and retained legs with explicit current contribution
+    # evidence get a verified mapping today.
+    held = getattr(strategy, "held_selectors", None) or ()
+    required = targets | {selector for selector in claims if selector in held}
+    if not required:
+        return None
     for selector in required:
         if selector not in products:
             raise ValueError(f"invalid selector {selector}")
-    claims = evidence if evidence is not None else strategy.selector_evidence
-    if not isinstance(claims, Mapping):
-        raise ValueError(f"missing mapping for selector {min(required)}")  # noqa: TRY004
     for selector in claims:
         if selector not in products:
             raise ValueError(f"invalid selector {selector}")
@@ -459,15 +487,16 @@ def reconcile_held_selectors(
         for item in (decision.composite or ())
     }
     active = {selector for selector, weight in final_weights.items() if weight != 0}
-    targets = {item[0]: item[1] for item in opportunities}
+    # Derive outstanding obligations from the account and unfinished orders.
+    target_by_contract = {item[0]: item[1] for item in opportunities}
     actual: dict[str, dict[str, float]] = {}
     for position in positions:
         if position.quantity:
             directions = actual.setdefault(position.symbol, {"LONG": 0.0, "SHORT": 0.0})
             directions[position.direction] += position.quantity
     unresolved = set(unfinished)
-    for contract in targets.keys() | actual.keys():
-        target = targets.get(contract, 0.0)
+    for contract in target_by_contract.keys() | actual.keys():
+        target = target_by_contract.get(contract, 0.0)
         held_long = actual.get(contract, {}).get("LONG", 0.0)
         held_short = actual.get(contract, {}).get("SHORT", 0.0)
         matched = (
@@ -479,18 +508,24 @@ def reconcile_held_selectors(
         )
         if not matched:
             unresolved.add(contract)
-    retained = set()
-    for selector in strategy.held_selectors:
-        contracts = {
-            snapshot.contract
-            for (snapshot_day, snapshot_selector), snapshot in snapshot_history.items()
-            if snapshot_selector == selector
-            and snapshot_day <= day
-            and snapshot.contract is not None
-        }
-        if not contracts or contracts & unresolved:
-            retained.add(selector)
-    strategy.held_selectors = active | retained
+    universe = tuple(getattr(strategy, "universe", ()))
+    products = tuple(getattr(strategy, "products", ()))
+    # Only today's verified snapshots count, and only to decide whose evidence stays
+    # relevant; earlier days and current selection never attribute fills or positions.
+    current = {
+        selector: snapshot.contract
+        for (snapshot_day, selector), snapshot in snapshot_history.items()
+        if snapshot_day == day and snapshot.contract is not None
+    }
+    if len(universe) != len(products) or (unresolved and not universe and not current):
+        raise ValueError("physical obligations require declared selector products")
+    declared = dict(zip(universe, products, strict=True))
+    relevant = {
+        selector
+        for contract in unresolved
+        for selector in _evidence_relevance(contract, declared, current)
+    }
+    strategy.held_selectors = active | (set(strategy.held_selectors) & relevant)
 
 
 def fixed_instrument_points(

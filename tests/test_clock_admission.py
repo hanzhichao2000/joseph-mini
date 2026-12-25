@@ -196,7 +196,7 @@ def test_verified_history_matches_visibility_and_bounds(clock_data):
     first, last = sorted(grid, key=lambda cell: cell.day)
     left, right = history.window(first.day, last.day)
     cut = next(iter(grid[last]))
-    view = history.view(first.capability_id, cut, left, right)
+    view = history.view(first.capability_id, cut, left, right, last.day)
     assert [row["day"] for row in view.rows(first.capability_id)] == [str(first.day), str(last.day)]
     assert view.rows_after(first.capability_id, next(iter(grid[first]))) == (
         view.rows(first.capability_id)[-1],
@@ -302,7 +302,7 @@ def test_admits_canonical_spot_bar_rows_without_subject(clock_data, identity):
     assert evidence.history is not None
     assert len(evidence.history.rows) == 2
     last = max(grid, key=lambda cell: cell.day)
-    view = evidence.history.view("spot-bar-minute", max(grid[last]), 0, 2)
+    view = evidence.history.view("spot-bar-minute", max(grid[last]), 0, 2, last.day)
     assert [row["day"] for row in view.rows("spot-bar-minute")] == [
         str(cell.day) for cell in sorted(grid, key=lambda cell: cell.day)
     ]
