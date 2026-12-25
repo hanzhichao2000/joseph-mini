@@ -480,6 +480,7 @@ def replay_day(
     _funded: bool = False,
     _decision_bars_to_feed: bool = True,
     _decision_times: Sequence[datetime] | None = None,
+    _submissions: Sequence[tuple[datetime, datetime]] | None = None,
     _post_settlement_rates: Mapping[str, MarginRate] | None = None,
     _bars: Sequence[Mapping[str, Bar]] | None = None,
     _economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
@@ -924,11 +925,12 @@ def replay_day(
             datetime, list[tuple[int, tuple[str, float, set[str], Mapping[str, Bar]]]]
         ] = {}
         for row in enumerate(opportunities):
-            at = (
-                _decision_times[row[0]]
-                if _decision_times is not None
-                else next(iter(row[1][3].values())).timestamp
-            )
+            if _decision_times is not None:
+                at = _decision_times[row[0]]
+            elif _submissions is not None:
+                at = _submissions[row[0]][0]
+            else:
+                at = next(iter(row[1][3].values())).timestamp
             decisions.setdefault(at, []).append(row)
         arriving: dict[datetime, dict[str, Bar]] = {}
         for mapping in _bars or ():
@@ -1243,6 +1245,8 @@ def replay_day(
                 opportunity: Mapping[str, Bar],
                 decision_at: datetime = batch_stamp,
             ) -> Generator[_Submit, AdmissionResult | None, None]:
+                if _submissions is not None:
+                    decision_at = _submissions[opportunity_index][1]
                 if _next_open or _next_close:
                     plan = plan_target_legs(
                         symbol=symbol,
@@ -1772,8 +1776,14 @@ class TradingDayEngine:
         | None = None,
         sizer: PositionSizer | None = None,
         lot_size: int | None = None,
+        submissions: Sequence[tuple[datetime, datetime]] | None = None,
     ) -> DayResult:
         """Replay targets, including explicitly planned days with no opportunities.
+
+        ``submissions`` optionally gives each next-open opportunity a ``(release, submitted)``
+        pair, with its decision bars no later than ``submitted`` and ``submitted <= release``.
+        The order is stamped ``submitted`` and handed over once the bars up to ``release`` are
+        pushed, so a bar that opened before the submission never fills it.
 
         Window-end finalization cancels pending orders, values positions and preserves them.
         Next-close keeps its settlement validation; other timings require a visible final bar.
@@ -1814,6 +1824,19 @@ class TradingDayEngine:
             )
         ):
             raise ValueError("invalid post-settlement decision times")
+        if submissions is not None and (
+            not next_open
+            or on_opportunity is not None
+            or post_settlement_decision_times is not None
+            or len(submissions) != len(opportunities)
+            or any(
+                not max(bar.timestamp for bar in opportunity[3].values()) <= submitted <= release
+                for (release, submitted), opportunity in zip(
+                    submissions, opportunities, strict=True
+                )
+            )
+        ):
+            raise ValueError("invalid opportunity submissions")
         if post_settlement_resize_target is not None and (
             post_settlement_decision_times is None or resize_target is not None
         ):
@@ -2010,6 +2033,7 @@ class TradingDayEngine:
                 _funded=funded,
                 _decision_bars_to_feed=decision_bars_to_feed,
                 _decision_times=post_settlement_decision_times,
+                _submissions=submissions,
                 _post_settlement_rates=post_settlement_margin_rates,
                 _bars=contract_bars,
                 _economic_updates=economic_updates,

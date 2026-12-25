@@ -48,6 +48,7 @@ class ReplayDay:
     lot_size: int | None = None
     suspended: tuple[str, ...] = ()
     recorded_targets: tuple[tuple[str, float], ...] = ()
+    submissions: Sequence[tuple[datetime, datetime]] = ()
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,7 @@ class Engine(Protocol):
         post_settlement_resize_target: PostSettlementResizeTarget | None = None,
         sizer: PositionSizer | None = None,
         lot_size: int | None = None,
+        submissions: Sequence[tuple[datetime, datetime]] | None = None,
     ) -> DayResult: ...
 
     def set_decision_views(self, views: Mapping[datetime, Any]) -> None: ...
@@ -217,6 +219,7 @@ class ReplayScheduler:
                 post_settlement_resize_target=day.post_settlement_resize_target,
                 sizer=day.sizer,
                 lot_size=plan.lot_size,
+                submissions=plan.submissions or None,
             )
         finally:
             if configured_views:

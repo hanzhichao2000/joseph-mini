@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 from joseph_mini.as_of import _instant
@@ -111,6 +111,10 @@ class TimerHost:
     not_executed: list[dict[str, Any]] = field(default_factory=list)
 
     @property
+    def _by_id(self) -> dict[str, TimerSubscription]:
+        return {item.subscription_id: item for item in self.subscriptions}
+
+    @property
     def warnings(self) -> list[dict[str, Any]]:
         if not self.not_executed:
             return []
@@ -173,42 +177,82 @@ class TimerHost:
             prepared = inner(positions)
             if prepared.opportunities:
                 raise BatchError("a timer strategy leaves opportunities to its timers")
-            bars: dict[tuple[str, datetime], Bar] = {}
+            series: dict[str, dict[datetime, Bar]] = {}
             for group in prepared.bars:
-                for item_bar in group.values():
-                    bars[(item_bar.symbol, _aware(item_bar.timestamp, zone))] = item_bar
+                for bar in group.values():
+                    series.setdefault(bar.symbol, {})[_aware(bar.timestamp, zone)] = bar
             opportunities: list[tuple[str, float, set[str], Mapping[str, Bar]]] = []
+            submissions: list[tuple[datetime, datetime]] = []
             for item in pending:
                 for symbol, quantity in item.targets:
-                    bar = bars.get((symbol, item.at))
-                    seen = visible.get((symbol, item.at))
-                    if bar is None or seen is None or seen > item.at:
-                        self.not_executed.append(
-                            dict(
-                                _summary(item.record),
-                                status="not_placed",
-                                symbol=symbol,
-                                reason=(
-                                    f"missed open: no visible completed {symbol} bar at "
-                                    f"{item.at.isoformat()}; an earlier open is not backfilled"
-                                ),
-                            )
-                        )
+                    placed = self._place(day, item, symbol, series.get(symbol, {}), visible)
+                    if placed is None:
                         continue
+                    anchor, release = placed
+                    clock = anchor.timestamp
                     self.decisions.append(
                         {
                             "decision_id": f"{day.isoformat()}#{len(opportunities)}",
                             "trading_date": day,
-                            "timestamp": bar.timestamp,
+                            "timestamp": _like(item.at, clock, zone),
                             "symbol": symbol,
                             "target_quantity": quantity,
                             "inputs": _times(item.record, zone),
                         }
                     )
-                    opportunities.append((symbol, quantity, {symbol}, {symbol: bar}))
-            return replace(prepared, opportunities=opportunities)
+                    opportunities.append((symbol, quantity, {symbol}, {symbol: anchor}))
+                    submissions.append((_like(release, clock, zone), _like(item.at, clock, zone)))
+            return replace(prepared, opportunities=opportunities, submissions=submissions)
 
         return plan
+
+    def _place(
+        self,
+        day: date,
+        item: _Pending,
+        symbol: str,
+        bars: Mapping[datetime, Bar],
+        visible: Mapping[tuple[str, datetime], datetime],
+    ) -> tuple[Bar, datetime] | None:
+        """Anchor a target on its latest visible bar and release it after every earlier open.
+
+        The order is submitted at the fire time and fills only at a bar that opens at or
+        after it; an open that already passed is never used.
+        """
+        at = item.at
+        seen = [
+            stamp for stamp in bars if (symbol, stamp) in visible and visible[(symbol, stamp)] <= at
+        ]
+        if not seen:
+            reason = f"no visible completed {symbol} bar at or before {at.isoformat()}"
+            subscription = self._by_id[item.invocation.subscription_id]
+            if subscription.on_missing_input == "fail":
+                raise BatchError(f"timer {item.invocation.identity}: {reason}")
+            self._note(item, symbol, "skipped", reason)
+            return None
+        zone = at.tzinfo
+        opened = {stamp: _aware(bar.open_time, cast(ZoneInfo, zone)) for stamp, bar in bars.items()}
+        if not any(start >= at for start in opened.values()):
+            reason = (
+                f"no {symbol} bar on {day.isoformat()} opens at or after {at.isoformat()}; "
+                "an earlier open is not backfilled"
+            )
+            self._note(item, symbol, "not_placed", reason)
+            return None
+        release = max([at, *(stamp for stamp, start in opened.items() if start < at)])
+        return bars[max(seen)], release
+
+    def _note(self, item: _Pending, symbol: str, status: str, reason: str) -> None:
+        self.not_executed.append(
+            dict(_summary(item.record), status=status, symbol=symbol, reason=reason)
+        )
+
+
+def _like(stamp: datetime, reference: datetime, zone: ZoneInfo) -> datetime:
+    """State ``stamp`` in the same clock convention as the strategy's bar ``reference``."""
+    if reference.utcoffset() is None:
+        return stamp.astimezone(zone).replace(tzinfo=None)
+    return stamp.astimezone(reference.tzinfo)
 
 
 def _aware(stamp: datetime, zone: ZoneInfo) -> datetime:

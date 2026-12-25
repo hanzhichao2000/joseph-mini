@@ -452,8 +452,7 @@ def _prepare_pinned_calendar(
     last = end
     for strategy in planning:
         last = max(last, _calendar_end(config, strategy, end))
-        if count := _warmup_sessions(strategy):
-            first = min(first, start - timedelta(days=max(21, 3 * count)))
+        first = min(first, _calendar_start(config, strategy, start))
     admission_cache.pinned_one(
         CALENDAR,
         _calendar_cells(first, last),
@@ -567,6 +566,21 @@ def _warmup_sessions(strategy: Strategy) -> int:
     return count
 
 
+def _calendar_start(config: BatchConfig, strategy: Strategy, start: date) -> date:
+    """First calendar day planning admits: warm-up, or a timer session held the evening before."""
+    count = _warmup_sessions(strategy)
+    first = start - timedelta(days=max(21, 3 * count)) if count else start
+    sessions = config.trading_sessions
+    if (
+        is_timer_strategy(strategy)
+        and sessions is not None
+        and any(window.previous_evening for window in sessions.windows)
+    ):
+        # A session held on the previous evening needs the previous trading day's row.
+        first = min(first, start - timedelta(days=21))
+    return first
+
+
 def _calendar_cells(first: date, end: date) -> set[CoverageCell]:
     return {
         CoverageCell(CALENDAR, first + timedelta(days=offset), None)
@@ -591,15 +605,7 @@ def _plan(
     """Derive sessions and warm-up from the admitted calendar before data demands exist."""
     count = _warmup_sessions(strategy)
     start, end = _window(config)
-    first = start - timedelta(days=max(21, 3 * count)) if count else start
-    sessions_template = config.trading_sessions
-    if (
-        timer_calendar is not None
-        and sessions_template is not None
-        and any(window.previous_evening for window in sessions_template.windows)
-    ):
-        # A session held on the previous evening needs the previous trading day's row.
-        first = min(first, start - timedelta(days=21))
+    first = _calendar_start(config, strategy, start)
     last = _calendar_end(config, strategy, end)
     cells = _calendar_cells(first, last)
 

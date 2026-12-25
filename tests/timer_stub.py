@@ -21,28 +21,54 @@ class TimerStub:
     planning = "calendar"
     warmup_sessions = 0
 
-    def __init__(self, *, on_missing_input="fail"):
-        hourly = TimerSubscription(
-            "hourly",
-            "periodic",
-            every=timedelta(hours=1),
-            requires=tuple(InputRequirement(s, timedelta(minutes=1)) for s in CONTRACTS),
-            on_missing_input=on_missing_input,
-            expires_at=datetime.combine(DAY, time(14), tzinfo=ZONE),
-        )
-        late = TimerSubscription(
-            "late", "once", at=datetime.combine(DAY, time(14, 30), tzinfo=ZONE)
-        )
-        self.timer_subscriptions = (hourly, late)
+    def __init__(self, *, on_missing_input="fail", scenario="hourly"):
+        self.scenario = scenario
+        self.interval = 5 if scenario == "five_minute" else 1
+        if scenario == "mid_bar":
+            mid = TimerSubscription(
+                "mid",
+                "once",
+                at=datetime.combine(DAY, time(13, 1, 30), tzinfo=ZONE),
+                on_missing_input=on_missing_input,
+            )
+            self.timer_subscriptions = (mid,)
+        elif scenario == "five_minute":
+            minutely = TimerSubscription(
+                "minutely",
+                "periodic",
+                every=timedelta(minutes=1),
+                expires_at=datetime.combine(DAY, time(10, 31), tzinfo=ZONE),
+            )
+            self.timer_subscriptions = (minutely,)
+        else:
+            hourly = TimerSubscription(
+                "hourly",
+                "periodic",
+                every=timedelta(hours=1),
+                requires=tuple(InputRequirement(s, timedelta(minutes=1)) for s in CONTRACTS),
+                on_missing_input=on_missing_input,
+                expires_at=datetime.combine(DAY, time(14), tzinfo=ZONE),
+            )
+            late = TimerSubscription(
+                "late", "once", at=datetime.combine(DAY, time(14, 30), tzinfo=ZONE)
+            )
+            self.timer_subscriptions = (hourly, late)
         self.views = {}
 
     def demands(self, start, end):
         return [
-            CoverageCell("future-bar-minute", day, s, 1) for day in self.sessions for s in CONTRACTS
+            CoverageCell("future-bar-minute", day, s, self.interval)
+            for day in self.sessions
+            for s in CONTRACTS
         ]
 
     def decide_timer(self, invocation, view):
         self.views[invocation.identity] = view
+        if invocation.subscription_id == "minutely":
+            first = invocation.boundary.time() == time(10, 31)
+            return {CONTRACTS[0]: 1.0} if first else {}
+        if invocation.subscription_id == "mid":
+            return {CONTRACTS[0]: 1.0}
         if invocation.subscription_id == "late":
             return TimerDecision(targets={CONTRACTS[0]: 0.0})
         hour = invocation.boundary.hour
@@ -56,7 +82,7 @@ class TimerStub:
                 Bar(
                     symbol=row["symbol"],
                     timestamp=stamp,
-                    open_time=stamp - timedelta(minutes=1),
+                    open_time=stamp - timedelta(minutes=row["interval"]),
                     trading_date=date.fromisoformat(row["day"]),
                     open=row["open"],
                     high=max(row["open"], row["close"]),

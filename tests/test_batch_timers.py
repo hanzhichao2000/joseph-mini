@@ -18,10 +18,10 @@ SESSIONS = {
 }
 
 
-def minute_rows(late=None):
-    """Five contracts' one-minute bars; ``late`` maps (symbol, clock) to a later known_at."""
+def minute_rows(late=None, clocks=CLOCKS, interval=1):
+    """Five contracts' bars; ``late`` maps (symbol, clock) to a later known_at."""
     bars = []
-    for number, clock in enumerate(CLOCKS):
+    for number, clock in enumerate(clocks):
         for index, symbol in enumerate(CONTRACTS):
             stamp = shanghai(DAY, clock)
             known = (late or {}).get((symbol, clock), stamp)
@@ -37,16 +37,18 @@ def minute_rows(late=None):
                     "low": 500.0,
                     "close": 1000.5 + 100 * index + number,
                     "volume": 100.0,
-                    "interval": 1,
+                    "interval": interval,
                 }
             )
     random.Random(7).shuffle(bars)
     return bars
 
 
-def build(tmp_path, monkeypatch, *, late=None, params=None, sessions=SESSIONS):
+def build(
+    tmp_path, monkeypatch, *, late=None, params=None, sessions=SESSIONS, clocks=CLOCKS, interval=1
+):
     data = rows()
-    data["future-bar-minute"] = minute_rows(late)
+    data["future-bar-minute"] = minute_rows(late, clocks, interval)
     data["execution-costs"] = [
         {
             "day": day,
@@ -74,14 +76,14 @@ def build(tmp_path, monkeypatch, *, late=None, params=None, sessions=SESSIONS):
     return path
 
 
-def run(tmp_path, path):
+def run(tmp_path, path, output="out"):
     run_batch(
         load_config(path, start=DAY, end=DAY),
-        base_dir=tmp_path / "work",
-        output=tmp_path / "out",
+        base_dir=tmp_path / f"{output}-work",
+        output=tmp_path / output,
         date_source="cli",
     )
-    return read_results(tmp_path / "out").instances["strategy-1"]
+    return read_results(tmp_path / output).instances["strategy-1"]
 
 
 def local(clock):
@@ -97,8 +99,12 @@ def test_pure_timer_strategy_replays_minute_bars_through_run_batch(tmp_path, mon
     by_time = {}
     for row in decisions:
         by_time.setdefault(row["timestamp"], []).append(row)
-    assert sorted(by_time) == [local("10:30"), local("11:30"), local("13:30")]
+    assert sorted(by_time) == [local(c) for c in ("10:30", "11:30", "13:30", "14:30")]
     CLOCK_OF = {local(c): c for c in CLOCKS}
+    (late_row,) = by_time.pop(local("14:30"))
+    late_times = json.loads(late_row["payload"])
+    assert late_times["fired_time"] == f"{DAY}T14:30:00+08:00"
+    assert late_times["event_time"] is None
     for clock, rows_at in by_time.items():
         assert sorted(r["symbol"] for r in rows_at) == sorted(CONTRACTS)
         payload = json.loads(rows_at[0]["payload"])
@@ -108,8 +114,14 @@ def test_pure_timer_strategy_replays_minute_bars_through_run_batch(tmp_path, mon
 
     orders = {r["order_id"]: r for r in instance.tables["orders"].to_pylist()}
     fills = instance.tables["fills"].to_pylist()
-    expected_fill = {local("10:30"): "10:31", local("11:30"): "13:01", local("13:30"): "13:31"}
-    assert len(fills) == 15
+    expected_fill = {
+        local("10:30"): "10:31",
+        local("11:30"): "13:01",
+        local("13:30"): "13:31",
+        # The 14:30 bar is late, but the order still fills at the first open after 14:30.
+        local("14:30"): "14:31",
+    }
+    assert len(fills) == 16
     for fill in fills:
         placed = orders[fill["order_id"]]["submitted_at"]
         assert orders[fill["order_id"]]["placed_at"] > placed
@@ -124,13 +136,78 @@ def test_pure_timer_strategy_replays_minute_bars_through_run_batch(tmp_path, mon
     assert ("hourly", "09:30", "session endpoint excluded") in reasons
     assert ("hourly", "12:30", "session break") in reasons
     assert ("hourly", "14:30", "subscription expired") in reasons
-    (missed,) = [r for r in warning["records"] if r["subscription_id"] == "late"]
-    assert missed["status"] == "not_placed"
-    assert "missed open" in missed["reason"]
-    # No backfill: the 14:31 open after the late bar is never used for the late decision.
-    assert all(fill["filled_at"] != local("14:31") for fill in fills)
+    assert not [r for r in warning["records"] if r["subscription_id"] == "late"]
     held = {p["symbol"] for p in instance.summary["warnings"][0]["positions"]}
-    assert CONTRACTS[0] in held
+    assert CONTRACTS[0] not in held
+
+
+def fills_of(instance):
+    return [
+        (f["symbol"], f["filled_at"], f["fill_price"]) for f in instance.tables["fills"].to_pylist()
+    ]
+
+
+def test_mid_bar_timer_fills_at_the_first_open_after_it(tmp_path, monkeypatch):
+    clocks = ("13:01", "13:02", "13:03", "15:00")
+    path = build(tmp_path, monkeypatch, params={"scenario": "mid_bar"}, clocks=clocks)
+    instance = run(tmp_path, path)
+    (decision,) = instance.tables["decisions"].to_pylist()
+    assert decision["timestamp"] == shanghai(DAY, "13:01:30")
+    (order,) = instance.tables["orders"].to_pylist()
+    assert order["submitted_at"] == shanghai(DAY, "13:01:30")
+    # The (13:01, 13:02] bar opened before the timer; the (13:02, 13:03] bar is the first fill.
+    assert fills_of(instance) == [(CONTRACTS[0], local("13:03"), 1002.0)]
+
+
+def test_minute_timer_over_five_minute_bars_fills_at_next_five_minute_open(tmp_path, monkeypatch):
+    clocks = ("10:30", "10:35", "10:40", "15:00")
+    path = build(
+        tmp_path, monkeypatch, params={"scenario": "five_minute"}, clocks=clocks, interval=5
+    )
+    instance = run(tmp_path, path)
+    (decision,) = instance.tables["decisions"].to_pylist()
+    assert decision["timestamp"] == shanghai(DAY, "10:31")
+    assert fills_of(instance) == [(CONTRACTS[0], local("10:40"), 1002.0)]
+
+
+def test_target_without_a_visible_bar_follows_the_missing_input_policy(tmp_path, monkeypatch):
+    clocks = ("13:02", "13:03", "15:00")
+    with pytest.raises(BatchError, match=f"no visible completed {CONTRACTS[0]} bar"):
+        run(tmp_path, build(tmp_path, monkeypatch, params={"scenario": "mid_bar"}, clocks=clocks))
+    params = {"scenario": "mid_bar", "on_missing_input": "skip"}
+    instance = run(tmp_path, build(tmp_path, monkeypatch, params=params, clocks=clocks), "skip")
+    assert instance.tables["decisions"].to_pylist() == []
+    (warning,) = [w for w in instance.summary["warnings"] if w["code"].startswith("timer")]
+    assert warning["records"][0]["status"] == "skipped"
+
+
+def test_night_session_template_admits_a_pinned_calendar(tmp_path, monkeypatch):
+    sessions = {
+        "timezone": "Asia/Shanghai",
+        "windows": [
+            {"start": "21:00", "end": "23:00", "previous_evening": True},
+            {"start": "09:30", "end": "11:30"},
+            {"start": "13:00", "end": "15:00"},
+        ],
+    }
+    clocks = ("13:01", "13:02", "13:03", "15:00")
+    params = {"scenario": "mid_bar"}
+    path = build(tmp_path, monkeypatch, params=params, clocks=clocks, sessions=sessions)
+    run(tmp_path, path, "automatic")
+    receipts = sorted((tmp_path / "automatic-work" / "cache").rglob("receipt.json"))
+    pins = {}
+    for receipt in receipts:
+        pins.setdefault(json.loads(receipt.read_text())["capability_id"], []).append(
+            str(receipt.parent)
+        )
+    config = yaml.safe_load(path.read_text())
+    config["dal"] = {
+        "sources": {capability: ["fixture"] for capability in pins},
+        "revisions": pins,
+    }
+    path.write_text(yaml.safe_dump(config))
+    instance = run(tmp_path, path, "pinned")
+    assert fills_of(instance) == [(CONTRACTS[0], local("13:03"), 1002.0)]
 
 
 def test_late_required_contract_fails_by_default(tmp_path, monkeypatch):
@@ -144,7 +221,8 @@ def test_late_required_contract_skips_with_reason_when_configured(tmp_path, monk
     path = build(tmp_path, monkeypatch, late=late, params={"on_missing_input": "skip"})
     instance = run(tmp_path, path)
     stamps = {r["timestamp"] for r in instance.tables["decisions"].to_pylist()}
-    assert stamps == {local("10:30"), local("11:30")}
+    # The 13:30 hourly decision is skipped; the 14:30 once still decides.
+    assert stamps == {local("10:30"), local("11:30"), local("14:30")}
     (warning,) = [w for w in instance.summary["warnings"] if w["code"].startswith("timer")]
     (skipped,) = [
         r
