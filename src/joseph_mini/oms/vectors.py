@@ -3,7 +3,7 @@ import json
 import math
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime
 from importlib.resources import files
 from pathlib import Path
@@ -14,6 +14,7 @@ from joseph_api.execution import ExecutionReport, LogicalOrder, OrderCommand, Ph
 
 from .host import OrderOwnerError, validate_compatibility
 from .protocols import OWNER_FEATURES, OrderOwner, PlanningState, PlanningTrigger, PlanResult
+from .run_clock import RunClockQueue, ScheduledEvent
 
 
 def canonicalize(value: object) -> bytes:
@@ -29,6 +30,7 @@ class VectorResult:
     name: str
     suite: str
     skipped_unsupported: bool = False
+    records: Mapping[str, Any] | None = field(default=None, compare=False, repr=False)
 
 
 def load_vector_suite(suite: Literal["baseline", "extensions"]) -> dict[str, Any]:
@@ -278,8 +280,111 @@ def _run_scenario_case(
     fills: list[ExecutionReport] = []
     checkpoints: dict[str, object] = {}
 
+    owner_calls: list[dict[str, Any]] = []
+    delivered: list[ExecutionReport] = []
+    schedule_trace: list[dict[str, Any]] = []
+
     def check(actual: Any, expected: Any, field: str) -> None:
         _compare(actual, expected, field=f"case {name}: {field}", abs_tol=abs_tol, rel_tol=rel_tol)
+
+    def submit(op: str, order: Mapping[str, Any], marks: Mapping[str, float], at: datetime) -> None:
+        owner_calls.append({"call": op, "at": at.isoformat(), "order_id": order["order_id"]})
+        if op == "submit_logical":
+            result = owner.submit_logical(LogicalOrder.model_validate(order), marks=marks, at=at)
+        else:
+            result = owner.submit_physical(PhysicalOrder.model_validate(order), marks=marks, at=at)
+        admissions.append(
+            {
+                "admitted": [order.order_id for order in result.admitted],
+                "refused": [asdict(item) for item in result.refused],
+            }
+        )
+
+    def step(at: datetime, marks: Mapping[str, float], window_end: bool) -> tuple[Any, ...]:
+        owner_calls.append({"call": "step", "at": at.isoformat(), "window_end": window_end})
+        result = owner.step(at=at, marks=marks, window_end=window_end)
+        actions.extend(result.actions)
+        remainders.extend(result.remainders)
+        fills.extend(result.fills)
+        return result.fills
+
+    def run_schedule(event: Mapping[str, Any]) -> None:
+        if session.batches:
+            raise OrderOwnerError(f"case {name}: run_schedule with unconsumed report batches")
+        queue: RunClockQueue[Mapping[str, Any]] = RunClockQueue()
+        for item in event["schedule"]:
+            queue.push(
+                datetime.fromisoformat(item["clock"]),
+                item["category"],
+                item["source_sequence"],
+                item,
+            )
+        period_end = event.get("period_end")
+        until = datetime.fromisoformat(period_end) if period_end is not None else None
+        marks: dict[str, float] = dict(event.get("marks", {}))
+        pending: list[ExecutionReport] = []
+        stepped: list[datetime] = []
+
+        def effects(before: tuple[int, int]) -> dict[str, list[str]]:
+            return {
+                "commands": [c.order_id for c in session.submitted[before[0] :]],
+                "cancels": list(session.cancelled[before[1] :]),
+            }
+
+        def on_event(scheduled: ScheduledEvent[Mapping[str, Any]]) -> None:
+            item = scheduled.payload
+            before = (len(session.submitted), len(session.cancelled))
+            market = scheduled.category != "timer"
+            if market and any(key in item for key in ("submit_logical", "submit_physical")):
+                raise OrderOwnerError(f"case {name}: market event {item['id']} submits orders")
+            if not market and "reports" in item:
+                raise OrderOwnerError(f"case {name}: timer {item['id']} carries reports")
+            marks.update(item.get("marks", {}))
+            reports = [ExecutionReport.model_validate(r) for r in item.get("reports", [])]
+            known = {command.order_id for command in session.submitted}
+            for report in reports:
+                if report.order_id not in known:
+                    raise OrderOwnerError(
+                        f"case {name}: report {report.report_id} at {scheduled.key!r} matches "
+                        f"order {report.order_id} not placed before the event (retroactive fill)"
+                    )
+            pending.extend(reports)
+            delivered.extend(reports)
+            at = scheduled.clock
+            for op in ("submit_logical", "submit_physical"):
+                for order in item.get(op, []):
+                    submit(op, order, marks, at)
+            schedule_trace.append(
+                {
+                    "clock": at.isoformat(),
+                    "category": scheduled.category,
+                    "source_sequence": scheduled.source_sequence,
+                    "id": item["id"],
+                    "reports": [report.report_id for report in reports],
+                    **effects(before),
+                }
+            )
+
+        def on_step(at: datetime) -> None:
+            before = (len(session.submitted), len(session.cancelled))
+            session.batches.append(list(pending))
+            pending.clear()
+            window_end = until is not None and at == until
+            stepped.append(at)
+            step_fills = step(at, marks, window_end)
+            schedule_trace.append(
+                {
+                    "clock": at.isoformat(),
+                    "category": "owner-step",
+                    "window_end": window_end,
+                    **effects(before),
+                    "fills": [report.report_id for report in step_fills],
+                }
+            )
+
+        queue.drain(on_event, on_step, until=until)
+        if until is not None and (not stepped or stepped[-1] != until):
+            raise OrderOwnerError(f"case {name}: no scheduled event at period end {period_end}")
 
     for event in config["events"]:
         op = event["op"]
@@ -288,20 +393,7 @@ def _run_scenario_case(
         if op in ("submit_logical", "submit_physical"):
             if at is None:
                 raise OrderOwnerError(f"case {name}: {op} missing at")
-            if op == "submit_logical":
-                result = owner.submit_logical(
-                    LogicalOrder.model_validate(event["order"]), marks=marks, at=at
-                )
-            else:
-                result = owner.submit_physical(
-                    PhysicalOrder.model_validate(event["order"]), marks=marks, at=at
-                )
-            admissions.append(
-                {
-                    "admitted": [order.order_id for order in result.admitted],
-                    "refused": [asdict(item) for item in result.refused],
-                }
-            )
+            submit(op, event["order"], marks, at)
         elif op == "queue_reports":
             session.batches.append(
                 [ExecutionReport.model_validate(report) for report in event["reports"]]
@@ -309,22 +401,24 @@ def _run_scenario_case(
         elif op == "cancel_order":
             if at is None:
                 raise OrderOwnerError(f"case {name}: cancel_order missing at")
+            owner_calls.append(
+                {"call": "cancel_order", "at": at.isoformat(), "order_id": event["order_id"]}
+            )
             owner.cancel_order(event["order_id"], reason=event["reason"], at=at)
         elif op == "step":
             if at is None:
                 raise OrderOwnerError(f"case {name}: step missing at")
             expected_error = event.get("expect_error_contains")
             try:
-                step = owner.step(at=at, marks=marks, window_end=event.get("window_end", False))
+                step(at, marks, event.get("window_end", False))
             except Exception as exc:
                 if expected_error is None or expected_error not in str(exc):
                     raise OrderOwnerError(f"case {name}: step: {exc}") from exc
             else:
                 if expected_error is not None:
                     raise OrderOwnerError(f"case {name}: step expected error {expected_error!r}")
-                actions.extend(step.actions)
-                remainders.extend(step.remainders)
-                fills.extend(step.fills)
+        elif op == "run_schedule":
+            run_schedule(event)
         elif op == "checkpoint":
             checkpoints[event["label"]] = owner.checkpoint()
         elif op == "restore":
@@ -355,6 +449,9 @@ def _run_scenario_case(
         "remainders": remainders,
         "fills": fills,
         "delta_calls": planner.delta_calls,
+        "owner_calls": owner_calls,
+        "reports": delivered,
+        "schedule_trace": schedule_trace,
     }
     if "snapshot" in expected:
         values["snapshot"] = owner.snapshot()
@@ -377,7 +474,15 @@ def _run_scenario_case(
                 )
         else:
             check(values[key], value, key)
-    return VectorResult(name, suite_name)
+    records = {
+        "schedule_trace": schedule_trace,
+        "owner_calls": owner_calls,
+        "submitted_commands": [command.model_dump(mode="json") for command in session.submitted],
+        "cancelled_order_ids": list(session.cancelled),
+        "reports": [report.model_dump(mode="json") for report in delivered],
+        "fills": [report.model_dump(mode="json") for report in fills],
+    }
+    return VectorResult(name, suite_name, records=records)
 
 
 @dataclass(frozen=True, slots=True)

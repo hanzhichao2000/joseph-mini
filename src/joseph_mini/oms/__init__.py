@@ -34,6 +34,13 @@ from .protocols import (
     WeightTarget,
     WeightTargetOwner,
 )
+from .run_clock import (
+    CATEGORY_RANK,
+    EventCategory,
+    RunClockError,
+    RunClockQueue,
+    ScheduledEvent,
+)
 from .vectors import (
     VectorResult,
     canonicalize,
@@ -46,6 +53,7 @@ from .vectors import (
 __all__ = [
     "ALGO_FEATURES",
     "BATCH_OWNER_FEATURES",
+    "CATEGORY_RANK",
     "OWNER_ENTRY_POINT_GROUP",
     "OWNER_FEATURES",
     "AdmissionResult",
@@ -54,6 +62,7 @@ __all__ = [
     "BatchContractEconomics",
     "BatchPosition",
     "CheckedSessionPort",
+    "EventCategory",
     "LogicalOrderStatus",
     "LogicalOrderSummary",
     "OrderOwner",
@@ -68,6 +77,9 @@ __all__ = [
     "PlanningState",
     "PlanningTrigger",
     "RemainderRecord",
+    "RunClockError",
+    "RunClockQueue",
+    "ScheduledEvent",
     "StepResult",
     "VectorResult",
     "WeightAdmission",
