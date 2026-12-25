@@ -1,5 +1,6 @@
 """A pure-timer direct-quantity strategy over admitted one-minute bars."""
 
+import os
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -12,6 +13,7 @@ from joseph_mini.trading.models import Bar
 
 ZONE = ZoneInfo("Asia/Shanghai")
 DAY = date(2025, 1, 2)
+NEXT = date(2025, 1, 3)
 CONTRACTS = ("CFFEX.IF2503", "CFFEX.IH2503", "CFFEX.IC2503", "CFFEX.IM2503", "CFFEX.IF2506")
 
 
@@ -37,6 +39,31 @@ class TimerStub:
                 "mid", "once", at=datetime.combine(DAY, time(13, 1, 30), tzinfo=ZONE)
             )
             self.timer_subscriptions = (hold, mid)
+        elif scenario == "roll":
+            # The old contract is still held after the new one opens, and closes later.
+            self.timer_subscriptions = (
+                TimerSubscription("open", "once", at=_at(10, 30)),
+                TimerSubscription(
+                    "roll",
+                    "once",
+                    at=_at(13, 30),
+                    requires=tuple(
+                        InputRequirement(s, timedelta(minutes=1))
+                        for s in (CONTRACTS[0], CONTRACTS[4])
+                    ),
+                    on_missing_input=on_missing_input,
+                ),
+                TimerSubscription("close_old", "once", at=_at(14, 30)),
+            )
+        elif scenario == "flatten":
+            self.timer_subscriptions = (
+                TimerSubscription("open", "once", at=_at(10, 30)),
+                TimerSubscription("flatten", "once", at=_at(13, 1, 30)),
+            )
+        elif scenario == "night":
+            self.timer_subscriptions = (
+                TimerSubscription("hourly", "periodic", every=timedelta(hours=1)),
+            )
         elif scenario == "mid_bar":
             mid = TimerSubscription(
                 "mid",
@@ -77,6 +104,22 @@ class TimerStub:
 
     def decide_timer(self, invocation, view):
         self.views[invocation.identity] = view
+        if self.scenario == "roll":
+            return {
+                "open": {CONTRACTS[0]: 3.0},
+                "roll": {CONTRACTS[4]: 3.0},
+                "close_old": {CONTRACTS[0]: 0.0},
+            }[invocation.subscription_id]
+        if self.scenario == "flatten":
+            quantity = 2.0 if invocation.subscription_id == "open" else 0.0
+            return {CONTRACTS[0]: quantity}
+        if self.scenario == "night":
+            local = invocation.boundary.astimezone(ZONE)
+            if (local.date(), local.hour) == (DAY, 22):
+                return {CONTRACTS[0]: 1.0}
+            if (local.date(), local.hour) == (NEXT, 10):
+                return {CONTRACTS[0]: 0.0}
+            return {}
         if invocation.subscription_id == "minutely":
             first = invocation.boundary.time() == time(10, 31)
             return {CONTRACTS[0]: 1.0} if first else {}
@@ -109,17 +152,40 @@ class TimerStub:
                 )
             )
         bars.sort(key=lambda bar: (bar.timestamp, bar.symbol))
-        last = {bar.symbol: bar for bar in bars}
-        plan = ReplayDay(
-            opportunities=[],
-            settlement_price={s: bar.close for s, bar in last.items()},
-            margin_rates=dict.fromkeys(last, 0.1),
-            multiplier=dict.fromkeys(last, 10),
-            settlement_timestamp=max(bar.timestamp for bar in bars),
-            bars=[{bar.symbol: bar} for bar in bars],
-        )
-        return {DAY: lambda positions: plan}
+        plans = {}
+        for day in sorted({bar.trading_date for bar in bars}):
+            today = [bar for bar in bars if bar.trading_date == day]
+            last = {bar.symbol: bar for bar in today}
+            plans[day] = ReplayDay(
+                opportunities=[],
+                settlement_price={s: bar.close for s, bar in last.items()},
+                margin_rates=dict.fromkeys(last, 0.1),
+                multiplier=dict.fromkeys(last, 10),
+                settlement_timestamp=max(bar.timestamp for bar in today),
+                bars=[{bar.symbol: bar} for bar in today],
+            )
+        return {day: (lambda positions, plan=plan: plan) for day, plan in plans.items()}
+
+
+def _at(hour, minute, second=0):
+    return datetime.combine(DAY, time(hour, minute, second), tzinfo=ZONE)
+
+
+class SplitProvider(IntervalProvider):
+    """Publishes one admitted revision per contract when ``JOSEPH_TIMER_SPLIT`` is set."""
+
+    def acquire(self, cells, *, target_dir):
+        capability = next(iter(cells)).capability_id
+        if capability != "future-bar-minute" or not os.environ.get("JOSEPH_TIMER_SPLIT"):
+            return super().acquire(cells, target_dir=target_dir)
+        destinations = []
+        for subject in sorted({cell.symbol for cell in cells}):
+            scoped = super().acquire(
+                {cell for cell in cells if cell.symbol == subject}, target_dir=target_dir
+            )
+            destinations.extend(scoped)
+        return tuple(destinations)
 
 
 STRATEGIES = {"TimerStub": TimerStub}
-DAL_PROVIDERS = {"fixture": IntervalProvider}
+DAL_PROVIDERS = {"fixture": SplitProvider}

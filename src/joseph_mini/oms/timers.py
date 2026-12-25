@@ -455,11 +455,16 @@ class TimerReplay:
     def run(self) -> tuple[Mapping[str, Any], ...]:
         """Run to the end of input and return the decision records in schedule order."""
         queue: RunClockQueue[BarInput | PlannedBoundary] = RunClockQueue(watermarked=True)
-        keys = sorted(
-            {(bar.symbol, bar.interval, bar.timestamp): bar for bar in self._bars}.items()
-        )
-        if len(keys) != len(self._bars):
-            raise TimerReplayError("duplicate bar for one symbol, interval and period end")
+        unique: dict[tuple[str, timedelta, datetime], BarInput] = {}
+        for bar in self._bars:
+            key = (bar.symbol, bar.interval, bar.timestamp)
+            if key in unique:
+                raise TimerReplayError(
+                    f"duplicate bar for {bar.symbol} {bar.interval} ending "
+                    f"{bar.timestamp.isoformat()}; rows are not deduplicated"
+                )
+            unique[key] = bar
+        keys = sorted(unique.items())
         for sequence, (_, bar) in enumerate(keys):
             if bar.timestamp.utcoffset() is None or bar.visible_at < bar.timestamp:
                 raise TimerReplayError(
