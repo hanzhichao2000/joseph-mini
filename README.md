@@ -436,6 +436,24 @@ scheduled, fired, event and visible times. Boundaries that were skipped, cancell
 are listed with their reasons in the `timer_boundaries_not_executed` summary warning. Strategies
 without `timer_subscriptions` are unaffected.
 
+A 30-minute rebalance declares, beside its usual `prepare` and `demands`:
+
+```python
+from datetime import timedelta
+from joseph_mini.oms import TimerSubscription
+
+class EveryHalfHour:
+    planning, decision_timing = "calendar", "next_open"
+    timer_subscriptions = (TimerSubscription("every-30m", "periodic", every=timedelta(minutes=30)),)
+
+    def decide_timer(self, invocation, view):
+        return {"CFFEX.IF2503": 1.0}  # target quantity per symbol; {} submits nothing
+```
+
+`python tools/timer_replay_benchmark.py --days 5` runs such a strategy and its Bar-only
+equivalent on seeded synthetic bars. It prints wall time, peak traced memory, fills and
+fired, skipped and duplicate boundary counts as JSON. It is a report, not a test.
+
 Run metadata records installed distribution versions for Alpha and both trading gateway
 packages alongside Mini and its other recorded dependencies. A missing distribution is recorded
 as `null`; the recorded configuration identifies the gateway selected for the run.
