@@ -1040,6 +1040,8 @@ def _replay_weights(
         session_admission=strategy.session_admission,
         execution=execution,
     )
+    if timers is not None:
+        engine._owner_wakeups = True
     scheduler = ReplayScheduler(engine, multiplier, margin_rates)
     results: list[tuple[date, DayResult]] = []
     initial_results: list[tuple[date, DayResult]] = []

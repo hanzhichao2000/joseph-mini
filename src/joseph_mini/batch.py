@@ -375,6 +375,8 @@ def _replay(
         session_admission=strategy.session_admission,
         route=False,
     )
+    if timers is not None:
+        engine._owner_wakeups = True
     return _run_direct_days(
         engine, strategy, days, plans, multiplier, margin_rates, settings, progress
     )

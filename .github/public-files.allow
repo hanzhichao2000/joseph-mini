@@ -204,6 +204,7 @@ tests/test_oms_timers.py
 tests/test_oms_vectors.py
 tests/test_order_owner_config.py
 tests/test_order_owner_invariants.py
+tests/test_owner_timers.py
 tests/test_pinned_window_admission.py
 tests/test_portfolio.py
 tests/test_portfolio_risk.py

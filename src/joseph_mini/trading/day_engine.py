@@ -268,6 +268,13 @@ class _Submit:
 
 
 @dataclass(frozen=True, slots=True)
+class _Wake:
+    """One owner step at a pending child deadline or planner wake-up."""
+
+    at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class SizingRecord:
     """Exactly what one sizer call received and returned, for publication."""
 
@@ -525,6 +532,7 @@ def replay_day(
     _sizer: PositionSizer | None = None,
     _lot_size: int | None = None,
     _snapshot: list[dict[str, float] | None] | None = None,
+    _owner_wakeups: bool = False,
 ) -> DayResult:
     """Replay index futures with scalar or per-contract fill economics."""
     if not isfinite(initial_capital) or initial_capital < 0:
@@ -687,6 +695,7 @@ def replay_day(
         leverage_limit=_leverage_limit,
         margin_basis=basis,
         lot_size=_lot_size,
+        owner_timers=_owner_wakeups,
     )
     begin_day = getattr(owner, "begin_day", None)
     allocation = FillAllocation(context, batched=begin_day is None)
@@ -929,7 +938,7 @@ def replay_day(
                 )
             )
 
-    def execution_events() -> Generator[str | _Submit, AdmissionResult | None, None]:
+    def execution_events() -> Generator[str | _Submit | _Wake, AdmissionResult | None, None]:
         """Push each moment's bars, then yield its submissions in decision-time order."""
         nonlocal last_pushed
         if _target is None:
@@ -975,7 +984,27 @@ def replay_day(
             timeline = timeline | {settlement_timestamp}
         if _submissions is not None:
             timeline = timeline | {release for release, _ in _submissions}
-        for batch_stamp in sorted(timeline):
+        pending_wakeups = getattr(owner, "pending_wakeups", None) if _owner_wakeups else None
+        horizon = max((settlement_timestamp, *(_decision_times or ())))
+        queue = sorted(timeline)
+        previous_stamp: datetime | None = None
+        while True:
+            if pending_wakeups is not None:
+                # An owner wake-up follows every bar, decision and submission of its moment;
+                # times it adds are always later, so they join the timeline still ahead.
+                if previous_stamp is not None and any(
+                    at <= previous_stamp for at in pending_wakeups()
+                ):
+                    yield _Wake(previous_stamp)
+                ahead = {
+                    at
+                    for at in pending_wakeups()
+                    if (previous_stamp is None or at > previous_stamp) and at <= horizon
+                }
+                queue = sorted(set(queue) | ahead)
+            if not queue:
+                break
+            batch_stamp = previous_stamp = queue.pop(0)
             multipliers.update(updates.get(batch_stamp, {}))
             moment = arriving.get(batch_stamp, {})
             for _, (_, _, _, opportunity) in decisions.get(batch_stamp, ()):
@@ -987,7 +1016,7 @@ def replay_day(
                             getattr(owner, "observe_bar", lambda b: latest.update({b.symbol: b}))(
                                 bar
                             )
-            due = _gateway.due(batch_stamp) if _submissions is not None else []
+            due = _gateway.due(batch_stamp) if _submissions is not None or _owner_wakeups else []
             steps: list[Bar | OrderCommand] = list(moment.values())
             if due:
                 # A released order sees only the bars that opened before its submission;
@@ -1469,6 +1498,15 @@ def replay_day(
                 if _post_settlement_rates is not None:
                     fill_rates.update(_post_settlement_rates)
                 continue
+            if isinstance(event, _Wake):
+                # Children placed at the wake-up reach the gateway with the first bar that
+                # opens at or after it, never one that opened before.
+                _gateway.hold_until = event.at
+                try:
+                    advance(event.at)
+                finally:
+                    _gateway.hold_until = None
+                continue
             if isinstance(event, _Submit):
                 order, bar = event.order, event.bar
                 if should_submit is not None and not should_submit(
@@ -1558,7 +1596,7 @@ def replay_day(
                             drain()
                 elif last_pushed is not None:
                     advance(last_pushed)
-        if _submissions is not None:
+        if _submissions is not None or _owner_wakeups:
             _gateway.release()
         multipliers.update(final_multipliers)
         end_timestamp = (
@@ -1726,6 +1764,7 @@ class TradingDayEngine:
         self._decision_views: dict[datetime, joseph_exec.AsOfView] = {}
         self._liquidation_timestamp: datetime | None = None
         self._strict_session_order = False
+        self._owner_wakeups = False
         self._planner = (
             _ExecutionPlanningPort(self._execution) if self._execution is not None else None
         )
@@ -2128,6 +2167,7 @@ class TradingDayEngine:
                 _planner=self._planner,
                 _decision_views=self._decision_views,
                 _logical_ids=self._logical_ids,
+                _owner_wakeups=self._owner_wakeups,
             )
         except BaseException:
             # A day that asked something of the gateway, applied one of its reports, or pushed a
