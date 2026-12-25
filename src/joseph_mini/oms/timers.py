@@ -444,6 +444,7 @@ class TimerReplay:
             "event_time": None,
             "visible_time": None,
             "targets": {},
+            "cancel": [],
             "submitted": False,
             "calendar_known_at": None if known_at is None else known_at.isoformat(),
         }
@@ -507,8 +508,12 @@ class TimerReplay:
             if previous is not None:
                 if previous["status"] == "failed":
                     raise TimerReplayError(f"timer {identity}: {previous['reason']}")
-                if previous["status"] == "fired" and not previous["submitted"]:
-                    pending.append(identity)
+                if previous["status"] == "fired":
+                    fired_at = datetime.fromisoformat(previous["fired_time"])
+                    for name in previous.get("cancel", ()):
+                        cancelled.setdefault(name, fired_at)
+                    if not previous["submitted"]:
+                        pending.append(identity)
                 return
             subscription_id = invocation.subscription_id
             if subscription_id in cancelled and event.clock > cancelled[subscription_id]:
@@ -538,6 +543,7 @@ class TimerReplay:
                 event_time=_iso(max((b.timestamp for b in found), default=None)),
                 visible_time=_iso(max((b.visible_at for b in found), default=None)),
                 targets={str(k): float(v) for k, v in decision.targets.items()},
+                cancel=list(decision.cancel),
             )
             for name in decision.cancel:
                 if name not in self._order:

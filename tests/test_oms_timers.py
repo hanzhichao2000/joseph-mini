@@ -188,6 +188,40 @@ def test_cancel_and_expiry_stop_later_boundaries_with_reason():
     assert ("c", "14:30", "subscription expired") in cancelled
 
 
+def test_cancel_survives_restart_before_submission():
+    day = date(2025, 1, 2)
+    subs = [
+        TimerSubscription("a", "once", at=at(day, 10)),
+        TimerSubscription("b", "periodic", every=timedelta(hours=1)),
+    ]
+
+    def decide(inv):
+        if inv.subscription_id == "a":
+            return TimerDecision(targets={"X": 1.0}, cancel=("b",))
+        return {}
+
+    first = Recorder(decide, fail_submit_at=at(day, 10))
+    run = replay(subs, first, start=day, end=day)
+    with pytest.raises(RuntimeError, match="before submission"):
+        run.run()
+    saved = {key: dict(value) for key, value in run.ledger.items()}
+    assert saved["a@2025-01-02T10:00:00+08:00"]["cancel"] == ["b"]
+
+    second = Recorder(decide)
+    records = replay(subs, second, start=day, end=day, ledger=saved).run()
+    assert [d for d in second.decisions if d.startswith("b@")] == []
+    later = {
+        (r["boundary"][11:16], r["status"], r["reason"])
+        for r in records
+        if r["subscription_id"] == "b" and r["boundary"][11:16] > "10:00"
+    }
+    reason = "cancelled at 2025-01-02T10:00:00+08:00"
+    expected = {(t, "cancelled", reason) for t in ("10:30", "11:30", "13:30", "14:30")}
+    assert later == expected | {("12:30", "skipped", "session break")}
+    submitted = [ident for _, batch in second.submits for ident, _ in batch]
+    assert submitted == ["a@2025-01-02T10:00:00+08:00"]
+
+
 def test_restart_between_decision_and_submission_neither_misses_nor_repeats():
     day = date(2025, 1, 2)
     sub = TimerSubscription("hourly", "periodic", every=timedelta(hours=1))
