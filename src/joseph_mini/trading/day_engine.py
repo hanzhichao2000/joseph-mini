@@ -185,14 +185,38 @@ class _CountingSession:
         self._session = session
         self.calls = 0
         self.reports_seen = 0
+        self.hold_until: datetime | None = None
+        self._held: list[tuple[datetime, OrderCommand]] = []
 
     def submit(self, command: OrderCommand) -> None:
         self.calls += 1
+        if self.hold_until is not None:
+            # Admitted now, handed to the gateway only once ``release`` is reached.
+            self._held.append((self.hold_until, command))
+            return
         self._session.submit(command)
 
     def cancel(self, order_id: str) -> None:
         self.calls += 1
+        for item in [item for item in self._held if item[1].order_id == order_id]:
+            self._held.remove(item)
+            self._session.submit(item[1])
         self._session.cancel(order_id)
+
+    def due(self, at: datetime) -> list[OrderCommand]:
+        """Remove and return the held commands due at ``at``."""
+        due = [command for until, command in self._held if until <= at]
+        self._held = [item for item in self._held if item[0] > at]
+        return due
+
+    def hand_over(self, command: OrderCommand) -> None:
+        self._session.submit(command)
+
+    def release(self) -> None:
+        """Hand over every command still held."""
+        held, self._held = self._held, []
+        for _, command in held:
+            self._session.submit(command)
 
     def bind_fill_economics(self, resolver: FillAllocation | None) -> bool:
         bind = getattr(self._session, "bind_fill_economics", None)
@@ -240,6 +264,7 @@ class _Submit:
     after: tuple[str, ...] = ()
     decision_id: str | None = None
     leg: int = 0
+    release: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -480,6 +505,8 @@ def replay_day(
     _funded: bool = False,
     _decision_bars_to_feed: bool = True,
     _decision_times: Sequence[datetime] | None = None,
+    _submissions: Sequence[tuple[datetime, datetime]] | None = None,
+    _arrivals: Mapping[tuple[str, datetime], datetime] | None = None,
     _post_settlement_rates: Mapping[str, MarginRate] | None = None,
     _bars: Sequence[Mapping[str, Bar]] | None = None,
     _economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
@@ -924,40 +951,68 @@ def replay_day(
             datetime, list[tuple[int, tuple[str, float, set[str], Mapping[str, Bar]]]]
         ] = {}
         for row in enumerate(opportunities):
-            at = (
-                _decision_times[row[0]]
-                if _decision_times is not None
-                else next(iter(row[1][3].values())).timestamp
-            )
+            if _decision_times is not None:
+                at = _decision_times[row[0]]
+            elif _submissions is not None:
+                at = _submissions[row[0]][1]
+            else:
+                at = next(iter(row[1][3].values())).timestamp
             decisions.setdefault(at, []).append(row)
-        arriving: dict[datetime, dict[str, Bar]] = {}
+        arriving: dict[datetime, dict[tuple[str, datetime], Bar]] = {}
         for mapping in _bars or ():
             for bar in mapping.values():
-                arriving.setdefault(bar.timestamp, {})[bar.symbol] = bar
+                arrival = (
+                    bar.timestamp
+                    if _arrivals is None
+                    else _arrivals.get((bar.symbol, bar.timestamp), bar.timestamp)
+                )
+                arriving.setdefault(arrival, {})[(bar.symbol, bar.timestamp)] = bar
         # Every bar of a moment is pushed once, before anything is decided at that moment.
         observed_fills: tuple[ObservedFill, ...] = ()
         updates = _economic_updates or {}
         timeline = decisions.keys() | arriving.keys() | updates.keys()
         if _decision_times is not None:
             timeline = timeline | {settlement_timestamp}
+        if _submissions is not None:
+            timeline = timeline | {release for release, _ in _submissions}
         for batch_stamp in sorted(timeline):
             multipliers.update(updates.get(batch_stamp, {}))
             moment = arriving.get(batch_stamp, {})
             for _, (_, _, _, opportunity) in decisions.get(batch_stamp, ()):
                 for bar in opportunity.values():
-                    if bar.timestamp == batch_stamp:
+                    if bar.timestamp == batch_stamp and _arrivals is None:
                         if _decision_bars_to_feed:
-                            moment[bar.symbol] = bar
+                            moment[(bar.symbol, bar.timestamp)] = bar
                         else:
                             getattr(owner, "observe_bar", lambda b: latest.update({b.symbol: b}))(
                                 bar
                             )
-            for observed in moment.values():
-                _feed.push(observed)
-                getattr(owner, "observe_bar", lambda bar: latest.update({bar.symbol: bar}))(
-                    observed
-                )
-                last_pushed = observed.timestamp
+            due = _gateway.due(batch_stamp) if _submissions is not None else []
+            steps: list[Bar | OrderCommand] = list(moment.values())
+            if due:
+                # A released order sees only the bars that opened before its submission;
+                # a bar opening at or after it arrives once the order is with the gateway.
+                steps = [
+                    item
+                    for _, _, item in sorted(
+                        [(bar.open_time, 1, bar) for bar in moment.values()]
+                        + [(command.as_of, 0, command) for command in due],
+                        key=lambda entry: (entry[0], entry[1]),
+                    )
+                ]
+            # The gateway matches pushed bars before it accepts new commands, so each switch
+            # between bars and handed-over commands is drained.
+            previous: type | None = None
+            for step in steps:
+                if previous is not None and previous is not type(step):
+                    yield "drain"
+                previous = type(step)
+                if not isinstance(step, Bar):
+                    _gateway.hand_over(step)
+                    continue
+                _feed.push(step)
+                getattr(owner, "observe_bar", lambda bar: latest.update({bar.symbol: bar}))(step)
+                last_pushed = step.timestamp
             yield "drain"
             if _decision_times is not None and batch_stamp == settlement_timestamp:
                 yield "settle"
@@ -1243,6 +1298,10 @@ def replay_day(
                 opportunity: Mapping[str, Bar],
                 decision_at: datetime = batch_stamp,
             ) -> Generator[_Submit, AdmissionResult | None, None]:
+                hold = None
+                if _submissions is not None:
+                    hold = _submissions[opportunity_index][0]
+                    hold = hold if hold > decision_at else None
                 if _next_open or _next_close:
                     plan = plan_target_legs(
                         symbol=symbol,
@@ -1301,6 +1360,7 @@ def replay_day(
                                 tuple(closing_ids),
                                 f"{trading_date.isoformat()}#{opportunity_index}",
                                 attempt,
+                                hold,
                             )
                             accepted = bool(
                                 admission and admission.admitted and not admission.refused
@@ -1433,22 +1493,26 @@ def replay_day(
                 marks[order.symbol] = bar.close
                 if _owner_touched is not None:
                     _owner_touched[0] = True
-                if event.decision_id is not None and _execution is not None:
-                    admission = owner.submit_logical(
-                        LogicalOrder.model_validate(
-                            {**values, "decision_id": event.decision_id, "leg": event.leg}
-                        ),
-                        marks=marks,
-                        at=order.timestamp,
-                    )
-                else:
-                    admission = owner.submit_physical(
-                        PhysicalOrder.model_validate(
-                            {**values, "logical_order_id": None, "deadline": None}
-                        ),
-                        marks=marks,
-                        at=order.timestamp,
-                    )
+                _gateway.hold_until = event.release
+                try:
+                    if event.decision_id is not None and _execution is not None:
+                        admission = owner.submit_logical(
+                            LogicalOrder.model_validate(
+                                {**values, "decision_id": event.decision_id, "leg": event.leg}
+                            ),
+                            marks=marks,
+                            at=order.timestamp,
+                        )
+                    else:
+                        admission = owner.submit_physical(
+                            PhysicalOrder.model_validate(
+                                {**values, "logical_order_id": None, "deadline": None}
+                            ),
+                            marks=marks,
+                            at=order.timestamp,
+                        )
+                finally:
+                    _gateway.hold_until = None
                 collect_planned(order.timestamp)
                 if begin_day is None:
                     for physical in admission.admitted:
@@ -1494,6 +1558,8 @@ def replay_day(
                             drain()
                 elif last_pushed is not None:
                     advance(last_pushed)
+        if _submissions is not None:
+            _gateway.release()
         multipliers.update(final_multipliers)
         end_timestamp = (
             max((settlement_timestamp, *(_decision_times or ())))
@@ -1772,8 +1838,18 @@ class TradingDayEngine:
         | None = None,
         sizer: PositionSizer | None = None,
         lot_size: int | None = None,
+        submissions: Sequence[tuple[datetime, datetime]] | None = None,
+        arrivals: Mapping[tuple[str, datetime], datetime] | None = None,
     ) -> DayResult:
         """Replay targets, including explicitly planned days with no opportunities.
+
+        ``submissions`` optionally gives each next-open opportunity a ``(release, submitted)``
+        pair, with its decision bars no later than ``submitted`` and ``submitted <= release``.
+        Every target submitted at one instant is admitted together at that instant, against
+        only the bars that arrived by then; the order is stamped ``submitted`` and handed to
+        the gateway once the bars up to ``release`` are pushed, so a bar that opened before
+        the submission never fills it. ``arrivals`` optionally maps ``(symbol, timestamp)`` of
+        a contract bar to the instant it becomes visible, no earlier than its timestamp.
 
         Window-end finalization cancels pending orders, values positions and preserves them.
         Next-close keeps its settlement validation; other timings require a visible final bar.
@@ -1814,6 +1890,30 @@ class TradingDayEngine:
             )
         ):
             raise ValueError("invalid post-settlement decision times")
+        if submissions is not None and (
+            not next_open
+            or self._external_owner
+            or on_opportunity is not None
+            or post_settlement_decision_times is not None
+            or len(submissions) != len(opportunities)
+            or any(
+                not max(bar.timestamp for bar in opportunity[3].values()) <= submitted <= release
+                for (release, submitted), opportunity in zip(
+                    submissions, opportunities, strict=True
+                )
+            )
+        ):
+            raise ValueError("invalid opportunity submissions")
+        if arrivals is not None and (
+            submissions is None
+            or any(at < stamp for (_, stamp), at in arrivals.items())
+            or any(
+                arrivals.get((bar.symbol, bar.timestamp), bar.timestamp) > submitted
+                for (_, submitted), opportunity in zip(submissions, opportunities, strict=True)
+                for bar in opportunity[3].values()
+            )
+        ):
+            raise ValueError("invalid bar arrivals")
         if post_settlement_resize_target is not None and (
             post_settlement_decision_times is None or resize_target is not None
         ):
@@ -1856,6 +1956,9 @@ class TradingDayEngine:
                         bar,
                     )
                 )
+        if submissions is not None:
+            # Targets of one submission may anchor on bars of different periods.
+            events.sort(key=lambda event: event[1].timestamp)
         if self._date is not None and trading_date <= self._date:
             raise ValueError("trading dates must increase")
         if self._settlement_timestamp is not None:
@@ -2010,6 +2113,8 @@ class TradingDayEngine:
                 _funded=funded,
                 _decision_bars_to_feed=decision_bars_to_feed,
                 _decision_times=post_settlement_decision_times,
+                _submissions=submissions,
+                _arrivals=arrivals,
                 _post_settlement_rates=post_settlement_margin_rates,
                 _bars=contract_bars,
                 _economic_updates=economic_updates,
