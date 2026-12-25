@@ -402,7 +402,7 @@ no partial batch. Restart with a fresh engine and strategy. Mini cannot undo
 plugin side effects. See the [two-day example](examples/batch-fixture/README.md#intraday-callback).
 
 A direct-quantity strategy can instead declare host-scheduled timers. It sets
-`timer_subscriptions` to a nonempty sequence of `joseph_mini.oms.TimerSubscription`, and
+`timer_subscriptions` to a sequence of `joseph_mini.oms.TimerSubscription`, and
 implements `decide_timer(invocation, view)`, which returns a `TimerDecision` or a mapping of
 symbol to target quantity. The strategy must use `planning = "calendar"` and
 `decision_timing = "next_open"`. It must not define `on_opportunity` or `decisions`, and its
@@ -434,7 +434,32 @@ at the 13:01 open. When no such bar exists that day, the target is recorded as n
 contract without any visible bar at the fire time follows `on_missing_input`. Decision records carry the subscription, boundary, and the
 scheduled, fired, event and visible times. Boundaries that were skipped, cancelled or not placed
 are listed with their reasons in the `timer_boundaries_not_executed` summary warning. Strategies
-without `timer_subscriptions` are unaffected.
+without `timer_subscriptions` or configured `timers` are unaffected.
+
+A run config can add or replace timers of one strategy instance without code changes. The
+entries of `strategies[].timers` take the `TimerSubscription` fields, with `id` for the
+subscription id, ISO 8601 durations such as `PT30M` or `-PT5M` and timezone-aware instants:
+
+```yaml
+strategies:
+  - id: strategy-1
+    klass: EveryHalfHour
+    timers:
+      - {id: late, kind: once, at: "2025-01-02T14:30:00+08:00"}
+      - {id: every-30m, kind: periodic, every: PT1H, replace: true}
+```
+
+A new id follows the strategy's subscriptions in config order. An id the strategy already
+declares fails the run unless the entry sets `replace: true`; it then replaces the whole
+subscription in its place. `replace` naming an id the strategy does not declare, or one id twice in
+the config, fails. The strategy still decides every timer through `decide_timer`, and configured
+timers on a strategy without it fail before planning or admission. A strategy's
+`timer_subscriptions` may be empty, but the merged set must not be. When a config declares
+`timers`, the run record lists the merged set under `strategies[].timers`, each entry with its
+`source`: `strategy`, `config` or `config-replace`.
+
+A `TimerDecision` may also `schedule` new subscriptions while the run replays. Timers are
+requested only by timer decisions; bar callbacks cannot request them.
 
 A 30-minute rebalance declares, beside its usual `prepare` and `demands`:
 
@@ -594,7 +619,15 @@ only. Each invocation is
 restore from the persisted `ledger`. A decision is validated before it is recorded. Invalid
 targets or a cancel naming an unknown subscription record the invocation as `failed`, so a
 restore fails again and submits nothing. Timers enter the run clock queue at rank 2, in declaration
-order at one instant. A declared `InputRequirement` must be met by the completed bar of that
+order at one instant. A decision's `schedule` adds subscriptions during the replay. Each needs an id
+unused in the run, including cancelled and expired ids. Only its boundaries strictly after the
+decision's clock fire, so a `once` at or before that clock is invalid. The same decision cannot
+cancel it. Requested subscriptions take the source sequence after the initial ones, in request
+order, and follow the same input, expiry, scope and overlap rules. The requester's `fired` record
+keeps the request (`subscription_record` form); a restore registers it again before draining, so
+the ids, sequences and boundaries are identical. An invalid request is a failed decision. A requested
+boundary outside the replay window is left to the window that contains it. After `close_input`, the
+queue still accepts a timer strictly later than the run clock, but no market event. A declared `InputRequirement` must be met by the completed bar of that
 exact symbol and interval once the bucket closes; otherwise the run fails, or skips the
 boundary with the reason when `on_missing_input="skip"`. Another contract or an aggregate
 never substitutes the required bar, also across a contract roll. Two rows for one symbol,

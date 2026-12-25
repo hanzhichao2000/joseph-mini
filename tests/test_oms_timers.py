@@ -556,3 +556,187 @@ def test_weight_timers_carry_cancels_and_number_decisions_per_day():
         "cancelled at 2025-01-02T10:30:00+08:00"
     }
     assert any(r["boundary"].startswith("2025-01-03") for r in host.not_executed)
+
+
+def test_closed_queue_accepts_only_later_host_timers():
+    t = datetime(2025, 1, 2, 13, 1)
+    queue = RunClockQueue()
+    queue.push(t, "timer", 0, "a")
+    queue.close_input()
+    trace = []
+
+    def on_event(event):
+        trace.append(event.payload)
+        if event.payload == "a":
+            queue.push(t + MINUTE, "timer", 1, "later")
+            for clock in (t, t - MINUTE):
+                with pytest.raises(RunClockError, match="not after"):
+                    queue.push(clock, "timer", 2, "stale")
+            for kind in ("bar-known-at", "tick"):
+                with pytest.raises(RunClockError, match="after input closed"):
+                    queue.push(t + MINUTE, kind, 3, "market")
+
+    queue.drain(on_event, trace.append)
+    assert trace == ["a", t, "later", t + MINUTE]
+
+
+def requesting(schedule_at, cancel=()):
+    """``a`` at 10:00 schedules the given subscriptions; others decide one lot."""
+
+    def decide(inv):
+        if inv.subscription_id == "a":
+            return TimerDecision(targets={"X": 1.0}, cancel=cancel, schedule=schedule_at)
+        return {inv.subscription_id.upper(): 1.0}
+
+    return decide
+
+
+def test_runtime_schedule_fires_later_after_initial_timers_and_survives_restart():
+    day = date(2025, 1, 2)
+    subs = [
+        TimerSubscription("a", "once", at=at(day, 10)),
+        TimerSubscription("b", "once", at=at(day, 14)),
+    ]
+    schedule = (
+        TimerSubscription("r", "once", at=at(day, 14)),
+        TimerSubscription("p", "periodic", every=timedelta(minutes=30), scope=("P",)),
+    )
+    decide = requesting(schedule)
+    full = Recorder(decide)
+    run = replay(subs, full, start=day, end=day)
+    records = run.run()
+    assert [s.subscription_id for s in run.subscriptions] == ["a", "b", "r", "p"]
+    # Initial subscriptions keep the lower source sequence at a shared instant.
+    assert [d for d in full.decisions if d.startswith(("b@", "r@", "p@2025-01-02T14:00"))] == [
+        "b@2025-01-02T14:00:00+08:00",
+        "r@2025-01-02T14:00:00+08:00",
+        "p@2025-01-02T14:00:00+08:00",
+    ]
+    assert full.decisions[0] == "a@2025-01-02T10:00:00+08:00"
+    assert min(d for d in full.decisions if d.startswith("p@")) == "p@2025-01-02T10:30:00+08:00"
+    saved = run.ledger["a@2025-01-02T10:00:00+08:00"]
+    assert [item["id"] for item in saved["schedule"]] == ["r", "p"]
+    assert saved["schedule"][1]["every"] == "PT30M" and saved["schedule"][1]["scope"] == ["P"]
+    assert by_status(records, "fired")[:2] == [
+        ("a", "2025-01-02T10:00:00+08:00", None),
+        ("p", "2025-01-02T10:30:00+08:00", None),
+    ]
+
+    first = Recorder(decide, fail_submit_at=at(day, 11))
+    interrupted = replay(subs, first, start=day, end=day)
+    with pytest.raises(RuntimeError, match="before submission"):
+        interrupted.run()
+    stored = {key: dict(value) for key, value in interrupted.ledger.items()}
+    second = Recorder(decide)
+    resumed = replay(subs, second, start=day, end=day, ledger=stored)
+    assert resumed.run() == records
+    assert dict(resumed.ledger) == dict(run.ledger)
+    assert first.decisions + second.decisions == full.decisions
+    assert first.submits + second.submits == full.submits
+
+
+def test_runtime_schedule_scope_rejects_overlap():
+    day = date(2025, 1, 2)
+    subs = [
+        TimerSubscription("a", "once", at=at(day, 10)),
+        TimerSubscription("b", "once", at=at(day, 14)),
+    ]
+    schedule = (TimerSubscription("r", "once", at=at(day, 14), scope=("X",)),)
+
+    def decide(inv):
+        if inv.subscription_id == "a":
+            return TimerDecision(schedule=schedule)
+        return {"X": 1.0}
+
+    with pytest.raises(TimerReplayError, match="overlapping targets for X"):
+        replay(subs, Recorder(decide), start=day, end=day).run()
+
+
+@pytest.mark.parametrize(
+    ("schedule", "cancel", "message"),
+    [
+        ((TimerSubscription("r", "once", at=at(date(2025, 1, 2), 9, 45)),), (), "not strictly"),
+        ((TimerSubscription("r", "once", at=at(date(2025, 1, 2), 10)),), (), "not strictly"),
+        ((TimerSubscription("b", "once", at=at(date(2025, 1, 2), 11)),), (), "duplicate .* b"),
+        (
+            (
+                TimerSubscription("r", "once", at=at(date(2025, 1, 2), 11)),
+                TimerSubscription("r", "once", at=at(date(2025, 1, 2), 13, 30)),
+            ),
+            (),
+            "duplicate .* r",
+        ),
+        ((TimerSubscription("c", "once", at=at(date(2025, 1, 2), 11)),), (), "duplicate .* c"),
+        (
+            (TimerSubscription("r", "once", at=at(date(2025, 1, 2), 11)),),
+            ("r",),
+            "cancels subscription r requested by the same decision",
+        ),
+    ],
+)
+def test_invalid_runtime_schedule_fails_and_fails_again_on_restart(schedule, cancel, message):
+    day = date(2025, 1, 2)
+    subs = [
+        TimerSubscription("c", "once", at=at(day, 9, 45)),
+        TimerSubscription("a", "once", at=at(day, 10)),
+        TimerSubscription("b", "once", at=at(day, 14)),
+    ]
+
+    def decide(inv):
+        if inv.subscription_id == "c":
+            return TimerDecision(cancel=("c",))
+        return requesting(schedule, cancel)(inv)
+
+    first = Recorder(decide)
+    run = replay(subs, first, start=day, end=day)
+    with pytest.raises(TimerReplayError, match=message):
+        run.run()
+    saved = {key: dict(value) for key, value in run.ledger.items()}
+    assert saved["a@2025-01-02T10:00:00+08:00"]["status"] == "failed"
+    assert "schedule" not in saved["a@2025-01-02T10:00:00+08:00"]
+    assert first.submits == [(at(day, 9, 45), [("c@2025-01-02T09:45:00+08:00", {})])]
+
+    second = Recorder(decide)
+    with pytest.raises(TimerReplayError, match=message):
+        replay(subs, second, start=day, end=day, ledger=saved).run()
+    assert second.submits == second.decisions == []
+
+
+def test_runtime_schedule_honors_resolve_target_interval_and_scope():
+    day = date(2025, 1, 2)
+    resolve = lambda symbol, invocation: {"IF": "IF2503"}.get(symbol, symbol)
+    opener = TimerSubscription("open", "once", at=at(day, 13))
+    bars = [BarInput("IF2506", MINUTE, at(day, 13, 1), 1.0, 1.0)]
+
+    def run_with(schedule, targets, **kw):
+        def decide(inv):
+            if inv.subscription_id == "open":
+                return TimerDecision(schedule=schedule)
+            return targets.get(inv.subscription_id, {})
+
+        return replay([opener], Recorder(decide), start=day, end=day, resolve=resolve, **kw)
+
+    need = (InputRequirement("IF", MINUTE),)
+    late = (TimerSubscription("late", "once", at=at(day, 13, 1), requires=need),)
+    with pytest.raises(TimerReplayError, match=r"late@.*required input IF \(IF2503\)"):
+        run_with(late, {}, bars=bars).run()
+
+    skip = (TimerSubscription("late", "once", at=at(day, 13, 1), on_missing_input="skip"),)
+    records = run_with(skip, {"late": {"IF": 1.0}}, bars=bars, target_interval=MINUTE).run()
+    assert by_status(records, "skipped") == [
+        (
+            "late",
+            "2025-01-02T13:01:00+08:00",
+            (
+                "target IF (IF2503) 0:01:00 ending 2025-01-02T13:01:00+08:00 missing at "
+                "2025-01-02T13:01:00+08:00"
+            ),
+        )
+    ]
+
+    pair = (
+        TimerSubscription("entry", "once", at=at(day, 13, 1)),
+        TimerSubscription("risk", "once", at=at(day, 13, 1), scope=("IF2503",)),
+    )
+    with pytest.raises(TimerReplayError, match="overlapping managed scope for IF2503"):
+        run_with(pair, {"entry": {"IF": 1.0}}).run()

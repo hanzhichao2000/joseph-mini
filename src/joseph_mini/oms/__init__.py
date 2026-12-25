@@ -54,6 +54,8 @@ from .timers import (
     TimerView,
     TradingSessions,
     plan_boundaries,
+    subscription_from_record,
+    subscription_record,
 )
 from .vectors import (
     VectorResult,
@@ -119,6 +121,8 @@ __all__ = [
     "owner_plugin_import_violations",
     "plan_boundaries",
     "run_owner_vectors",
+    "subscription_from_record",
+    "subscription_record",
     "validate_compatibility",
     "verify_vector_digests",
 ]

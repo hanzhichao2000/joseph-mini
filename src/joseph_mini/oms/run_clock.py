@@ -5,6 +5,8 @@ runs after every event at that clock, and the run clock never moves backwards.
 
 A watermarked queue closes the bucket at a clock explicitly: events are taken only up to the
 watermark until the input is closed, and no event may be pushed at or before the watermark.
+After the input closes, only host-scheduled ``timer`` events strictly later than the current
+run clock may still be pushed; market events are refused.
 An exception raised while processing an event or an owner step stops the queue; the event has
 already been consumed, so every later operation fails instead of continuing a partial clock.
 """
@@ -138,8 +140,15 @@ class RunClockQueue(Generic[PayloadT]):
         if key in self._keys:
             raise RunClockError(f"duplicate event key {key!r}")
         if self._input_closed:
-            raise RunClockError(f"{category} event at {clock.isoformat()} after input closed")
-        if self._watermark is not None and clock <= self._watermark:
+            # Only the host schedules after the input closes: a timer strictly later than now.
+            if category != "timer":
+                raise RunClockError(f"{category} event at {clock.isoformat()} after input closed")
+            if self._clock is not None and clock <= self._clock:
+                raise RunClockError(
+                    f"timer event at {clock.isoformat()} after input closed is not after the "
+                    f"run clock {self._clock.isoformat()}"
+                )
+        elif self._watermark is not None and clock <= self._watermark:
             raise RunClockError(
                 f"{category} event at {clock.isoformat()} is at or before the closed watermark "
                 f"{self._watermark.isoformat()}"

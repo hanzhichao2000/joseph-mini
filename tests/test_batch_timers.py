@@ -504,3 +504,113 @@ def test_evening_session_belongs_to_the_next_trading_day(tmp_path, monkeypatch):
     # The evening before the first day follows a market closure, so it is not held.
     (closure,) = [r for r in timer_warning(instance) if "evening" in (r["reason"] or "")]
     assert closure["boundary"] == "2024-12-31T21:00:00+08:00"
+
+
+def configured(tmp_path, monkeypatch, timers, *, scenario="flatten", klass=None):
+    clocks = ("10:30", "10:31", "13:05", "14:30", "14:31", "15:00")
+    path = build(tmp_path, monkeypatch, clocks=clocks, params={"scenario": scenario})
+    config = yaml.safe_load(path.read_text())
+    config["strategies"][0]["timers"] = timers
+    if klass:
+        config["strategies"][0]["klass"] = klass
+    path.write_text(yaml.safe_dump(config))
+    return path
+
+
+def effective(tmp_path, output="out"):
+    (strategy,) = read_results(tmp_path / output).run["strategies"]
+    return [(item["id"], item.get("at"), item["source"]) for item in strategy["timers"]]
+
+
+def test_configured_timers_append_or_replace_by_id(tmp_path, monkeypatch):
+    late = {"id": "late", "kind": "once", "at": f"{DAY}T14:30:00+08:00"}
+    instance = run(tmp_path, configured(tmp_path, monkeypatch, [late]))
+    assert effective(tmp_path) == [
+        ("open", f"{DAY}T10:30:00+08:00", "strategy"),
+        ("flatten", f"{DAY}T13:01:30+08:00", "strategy"),
+        ("late", f"{DAY}T14:30:00+08:00", "config"),
+    ]
+    decided = {r["timestamp"] for r in instance.tables["decisions"].to_pylist()}
+    assert decided == {local("10:30"), local("13:01:30"), local("14:30")}
+
+    replaced = {"id": "flatten", "kind": "once", "at": f"{DAY}T14:30:00+08:00", "replace": True}
+    instance = run(tmp_path, configured(tmp_path, monkeypatch, [replaced]), output="replaced")
+    assert effective(tmp_path, "replaced") == [
+        ("open", f"{DAY}T10:30:00+08:00", "strategy"),
+        ("flatten", f"{DAY}T14:30:00+08:00", "config-replace"),
+    ]
+    assert fills_of(instance) == [
+        (CONTRACTS[0], local("10:31"), 1001.0),
+        (CONTRACTS[0], local("14:31"), 1004.0),
+    ]
+
+
+def test_strategy_without_configured_timers_records_no_timer_set(tmp_path, monkeypatch):
+    run(tmp_path, build(tmp_path, monkeypatch, params={"scenario": "flatten"}))
+    (strategy,) = read_results(tmp_path / "out").run["strategies"]
+    assert "timers" not in strategy
+
+
+@pytest.mark.parametrize(
+    ("timers", "message"),
+    [
+        ([{"id": "open", "kind": "once", "at": f"{DAY}T14:30:00+08:00"}], "set replace: true"),
+        (
+            [{"id": "other", "kind": "once", "at": f"{DAY}T14:30:00+08:00", "replace": True}],
+            "other replaces no strategy timer",
+        ),
+    ],
+)
+def test_configured_timer_id_conflicts_fail(tmp_path, monkeypatch, timers, message):
+    with pytest.raises(BatchError, match=message):
+        run(tmp_path, configured(tmp_path, monkeypatch, timers))
+
+
+@pytest.mark.parametrize(
+    ("timers", "message"),
+    [
+        (
+            [{"id": "x", "kind": "once", "at": f"{DAY}T14:30:00+08:00"}] * 2,
+            "duplicate configured timer id x",
+        ),
+        ([{"id": "x", "kind": "once", "at": f"{DAY}T14:30:00"}], "timezone-aware"),
+        ([{"id": "x", "kind": "periodic", "every": "30 minutes"}], "ISO 8601 duration"),
+        ([{"id": "x", "kind": "periodic", "every": "PT30M", "replace": "yes"}], "replace"),
+    ],
+)
+def test_invalid_configured_timers_fail_at_load(tmp_path, monkeypatch, timers, message):
+    with pytest.raises((ConfigError, ValueError), match=message):
+        load_config(configured(tmp_path, monkeypatch, timers), start=DAY, end=DAY)
+
+
+def test_configured_timers_complete_an_empty_strategy_set(tmp_path, monkeypatch):
+    timers = [
+        {"id": "open", "kind": "once", "at": f"{DAY}T10:30:00+08:00"},
+        {"id": "every", "kind": "periodic", "every": "PT2H", "expires_at": f"{DAY}T11:00:00+08:00"},
+    ]
+    instance = run(tmp_path, configured(tmp_path, monkeypatch, timers, scenario="empty"))
+    assert [source for *_, source in effective(tmp_path)] == ["config", "config"]
+    decided = sorted({r["timestamp"] for r in instance.tables["decisions"].to_pylist()})
+    assert decided == [local("10:30")]
+    with pytest.raises(BatchError, match="at least one strategy or configured timer"):
+        run(tmp_path, configured(tmp_path, monkeypatch, [], scenario="empty"), output="empty")
+
+
+def test_configured_timers_need_decide_timer_before_admission(tmp_path, monkeypatch):
+    late = {"id": "late", "kind": "once", "at": f"{DAY}T14:30:00+08:00"}
+    path = configured(tmp_path, monkeypatch, [late], klass="UndecidedStub")
+    with pytest.raises(BatchError, match="require decide_timer"):
+        run(tmp_path, path)
+    assert not (tmp_path / "out-work").exists() or not any((tmp_path / "out-work").iterdir())
+
+
+def test_decision_schedules_a_later_timer_through_run_batch(tmp_path, monkeypatch):
+    clocks = ("10:30", "10:31", "13:05", "15:00")
+    path = build(tmp_path, monkeypatch, clocks=clocks, params={"scenario": "runtime"})
+    instance = run(tmp_path, path)
+    assert fills_of(instance) == [
+        (CONTRACTS[0], local("10:31"), 1001.0),
+        (CONTRACTS[0], local("13:05"), 1002.0),
+    ]
+    payloads = [json.loads(r["payload"]) for r in instance.tables["decisions"].to_pylist()]
+    assert [p["subscription_id"] for p in payloads] == ["open", "flatten"]

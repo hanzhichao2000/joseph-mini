@@ -227,6 +227,7 @@ class BatchInstanceResult:
     physical_logical_ids: Mapping[str, str | None] = field(default_factory=dict)
     initial_days: tuple[tuple[date, DayResult], ...] = ()
     warnings: list[dict[str, Any]] = field(default_factory=list)
+    timers: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -1012,6 +1013,7 @@ def _run_document(
                 "planning": instance.planning,
                 "universe": instance.universe,
                 "input_bounds": instance.input_bounds,
+                **({"timers": instance.timers} if instance.timers else {}),
             }
             for instance in instances
         ],

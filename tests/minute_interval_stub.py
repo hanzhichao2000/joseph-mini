@@ -11,7 +11,7 @@ from joseph_dal import Window, publish_revision
 from joseph_dal.coverage import Coverage, CoverageCell
 from weight_stub import ZONE, WeightStub
 
-from joseph_mini.oms import InputRequirement, TimerSubscription
+from joseph_mini.oms import InputRequirement, TimerDecision, TimerSubscription
 
 MINUTE = {"spot-bar-minute", "future-bar-minute"}
 
@@ -151,13 +151,18 @@ class WeightTimerStub(MinuteClockStub):
 
     ``timers`` maps a subscription id to ``[minutes from the close, weight or None]``; ``requires``
     lists symbols whose completed bar must be visible; ``scope`` maps ids to managed symbols.
+    ``request`` is ``[id, ISO instant, weight]``: the first decision schedules that once timer.
     """
 
     decision_timing = "next_open"
     seen: ClassVar[list] = []
 
-    def __init__(self, timers=None, requires=(), on_missing="fail", scope=None, **params):
+    def __init__(
+        self, timers=None, requires=(), on_missing="fail", scope=None, request=None, **params
+    ):
         super().__init__(**params)
+        self.request = request
+        self.requested = False
         del self.decisions
         self.timers = timers or {"entry": [-119, self.weight], "exit": [-5, 0.0]}
         self.timer_subscriptions = tuple(
@@ -183,8 +188,17 @@ class WeightTimerStub(MinuteClockStub):
             if datetime.fromisoformat(row["timestamp"]) == at
         }
         type(self).seen.append((invocation.subscription_id, at, bars))
+        schedule = ()
+        if self.request is not None:
+            name, at, weight = self.request
+            if invocation.subscription_id == name:
+                return [(product, weight) for product in self.products]
+            if not self.requested:
+                self.requested = True
+                schedule = (TimerSubscription(name, "once", at=datetime.fromisoformat(at)),)
         weight = self.timers[invocation.subscription_id][1]
-        return [] if weight is None else [(product, weight) for product in self.products]
+        targets = {} if weight is None else dict.fromkeys(self.products, weight)
+        return TimerDecision(targets=targets, schedule=schedule)
 
 
 STRATEGIES = {

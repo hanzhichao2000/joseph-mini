@@ -6,7 +6,7 @@ import math
 import re
 import sys
 from collections import Counter
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
@@ -100,6 +100,7 @@ from joseph_mini.batch_results import (
 from joseph_mini.batch_signals import _demand_cells
 from joseph_mini.batch_timers import (
     TIMER_BARS,
+    EffectiveTimers,
     TimerHost,
     WeightTimers,
     is_timer_strategy,
@@ -263,6 +264,14 @@ class _PlannedStrategy:
     minute_interval: int = FUTURE_BAR_MINUTE_INTERVAL
     warnings: list[dict[str, Any]] = field(default_factory=list)
     timer_calendar: dict[date, tuple[bool, datetime | None]] | None = None
+    timers: EffectiveTimers | None = None
+
+
+def _timer_record(timers: EffectiveTimers | None) -> list[dict[str, Any]]:
+    # Runs without configured timers keep their run record unchanged.
+    if timers is None or set(timers.sources) == {"strategy"}:
+        return []
+    return timers.record
 
 
 def _merged_events(
@@ -440,6 +449,7 @@ def _prepare_pinned_calendar(
     *,
     work_dir: Path,
     base_dir: Path,
+    timers: Collection[int] = (),
 ) -> None:
     """Admit the pinned calendar once, for the widest planning range a strategy requests."""
     planning = [
@@ -454,7 +464,7 @@ def _prepare_pinned_calendar(
     last = end
     for strategy in planning:
         last = max(last, _calendar_end(config, strategy, end))
-        first = min(first, _calendar_start(config, strategy, start))
+        first = min(first, _calendar_start(config, strategy, start, timer=id(strategy) in timers))
     admission_cache.pinned_one(
         CALENDAR,
         _calendar_cells(first, last),
@@ -594,13 +604,13 @@ def _warmup_sessions(strategy: Strategy) -> int:
     return count
 
 
-def _calendar_start(config: BatchConfig, strategy: Strategy, start: date) -> date:
+def _calendar_start(config: BatchConfig, strategy: Strategy, start: date, *, timer: bool) -> date:
     """First calendar day planning admits: warm-up, or a timer session held the evening before."""
     count = _warmup_sessions(strategy)
     first = start - timedelta(days=max(21, 3 * count)) if count else start
     sessions = config.trading_sessions
     if (
-        is_timer_strategy(strategy)
+        timer
         and sessions is not None
         and any(window.previous_evening for window in sessions.windows)
     ):
@@ -633,7 +643,7 @@ def _plan(
     """Derive sessions and warm-up from the admitted calendar before data demands exist."""
     count = _warmup_sessions(strategy)
     start, end = _window(config)
-    first = _calendar_start(config, strategy, start)
+    first = _calendar_start(config, strategy, start, timer=timer_calendar is not None)
     last = _calendar_end(config, strategy, end)
     cells = _calendar_cells(first, last)
 
@@ -1091,6 +1101,7 @@ def _run_batch(
         raise BatchError("cache and output directories must be disjoint")
 
     security_admissions: dict[int, SecurityMarket] = {}
+    timer_sets: dict[int, EffectiveTimers] = {}
     validated: list[tuple[str, Strategy, _WeightDecisionDeclaration | None, _DecisionSettings]] = []
     for entry in config.strategies:
         factory = registered_factory(registrations, entry.klass) if not hosts else None
@@ -1121,9 +1132,11 @@ def _run_batch(
                     signature(callback).bind(object())
                 except (TypeError, ValueError) as exc:
                     raise BatchError("on_opportunity must take a decision context") from exc
-            timer = is_timer_strategy(strategy)
+            timer = is_timer_strategy(strategy, entry.timers)
             if timer:
-                validate_timer_strategy(strategy, config, timing=timing, weights=weights)
+                timer_sets[id(strategy)] = validate_timer_strategy(
+                    strategy, config, timing=timing, weights=weights, configured=entry.timers
+                )
             allowed: tuple[str, ...] = (
                 ("same_close", "next_open") if weights or intraday or timer else ("same_close",)
             )
@@ -1264,13 +1277,14 @@ def _run_batch(
                 admission_cache,
                 work_dir=pinned_work,
                 base_dir=base_dir,
+                timers=timer_sets.keys(),
             )
         for klass, strategy, declaration, settings in validated:
             security = security_admissions.get(id(strategy))
             planning: list[dict[str, Any]] = []
             expiry_schedule: dict[date, tuple[bool, datetime | None]] = {}
             timer_calendar: dict[date, tuple[bool, datetime | None]] | None = (
-                {} if is_timer_strategy(strategy) else None
+                {} if id(strategy) in timer_sets else None
             )
             if getattr(strategy, "planning", "none") == "calendar":
                 try:
@@ -1439,6 +1453,7 @@ def _run_batch(
                     minute_interval,
                     interval_warnings,
                     timer_calendar,
+                    timer_sets.get(id(strategy)),
                 )
             )
 
@@ -1846,11 +1861,12 @@ def _run_batch(
                             weight_inputs.contract_day = [row for _, row in stream]
                     assert instance.execution is not None
                     weight_timers = None
-                    if instance.timer_calendar is not None:
+                    if instance.timers is not None:
                         assert config.trading_sessions is not None
+                        assert instance.timer_calendar is not None
                         weight_timers = WeightTimers(
                             strategy,
-                            tuple(getattr(strategy, "timer_subscriptions", ())),
+                            instance.timers.subscriptions,
                             config.trading_sessions.template(),
                             instance.timer_calendar,
                             instance.minute_interval or 1,
@@ -1885,11 +1901,12 @@ def _run_batch(
                     days = ()
                 else:
                     timers = None
-                    if instance.timer_calendar is not None:
+                    if instance.timers is not None:
                         assert config.trading_sessions is not None
+                        assert instance.timer_calendar is not None
                         timers = TimerHost(
                             strategy,
-                            tuple(getattr(strategy, "timer_subscriptions", ())),
+                            instance.timers.subscriptions,
                             config.trading_sessions.template(),
                             instance.timer_calendar,
                             events.get(TIMER_BARS, ()),
@@ -1937,6 +1954,7 @@ def _run_batch(
                     split_trace=instance.execution is not None
                     and "split" in instance.execution.features,
                     warnings=instance.warnings,
+                    timers=_timer_record(instance.timers),
                     **extra,
                 )
             )

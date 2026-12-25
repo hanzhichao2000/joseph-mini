@@ -48,9 +48,11 @@ from joseph_mini.oms import (
     OrderOwnerError,
     SessionWindow,
     TimerReplayError,
+    TimerSubscription,
     TradingSessions,
     discover_order_owners,
     open_order_owner,
+    subscription_from_record,
     validate_compatibility,
 )
 
@@ -399,6 +401,68 @@ class StrategySchedule(BaseModel):
         return self
 
 
+class TimerRequirementConfig(BaseModel):
+    """A completed bar a configured timer requires: one symbol at an ISO 8601 interval."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str = Field(min_length=1)
+    interval: str
+
+
+class TimerConfig(BaseModel):
+    """A timer declared for one strategy instance, with the fields of ``TimerSubscription``.
+
+    Durations are ISO 8601 (``PT30M``, ``-PT5M``) and instants must be timezone-aware.
+    ``replace: true`` replaces the strategy's timer with the same id in place.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: Name
+    kind: Literal["once", "periodic", "session_relative"]
+    at: str | None = Field(default=None, exclude_if=_unset)
+    every: str | None = Field(default=None, exclude_if=_unset)
+    anchor: Literal["open", "close"] | None = Field(default=None, exclude_if=_unset)
+    offset: str | None = Field(default=None, exclude_if=_unset)
+    include_open: bool | None = Field(default=None, strict=True, exclude_if=_unset)
+    include_close: bool = Field(default=True, strict=True)
+    fire_in_breaks: bool = Field(default=False, strict=True)
+    requires: list[TimerRequirementConfig] = Field(default_factory=list, exclude_if=_unset)
+    on_missing_input: Literal["fail", "skip"] = "fail"
+    expires_at: str | None = Field(default=None, exclude_if=_unset)
+    scope: list[str] = Field(default_factory=list, exclude_if=_unset)
+    replace: bool = Field(default=False, strict=True)
+
+    @field_validator("at", "expires_at", mode="before")
+    @classmethod
+    def aware_instant(cls, value: Any) -> str | None:
+        # YAML reads an unquoted ISO timestamp as a datetime.
+        if value is None:
+            return None
+        if not isinstance(value, (str, datetime)):
+            raise ConfigError("timer instants must be ISO 8601 strings")
+        try:
+            stamp = datetime.fromisoformat(value) if isinstance(value, str) else value
+        except ValueError as exc:
+            raise ConfigError(f"timer instants must be ISO 8601: {exc}") from None
+        if stamp.utcoffset() is None:
+            raise ConfigError("timer instants must be timezone-aware")
+        return stamp.isoformat()
+
+    def subscription(self) -> TimerSubscription:
+        values = self.model_dump(exclude={"replace"})
+        try:
+            return subscription_from_record(values)
+        except TimerReplayError as exc:
+            raise ConfigError(f"invalid timer {self.id}: {exc}") from None
+
+    @model_validator(mode="after")
+    def check_subscription(self) -> Self:
+        self.subscription()
+        return self
+
+
 class StrategyConfig(ComponentConfig):
     portfolio: str = Field(min_length=1)
     accounts: list[str] = Field(min_length=1)
@@ -412,6 +476,15 @@ class StrategyConfig(ComponentConfig):
     instruments: list[str] = Field(default_factory=list, exclude_if=_unset)
     subscriptions: list[SubscriptionConfig] = Field(default_factory=list, exclude_if=_unset)
     prepare_coverage: list[str] = Field(default_factory=list, exclude_if=_unset)
+    timers: list[TimerConfig] = Field(default_factory=list, exclude_if=_unset)
+
+    @field_validator("timers")
+    @classmethod
+    def unique_timers(cls, value: list[TimerConfig]) -> list[TimerConfig]:
+        names = [item.id for item in value]
+        if duplicate := next((n for n in names if names.count(n) > 1), None):
+            raise ConfigError(f"duplicate configured timer id {duplicate}")
+        return value
 
     @field_validator("prepare_coverage")
     @classmethod
