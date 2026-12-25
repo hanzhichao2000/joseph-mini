@@ -472,14 +472,22 @@ def _execution_cost_inputs(
     if security and (commission := security_commission(config)) is not None:
         return commission
     cost_cells = _execution_cost_cells(strategy, start, end)
+    context = admission_cache.cost_context(
+        strategy, cost_cells, work_dir=work_dir / FUTURE_CONTRACT_CATALOG, cache_dir=cache_dir
+    )
     provider, admitted = admission_cache.admit_cached(
         EXECUTION_COSTS,
         cost_cells,
         work_dir=work_dir / EXECUTION_COSTS,
         cache_dir=cache_dir,
-        context=admission_cache.cost_context(strategy, cost_cells),
+        context=context,
     )
-    provenance.append(_provenance(EXECUTION_COSTS, provider, admitted))
+    source = _provenance(EXECUTION_COSTS, provider, admitted)
+    binding = context.contract_binding
+    if binding is not None and binding.by_product_day and "catalog_binding" not in source:
+        # DAL records lineage only for bindings it resolves; record Mini's explicit one.
+        source["catalog_binding"] = {"binding": binding.summary()}
+    provenance.append(source)
     inputs = tuple(
         ExecutionCostInputs(scoped.revision)
         for scoped in admitted.revisions

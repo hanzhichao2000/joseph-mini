@@ -127,7 +127,11 @@ catalog and minute cells that replay would otherwise admit day by day. Product
 `future-bar`/`future-bar-minute` and day-only `execution-costs` admissions carry
 the planning `session_days` (warm-up plus formal sessions) on `AdmissionContext`
 (and day-only costs carry `strategy.products` via `catalog_products`) so DAL can
-bind T-dated catalog contracts. Selector daily physical-execution strategies
+bind T-dated catalog contracts. Without a selector, when every instrument is a
+physical futures contract and the catalog is a configured source (not pinned,
+manifest or window), day-only costs instead carry an explicit per-(product, cost
+day) binding of only those contracts. Each must be listed in that day's catalog,
+and the run provenance records the binding summary as `catalog_binding`. Selector daily physical-execution strategies
 prepare their selected, still-listed and declared physical cells instead of
 unread product minute cells. It refuses uncached (`cache: false` or
 in-memory) providers because there is no cache to prepare, and it never reserves

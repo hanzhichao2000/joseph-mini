@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from joseph_alpha._composite_strategy import CompositeWeightStrategy
 from test_batch_universe_wiring import (
@@ -158,6 +160,15 @@ def configure_fixed_only(tmp_path, monkeypatch, products=("CFFEX.IF",)):
     raw = yaml.safe_load(path.read_text())
     raw["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF2502"
     path.write_text(yaml.safe_dump(raw))
+    # Fixed-contract execution costs are bound after a T-dated catalog listing check.
+    data_path = tmp_path / "rows.json"
+    data = json.loads(data_path.read_text())
+    for row in list(data["future-contract-catalog"]):
+        if row["day"] == "2025-01-02":
+            t_row = dict(row, day="2025-01-03")
+            t_row["field_known_at"] = dict(row["field_known_at"])
+            data["future-contract-catalog"].append(t_row)
+    data_path.write_text(json.dumps(data))
     if products is not None:
         monkeypatch.setattr(weight_stub.WeightStub, "catalog_products", products, raising=False)
 

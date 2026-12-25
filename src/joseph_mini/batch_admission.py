@@ -9,7 +9,9 @@ contexts into DAL admission requests and preserves Mini's diagnostics/provenance
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Mapping
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
@@ -33,6 +35,7 @@ from joseph_dal.streaming import ScopedRevision
 
 from joseph_mini.batch_config import (
     BatchConfig,
+    canonical_physical_product,
     is_canonical_product_symbol,
 )
 from joseph_mini.batch_pin import _provenance
@@ -64,6 +67,17 @@ from joseph_mini.capabilities import (
 )
 
 _UNSET = object()
+_CFE_RAW = re.compile(r"([A-Z]{1,3}\d{4})\.CFE")
+
+
+def _catalog_physical(symbol: str, product: str) -> str:
+    """Canonical physical contract name for one catalog row symbol."""
+    match = _CFE_RAW.fullmatch(symbol)
+    if match is not None:
+        return f"CFFEX.{match.group(1)}"
+    if "." not in symbol and "." in product:
+        return f"{product.split('.', 1)[0]}.{symbol}"
+    return symbol
 
 
 def _context_key(context: AdmissionContext | None) -> Any:
@@ -327,7 +341,90 @@ class AdmissionState:
             return self.context_for(days, contract_binding=ContractBinding())
         return self.context_for(days)
 
-    def cost_context(self, strategy: Any, cells: Iterable[CoverageCell]) -> AdmissionContext:
+    def catalog_roster(
+        self,
+        day: date,
+        products: Iterable[str],
+        *,
+        work_dir: Path,
+        cache_dir: Any = _UNSET,
+    ) -> dict[str, set[str]]:
+        """Physical contracts listed by the T-dated catalog, by product."""
+        from joseph_mini.batch import _merged_events
+
+        products = tuple(products)
+        cells = {CoverageCell(FUTURE_CONTRACT_CATALOG, day, product) for product in products}
+        _, admitted = self.admit_cached(
+            FUTURE_CONTRACT_CATALOG,
+            cells,
+            work_dir=work_dir,
+            cache_dir=cache_dir,
+            allow_manifest_subset=True,
+        )
+        roster: dict[str, set[str]] = {product: set() for product in products}
+        try:
+            with closing(stream := _merged_events(FUTURE_CONTRACT_CATALOG, admitted, cells)):
+                for _, row in stream:
+                    if not isinstance(row, Mapping):
+                        continue
+                    row_product, row_symbol = row.get("product"), row.get("symbol")
+                    if isinstance(row_product, str) and isinstance(row_symbol, str):
+                        roster.setdefault(row_product, set()).add(
+                            _catalog_physical(row_symbol, row_product)
+                        )
+        except Exception as exc:
+            raise BatchError(f"catalog stream decoding failed on {day}") from exc
+        return roster
+
+    def _catalog_available(self) -> bool:
+        return (
+            FUTURE_CONTRACT_CATALOG in self.config.dal.sources
+            or FUTURE_CONTRACT_CATALOG in self.pinned
+            or FUTURE_CONTRACT_CATALOG in self.config.dal.revisions
+            or FUTURE_CONTRACT_CATALOG in self.manifests
+        )
+
+    def _fixed_contract_binding(
+        self,
+        instruments: tuple[str, ...],
+        days: Iterable[date],
+        *,
+        work_dir: Path,
+        cache_dir: Any,
+    ) -> ContractBinding:
+        """Bind fixed contracts per cost day after checking each T-dated catalog listing."""
+        by_product: dict[str, tuple[str, ...]] = {}
+        for contract in instruments:
+            product = canonical_physical_product(contract)
+            if product is None:
+                raise BatchError(f"cannot derive a canonical product for contract {contract}")
+            by_product[product] = (*by_product.get(product, ()), contract)
+        binding: dict[tuple[str, date], tuple[str, ...]] = {}
+        for day in sorted(set(days)):
+            roster = self.catalog_roster(
+                day,
+                sorted(by_product),
+                work_dir=work_dir / day.isoformat() / "t-catalog",
+                cache_dir=cache_dir,
+            )
+            for product, contracts in by_product.items():
+                for contract in contracts:
+                    if contract not in roster.get(product, set()):
+                        raise BatchError(
+                            f"fixed contract {contract} on {day} is not listed in the "
+                            f"T-dated {FUTURE_CONTRACT_CATALOG}"
+                        )
+                binding[(product, day)] = contracts
+        return ContractBinding(by_product_day=binding)
+
+    def cost_context(
+        self,
+        strategy: Any,
+        cells: Iterable[CoverageCell],
+        *,
+        work_dir: Path | None = None,
+        cache_dir: Any = _UNSET,
+    ) -> AdmissionContext:
         cell_list = tuple(cells)
         history = {
             *getattr(strategy, "warmup_dates", ()),
@@ -342,12 +439,7 @@ class AdmissionState:
         )
         has_selector = any(is_selector(item) for item in instruments)
         products = tuple(getattr(strategy, "products", ()) or ())
-        catalog_available = (
-            FUTURE_CONTRACT_CATALOG in self.config.dal.sources
-            or FUTURE_CONTRACT_CATALOG in self.pinned
-            or FUTURE_CONTRACT_CATALOG in self.config.dal.revisions
-            or FUTURE_CONTRACT_CATALOG in self.manifests
-        )
+        catalog_available = self._catalog_available()
         day_only = bool(cell_list) and all(
             cell.symbol is None and cell.day is not None for cell in cell_list
         )
@@ -359,6 +451,29 @@ class AdmissionState:
             and all(is_canonical_product_symbol(product) for product in products)
         ):
             return self.context_for(history, catalog_products=frozenset(products))
+        # Pinned, replay-manifest and window catalogs plan only T-1 catalog cells for fixed
+        # legs; their T-dated listing check is not planned, so they keep the unbound context.
+        direct_catalog = (
+            FUTURE_CONTRACT_CATALOG in self.config.dal.sources
+            and FUTURE_CONTRACT_CATALOG not in self.config.dal.revisions
+            and FUTURE_CONTRACT_CATALOG not in self.manifests
+            and FUTURE_CONTRACT_CATALOG not in self.pinned
+            and not self.window_mode
+        )
+        if (
+            day_only
+            and direct_catalog
+            and instruments
+            and not has_selector
+            and all(canonical_physical_product(item) is not None for item in instruments)
+        ):
+            binding = self._fixed_contract_binding(
+                instruments,
+                (cell.day for cell in cell_list if cell.day is not None),
+                work_dir=(self.base_dir if work_dir is None else work_dir) / "fixed-contract",
+                cache_dir=cache_dir,
+            )
+            return self.context_for(history, contract_binding=binding)
         return self.context_for(history, contract_binding=ContractBinding())
 
     @staticmethod

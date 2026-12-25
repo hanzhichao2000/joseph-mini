@@ -8,7 +8,13 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from joseph_api import AuthDeclaration, RevisionFile, RevisionRecord, RevisionWindow
-from joseph_dal import CapabilityDeclaration, CoverageCell, Window, publish_revision
+from joseph_dal import (
+    CapabilityDeclaration,
+    CoverageCell,
+    Window,
+    current_contract_binding,
+    publish_revision,
+)
 from joseph_dal.coverage import Coverage
 
 from joseph_mini.batch import ReplayDay
@@ -94,6 +100,14 @@ class FixtureProvider:
             return ()
         rows.sort(key=lambda row: (datetime.fromisoformat(row["timestamp"]), row["subject"]))
         if capability == "execution-costs":
+            # A binding-aware cost source fetches only the bound contracts of each day.
+            binding = current_contract_binding()
+            if binding is not None and binding.by_day:
+                rows = [
+                    row
+                    for row in rows
+                    if row["symbol"] in (binding.for_day(date.fromisoformat(row["day"])) or ())
+                ]
             destinations = []
             for day in sorted({row["day"] for row in rows}):
                 batch = _Rows(
