@@ -324,6 +324,16 @@ def test_retroactive_fill_against_consumed_tick_is_refused(tmp_path):
         run_owner_vectors(_single_case_suite(tmp_path, case, expect={}), make_capable_owner)
 
 
+def test_later_report_backdated_to_placement_clock_is_refused(tmp_path):
+    from joseph_mini.oms import OrderOwnerError, run_owner_vectors
+
+    case = json.loads(json.dumps(_baseline_case("run_clock_timer_with_tick_no_retroactive_fill")))
+    schedule = case["input"]["events"][0]["schedule"]
+    schedule[2]["reports"][0]["venue_clock"] = "2025-01-02T13:01:00"
+    with pytest.raises(OrderOwnerError, match="retroactive"):
+        run_owner_vectors(_single_case_suite(tmp_path, case, expect={}), make_capable_owner)
+
+
 def test_changed_schedule_trace_is_detected(tmp_path):
     from joseph_mini.oms import OrderOwnerError, run_owner_vectors
 

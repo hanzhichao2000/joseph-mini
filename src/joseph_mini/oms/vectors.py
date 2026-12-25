@@ -325,7 +325,12 @@ def _run_scenario_case(
         pending: list[ExecutionReport] = []
         stepped: list[datetime] = []
 
-        def effects(before: tuple[int, int]) -> dict[str, list[str]]:
+        # Placement clock of each order placed during the schedule; earlier orders are absent.
+        placed_at: dict[str, datetime] = {}
+
+        def effects(before: tuple[int, int], at: datetime) -> dict[str, list[str]]:
+            for command in session.submitted[before[0] :]:
+                placed_at.setdefault(command.order_id, at)
             return {
                 "commands": [c.order_id for c in session.submitted[before[0] :]],
                 "cancels": list(session.cancelled[before[1] :]),
@@ -343,7 +348,12 @@ def _run_scenario_case(
             reports = [ExecutionReport.model_validate(r) for r in item.get("reports", [])]
             known = {command.order_id for command in session.submitted}
             for report in reports:
-                if report.order_id not in known:
+                placed = placed_at.get(report.order_id)
+                if (
+                    report.order_id not in known
+                    or report.venue_clock != scheduled.clock
+                    or (placed is not None and placed >= scheduled.clock)
+                ):
                     raise OrderOwnerError(
                         f"case {name}: report {report.report_id} at {scheduled.key!r} matches "
                         f"order {report.order_id} not placed before the event (retroactive fill)"
@@ -361,7 +371,7 @@ def _run_scenario_case(
                     "source_sequence": scheduled.source_sequence,
                     "id": item["id"],
                     "reports": [report.report_id for report in reports],
-                    **effects(before),
+                    **effects(before, at),
                 }
             )
 
@@ -377,7 +387,7 @@ def _run_scenario_case(
                     "clock": at.isoformat(),
                     "category": "owner-step",
                     "window_end": window_end,
-                    **effects(before),
+                    **effects(before, at),
                     "fills": [report.report_id for report in step_fills],
                 }
             )
