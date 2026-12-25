@@ -1236,14 +1236,22 @@ dal:
   sources:
     future-contract-catalog: [lake_future_contract_catalog]
     execution-terms: [lake_execution_terms]
+  providers:
+    lake_future_contract_catalog: {root: /data/catalog, pin: <catalog-digest>, futures_v2: true}
+    lake_execution_terms: {root: /data/terms, pin: <terms-digest>, futures_v2: true}
   lake_snapshots:
-    future-contract-catalog: {root: lake/catalog, digest: <64-hex snapshot digest>}
-    execution-terms: {root: lake/terms, digest: <64-hex snapshot digest>}
+    future-contract-catalog: {root: /data/catalog, digest: <catalog-digest>}
+    execution-terms: {root: /data/terms, digest: <terms-digest>}
 ```
 
-Roots resolve against the batch base directory, like `dal.replay_manifests`.
-Each configured capability must have exactly one source: the file-only lake
-reader for the same snapshot. Batch accepts the map only when all of these hold:
+Add `joseph_dal_lake` to the existing plugins list. Replace each placeholder
+with the corresponding 64-character hexadecimal snapshot digest in both
+sections. The reader uses `providers` to open the snapshot. Batch checks that
+identity against `lake_snapshots`. Use absolute paths as shown. A relative
+provider root resolves from the process working directory, while a relative
+snapshot root resolves from the batch base directory.
+
+Batch accepts the map only when all of these hold:
 
 - `dal.futures_v2` is enabled.
 - Every strategy has one fixed physical contract, with no universe, selector or
