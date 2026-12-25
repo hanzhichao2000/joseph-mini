@@ -1179,8 +1179,12 @@ class MiniReferenceOrderOwner:
         orders and the pending planner wake-ups. Derived from checkpointed state, so a
         restored owner re-queues them."""
         times = {deadline for key, deadline in self._deadlines.items() if self._working(key)}
-        times.update(self._wakeups.values())
+        times.update(map(self._wake_time, self._wakeups.values()))
         return tuple(sorted(times))
+
+    def _wake_time(self, wakeup: datetime) -> datetime:
+        floor = self._day.wake_from if self._day is not None else None
+        return wakeup if floor is None else max(wakeup, floor)
 
     def _day_decision(self, order: LogicalOrder) -> tuple[date, int]:
         day_text, index_text = order.decision_id.rsplit("#", 1)
@@ -1219,7 +1223,7 @@ class MiniReferenceOrderOwner:
             self._wakeups.clear()
             return
         for logical_order_id, wakeup in sorted(self._wakeups.items(), key=lambda item: item[::-1]):
-            if wakeup <= at:
+            if self._wake_time(wakeup) <= at:
                 del self._wakeups[logical_order_id]
                 self._wake(day, logical_order_id, at)
 

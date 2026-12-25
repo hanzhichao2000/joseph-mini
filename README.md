@@ -652,7 +652,9 @@ owner steps exactly once at that time even when no bar arrives then. At one inst
 by then are applied first, then the instant's strategy targets are admitted, then the owner steps
 and handles due deadlines (after window end and risk handling) and wake-ups. The owner marks only
 bars visible at or before that time, and a child placed at a wake-up never fills at a bar that
-opened before it. The `actions` table records each `cancel` with reason `deadline` and each
+opened before it. A deadline carried past the day's end cancels at its time on the next day,
+before that day's bars; a carried wake-up runs at the next day's first timeline time, after that
+time's bars and targets, in the same owner step. The `actions` table records each `cancel` with reason `deadline` and each
 `wakeup` with its time. Pending deadlines and wake-ups are part of the owner checkpoint, so a
 restore schedules them again without repeating a cancel.
 Vector digests live only in each packaged suite's `digests` field.

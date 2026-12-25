@@ -987,6 +987,8 @@ def replay_day(
         pending_wakeups = getattr(owner, "pending_wakeups", None) if _owner_wakeups else None
         horizon = max((settlement_timestamp, *(_decision_times or ())))
         queue = sorted(timeline)
+        if pending_wakeups is not None and queue:
+            context.wake_from = queue[0]
         previous_stamp: datetime | None = None
         while True:
             if pending_wakeups is not None:

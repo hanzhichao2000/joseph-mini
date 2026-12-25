@@ -258,15 +258,39 @@ def test_a_carried_deadline_is_requeued_from_the_owner_checkpoint(engine):
     replay(replayer, [target(A, 1, decision)], [{A: decision}])
     owner = replayer.order_owner
     assert owner.pending_wakeups() == (at("10:15:00", day=3),)
-    restored = CapableOwner(session=None, planner=None)
+    # The next day runs on an owner restored from the end-of-day checkpoint.
+    restored = CapableOwner(session=replayer._session_counter, planner=replayer._planner)
     restored.restore(owner.checkpoint())
     assert restored.pending_wakeups() == (at("10:15:00", day=3),)
+    replayer._owner = restored
     result = replay(replayer, [], [{A: bar("10:30:00", day=3)}], day=3)
     assert actions(result) == [(at("10:15:00", day=3), "first", "cancel", "deadline")]
     assert fills(result) == []
-    assert owner.pending_wakeups() == ()
-    restored.restore(owner.checkpoint())
     assert restored.pending_wakeups() == ()
+    assert [stamp for stamp, _ in restored.steps].count(at("10:15:00", day=3)) == 1
+
+
+def test_a_carried_wakeup_replans_after_the_next_days_first_bars(engine):
+    def plan(command, clock):
+        first = clock == command.as_of
+        return (1, None, at("15:30:00")) if first else (1, None, None)
+
+    replayer, algo = engine(plan)
+    decision = bar("14:58:00")
+    first = replay(replayer, [target(A, 2, decision)], [{A: decision}, {A: bar("14:59:00")}])
+    assert fills(first) == [(A, at("14:59:00"), 100.0, 1.0)]
+    assert replayer.order_owner.pending_wakeups() == (at("15:30:00"),)
+    bars = [{A: bar("09:31:00", price=110, day=3)}, {A: bar("10:30:00", price=120, day=3)}]
+    result = replay(replayer, [], bars, day=3)
+    # The wake-up runs once, at the first stamp of the next day, after its bar is visible.
+    assert algo.later == [("wakeup", at("09:31:00", day=3), 1.0)]
+    woken = [marks for stamp, marks in replayer.order_owner.steps if stamp.day == 3]
+    assert woken[0] == {A: 110}
+    assert [stamp for stamp, _ in replayer.order_owner.steps].count(at("09:31:00", day=3)) == 1
+    assert actions(result) == [(at("09:31:00", day=3), "0", "wakeup", "next_wakeup")]
+    assert fills(result) == [(A, at("10:30:00", day=3), 120.0, 1.0)]
+    (summary,) = result.logical_orders
+    assert (summary.status, summary.filled_quantity) == ("FILLED", 2.0)
 
 
 def test_batch_records_owner_deadline_cancels_and_wakeups(tmp_path, monkeypatch, timer_config):  # noqa: F811
