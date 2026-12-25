@@ -5,7 +5,7 @@ import os
 import re
 from collections.abc import Mapping
 from contextvars import ContextVar
-from datetime import date, datetime
+from datetime import date, datetime, time
 from math import isfinite
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,6 +45,9 @@ from joseph_mini.capabilities import (
 from joseph_mini.oms import (
     BATCH_OWNER_FEATURES,
     OrderOwnerError,
+    SessionWindow,
+    TimerReplayError,
+    TradingSessions,
     discover_order_owners,
     open_order_owner,
     validate_compatibility,
@@ -613,6 +616,49 @@ class DalConfig(BaseModel):
         return self
 
 
+WallClock = Annotated[str, StringConstraints(pattern=r"^[0-2][0-9]:[0-5][0-9]$", strict=True)]
+
+
+class SessionWindowConfig(BaseModel):
+    """One continuous trading window, as quoted ``HH:MM`` exchange-local wall times."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start: WallClock
+    end: WallClock
+    previous_evening: bool = Field(default=False, strict=True)
+
+
+class TradingSessionsConfig(BaseModel):
+    """Session template used by timer subscriptions on every admitted trading day."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timezone: str
+    windows: list[SessionWindowConfig] = Field(min_length=1)
+
+    def template(self) -> TradingSessions:
+        try:
+            return TradingSessions(
+                self.timezone,
+                tuple(
+                    SessionWindow(
+                        time.fromisoformat(item.start),
+                        time.fromisoformat(item.end),
+                        item.previous_evening,
+                    )
+                    for item in self.windows
+                ),
+            )
+        except (TimerReplayError, ValueError, ZoneInfoNotFoundError) as exc:
+            raise ConfigError(f"invalid trading_sessions: {exc}") from None
+
+    @model_validator(mode="after")
+    def check_template(self) -> Self:
+        self.template()
+        return self
+
+
 class BatchConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -637,6 +683,7 @@ class BatchConfig(BaseModel):
     required_execution_features: tuple[str, ...] = ()
     settlement_cutoffs: dict[date, datetime] | None = None
     session_close: dict[date, datetime] | None = None
+    trading_sessions: TradingSessionsConfig | None = Field(default=None, exclude_if=_unset)
 
     @property
     def gateway(self) -> str:

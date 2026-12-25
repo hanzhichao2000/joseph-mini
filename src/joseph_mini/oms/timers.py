@@ -535,19 +535,30 @@ class TimerReplay:
                 result = self._decide(invocation, view)
             except Exception as exc:
                 raise TimerReplayError(f"timer {identity} decision failed: {exc}") from exc
-            decision = result if isinstance(result, TimerDecision) else TimerDecision(result)
+            # Validate before the ledger records "fired": a restart replays fired records.
+            invalid: str | None
+            try:
+                decision = result if isinstance(result, TimerDecision) else TimerDecision(result)
+                targets = {str(k): float(v) for k, v in decision.targets.items()}
+                cancel = [str(name) for name in decision.cancel]
+            except (TypeError, ValueError, AttributeError) as exc:
+                invalid = f"invalid decision: {exc}"
+            else:
+                unknown = [name for name in cancel if name not in self._order]
+                invalid = f"cancels unknown subscription {unknown[0]}" if unknown else None
+            if invalid is not None:
+                self._record(payload, "failed", reason=invalid)
+                raise TimerReplayError(f"timer {identity}: {invalid}")
             self._record(
                 payload,
                 "fired",
                 fired_time=event.clock.isoformat(),
                 event_time=_iso(max((b.timestamp for b in found), default=None)),
                 visible_time=_iso(max((b.visible_at for b in found), default=None)),
-                targets={str(k): float(v) for k, v in decision.targets.items()},
-                cancel=list(decision.cancel),
+                targets=targets,
+                cancel=cancel,
             )
-            for name in decision.cancel:
-                if name not in self._order:
-                    raise TimerReplayError(f"timer {identity} cancels unknown subscription {name}")
+            for name in cancel:
                 cancelled.setdefault(name, event.clock)
             pending.append(identity)
 

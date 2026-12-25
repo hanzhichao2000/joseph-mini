@@ -222,6 +222,27 @@ def test_cancel_survives_restart_before_submission():
     assert submitted == ["a@2025-01-02T10:00:00+08:00"]
 
 
+def test_unknown_cancel_fails_again_on_restart_without_submitting():
+    day = date(2025, 1, 2)
+    sub = TimerSubscription("a", "once", at=at(day, 10))
+
+    def decide(inv):
+        return TimerDecision(targets={"X": 1.0}, cancel=("missing",))
+
+    first = Recorder(decide)
+    run = replay([sub], first, start=day, end=day)
+    with pytest.raises(TimerReplayError, match="unknown subscription missing"):
+        run.run()
+    saved = {key: dict(value) for key, value in run.ledger.items()}
+    assert saved["a@2025-01-02T10:00:00+08:00"]["status"] == "failed"
+
+    second = Recorder(decide)
+    with pytest.raises(TimerReplayError, match="unknown subscription missing"):
+        replay([sub], second, start=day, end=day, ledger=saved).run()
+    assert first.submits == second.submits == []
+    assert second.decisions == []
+
+
 def test_restart_between_decision_and_submission_neither_misses_nor_repeats():
     day = date(2025, 1, 2)
     sub = TimerSubscription("hourly", "periodic", every=timedelta(hours=1))

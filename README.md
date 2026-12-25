@@ -401,6 +401,35 @@ On callback failure Mini preserves the prior settled account state and publishes
 no partial batch. Restart with a fresh engine and strategy. Mini cannot undo
 plugin side effects. See the [two-day example](examples/batch-fixture/README.md#intraday-callback).
 
+A direct-quantity strategy can instead declare host-scheduled timers. It sets
+`timer_subscriptions` to a nonempty sequence of `joseph_mini.oms.TimerSubscription`, and
+implements `decide_timer(invocation, view)`, which returns a `TimerDecision` or a mapping of
+symbol to target quantity. The strategy must use `planning = "calendar"` and
+`decision_timing = "next_open"`. It must not define `on_opportunity` or `decisions`, and its
+`prepare` returns days with execution `bars` but no opportunities. The run config needs a
+`trading_sessions` template. Quote the times, because YAML reads an unquoted `13:00` as a
+number:
+
+```yaml
+trading_sessions:
+  timezone: Asia/Shanghai
+  windows:
+    - {start: "09:30", end: "11:30"}
+    - {start: "13:00", end: "15:00"}
+    # add {start: "21:00", end: "23:00", previous_evening: true} for a night session
+```
+
+The host replays the timers (described under the order owner below) over the admitted
+`future-bar-minute` rows of the strategy's own demands and the admitted trading calendar. A row
+is visible at its `known_at`, or at its `timestamp` when it has no `known_at`. A missing required
+input fails the run unless the subscription sets `on_missing_input="skip"`. Each submitted target
+becomes a next-open order at the completed bar of that contract labelled with the fire time.
+It fills only at a later bar's open. When that bar is not visible at the fire time, no order is
+placed and the open is not backfilled. Decision records carry the subscription, boundary, and the
+scheduled, fired, event and visible times. Boundaries that were skipped, cancelled or not placed
+are listed with their reasons in the `timer_boundaries_not_executed` summary warning. Strategies
+without `timer_subscriptions` are unaffected.
+
 Run metadata records installed distribution versions for Alpha and both trading gateway
 packages alongside Mini and its other recorded dependencies. A missing distribution is recorded
 as `null`; the recorded configuration identifies the gateway selected for the run.
@@ -498,11 +527,18 @@ queue rules, is `contracts/order-owner-protocol.md` in the public documentation 
 it. A `TimerSubscription` is one-shot, periodic from each session open, or relative to the
 trading day's open or close. Boundaries come from the admitted trading calendar and a
 `TradingSessions` template: breaks such as lunch are skipped by default, a previous-evening
-session belongs to the next trading day and is not held after a market closure. The trading
+session belongs to the next trading day and is not held after a market closure. Window edges
+follow `include_open` and `include_close`. By default a periodic timer skips the open of every
+window, including a reopen after a break such as 13:00. It runs on a grid that starts at the
+first window open of each session. `once` and `session_relative` timers fire at a window
+open. Every kind fires at a window close, including a break start such as 11:30. A skipped
+edge records `session endpoint excluded`. The trading
 calendar is not checked point-in-time; each record keeps the row's `known_at` as provenance
 only. Each invocation is
 `(subscription_id, boundary instant)`; it is decided and submitted at most once, also after a
-restore from the persisted `ledger`. Timers enter the run clock queue at rank 2, in declaration
+restore from the persisted `ledger`. A decision is validated before it is recorded. Invalid
+targets or a cancel naming an unknown subscription record the invocation as `failed`, so a
+restore fails again and submits nothing. Timers enter the run clock queue at rank 2, in declaration
 order at one instant. A declared `InputRequirement` must be met by the completed bar of that
 exact symbol and interval once the bucket closes; otherwise the run fails, or skips the
 boundary with the reason when `on_missing_input="skip"`. Each record states the scheduled,

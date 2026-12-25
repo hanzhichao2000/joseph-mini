@@ -98,6 +98,12 @@ from joseph_mini.batch_results import (
     write_results,
 )
 from joseph_mini.batch_signals import _demand_cells
+from joseph_mini.batch_timers import (
+    TIMER_BARS,
+    TimerHost,
+    is_timer_strategy,
+    validate_timer_strategy,
+)
 from joseph_mini.batch_universe import (
     fixed_catalog_products as _fixed_catalog_products,
 )
@@ -254,6 +260,7 @@ class _PlannedStrategy:
     security: SecurityMarket | None = None
     minute_interval: int = FUTURE_BAR_MINUTE_INTERVAL
     warnings: list[dict[str, Any]] = field(default_factory=list)
+    timer_calendar: dict[date, tuple[bool, datetime | None]] | None = None
 
 
 def _merged_events(
@@ -340,9 +347,12 @@ def _replay(
     settings: _DecisionSettings,
     account: AccountConfig,
     progress: ReplayProgress | None = None,
+    timers: TimerHost | None = None,
 ) -> tuple[tuple[date, DayResult], ...]:
     start, end = _window(config)
     plans = strategy.prepare(start, end, events)
+    if timers is not None:
+        plans = timers.wrap(plans, start, end)
     days = sorted(plans)
     if not days or days[0] < start or days[-1] > end:
         raise BatchError("strategy must prepare replay days within the configured interval")
@@ -576,11 +586,20 @@ def _plan(
     admission_cache: AdmissionState,
     expiry_schedule: dict[date, tuple[bool, datetime | None]],
     security: SecurityMarket | None = None,
+    timer_calendar: dict[date, tuple[bool, datetime | None]] | None = None,
 ) -> list[dict[str, Any]]:
     """Derive sessions and warm-up from the admitted calendar before data demands exist."""
     count = _warmup_sessions(strategy)
     start, end = _window(config)
     first = start - timedelta(days=max(21, 3 * count)) if count else start
+    sessions_template = config.trading_sessions
+    if (
+        timer_calendar is not None
+        and sessions_template is not None
+        and any(window.previous_evening for window in sessions_template.windows)
+    ):
+        # A session held on the previous evening needs the previous trading day's row.
+        first = min(first, start - timedelta(days=21))
     last = _calendar_end(config, strategy, end)
     cells = _calendar_cells(first, last)
 
@@ -616,7 +635,9 @@ def _plan(
         provider, result = admit_calendar(suffix)
     events, source = _decode(CALENDAR, provider, result)
     with closing(events):
-        days = _calendar_days(events, expiry_schedule if last > end else None)
+        days = _calendar_days(events, expiry_schedule if last > end else timer_calendar)
+    if timer_calendar is not None and last > end:
+        timer_calendar.update(expiry_schedule)
     sessions = sorted(day for day in days if start <= day <= end)
     if not sessions:
         raise BatchError(f"calendar has no sessions between {start} and {end}")
@@ -1066,8 +1087,11 @@ def _run_batch(
                     signature(callback).bind(object())
                 except (TypeError, ValueError) as exc:
                     raise BatchError("on_opportunity must take a decision context") from exc
+            timer = is_timer_strategy(strategy)
+            if timer:
+                validate_timer_strategy(strategy, config, timing=timing, weights=weights)
             allowed: tuple[str, ...] = (
-                ("same_close", "next_open") if weights or intraday else ("same_close",)
+                ("same_close", "next_open") if weights or intraday or timer else ("same_close",)
             )
             if weights and timing == "next_close":
                 allowed += ("next_close",)
@@ -1207,6 +1231,9 @@ def _run_batch(
             security = security_admissions.get(id(strategy))
             planning: list[dict[str, Any]] = []
             expiry_schedule: dict[date, tuple[bool, datetime | None]] = {}
+            timer_calendar: dict[date, tuple[bool, datetime | None]] | None = (
+                {} if is_timer_strategy(strategy) else None
+            )
             if getattr(strategy, "planning", "none") == "calendar":
                 try:
                     planning = _plan(
@@ -1222,6 +1249,7 @@ def _run_batch(
                         admission_cache=admission_cache,
                         expiry_schedule=expiry_schedule,
                         security=security,
+                        timer_calendar=timer_calendar,
                     )
                 except BatchError:
                     raise
@@ -1357,6 +1385,7 @@ def _run_batch(
                     security,
                     minute_interval,
                     interval_warnings,
+                    timer_calendar,
                 )
             )
 
@@ -1716,6 +1745,7 @@ def _run_batch(
             klass, strategy = instance.klass, instance.strategy
             declaration = instance.declaration
             extra: dict[str, Any] = {}
+            timer_fields: dict[str, Any] = {}
             days: tuple[tuple[date, DayResult], ...]
             try:
                 if declaration is not None:
@@ -1776,6 +1806,21 @@ def _run_batch(
                     pending_weights.append((len(published), worker, strategy))
                     days = ()
                 else:
+                    timers = None
+                    if instance.timer_calendar is not None:
+                        assert config.trading_sessions is not None
+                        timers = TimerHost(
+                            strategy,
+                            tuple(getattr(strategy, "timer_subscriptions", ())),
+                            config.trading_sessions.template(),
+                            instance.timer_calendar,
+                            events.get(TIMER_BARS, ()),
+                            {
+                                cell.interval
+                                for cell in instance.strategy_cells.get(TIMER_BARS, ())
+                                if cell.interval is not None
+                            },
+                        )
                     days = _replay(
                         config,
                         cast(_DirectStrategy, strategy),
@@ -1785,7 +1830,12 @@ def _run_batch(
                         instance.settings,
                         account,
                         replay,
+                        timers,
                     )
+                    if timers is not None:
+                        timer_fields["decisions_recorded"] = True
+                        timer_fields["decisions"] = timers.decisions
+                        instance.warnings.extend(timers.warnings)
             except BatchError:
                 raise
             except Exception as exc:
@@ -1799,8 +1849,13 @@ def _run_batch(
                     instance.settings.timing,
                     instance.settings.timing == "same_close",
                     planning=instance.planning,
-                    **result_fields(strategy, instance.security),
-                    decisions=list(strategy.decisions) if hasattr(strategy, "decisions") else [],
+                    **{
+                        **result_fields(strategy, instance.security),
+                        "decisions": list(strategy.decisions)
+                        if hasattr(strategy, "decisions")
+                        else [],
+                        **timer_fields,
+                    },
                     split_trace=instance.execution is not None
                     and "split" in instance.execution.features,
                     warnings=instance.warnings,
