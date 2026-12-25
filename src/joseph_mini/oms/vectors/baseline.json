@@ -2390,6 +2390,571 @@
           }
         ]
       }
+    },
+    {
+      "name": "run_clock_signal_then_next_bar_open_fill",
+      "kind": "scenario",
+      "required_features": [],
+      "input": {
+        "events": [
+          {
+            "op": "run_schedule",
+            "schedule": [
+              {
+                "category": "bar-known-at",
+                "clock": "2025-01-02T13:01:00",
+                "source_sequence": 0,
+                "id": "bar-IF2506-13:01",
+                "bar": {
+                  "symbol": "IF2506",
+                  "open_time": "2025-01-02T13:00:00",
+                  "open": 100.0,
+                  "close": 101.0
+                }
+              },
+              {
+                "category": "timer",
+                "clock": "2025-01-02T13:01:00",
+                "source_sequence": 0,
+                "id": "timer-0",
+                "submit_physical": [
+                  {
+                    "order_id": "o1",
+                    "symbol": "IF2506",
+                    "side": "BUY",
+                    "offset": "OPEN",
+                    "type": "MARKET",
+                    "quantity": 1,
+                    "as_of": "2025-01-02T13:01:00"
+                  }
+                ]
+              },
+              {
+                "category": "bar-known-at",
+                "clock": "2025-01-02T13:02:00",
+                "source_sequence": 0,
+                "id": "bar-IF2506-13:02",
+                "bar": {
+                  "symbol": "IF2506",
+                  "open_time": "2025-01-02T13:01:00",
+                  "open": 102.0,
+                  "close": 103.0,
+                  "fill_at": "open"
+                },
+                "reports": [
+                  {
+                    "report_id": "f1",
+                    "order_id": "o1",
+                    "kind": "fill",
+                    "gateway_id": "NaiveBarGateway",
+                    "venue_clock": "2025-01-02T13:02:00",
+                    "quantity": 1,
+                    "price": 102.0,
+                    "trading_day": "2025-01-02"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "schedule_trace": [
+          {
+            "clock": "2025-01-02T13:01:00",
+            "category": "bar-known-at",
+            "source_sequence": 0,
+            "id": "bar-IF2506-13:01",
+            "reports": [],
+            "commands": []
+          },
+          {
+            "clock": "2025-01-02T13:01:00",
+            "category": "timer",
+            "source_sequence": 0,
+            "id": "timer-0",
+            "reports": [],
+            "commands": [
+              "o1"
+            ]
+          },
+          {
+            "clock": "2025-01-02T13:01:00",
+            "category": "owner-step",
+            "window_end": false,
+            "commands": [],
+            "fills": []
+          },
+          {
+            "clock": "2025-01-02T13:02:00",
+            "category": "bar-known-at",
+            "source_sequence": 0,
+            "id": "bar-IF2506-13:02",
+            "reports": [
+              "f1"
+            ],
+            "commands": []
+          },
+          {
+            "clock": "2025-01-02T13:02:00",
+            "category": "owner-step",
+            "window_end": false,
+            "commands": [],
+            "fills": [
+              "f1"
+            ]
+          }
+        ],
+        "fills": [
+          {
+            "report_id": "f1",
+            "order_id": "o1",
+            "price": 102.0,
+            "venue_clock": "2025-01-02T13:02:00"
+          }
+        ]
+      }
+    },
+    {
+      "name": "run_clock_mid_bar_timer_waits_for_next_open",
+      "kind": "scenario",
+      "required_features": [],
+      "input": {
+        "events": [
+          {
+            "op": "run_schedule",
+            "schedule": [
+              {
+                "category": "timer",
+                "clock": "2025-01-02T13:01:30",
+                "source_sequence": 0,
+                "id": "timer-0",
+                "submit_physical": [
+                  {
+                    "order_id": "o1",
+                    "symbol": "IF2506",
+                    "side": "BUY",
+                    "offset": "OPEN",
+                    "type": "MARKET",
+                    "quantity": 1,
+                    "as_of": "2025-01-02T13:01:30"
+                  }
+                ]
+              },
+              {
+                "category": "bar-known-at",
+                "clock": "2025-01-02T13:02:00",
+                "source_sequence": 0,
+                "id": "bar-IF2506-13:02",
+                "bar": {
+                  "symbol": "IF2506",
+                  "open_time": "2025-01-02T13:01:00",
+                  "open": 102.0,
+                  "close": 103.0
+                }
+              },
+              {
+                "category": "bar-known-at",
+                "clock": "2025-01-02T13:03:00",
+                "source_sequence": 0,
+                "id": "bar-IF2506-13:03",
+                "bar": {
+                  "symbol": "IF2506",
+                  "open_time": "2025-01-02T13:02:00",
+                  "open": 104.0,
+                  "close": 105.0,
+                  "fill_at": "open"
+                },
+                "reports": [
+                  {
+                    "report_id": "f1",
+                    "order_id": "o1",
+                    "kind": "fill",
+                    "gateway_id": "NaiveBarGateway",
+                    "venue_clock": "2025-01-02T13:03:00",
+                    "quantity": 1,
+                    "price": 104.0,
+                    "trading_day": "2025-01-02"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "schedule_trace": [
+          {
+            "clock": "2025-01-02T13:01:30",
+            "category": "timer",
+            "source_sequence": 0,
+            "id": "timer-0",
+            "reports": [],
+            "commands": [
+              "o1"
+            ]
+          },
+          {
+            "clock": "2025-01-02T13:01:30",
+            "category": "owner-step",
+            "window_end": false,
+            "commands": [],
+            "fills": []
+          },
+          {
+            "clock": "2025-01-02T13:02:00",
+            "category": "bar-known-at",
+            "source_sequence": 0,
+            "id": "bar-IF2506-13:02",
+            "reports": [],
+            "commands": []
+          },
+          {
+            "clock": "2025-01-02T13:02:00",
+            "category": "owner-step",
+            "window_end": false,
+            "commands": [],
+            "fills": []
+          },
+          {
+            "clock": "2025-01-02T13:03:00",
+            "category": "bar-known-at",
+            "source_sequence": 0,
+            "id": "bar-IF2506-13:03",
+            "reports": [
+              "f1"
+            ],
+            "commands": []
+          },
+          {
+            "clock": "2025-01-02T13:03:00",
+            "category": "owner-step",
+            "window_end": false,
+            "commands": [],
+            "fills": [
+              "f1"
+            ]
+          }
+        ],
+        "fills": [
+          {
+            "report_id": "f1",
+            "order_id": "o1",
+            "price": 104.0,
+            "venue_clock": "2025-01-02T13:03:00"
+          }
+        ]
+      }
+    },
+    {
+      "name": "run_clock_late_bar_on_traded_contract",
+      "kind": "scenario",
+      "required_features": [],
+      "input": {
+        "events": [
+          {
+            "op": "run_schedule",
+            "schedule": [
+              {
+                "category": "timer",
+                "clock": "2025-01-02T13:01:00",
+                "source_sequence": 0,
+                "id": "timer-0",
+                "submit_physical": [
+                  {
+                    "order_id": "o1",
+                    "symbol": "IF2506",
+                    "side": "BUY",
+                    "offset": "OPEN",
+                    "type": "MARKET",
+                    "quantity": 1,
+                    "as_of": "2025-01-02T13:01:00"
+                  }
+                ]
+              },
+              {
+                "category": "bar-known-at",
+                "clock": "2025-01-02T13:02:00",
+                "source_sequence": 1,
+                "id": "bar-IF2509-13:02",
+                "marks": {
+                  "IF2509": 91.0
+                },
+                "bar": {
+                  "symbol": "IF2509",
+                  "open_time": "2025-01-02T13:01:00",
+                  "open": 90.0,
+                  "close": 91.0
+                }
+              },
+              {
+                "category": "bar-known-at",
+                "clock": "2025-01-02T13:02:30",
+                "source_sequence": 0,
+                "id": "bar-IF2506-13:02-late",
+                "marks": {
+                  "IF2506": 103.0
+                },
+                "bar": {
+                  "symbol": "IF2506",
+                  "open_time": "2025-01-02T13:01:00",
+                  "open": 102.0,
+                  "close": 103.0,
+                  "fill_at": "open"
+                },
+                "reports": [
+                  {
+                    "report_id": "f1",
+                    "order_id": "o1",
+                    "kind": "fill",
+                    "gateway_id": "NaiveBarGateway",
+                    "venue_clock": "2025-01-02T13:02:30",
+                    "quantity": 1,
+                    "price": 102.0,
+                    "trading_day": "2025-01-02"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "schedule_trace": [
+          {
+            "clock": "2025-01-02T13:01:00",
+            "category": "timer",
+            "source_sequence": 0,
+            "id": "timer-0",
+            "reports": [],
+            "commands": [
+              "o1"
+            ]
+          },
+          {
+            "clock": "2025-01-02T13:01:00",
+            "category": "owner-step",
+            "window_end": false,
+            "commands": [],
+            "fills": []
+          },
+          {
+            "clock": "2025-01-02T13:02:00",
+            "category": "bar-known-at",
+            "source_sequence": 1,
+            "id": "bar-IF2509-13:02",
+            "reports": [],
+            "commands": []
+          },
+          {
+            "clock": "2025-01-02T13:02:00",
+            "category": "owner-step",
+            "window_end": false,
+            "commands": [],
+            "fills": []
+          },
+          {
+            "clock": "2025-01-02T13:02:30",
+            "category": "bar-known-at",
+            "source_sequence": 0,
+            "id": "bar-IF2506-13:02-late",
+            "reports": [
+              "f1"
+            ],
+            "commands": []
+          },
+          {
+            "clock": "2025-01-02T13:02:30",
+            "category": "owner-step",
+            "window_end": false,
+            "commands": [],
+            "fills": [
+              "f1"
+            ]
+          }
+        ],
+        "fills": [
+          {
+            "report_id": "f1",
+            "order_id": "o1",
+            "price": 102.0,
+            "venue_clock": "2025-01-02T13:02:30"
+          }
+        ]
+      }
+    },
+    {
+      "name": "run_clock_two_timers_disjoint_targets",
+      "kind": "scenario",
+      "required_features": [],
+      "input": {
+        "events": [
+          {
+            "op": "run_schedule",
+            "schedule": [
+              {
+                "category": "timer",
+                "clock": "2025-01-02T13:01:00",
+                "source_sequence": 1,
+                "id": "timer-1",
+                "submit_physical": [
+                  {
+                    "order_id": "o2",
+                    "symbol": "IF2509",
+                    "side": "BUY",
+                    "offset": "OPEN",
+                    "type": "MARKET",
+                    "quantity": 1,
+                    "as_of": "2025-01-02T13:01:00"
+                  }
+                ]
+              },
+              {
+                "category": "timer",
+                "clock": "2025-01-02T13:01:00",
+                "source_sequence": 0,
+                "id": "timer-0",
+                "submit_physical": [
+                  {
+                    "order_id": "o1",
+                    "symbol": "IF2506",
+                    "side": "BUY",
+                    "offset": "OPEN",
+                    "type": "MARKET",
+                    "quantity": 1,
+                    "as_of": "2025-01-02T13:01:00"
+                  }
+                ]
+              },
+              {
+                "category": "bar-known-at",
+                "clock": "2025-01-02T13:02:00",
+                "source_sequence": 1,
+                "id": "bar-IF2509-13:02",
+                "bar": {
+                  "symbol": "IF2509",
+                  "open_time": "2025-01-02T13:01:00",
+                  "open": 90.0,
+                  "close": 91.0,
+                  "fill_at": "open"
+                },
+                "reports": [
+                  {
+                    "report_id": "f2",
+                    "order_id": "o2",
+                    "kind": "fill",
+                    "gateway_id": "NaiveBarGateway",
+                    "venue_clock": "2025-01-02T13:02:00",
+                    "quantity": 1,
+                    "price": 90.0,
+                    "trading_day": "2025-01-02"
+                  }
+                ]
+              },
+              {
+                "category": "bar-known-at",
+                "clock": "2025-01-02T13:02:00",
+                "source_sequence": 0,
+                "id": "bar-IF2506-13:02",
+                "bar": {
+                  "symbol": "IF2506",
+                  "open_time": "2025-01-02T13:01:00",
+                  "open": 102.0,
+                  "close": 103.0,
+                  "fill_at": "open"
+                },
+                "reports": [
+                  {
+                    "report_id": "f1",
+                    "order_id": "o1",
+                    "kind": "fill",
+                    "gateway_id": "NaiveBarGateway",
+                    "venue_clock": "2025-01-02T13:02:00",
+                    "quantity": 1,
+                    "price": 102.0,
+                    "trading_day": "2025-01-02"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "schedule_trace": [
+          {
+            "clock": "2025-01-02T13:01:00",
+            "category": "timer",
+            "source_sequence": 0,
+            "id": "timer-0",
+            "reports": [],
+            "commands": [
+              "o1"
+            ]
+          },
+          {
+            "clock": "2025-01-02T13:01:00",
+            "category": "timer",
+            "source_sequence": 1,
+            "id": "timer-1",
+            "reports": [],
+            "commands": [
+              "o2"
+            ]
+          },
+          {
+            "clock": "2025-01-02T13:01:00",
+            "category": "owner-step",
+            "window_end": false,
+            "commands": [],
+            "fills": []
+          },
+          {
+            "clock": "2025-01-02T13:02:00",
+            "category": "bar-known-at",
+            "source_sequence": 0,
+            "id": "bar-IF2506-13:02",
+            "reports": [
+              "f1"
+            ],
+            "commands": []
+          },
+          {
+            "clock": "2025-01-02T13:02:00",
+            "category": "bar-known-at",
+            "source_sequence": 1,
+            "id": "bar-IF2509-13:02",
+            "reports": [
+              "f2"
+            ],
+            "commands": []
+          },
+          {
+            "clock": "2025-01-02T13:02:00",
+            "category": "owner-step",
+            "window_end": false,
+            "commands": [],
+            "fills": [
+              "f1",
+              "f2"
+            ]
+          }
+        ],
+        "fills": [
+          {
+            "report_id": "f1",
+            "order_id": "o1",
+            "price": 102.0,
+            "venue_clock": "2025-01-02T13:02:00"
+          },
+          {
+            "report_id": "f2",
+            "order_id": "o2",
+            "price": 90.0,
+            "venue_clock": "2025-01-02T13:02:00"
+          }
+        ]
+      }
     }
   ],
   "digests": {
@@ -2409,6 +2974,10 @@
     "run_clock_stable_source_ordinal_tie_break": "a1f608b025c63c80f4b19f7d65235098ffc4c8536514261ca4255b38a7cdc6da",
     "run_clock_timer_with_tick_no_retroactive_fill": "7a22b0be2f7dd1df09ace948827e8fb34d2e3feb760fdfe71912b9763b863f88",
     "run_clock_future_events_do_not_change_past": "92a8ade6c158034a09df96f3f14d00fccad08030d6196bfd59edfd8aab91dd05",
-    "run_clock_period_end_at_last_tick": "669766172ff3c7e52f1d08f7cff57e2ed4b8bc8b790752f22fec4ac3c8a93544"
+    "run_clock_period_end_at_last_tick": "669766172ff3c7e52f1d08f7cff57e2ed4b8bc8b790752f22fec4ac3c8a93544",
+    "run_clock_signal_then_next_bar_open_fill": "23f74fa6c17012118117a32e3a92e65800c4bce08bb01c2c5734ed76ad0dacec",
+    "run_clock_mid_bar_timer_waits_for_next_open": "9b8c537a9d8ec432321a187fa514fd36c1e3a8ce91414f3d1f6dfb7fe8d73d23",
+    "run_clock_late_bar_on_traded_contract": "8e4e71b554992f4ba0c29a8d362b2977007618274f330318bf82ca00b366e3e6",
+    "run_clock_two_timers_disjoint_targets": "cbb0df83fcde6ba37ce3531dfb963e59582477ef88a3455dee47cdc95bfcb88e"
   }
 }

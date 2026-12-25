@@ -25,7 +25,7 @@ def test_entry_point_discovery():
 
 def test_baseline_vectors():
     results = run_owner_vectors("baseline", make_ref_owner)
-    assert len(results) == 17
+    assert len(results) == 21
     assert not any(result.skipped_unsupported for result in results)
 
 

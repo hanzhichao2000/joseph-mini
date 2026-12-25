@@ -2,6 +2,11 @@
 
 Events are ordered by ``(clock, category_rank, source_sequence)``. The owner step at a clock
 runs after every event at that clock, and the run clock never moves backwards.
+
+A watermarked queue closes the bucket at a clock explicitly: events are taken only up to the
+watermark until the input is closed, and no event may be pushed at or before the watermark.
+An exception raised while processing an event or an owner step stops the queue; the event has
+already been consumed, so every later operation fails instead of continuing a partial clock.
 """
 
 import heapq
@@ -42,22 +47,65 @@ class RunClockQueue(Generic[PayloadT]):
     event; ordering never depends on insertion, hash, dict or set iteration order.
     A pushed event whose key is at or before an already-consumed position is refused
     with :class:`RunClockError`; the clock stays where it is.
+
+    With ``watermarked=True`` the source declares when a clock is complete through
+    :meth:`advance_watermark` or :meth:`close_input`. Without it, the queue treats its
+    current contents as the whole input, as before.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, watermarked: bool = False) -> None:
         self._heap: list[tuple[tuple[datetime, int, int], ScheduledEvent[PayloadT]]] = []
         self._keys: set[tuple[datetime, int, int]] = set()
         self._clock: datetime | None = None
         self._last_key: tuple[datetime, int, int] | None = None
         self._stepped: datetime | None = None
         self._aware: bool | None = None
+        self._watermarked = watermarked
+        self._watermark: datetime | None = None
+        self._input_closed = False
+        self._failure: str | None = None
 
     @property
     def clock(self) -> datetime | None:
         return self._clock
 
+    @property
+    def watermark(self) -> datetime | None:
+        return self._watermark
+
+    @property
+    def input_closed(self) -> bool:
+        return self._input_closed
+
     def __len__(self) -> int:
         return len(self._heap)
+
+    def _check_running(self) -> None:
+        if self._failure is not None:
+            raise RunClockError(f"run clock stopped: {self._failure}")
+
+    def advance_watermark(self, clock: datetime) -> None:
+        """Declare that no further event will arrive at or before ``clock``."""
+        self._check_running()
+        if not self._watermarked:
+            raise RunClockError("advance_watermark requires a watermarked queue")
+        if self._input_closed:
+            raise RunClockError("input is closed")
+        if self._watermark is not None and clock < self._watermark:
+            raise RunClockError(
+                f"watermark {clock.isoformat()} is before {self._watermark.isoformat()}"
+            )
+        self._watermark = clock
+
+    def close_input(self) -> None:
+        """Declare the end of input; every queued clock may now close."""
+        self._check_running()
+        self._input_closed = True
+
+    def _ready(self, clock: datetime) -> bool:
+        if not self._watermarked or self._input_closed:
+            return True
+        return self._watermark is not None and clock <= self._watermark
 
     def push(
         self,
@@ -66,6 +114,7 @@ class RunClockQueue(Generic[PayloadT]):
         source_sequence: int,
         payload: PayloadT,
     ) -> ScheduledEvent[PayloadT]:
+        self._check_running()
         if not isinstance(clock, datetime):
             raise RunClockError(f"event clock must be a datetime, got {clock!r}")
         if category not in CATEGORY_RANK:
@@ -88,6 +137,13 @@ class RunClockQueue(Generic[PayloadT]):
             )
         if key in self._keys:
             raise RunClockError(f"duplicate event key {key!r}")
+        if self._input_closed:
+            raise RunClockError(f"{category} event at {clock.isoformat()} after input closed")
+        if self._watermark is not None and clock <= self._watermark:
+            raise RunClockError(
+                f"{category} event at {clock.isoformat()} is at or before the closed watermark "
+                f"{self._watermark.isoformat()}"
+            )
         self._aware = aware
         self._keys.add(key)
         heapq.heappush(self._heap, (key, event))
@@ -97,6 +153,7 @@ class RunClockQueue(Generic[PayloadT]):
         return self._heap[0][1] if self._heap else None
 
     def pop(self) -> ScheduledEvent[PayloadT]:
+        self._check_running()
         if not self._heap:
             raise RunClockError("event queue is empty")
         key, event = heapq.heappop(self._heap)
@@ -115,16 +172,28 @@ class RunClockQueue(Generic[PayloadT]):
         """Process events one at a time and step the owner after each clock.
 
         Events pushed by ``on_event`` join the same ordering. Events after ``until``
-        stay queued.
+        stay queued. In a watermarked queue, events after the watermark stay queued until
+        the watermark advances or the input closes. An exception from either callback stops
+        the queue and propagates.
         """
+        self._check_running()
         while self._heap:
             head = self._heap[0][1]
-            if until is not None and head.clock > until:
+            if (until is not None and head.clock > until) or not self._ready(head.clock):
                 return
-            on_event(self.pop())
+            event = self.pop()
+            try:
+                on_event(event)
+            except BaseException as exc:
+                self._failure = f"event {event.key!r} failed: {exc!r}"
+                raise
             following = self.peek()
             if following is None or following.clock != self._clock:
                 clock = self._clock
                 assert clock is not None
                 self._stepped = clock
-                on_step(clock)
+                try:
+                    on_step(clock)
+                except BaseException as exc:
+                    self._failure = f"owner step at {clock.isoformat()} failed: {exc!r}"
+                    raise

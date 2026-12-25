@@ -489,8 +489,25 @@ entry-point group, and baseline and extension admission vectors. It depends only
 among Joseph packages, plus `rfc8785` for canonicalization, and imports no owner plugin or other
 `joseph_mini` module. The host-owned `RunClockQueue` orders backtest tick, bar-known-at and timer
 events by `(clock, category_rank, source_sequence)`, steps the owner after each clock and never
-moves the run clock backwards. The authoritative protocol, including the run clock and event
+moves the run clock backwards. A queue created with `watermarked=True` closes a clock only
+after `advance_watermark` reaches it or `close_input` ends the input; an exception from an event
+or owner step stops the queue. The authoritative protocol, including the run clock and event
 queue rules, is `contracts/order-owner-protocol.md` in the public documentation repository.
+
+`TimerReplay` is the opt-in path for host-scheduled timers; existing bar callbacks do not use
+it. A `TimerSubscription` is one-shot, periodic from each session open, or relative to the
+trading day's open or close. Boundaries come from the admitted trading calendar and a
+`TradingSessions` template: breaks such as lunch are skipped by default, a previous-evening
+session belongs to the next trading day and is not held after a market closure. The trading
+calendar is not checked point-in-time; each record keeps the row's `known_at` as provenance
+only. Each invocation is
+`(subscription_id, boundary instant)`; it is decided and submitted at most once, also after a
+restore from the persisted `ledger`. Timers enter the run clock queue at rank 2, in declaration
+order at one instant. A declared `InputRequirement` must be met by the completed bar of that
+exact symbol and interval once the bucket closes; otherwise the run fails, or skips the
+boundary with the reason when `on_missing_input="skip"`. Each record states the scheduled,
+fired, event and visible times, and skips and cancellations state their reason. Two
+subscriptions targeting one symbol at the same instant fail the run.
 Vector digests live only in each packaged suite's `digests` field.
 
 Inspect installed owners and verify the packaged vectors; the compatibility check uses a minimal
