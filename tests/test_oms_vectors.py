@@ -334,6 +334,37 @@ def test_later_report_backdated_to_placement_clock_is_refused(tmp_path):
         run_owner_vectors(_single_case_suite(tmp_path, case, expect={}), make_capable_owner)
 
 
+def _late_placement_cases():
+    base = _baseline_case("run_clock_timer_with_tick_no_retroactive_fill")
+    schedule = base["input"]["events"][0]["schedule"]
+    timer = next(item for item in schedule if item["category"] == "timer")
+    order = timer["submit_physical"][0]
+    fill_tick = next(item for item in schedule if item.get("reports"))
+    late = "2025-01-02T14:00:00"
+
+    top_level = json.loads(json.dumps(base))
+    events = top_level["input"]["events"]
+    events.insert(0, {"op": "submit_physical", "at": late, "order": order})
+    for item in events[1]["schedule"]:
+        item.pop("submit_physical", None)
+
+    earlier_schedule = json.loads(json.dumps(base))
+    events = earlier_schedule["input"]["events"]
+    placing = {**json.loads(json.dumps(timer)), "clock": late}
+    events.insert(0, {"op": "run_schedule", "schedule": [placing]})
+    events[1]["schedule"] = [json.loads(json.dumps(fill_tick))]
+    return {"top_level": top_level, "earlier_schedule": earlier_schedule}
+
+
+@pytest.mark.parametrize("variant", ["top_level", "earlier_schedule"])
+def test_fill_before_placement_outside_schedule_is_refused(tmp_path, variant):
+    from joseph_mini.oms import OrderOwnerError, run_owner_vectors
+
+    case = _late_placement_cases()[variant]
+    with pytest.raises(OrderOwnerError, match="retroactive"):
+        run_owner_vectors(_single_case_suite(tmp_path, case, expect={}), make_capable_owner)
+
+
 def test_changed_schedule_trace_is_detected(tmp_path):
     from joseph_mini.oms import OrderOwnerError, run_owner_vectors
 

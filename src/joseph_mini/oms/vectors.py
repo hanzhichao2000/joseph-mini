@@ -284,15 +284,29 @@ def _run_scenario_case(
     delivered: list[ExecutionReport] = []
     schedule_trace: list[dict[str, Any]] = []
 
+    # Clock at which each submitted command was placed, across the whole case.
+    placed_at: dict[str, datetime] = {}
+
+    def record_placements(at: datetime) -> None:
+        for command in session.submitted:
+            placed_at.setdefault(command.order_id, at)
+
     def check(actual: Any, expected: Any, field: str) -> None:
         _compare(actual, expected, field=f"case {name}: {field}", abs_tol=abs_tol, rel_tol=rel_tol)
 
     def submit(op: str, order: Mapping[str, Any], marks: Mapping[str, float], at: datetime) -> None:
         owner_calls.append({"call": op, "at": at.isoformat(), "order_id": order["order_id"]})
-        if op == "submit_logical":
-            result = owner.submit_logical(LogicalOrder.model_validate(order), marks=marks, at=at)
-        else:
-            result = owner.submit_physical(PhysicalOrder.model_validate(order), marks=marks, at=at)
+        try:
+            if op == "submit_logical":
+                result = owner.submit_logical(
+                    LogicalOrder.model_validate(order), marks=marks, at=at
+                )
+            else:
+                result = owner.submit_physical(
+                    PhysicalOrder.model_validate(order), marks=marks, at=at
+                )
+        finally:
+            record_placements(at)
         admissions.append(
             {
                 "admitted": [order.order_id for order in result.admitted],
@@ -302,7 +316,10 @@ def _run_scenario_case(
 
     def step(at: datetime, marks: Mapping[str, float], window_end: bool) -> tuple[Any, ...]:
         owner_calls.append({"call": "step", "at": at.isoformat(), "window_end": window_end})
-        result = owner.step(at=at, marks=marks, window_end=window_end)
+        try:
+            result = owner.step(at=at, marks=marks, window_end=window_end)
+        finally:
+            record_placements(at)
         actions.extend(result.actions)
         remainders.extend(result.remainders)
         fills.extend(result.fills)
@@ -325,12 +342,7 @@ def _run_scenario_case(
         pending: list[ExecutionReport] = []
         stepped: list[datetime] = []
 
-        # Placement clock of each order placed during the schedule; earlier orders are absent.
-        placed_at: dict[str, datetime] = {}
-
-        def effects(before: tuple[int, int], at: datetime) -> dict[str, list[str]]:
-            for command in session.submitted[before[0] :]:
-                placed_at.setdefault(command.order_id, at)
+        def effects(before: tuple[int, int]) -> dict[str, list[str]]:
             return {
                 "commands": [c.order_id for c in session.submitted[before[0] :]],
                 "cancels": list(session.cancelled[before[1] :]),
@@ -346,13 +358,12 @@ def _run_scenario_case(
                 raise OrderOwnerError(f"case {name}: timer {item['id']} carries reports")
             marks.update(item.get("marks", {}))
             reports = [ExecutionReport.model_validate(r) for r in item.get("reports", [])]
-            known = {command.order_id for command in session.submitted}
             for report in reports:
                 placed = placed_at.get(report.order_id)
                 if (
-                    report.order_id not in known
+                    placed is None
+                    or placed >= scheduled.clock
                     or report.venue_clock != scheduled.clock
-                    or (placed is not None and placed >= scheduled.clock)
                 ):
                     raise OrderOwnerError(
                         f"case {name}: report {report.report_id} at {scheduled.key!r} matches "
@@ -371,7 +382,7 @@ def _run_scenario_case(
                     "source_sequence": scheduled.source_sequence,
                     "id": item["id"],
                     "reports": [report.report_id for report in reports],
-                    **effects(before, at),
+                    **effects(before),
                 }
             )
 
@@ -387,7 +398,7 @@ def _run_scenario_case(
                     "clock": at.isoformat(),
                     "category": "owner-step",
                     "window_end": window_end,
-                    **effects(before, at),
+                    **effects(before),
                     "fills": [report.report_id for report in step_fills],
                 }
             )
