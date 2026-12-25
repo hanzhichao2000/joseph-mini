@@ -203,11 +203,19 @@ class _CountingSession:
             self._session.submit(item[1])
         self._session.cancel(order_id)
 
-    def release(self, at: datetime | None = None) -> None:
-        """Hand over held commands due at ``at``, or all of them."""
-        due = [command for until, command in self._held if at is None or until <= at]
-        self._held = [item for item in self._held if at is not None and item[0] > at]
-        for command in due:
+    def due(self, at: datetime) -> list[OrderCommand]:
+        """Remove and return the held commands due at ``at``."""
+        due = [command for until, command in self._held if until <= at]
+        self._held = [item for item in self._held if item[0] > at]
+        return due
+
+    def hand_over(self, command: OrderCommand) -> None:
+        self._session.submit(command)
+
+    def release(self) -> None:
+        """Hand over every command still held."""
+        held, self._held = self._held, []
+        for _, command in held:
             self._session.submit(command)
 
     def bind_fill_economics(self, resolver: FillAllocation | None) -> bool:
@@ -979,14 +987,32 @@ def replay_day(
                             getattr(owner, "observe_bar", lambda b: latest.update({b.symbol: b}))(
                                 bar
                             )
-            for observed in moment.values():
-                _feed.push(observed)
-                getattr(owner, "observe_bar", lambda bar: latest.update({bar.symbol: bar}))(
-                    observed
-                )
-                last_pushed = observed.timestamp
-            if _submissions is not None:
-                _gateway.release(batch_stamp)
+            due = _gateway.due(batch_stamp) if _submissions is not None else []
+            steps: list[Bar | OrderCommand] = list(moment.values())
+            if due:
+                # A released order sees only the bars that opened before its submission;
+                # a bar opening at or after it arrives once the order is with the gateway.
+                steps = [
+                    item
+                    for _, _, item in sorted(
+                        [(bar.open_time, 1, bar) for bar in moment.values()]
+                        + [(command.as_of, 0, command) for command in due],
+                        key=lambda entry: (entry[0], entry[1]),
+                    )
+                ]
+            # The gateway matches pushed bars before it accepts new commands, so each switch
+            # between bars and handed-over commands is drained.
+            previous: type | None = None
+            for step in steps:
+                if previous is not None and previous is not type(step):
+                    yield "drain"
+                previous = type(step)
+                if not isinstance(step, Bar):
+                    _gateway.hand_over(step)
+                    continue
+                _feed.push(step)
+                getattr(owner, "observe_bar", lambda bar: latest.update({bar.symbol: bar}))(step)
+                last_pushed = step.timestamp
             yield "drain"
             if _decision_times is not None and batch_stamp == settlement_timestamp:
                 yield "settle"

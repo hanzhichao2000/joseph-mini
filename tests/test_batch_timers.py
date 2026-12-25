@@ -149,6 +149,22 @@ def test_pure_timer_strategy_replays_minute_bars_through_run_batch(tmp_path, mon
     assert CONTRACTS[0] not in held
 
 
+def test_released_order_fills_at_a_bar_arriving_in_its_release_step(tmp_path, monkeypatch):
+    # The late 14:30 bar becomes visible exactly when the 14:31 bar closes.
+    late = {(CONTRACTS[0], "14:30"): shanghai(DAY, "14:31")}
+    instance = run(tmp_path, build(tmp_path, monkeypatch, late=late))
+    (order,) = [
+        o
+        for o in instance.tables["orders"].to_pylist()
+        if o["quantity"]
+        and o["submitted_at"] == local("14:30")
+        and o["symbol"] == CONTRACTS[0]
+        and o["side"] == "SELL"
+    ]
+    assert order["filled_at"] == local("14:31")
+    assert order["average_fill_price"] == 1007.0
+
+
 def fills_of(instance):
     return [
         (f["symbol"], f["filled_at"], f["fill_price"]) for f in instance.tables["fills"].to_pylist()
