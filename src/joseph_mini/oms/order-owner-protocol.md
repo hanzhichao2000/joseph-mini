@@ -55,6 +55,24 @@ deadline cancellation triggers `delta` at most once for the released remainder; 
 confirmation reduce it. Any unreplaced or risk-refused remainder is abandoned once and never
 reused. A pending wakeup keeps a logical order active even with no physical orders in flight.
 
+## Run clock and event queue
+
+In backtest one host-owned `RunClockQueue` advances the run clock from the scheduled event
+stream. Events are processed one at a time, without coarsening ticks into bars, in key order
+`(clock, category_rank, source_sequence)` with `tick=0`, `bar-known-at=1`, and `timer=2`.
+`source_sequence` is a deterministic stream or timer-schedule ordinal; insertion, hash, dict,
+and set order never decide the trace. The owner step at a clock runs after every event at that
+clock. The clock is monotonically non-decreasing: an event at or before a consumed position or
+the stepped clock raises `RunClockError` and the clock stays put. A report on a market event
+must match an order placed before that event, so a new order never fills against a consumed
+event. Algorithms hold no clock or timer and observe time only through owner calls.
+
+The `run_schedule` vector operation queues `schedule` entries (`category`, `clock`,
+`source_sequence`, `id`, optional `marks`; market events may carry `reports`, timers may carry
+`submit_logical` or `submit_physical`) and drains them up to an optional inclusive
+`period_end`, whose step has `window_end`. Records are `schedule_trace`, `owner_calls`,
+`submitted_commands`, `reports`, and `fills`; `VectorResult.records` exposes them.
+
 ## Discovery and imports
 
 Owners register in `joseph_oms.owners`; use `discover_order_owners()` to discover factories and
@@ -84,6 +102,11 @@ JSON object containing exactly `kind`, `required_features`, `input`, and `expect
 | `admission_refusals_and_allowance` | `2c0a1ee8eb893cdd83d928a75eff0a8e6a612973e6163ee19413de04fb3c3f02` |
 | `logical_status_and_direct_physical` | `48064b9a9e020e8317d0dfbf409fa5feeabec0bbaf5fa9b7feea3b3b232f1e99` |
 | `risk_recheck_same_timestamp_reverse_submission` | `dca49360e2bdfa1f388151051d526b273a3926562d83549056817a7160781a62` |
+| `run_clock_same_clock_category_order` | `2c85f5ba99155fed1b56d64f95d0c697afa55364a60ca3ee21b4204f215eb920` |
+| `run_clock_stable_source_ordinal_tie_break` | `a1f608b025c63c80f4b19f7d65235098ffc4c8536514261ca4255b38a7cdc6da` |
+| `run_clock_timer_with_tick_no_retroactive_fill` | `7a22b0be2f7dd1df09ace948827e8fb34d2e3feb760fdfe71912b9763b863f88` |
+| `run_clock_future_events_do_not_change_past` | `92a8ade6c158034a09df96f3f14d00fccad08030d6196bfd59edfd8aab91dd05` |
+| `run_clock_period_end_at_last_tick` | `669766172ff3c7e52f1d08f7cff57e2ed4b8bc8b790752f22fec4ac3c8a93544` |
 
 ### Extensions
 

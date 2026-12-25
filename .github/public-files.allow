@@ -61,6 +61,7 @@ src/joseph_mini/oms/order-owner-protocol.md
 src/joseph_mini/oms/protocols.py
 src/joseph_mini/oms/py.typed
 src/joseph_mini/oms/README.md
+src/joseph_mini/oms/run_clock.py
 src/joseph_mini/oms/vectors/baseline.json
 src/joseph_mini/oms/vectors/extensions.json
 src/joseph_mini/oms/vectors.py
