@@ -700,3 +700,43 @@ def test_invalid_runtime_schedule_fails_and_fails_again_on_restart(schedule, can
     with pytest.raises(TimerReplayError, match=message):
         replay(subs, second, start=day, end=day, ledger=saved).run()
     assert second.submits == second.decisions == []
+
+
+def test_runtime_schedule_honors_resolve_target_interval_and_scope():
+    day = date(2025, 1, 2)
+    resolve = lambda symbol, invocation: {"IF": "IF2503"}.get(symbol, symbol)
+    opener = TimerSubscription("open", "once", at=at(day, 13))
+    bars = [BarInput("IF2506", MINUTE, at(day, 13, 1), 1.0, 1.0)]
+
+    def run_with(schedule, targets, **kw):
+        def decide(inv):
+            if inv.subscription_id == "open":
+                return TimerDecision(schedule=schedule)
+            return targets.get(inv.subscription_id, {})
+
+        return replay([opener], Recorder(decide), start=day, end=day, resolve=resolve, **kw)
+
+    need = (InputRequirement("IF", MINUTE),)
+    late = (TimerSubscription("late", "once", at=at(day, 13, 1), requires=need),)
+    with pytest.raises(TimerReplayError, match=r"late@.*required input IF \(IF2503\)"):
+        run_with(late, {}, bars=bars).run()
+
+    skip = (TimerSubscription("late", "once", at=at(day, 13, 1), on_missing_input="skip"),)
+    records = run_with(skip, {"late": {"IF": 1.0}}, bars=bars, target_interval=MINUTE).run()
+    assert by_status(records, "skipped") == [
+        (
+            "late",
+            "2025-01-02T13:01:00+08:00",
+            (
+                "target IF (IF2503) 0:01:00 ending 2025-01-02T13:01:00+08:00 missing at "
+                "2025-01-02T13:01:00+08:00"
+            ),
+        )
+    ]
+
+    pair = (
+        TimerSubscription("entry", "once", at=at(day, 13, 1)),
+        TimerSubscription("risk", "once", at=at(day, 13, 1), scope=("IF2503",)),
+    )
+    with pytest.raises(TimerReplayError, match="overlapping managed scope for IF2503"):
+        run_with(pair, {"entry": {"IF": 1.0}}).run()
