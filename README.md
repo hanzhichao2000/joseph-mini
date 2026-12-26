@@ -884,7 +884,7 @@ long-only weights totaling at most one each session. It may declare warmup sessi
 and a lookback window; its daily bar demands must cover every admitted symbol for
 each warmup and replay session. All symbols must have the same daily close time.
 Use `EqualNotional`, the reference owner, immediate execution and
-`NaiveBarGateway` with explicit participation in (0, 1].
+`NaiveBarGateway` with explicit participation in (0, 1] for next-close execution.
 
 Daily execution requires the provider to supply an explicit `asset_type` of `ETF` for
 trading targets. An explicitly identified `INDEX` can be declared as a read-only auxiliary
@@ -1366,3 +1366,27 @@ the session close. A suspended security uses the prior mark and cannot trade.
 Use raw prices. Events are located by publication day, applied on the effective
 date and paid once on the payment date. Conversions require an explicit
 boolean `round_up` value.
+
+For the composed daily next-open simulation, omit `participation` to select
+opening-point execution with a gateway plugin that advertises this capability.
+Older gateway versions must be upgraded to use this mode.
+
+Execution uses the configured same-day session opening and raw daily open.
+The opening price and daily tradability are simulation assumptions, not
+point-in-time evidence. Gateway purchase review is required, and fills are not
+limited by daily volume. A split during suspension is rejected.
+
+Example configuration:
+
+```yaml
+trading_gateway:
+  klass: NaiveBarGateway
+  params:
+    bar_class: daily
+    fill_timing: next_open
+trading_sessions:
+  timezone: America/New_York
+  windows:
+    - start: '09:30'
+      end: '16:00'
+```

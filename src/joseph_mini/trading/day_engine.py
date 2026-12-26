@@ -1491,6 +1491,16 @@ def replay_day(
             and supports_review() is True
             and callable(reviewer)
         )
+        if (
+            _funded
+            and not enabled
+            and any(
+                getattr(bar, "is_opening_point", False) is True
+                for group in _bars or ()
+                for bar in group.values()
+            )
+        ):
+            raise ValueError("opening points require bound purchase review capability")
         context.purchase_review_enabled = enabled
         if enabled:
             allocation.purchase_reviewer = reviewer
