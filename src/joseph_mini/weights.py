@@ -420,6 +420,24 @@ class WeightReplay:
             stamps.add(local)
             if symbol in excluded:
                 continue
+            ohl = (
+                tuple(row.get(field) for field in ("open", "high", "low"))
+                if trading
+                else (None, None, None)
+            )
+            if all(value is None for value in ohl):
+                opening, high, low = price, price, price
+            elif any(
+                type(value) not in (int, float)
+                or not isfinite(cast(float, value))
+                or cast(float, value) <= 0
+                for value in ohl
+            ):
+                raise WeightStrategyError(f"invalid security OHLC for {symbol} on {day}")
+            else:
+                opening, high, low = cast(tuple[float, float, float], ohl)
+                if high < max(opening, low, price) or low > min(opening, high, price):
+                    raise WeightStrategyError(f"invalid security OHLC for {symbol} on {day}")
             tradable[symbol] = trading
             bars[symbol] = Bar(
                 symbol=symbol,
@@ -427,9 +445,9 @@ class WeightReplay:
                 share_split=split != 1,
                 timestamp=local,
                 open_time=local,
-                open=price,
-                high=price,
-                low=price,
+                open=opening,
+                high=high,
+                low=low,
                 close=price,
                 volume=volume if trading else 0,
                 limit_up=row.get("limit_up"),
