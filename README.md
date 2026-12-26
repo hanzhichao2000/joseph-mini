@@ -1319,6 +1319,27 @@ session. The machine-readable JSON report gives per-capability cell counts under
 dependent required stages report `partial`, `failed` or `unresolved` with a
 non-zero CLI exit and no fallback provider or script bypass.
 
+### BREAKING / migration (V2-only futures)
+
+Futures execution and selection are V2-only in Batch. The following keys and
+inputs are removed and fail configuration or admission before data access:
+
+- `dal.futures_v2` and `dal.lake_snapshots` are no longer accepted.
+- Futures `execution-costs` without `execution-terms` is rejected; migrate
+  futures rate and directional margin (speculative and hedging classes) to
+  `execution-terms`. Securities keep their existing `execution-costs` or
+  `commission_bp` settings.
+- `contract-observation` is retired for selector selection; selector admission
+  reads the T-1 `future-contract-catalog` and T-1 physical `future-bar` daily
+  rows. `future-bar` fixtures must use the v2 row schema.
+
+Replacements: configure `execution-terms` for futures fees and directional
+margin, use `dal.manifest` (`path` and `sha256` of the bundle file) for fixed
+replay instead of legacy snapshot pins or per-capability pins, and build row
+providers or local fixtures against DAL's `default_registry()` v2 fields rather
+than hand-written schema-1 rows. Replay historical runs only with the original
+lock SHA and the original YAML. Consumers tracking `main` must refresh their DAL
+and Mini locks together so both dependencies resolve matching commits.
 
 ### Daily securities with a fixed manifest
 
