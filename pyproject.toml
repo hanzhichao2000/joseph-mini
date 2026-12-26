@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "joseph-mini"
-version = "0.6.1"
+version = "0.6.2"
 description = "Minimal Joseph runtime host"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -13,20 +13,20 @@ dependencies = [
     "numpy>=2.4.6",
     "pydantic-settings>=2.13.1",
     "rfc8785>=0.1.4",
-    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@main",
-    "joseph-exec @ git+https://github.com/hanzhichao2000/joseph-exec.git@e5c7716f2b377f8827da6b5ce3b86abd35c7227d",
-    "joseph-exec-immediate @ git+https://github.com/hanzhichao2000/joseph-exec.git@e5c7716f2b377f8827da6b5ce3b86abd35c7227d#subdirectory=plugins/immediate",
-    "joseph-trading-gw @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@f7506e556c352021c3598ee1b3dbc9ffdd529a48",
-    "joseph-trading-gw-bar @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@f7506e556c352021c3598ee1b3dbc9ffdd529a48#subdirectory=plugins/bar",
+    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@v0.4.3",
+    "joseph-exec @ git+https://github.com/hanzhichao2000/joseph-exec.git@v0.1.0",
+    "joseph-exec-immediate @ git+https://github.com/hanzhichao2000/joseph-exec.git@v0.1.0#subdirectory=plugins/immediate",
+    "joseph-trading-gw @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@v0.1.4",
+    "joseph-trading-gw-bar @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@v0.1.4#subdirectory=plugins/bar",
     "PyYAML>=6",
     "pyarrow>=14",
-    "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@a7bee999b73ca7a9e90afe76a0495d884b377020",
+    "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@v0.2.2",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8", "ruff>=0.17.6", "mypy>=2.4.1", "pre-commit>=3", "pandas>=2", "types-PyYAML>=6",
-    "joseph-alpha @ git+https://github.com/hanzhichao2000/joseph-alpha.git@926621605bda9580587f67b8836c59179bec35eb",
+    "joseph-alpha @ git+https://github.com/hanzhichao2000/joseph-alpha.git@v0.4.1",
 ]
 ux = ["rich>=14.3.3"]
 
