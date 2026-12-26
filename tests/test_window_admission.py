@@ -322,3 +322,39 @@ def test_optional_weight_gap_is_deferred_until_the_cell_is_required(tmp_path, mo
     ]
     with pytest.raises(batch.BatchError, match="required cells missing"):
         list(batch._weight_events(inputs, capability, {missing}))
+
+
+@pytest.mark.parametrize("module_name", ["synthetic_alpha.provider", "synthetic_beta.provider"])
+def test_plugin_admission_diagnostics_are_safe(module_name):
+    from joseph_dal.exceptions import DalHostError
+
+    from joseph_mini.batch_providers import _admission_error_message
+
+    namespace = {"__name__": module_name, "DalHostError": DalHostError}
+    exec(  # noqa: S102
+        "class PluginError(DalHostError):\n    pass\ndef fail(error):\n    raise error\n",
+        namespace,
+    )
+    for error, expected in (
+        (DalHostError("safe diagnostic"), "safe diagnostic"),
+        (namespace["PluginError"]("secret-canary"), "PluginError"),
+        (ValueError("secret-canary"), "ValueError"),
+        (RuntimeError("secret-canary"), "RuntimeError"),
+    ):
+        try:
+            namespace["fail"](error)
+        except Exception as exc:  # noqa: BLE001
+            assert _admission_error_message(exc) == expected
+
+
+def test_dal_origin_does_not_trust_external_value_error_subclass():
+    from joseph_mini.batch_providers import _admission_error_message
+
+    plugin = {"__name__": "synthetic_plugin.provider"}
+    exec("class PluginError(ValueError):\n    pass\n", plugin)  # noqa: S102
+    dal = {"__name__": "joseph_dal.admission"}
+    exec("def fail(error):\n    raise error\n", dal)  # noqa: S102
+    try:
+        dal["fail"](plugin["PluginError"]("secret-canary"))
+    except Exception as exc:  # noqa: BLE001
+        assert _admission_error_message(exc) == "PluginError"
