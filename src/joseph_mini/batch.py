@@ -253,7 +253,6 @@ class Strategy(Protocol):
     """
 
     session_admission: bool
-    decision_timing: str
 
     def demands(self, start: date, end: date) -> Iterable[Any]: ...
 
@@ -1165,7 +1164,15 @@ def _run_batch(
                 weights = getattr(strategy, "target_kind", None) == "weights"
                 intraday = hasattr(strategy, "on_opportunity")
                 callback = getattr(strategy, "on_opportunity", None)
-                timing = getattr(strategy, "decision_timing", "next_open")
+                timing = (
+                    None
+                    if composed is not None and security is not None
+                    else getattr(strategy, "decision_timing", "next_open")
+                )
+                if not intraday and composed is None and not hasattr(strategy, "decision_timing"):
+                    raise TypeError("missing decision timing")
+                if security is not None and composed is None and weights and timing != "next_close":
+                    raise BatchError("daily security weights require next_close decision timing")
                 if intraday:
                     if weights:
                         raise BatchError("on_opportunity requires a direct-quantity strategy")
@@ -1177,6 +1184,8 @@ def _run_batch(
                         raise BatchError("on_opportunity must take a decision context") from exc
                 timer = is_timer_strategy(strategy, entry.timers)
                 if timer:
+                    if timing is None:
+                        raise BatchError("timer subscriptions require explicit decision timing")
                     timer_sets[id(strategy)] = validate_timer_strategy(
                         strategy, config, timing=timing, weights=weights, configured=entry.timers
                     )
@@ -1185,7 +1194,9 @@ def _run_batch(
                 )
                 if weights and timing == "next_close":
                     allowed += ("next_close",)
-                if (not intraday and not isinstance(strategy, Strategy)) or timing not in allowed:
+                if (not intraday and not isinstance(strategy, Strategy)) or (
+                    security is None and timing not in allowed
+                ):
                     raise TypeError("invalid precomputed target strategy")
                 if not isinstance(strategy.session_admission, bool) or not callable(
                     strategy.demands
@@ -1220,6 +1231,8 @@ def _run_batch(
             ):
                 from joseph_mini.batch_futures_v2 import validate_strategy
 
+                if timing is None:
+                    raise BatchError("futures require explicit decision timing")
                 validate_strategy(config, strategy, declaration, timing)
             validated.append(
                 (entry.klass, strategy, declaration, _DecisionSettings(timing, callback))
@@ -1264,6 +1277,7 @@ def _run_batch(
                 validate_execution_config(
                     config,
                     decision_timing=timing,
+                    weights=True,
                     owners=owners,
                     execution=probe_execution,
                 )
@@ -1401,6 +1415,7 @@ def _run_batch(
                         validate_execution_config(
                             config,
                             decision_timing=settings.timing,
+                            weights=True,
                             owners=owners,
                             execution=execution,
                         )
@@ -1465,7 +1480,10 @@ def _run_batch(
                         for cell in _framework_cells(
                             framework_history,
                             ()
-                            if uses_selector or daily_clock or settings.timing == "next_close"
+                            if uses_selector
+                            or daily_clock
+                            or security is not None
+                            or settings.timing == "next_close"
                             else sessions,
                             product,
                             minute_interval,
@@ -1779,7 +1797,8 @@ def _run_batch(
                     _future_bar_minute_cells(
                         strategy, session_days, interval=instance.minute_interval
                     )
-                    if not (daily_open or daily_close) and config.dal.manifest is None
+                    if not (daily_open or daily_close or instance.security is not None)
+                    and config.dal.manifest is None
                     else set()
                 )
                 if minute_cells:
@@ -2019,7 +2038,9 @@ def _run_batch(
                     days,
                     provenance,
                     instance.settings.timing,
-                    instance.settings.timing == "same_close",
+                    None
+                    if instance.settings.timing is None
+                    else instance.settings.timing == "same_close",
                     planning=instance.planning,
                     **{
                         **result_fields(strategy, instance.security),

@@ -1268,3 +1268,38 @@ def test_shared_account_asynchronous_marks_remain_readable(tmp_path, instance):
     path.write_text(json.dumps(run))
     with pytest.raises(ValueError, match="account_daily"):
         read_results(output)
+
+
+def test_composed_timing_metadata_reader_compatibility(tmp_path, instance):
+    traced = replace(
+        instance, decisions_recorded=True, decision_timing=None, look_ahead_sensitive=None
+    )
+    reserve_output(tmp_path)
+    write_results(
+        tmp_path,
+        START,
+        END,
+        [traced],
+        date_source="cli",
+        configuration={"decision_path": "composed"},
+    )
+    manifest_path = tmp_path / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    item = manifest["instances"][0]
+    assert read_results(tmp_path).manifest["instances"][0]["decision_timing"] is None
+    item.update(decision_timing="next_close", look_ahead_sensitive=False)
+    manifest_path.write_text(json.dumps(manifest))
+    assert read_results(tmp_path).manifest["instances"][0]["decision_timing"] == "next_close"
+    for timing, sensitive in ((None, False), ("next_close", None)):
+        item.update(decision_timing=timing, look_ahead_sensitive=sensitive)
+        manifest_path.write_text(json.dumps(manifest))
+        with pytest.raises(ValueError, match="inconsistent decision timing"):
+            read_results(tmp_path)
+    item.update(decision_timing=None, look_ahead_sensitive=None)
+    manifest_path.write_text(json.dumps(manifest))
+    run_path = tmp_path / "run.json"
+    run = json.loads(run_path.read_text())
+    run["configuration"]["decision_path"] = "other"
+    run_path.write_text(json.dumps(run))
+    with pytest.raises(ValueError, match="missing decision timing"):
+        read_results(tmp_path)

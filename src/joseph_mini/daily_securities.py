@@ -503,7 +503,6 @@ def admit_security_market(
         raise ValueError("daily security is outside the provider catalog")
     if (
         strategy.target_kind != "weights"
-        or strategy.decision_timing != "next_close"
         or strategy.planning != "calendar"
         or type(strategy.warmup_sessions) is not int
         or strategy.warmup_sessions < 0
@@ -971,16 +970,6 @@ def daily_review_days(
     return declared
 
 
-def daily_execution_reviews(sessions: Sequence[date], reviews: Sequence[date]) -> dict[date, date]:
-    """Map each execution session to its latest preceding published review."""
-    executions: dict[date, date] = {}
-    for review in reviews:
-        following = next((day for day in sessions if day > review), None)
-        if following is not None:
-            executions[following] = review
-    return executions
-
-
 def daily_identity(strategy: Any, action_window: Any, events: Mapping[Any, Any]) -> dict[str, Any]:
     identity: dict[str, Any] = {
         "clock": strategy.clock,
@@ -1081,24 +1070,12 @@ def prepare_security_reviews(
     security: SecurityMarket | None,
     days: tuple[date, ...],
     calendar: tuple[date, ...],
-) -> tuple[dict[date, tuple[dict[str, float] | None, dict[str, Any]]], dict[date, date]]:
-    """Publish every scheduled review and map execution sessions to those reviews."""
+) -> tuple[frozenset[date], date | None]:
+    """Identify scheduled reviews and the initial warmup review."""
     if security is None:
-        return {}, {}
+        return frozenset(), None
     reviews = daily_review_days(strategy, days, security.warmup, calendar)
-    published = {
-        review: publish_daily(
-            strategy,
-            review,
-            calendar,
-            security.rows,
-            security.lookback,
-            security.memory,
-            security.auxiliary,
-        )
-        for review in reviews
-    }
-    return published, daily_execution_reviews(days, reviews)
+    return frozenset(reviews), next((day for day in reviews if day < days[0]), None)
 
 
 def security_day_stamp(security: SecurityMarket, day: date) -> datetime:
@@ -1114,7 +1091,8 @@ def plan_security_engine_day(
     security: SecurityMarket,
     day: date,
     review: date | None,
-    reviews: Mapping[date, tuple[dict[str, float] | None, dict[str, Any]]],
+    strategy: Any,
+    calendar: tuple[date, ...],
     positions: tuple[Position, ...],
     replay: Any,
     *,
@@ -1122,7 +1100,19 @@ def plan_security_engine_day(
     transfer: float,
 ) -> tuple[EngineDay, list[dict[str, Any]]]:
     """Plan one funded daily-security session without touching the engine."""
-    targets, trace = reviews[review] if review is not None else (None, {})
+    targets, trace = (
+        publish_daily(
+            strategy,
+            review,
+            calendar,
+            security.rows,
+            security.lookback,
+            security.memory,
+            security.auxiliary,
+        )
+        if review is not None
+        else (None, {})
+    )
     plan = replay.plan_security_day(
         day,
         security.rows[day].values(),
@@ -1147,7 +1137,6 @@ def plan_security_engine_day(
             plan=cast(ReplayDay, plan),
             finalize=finalize,
             next_open=False,
-            next_close=True,
             funded=True,
             decision_bars_to_feed=False,
             portfolio_transfer=transfer,

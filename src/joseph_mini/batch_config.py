@@ -164,7 +164,12 @@ class _ProbeSession:
 
 
 def validate_execution_config(
-    config: Any, *, decision_timing: str | None = None, owners: Any = None, execution: Any = None
+    config: Any,
+    *,
+    decision_timing: str | None = None,
+    weights: bool = False,
+    owners: Any = None,
+    execution: Any = None,
 ) -> None:
     if owners is None:
         owners = discover_order_owners()
@@ -280,7 +285,7 @@ def validate_execution_config(
                     f"joseph batch does not yet support account economics for order owner "
                     f"{config.order_owner!r}; use mini-reference or a batch-account owner"
                 )
-        if decision_timing is not None and "weight-target" not in batch_features:
+        if (weights or decision_timing is not None) and "weight-target" not in batch_features:
             reference = owners.get("mini-reference")
             if (
                 batch_features

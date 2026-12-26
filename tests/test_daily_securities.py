@@ -1521,10 +1521,9 @@ def test_reusable_daily_preparation_matches_existing_security():
 def test_daily_review_mapping_and_skipped_decision_records():
     from datetime import datetime
 
-    from joseph_mini.daily_securities import daily_decision_records, daily_execution_reviews
+    from joseph_mini.daily_securities import daily_decision_records
 
     days = tuple(date.fromisoformat(day) for day in DAYS[:3])
-    assert daily_execution_reviews(days[1:], days[:2]) == {days[1]: days[0], days[2]: days[1]}
     stamp = datetime.fromisoformat(local(DAYS[0], "21:00"))
     records = daily_decision_records(
         days[1], days[0], stamp, [(SYMBOL, 0.75)], {"signal": 1}, (SYMBOL,)
@@ -2243,3 +2242,98 @@ def test_manifest_security_roles_recorded_in_admission_and_provenance(tmp_path, 
         assert report["capabilities"][role]["cells"] > 0
         assert report["capabilities"][role]["revisions"]
         assert "source_counters" in report["capabilities"][role]
+
+
+def test_security_reviews_are_not_published_during_preparation(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+
+    import joseph_mini.daily_securities as daily
+
+    day = date(2025, 1, 2)
+    monkeypatch.setattr(daily, "daily_review_days", lambda *args: (day,))
+    monkeypatch.setattr(daily, "publish_daily", lambda *args: pytest.fail("published early"))
+    published, executions = daily.prepare_security_reviews(
+        object(), SimpleNamespace(warmup=()), (day,), (day,)
+    )
+    assert published == frozenset({day})
+    assert executions is None
+    warmup = date(2024, 12, 31)
+    monkeypatch.setattr(daily, "daily_review_days", lambda *args: (warmup, day))
+    reviews, initial = daily.prepare_security_reviews(
+        object(), SimpleNamespace(warmup=(warmup,)), (day,), (warmup, day)
+    )
+    assert reviews == frozenset({warmup, day})
+    assert initial == warmup
+
+
+@pytest.mark.parametrize("fill_timing", ["same_close", "next_close"])
+def test_composed_daily_decisions_follow_gateway_submission(tmp_path, monkeypatch, fill_timing):
+    import sys
+
+    from joseph_trading_gw_bar import BarGateway
+    from test_composed_decision import ROLES_MODULE, document, strategy
+
+    from joseph_mini.decision_host import ComposedDecision
+
+    path, _, _ = _build_controlled_manifest(tmp_path, monkeypatch)
+    cfg = yaml.safe_load(path.read_text())
+    (tmp_path / "composed_roles.py").write_text(ROLES_MODULE)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    doc = document()
+    cfg.update(
+        {k: doc[k] for k in ("decision_path", "mode", "timezone", "factors", "signal_generators")}
+    )
+    monkeypatch.delattr(sys.modules["controlled_sec_manifest_plugin"], "FACTORS")
+    cfg["plugins"].append("composed_roles")
+    cfg["accounts"][0]["lot_size"] = 1
+    cfg["portfolios"] = [{"id": "p", "klass": "Equal"}]
+    cfg["strategies"] = [
+        strategy(klass="TestSelectAll", params={}, signals=[], instruments=list(MS_SYMS))
+    ]
+    cfg["factors"] = []
+    cfg["signal_generators"] = []
+    cfg["trading_gateway"]["params"].update(
+        fill_timing=fill_timing, bar_class="daily", participation=1.0
+    )
+    path.write_text(yaml.safe_dump(cfg))
+    events = []
+    commands = []
+    decide, submit = ComposedDecision.decide, BarGateway.submit
+
+    def record_decide(self, as_of, view):
+        events.append(("decide", as_of.date()))
+        return decide(self, as_of, view)
+
+    def record_submit(self, command):
+        events.append(("submit", command.as_of.date()))
+        commands.append(command)
+        return submit(self, command)
+
+    monkeypatch.setattr(ComposedDecision, "decide", record_decide)
+    monkeypatch.setattr(BarGateway, "submit", record_submit)
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 0
+    first = next(i for i, event in enumerate(events) if event[0] == "submit")
+    assert events[first - 1][0] == "decide"
+    assert events[first - 1][1] == events[first][1]
+    assert any(kind == "decide" and day > events[first][1] for kind, day in events[first + 1 :])
+    result = read_results(tmp_path / "out")
+    manifest = result.manifest["instances"][0]
+    assert manifest["decision_timing"] is None
+    assert manifest["look_ahead_sensitive"] is None
+    tables = result.instances["decision"].tables
+    order_rows = tables["orders"].to_pylist()
+    command_ids = [command.order_id for command in commands]
+    assert len(command_ids) == len(set(command_ids)) == len(order_rows)
+    assert set(command_ids) == {row["order_id"] for row in order_rows}
+    orders = {row["order_id"]: row for row in order_rows}
+    fills = {row["order_id"]: row for row in tables["fills"].to_pylist()}
+    command = commands[0]
+    order, fill = orders[command.order_id], fills[command.order_id]
+    assert order["submitted_at"][:10] == str(command.as_of.date())
+    fill_day = date.fromisoformat(fill["timestamp"][:10])
+    if fill_timing == "same_close":
+        assert fill_day == command.as_of.date()
+    else:
+        trading_days = [date.fromisoformat(day) for day in MS_DAYS]
+        assert fill_day == trading_days[trading_days.index(command.as_of.date()) + 1]

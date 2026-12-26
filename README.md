@@ -248,10 +248,13 @@ How orders travel:
   `next_close` fills at the following trading session's admitted daily close. Order commands carry
   `as_of` and order intent, never a fill policy. A `same_close` decision is look-ahead-sensitive;
   a `same_close` fill setting alone does not set that metadata.
-  In the funded daily-security (ETF and composed) `next_close` path the decision and its order
+  In the funded daily-security path the decision and its order
   are recorded and submitted at review session T close with `as_of` at that close. The configured
   gateway fills at T for `same_close` or the following trading session for `next_close`. Result
-  metadata keeps `decision_timing` `next_close` and `look_ahead_sensitive` false.
+  metadata for composed decisions records `decision_timing` and `look_ahead_sensitive` as null: gateway execution
+  timing and any same-close look-ahead risk must be assessed from its configuration. Older
+  result readers cannot read these null fields; current readers retain support for old results.
+  Legacy daily ETF strategies retain their declared timing and look-ahead metadata.
   At every window end, unresolved orders cancel with `window end`; open positions are valued and
   retained without finalization orders, extra fills or fees. Each instance summary's deterministic
   `warnings` list identifies retained positions with `window_end_open_positions`, or is empty.
@@ -899,8 +902,8 @@ terms and normalization path above is retained. The decision records the review 
 in `trading_date`, `timestamp` and `execution_date`; the order is materialized and submitted
 there with the same `as_of` and `submitted_at`. The configured `same_close` or `next_close`
 gateway then fills at that close or the following trading session's close. The command carries
-no fill-policy field. The result metadata remains `decision_timing` `next_close` with
-`look_ahead_sensitive` false. A review at the last warmup close can establish opening holdings
+no fill-policy field. Composed result metadata records `decision_timing` and `look_ahead_sensitive` as null;
+legacy daily ETF strategies retain their declared timing metadata. `same_close` fills can introduce look-ahead risk. A review at the last warmup close can establish opening holdings
 before the first configured session. Its decision, sizing, orders, fills and ledger entries retain
 their actual warmup dates in the execution tables; daily and position rows remain within the
 configured window. Opening fees contribute to `total_fees` once and are not charged again to the
