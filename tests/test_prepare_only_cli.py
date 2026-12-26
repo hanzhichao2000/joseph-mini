@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from test_batch_weights import default_sources, env_builder, rows
+from test_batch_weights import env_builder, rows
 from test_daily_securities import batch as _daily_batch_fixture
 
 from joseph_mini.batch import BatchError, run_batch
@@ -229,12 +229,13 @@ def test_prepare_report_read_policy_none_when_policies_mixed():
 
 
 def _v2_selector_config(tmp_path, monkeypatch) -> Path:
+    from test_prepare_only_selector_deferred import install_v2_bundle
+
+    bundle_plugin, sources = install_v2_bundle(monkeypatch)
     build = env_builder(tmp_path, monkeypatch)
-    data = rows()
-    for row in data["future-contract-catalog"]:
-        row["field_known_at"].setdefault("symbol", row["known_at"])
-    path = build(data, sources=default_sources(), universe=None)
+    path = build(rows(), sources=sources, universe=None)
     raw = yaml.safe_load(path.read_text())
+    raw["plugins"].insert(0, bundle_plugin)
     raw["start"], raw["end"] = "2025-01-02", "2025-01-03"
     raw["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF%1"
     raw["universe"] = {"plugins": ["futures"], "filters": {}}

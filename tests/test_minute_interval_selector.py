@@ -138,8 +138,12 @@ def test_selector_paths_admit_and_replay_the_clock_interval(tmp_path, monkeypatc
     data = patch_minute_clock(monkeypatch, interval)
     build = env_builder(tmp_path, monkeypatch)
     if mode == "selector":
-        path = build(data(), sources=default_sources(), universe=None)
+        from test_prepare_only_selector_deferred import install_v2_bundle
+
+        bundle_plugin, sources = install_v2_bundle(monkeypatch)
+        path = build(data(), sources=sources, universe=None)
         config = yaml.safe_load(path.read_text())
+        config["plugins"].insert(0, bundle_plugin)
         config["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF%1"
         config["universe"] = {"plugins": ["futures"], "filters": {}}
         path.write_text(yaml.safe_dump(config))

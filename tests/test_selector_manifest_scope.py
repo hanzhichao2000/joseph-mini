@@ -5,16 +5,17 @@ import yaml
 from joseph_dal.daily_selection import DailyBars
 from joseph_dal.futures_universe import FuturesUniverseFilter
 from joseph_dal.streaming import open_stream
-from test_batch_weights import default_sources, env_builder, rows, run
+from test_batch_weights import env_builder, rows, run
+from test_prepare_only_selector_deferred import install_v2_bundle
 
 
 def test_catalog_and_observations_expose_only_current_scope(tmp_path, monkeypatch):
+    bundle_plugin, sources = install_v2_bundle(monkeypatch)
     build = env_builder(tmp_path, monkeypatch)
     data = rows()
-    for row in data["future-contract-catalog"]:
-        row["field_known_at"].setdefault("symbol", row["known_at"])
-    config = build(data, sources=default_sources(), universe=None)
+    config = build(data, sources=sources, universe=None)
     raw = yaml.safe_load(config.read_text())
+    raw["plugins"].insert(0, bundle_plugin)
     raw["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF%1"
     second = copy.deepcopy(raw["strategies"][0])
     second["id"] = "strategy-2"
