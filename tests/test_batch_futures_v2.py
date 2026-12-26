@@ -739,8 +739,6 @@ def test_manifest_refuses_demand_outside_bundle_scope(tmp_path, monkeypatch):
 
 
 def test_manifest_request_keeps_all_role_sources_and_strict_local(tmp_path):
-    from pydantic import ValidationError
-
     from joseph_mini.batch_admission import AdmissionState
 
     path = tmp_path / "manifest-only.yaml"
