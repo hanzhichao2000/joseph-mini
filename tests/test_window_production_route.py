@@ -78,9 +78,7 @@ def _install_file_v2_providers(monkeypatch, symbols=("CFFEX.IF2502", "CFFEX.IF25
             if instance.uses_selector and "future-bar" in demands:
                 days = {cell.day for cell in demands["future-bar"] if cell.day is not None}
                 demands["future-bar"].update(
-                    CoverageCell("future-bar", day, symbol)
-                    for day in days
-                    for symbol in symbols
+                    CoverageCell("future-bar", day, symbol) for day in days for symbol in symbols
                 )
             patched.append(replace(instance, demands=demands))
         return original_window(state, patched, universe_plugins, work_dir=work_dir)
@@ -100,9 +98,7 @@ def _governed_records(records):
     return governed
 
 
-@pytest.mark.parametrize(
-    "required,mode", [(False, "env"), (True, "env"), (False, "pin")]
-)
+@pytest.mark.parametrize("required,mode", [(False, "env"), (True, "env"), (False, "pin")])
 def test_published_file_window_uses_real_dal_partial_route(tmp_path, monkeypatch, required, mode):
     """A verified missing future bar is harmless until the session selects it."""
     build = env_builder(tmp_path, monkeypatch)
@@ -940,9 +936,7 @@ def test_window_fails_closed_when_projected_target_source_is_missing(tmp_path):
         batch.BatchError,
         match="window admission requires file-only providers for future-bar",
     ):
-        prepare_window_admissions(
-            state, [instance], {}, work_dir=tmp_path / "missing-projection"
-        )
+        prepare_window_admissions(state, [instance], {}, work_dir=tmp_path / "missing-projection")
     assert not (tmp_path / "missing-projection").exists()
 
 

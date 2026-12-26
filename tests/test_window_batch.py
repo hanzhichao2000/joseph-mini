@@ -203,7 +203,10 @@ def test_window_replay_enters_replay_verification_and_reduces_receipt_walks(tmp_
     receipts = {
         json.loads(path.read_text())["capability_id"]: path for path in cache.rglob("receipt.json")
     }
-    assert receipts["execution-terms"].parent.parent.parent == receipts[FUTURE_BAR_MINUTE].parent.parent.parent
+    assert (
+        receipts["execution-terms"].parent.parent.parent
+        == receipts[FUTURE_BAR_MINUTE].parent.parent.parent
+    )
     assert all(
         table.equals(actual.instances["strategy-1"].tables[name])
         for name, table in baseline.instances["strategy-1"].tables.items()
