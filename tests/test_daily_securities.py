@@ -1618,7 +1618,7 @@ def test_securities_cost_context_matches_declared_kind(batch, monkeypatch, kind)
     assert seen and set(seen) == {kind}
 
 
-# --- Package 3 task 3.5: controlled DAL four-role manifest fixtures (not vendor proof) ---
+# --- Controlled DAL four-role manifest fixtures (synthetic, not vendor proof) ---
 from datetime import datetime
 
 MS_DAYS = ("2025-01-06", "2025-01-07", "2025-01-08", "2025-01-09")
@@ -2175,3 +2175,45 @@ def test_manifest_requires_status_by_each_session_close(tmp_path, monkeypatch, s
     path, _, _ = _build_controlled_manifest(tmp_path, monkeypatch, status_error=status_error)
     assert main(["batch", "--path-config", str(path), "--prepare-only"]) != 0
     assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) != 0
+
+
+def test_manifest_security_roles_recorded_in_admission_and_provenance(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from joseph_mini.batch_config import load_config
+
+    cfg_path, _ref, _calls = _build_controlled_manifest(tmp_path, monkeypatch)
+    captured = []
+    original = joseph_batch.admit_security_strategy
+
+    def spy_admit(*args, **kwargs):
+        captured.append((kwargs.get("work_dir"), kwargs.get("admission_state")))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(joseph_batch, "admit_security_strategy", spy_admit)
+
+    out = tmp_path / "out"
+    assert main(["batch", "--path-config", str(cfg_path), "--dir-output", str(out)]) == 0
+    assert len(captured) == 1
+    work_dir, state = captured[0]
+    assert work_dir is not None and state is not None
+    assert not Path(work_dir).exists()
+
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    provenance = manifest["instances"][0]["provenance"]
+    for role in ("security-status", "corporate-action"):
+        entries = [item for item in provenance if item.get("capability") == role]
+        assert len(entries) == 1
+        assert entries[0]["revisions"]
+
+    report = joseph_batch.run_batch(
+        load_config(cfg_path, start=MS_DAYS[0], end=MS_DAYS[-1]),
+        base_dir=tmp_path / "prepare-work",
+        date_source="cli",
+        prepare_only=True,
+    )
+    assert report["status"] == "prepared"
+    for role in ("security-status", "corporate-action"):
+        assert report["capabilities"][role]["cells"] > 0
+        assert report["capabilities"][role]["revisions"]
+        assert "source_counters" in report["capabilities"][role]

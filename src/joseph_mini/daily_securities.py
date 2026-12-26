@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from math import isfinite
 from pathlib import Path
@@ -13,18 +13,22 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 from joseph_dal import (
-    AdmissionContext,
-    AdmissionRequest,
     CoverageCell,
-    admit_capabilities,
     capability_descriptor_for_receipt,
     default_capability_registry,
 )
 from joseph_dal.manifest_replay import load_bundle_plan
 
 from joseph_mini.as_of import AsOfView, _instant, _visible_row
+from joseph_mini.batch_admission import AdmissionState
 from joseph_mini.batch_replay import EngineDay, ReplayDay
-from joseph_mini.capabilities import EXECUTION_COSTS, SPOT_BAR
+from joseph_mini.capabilities import (
+    CORPORATE_ACTION,
+    EXECUTION_COSTS,
+    SECURITY_STATUS,
+    SPOT_BAR,
+    TRADING_CALENDAR,
+)
 from joseph_mini.portfolio import SessionCapital
 from joseph_mini.trading.day_engine import DayResult
 from joseph_mini.trading.models import Position
@@ -168,18 +172,34 @@ def _admit_manifest_security_roles(
     zone: ZoneInfo,
     *,
     work_dir: Any = None,
+    base_dir: Any = None,
+    admission_state: AdmissionState | None = None,
 ) -> tuple[
     dict[str, date],
     dict[tuple[date, str], dict[str, Any]],
     tuple[date, date] | None,
     set[tuple[date, str]],
     dict[date, datetime],
+    list[dict[str, Any]],
 ]:
     """Admit corporate-action and security-status roles from a pinned DAL manifest bundle."""
     universe_symbols = {item.symbol for item in config.universe}
     end_day = _day_value(config.end)
     cutoff = datetime.combine(end_day, datetime.max.time(), tzinfo=zone)
     sources = {role: tuple(ids) for role, ids in config.dal.sources.items()}
+    state = (
+        admission_state
+        if admission_state is not None
+        else AdmissionState(
+            config=config,
+            providers=providers,
+            base_dir=Path(base_dir) if base_dir is not None else Path.cwd(),
+            cache_dir=None,
+            manifests={},
+        )
+    )
+    context = state.context_for(cutoff=cutoff)
+    provenance: list[dict[str, Any]] = []
     if work_dir is not None:
         active_dir = Path(work_dir) / "security-roles"
         active_dir.mkdir(parents=True, exist_ok=True)
@@ -187,19 +207,23 @@ def _admit_manifest_security_roles(
     else:
         work_context = TemporaryDirectory(prefix="joseph-mini-sec-roles-")
     with work_context as active_work:
-        request = AdmissionRequest(
-            demands={},
-            sources=sources,
-            providers=dict(providers),
-            work_dir=Path(active_work),
-            provider_settings=config.dal.providers or None,
-            manifest=config.dal.manifest.reference(),
-            read_policy="strict_local",
-            context=AdmissionContext(cutoff=cutoff),
+        role_work = Path(active_work)
+        request = state._request(
+            {},
+            role_work,
+            allow_partial=False,
+            required_demands=None,
+            context=context,
+            capability_contexts=None,
+            cache_dir=None,
+            expected_records={},
         )
         # Use DAL's authenticated role scopes, including sparse publication days.
         roles = load_bundle_plan(request, default_capability_registry(), sources).roles
-        required = {"spot-bar", "trading-calendar", "corporate-action", "security-status"}
+        required = {SPOT_BAR}
+        required.add(TRADING_CALENDAR)
+        required.add(CORPORATE_ACTION)
+        required.add(SECURITY_STATUS)
         if missing := required - roles.keys():
             raise ValueError(f"missing security roles: {sorted(missing)}")
 
@@ -210,18 +234,32 @@ def _admit_manifest_security_roles(
                 if c.symbol in universe_symbols and c.day is not None and c.day <= end_day
             )
 
-        status_cells = scope("security-status")
-        action_cells = scope("corporate-action")
-        demands = {"security-status": status_cells}
+        status_cells = scope(SECURITY_STATUS)
+        action_cells = scope(CORPORATE_ACTION)
+        demands: dict[str, frozenset[CoverageCell]] = {}
+        if status_cells:
+            demands[SECURITY_STATUS] = status_cells
         if action_cells:
-            demands["corporate-action"] = action_cells
-        admitted = admit_capabilities(replace(request, demands=demands))
-        status_rows = list(
-            admitted.capability("security-status").events(status_cells, cutoff=cutoff)
+            demands[CORPORATE_ACTION] = action_cells
+        admitted = (
+            state._admit_raw(demands, role_work, cache_dir=None, context=context)
+            if demands
+            else None
+        )
+        if admitted is not None:
+            for capability in demands:
+                role_window = admitted.window(capability)
+                provenance.append(
+                    state.read_provenance(capability, role_window.provider_id, role_window.result)
+                )
+        status_rows = (
+            list(admitted.capability(SECURITY_STATUS).events(status_cells, cutoff=cutoff))
+            if admitted is not None and SECURITY_STATUS in demands
+            else []
         )
         action_rows = (
-            list(admitted.capability("corporate-action").events(action_cells, cutoff=cutoff))
-            if action_cells
+            list(admitted.capability(CORPORATE_ACTION).events(action_cells, cutoff=cutoff))
+            if admitted is not None and CORPORATE_ACTION in demands
             else []
         )
 
@@ -311,7 +349,7 @@ def _admit_manifest_security_roles(
     if set(listings) != universe_symbols:
         raise ValueError("incomplete admitted listing scope for manifest security universe")
     window = (min(all_status_days), max(all_status_days)) if all_status_days else None
-    return listings, events, window, status_days, clocks
+    return listings, events, window, status_days, clocks, provenance
 
 
 def _admitted_portfolios(config: Any, strategy: Any) -> bool:
@@ -366,6 +404,7 @@ class SecurityMarket:
     manifest_mode: bool = False
     status_days: set[tuple[date, str]] = field(default_factory=set)
     evidence_clocks: dict[date, datetime] = field(default_factory=dict)
+    provenance: list[dict[str, Any]] = field(default_factory=list)
 
     def plan_source(self, strategy: Any, sessions: Sequence[date], warmup: Sequence[date]) -> None:
         self.sessions, self.warmup = tuple(sessions), tuple(warmup)
@@ -441,6 +480,7 @@ def admit_security_market(
     *,
     base_dir: Any = None,
     work_dir: Any = None,
+    admission_state: AdmissionState | None = None,
 ) -> SecurityMarket | None:
     """Validate daily declarations and return admitted terms without wrapping the source."""
     if not isinstance(config.universe, list):
@@ -515,12 +555,17 @@ def admit_security_market(
         raise ValueError("read-only auxiliary instrument cannot be a trading target")
     status_days: set[tuple[date, str]] = set()
     clocks: dict[date, datetime] = {}
+    role_provenance: list[dict[str, Any]] = []
     if manifest_mode:
-        listings, actions, action_window, status_days, clocks = _admit_manifest_security_roles(
-            config,
-            providers,
-            ZoneInfo(strategy.timezone),
-            work_dir=work_dir,
+        listings, actions, action_window, status_days, clocks, role_provenance = (
+            _admit_manifest_security_roles(
+                config,
+                providers,
+                ZoneInfo(strategy.timezone),
+                work_dir=work_dir,
+                base_dir=base_dir,
+                admission_state=admission_state,
+            )
         )
     else:
         terms = ({}, {}) if memory_bound else _daily_terms(provider, config, expected, clock)
@@ -548,6 +593,7 @@ def admit_security_market(
         manifest_mode=manifest_mode,
         status_days=status_days,
         evidence_clocks=clocks,
+        provenance=role_provenance,
     )
 
 
@@ -1127,9 +1173,17 @@ def admit_security_strategy(
     *,
     base_dir: Any = None,
     work_dir: Any = None,
+    admission_state: AdmissionState | None = None,
 ) -> SecurityMarket | None:
     if isinstance(strategy, DailySecurity) and strategy.decision_timing == "next_close":
         from joseph_mini.batch_providers import BatchError
 
         raise BatchError("unsupported timing next_close for direct DailySecurity")
-    return admit_security_market(strategy, config, providers, base_dir=base_dir, work_dir=work_dir)
+    return admit_security_market(
+        strategy,
+        config,
+        providers,
+        base_dir=base_dir,
+        work_dir=work_dir,
+        admission_state=admission_state,
+    )

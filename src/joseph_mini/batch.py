@@ -1090,6 +1090,24 @@ def _run_batch(
     ):
         raise BatchError("cache and output directories must be disjoint")
 
+    manifests: dict[str, Mapping[str, Any]] = {}
+    for capability, path in config.dal.replay_manifests.items():
+        try:
+            manifest = json.loads((base_dir / path).read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict):
+                raise TypeError("expected manifest object")
+            manifests[capability] = manifest
+        except (OSError, TypeError, ValueError) as exc:
+            raise BatchError(f"invalid DAL replay manifest for {capability}") from exc
+    admission_cache = AdmissionState(
+        config=config,
+        providers=providers,
+        base_dir=base_dir,
+        cache_dir=cache,
+        manifests=manifests,
+    )
+    security_work = TemporaryDirectory(prefix="joseph-batch-security-")
+    security_work_dir = Path(security_work.name)
     security_admissions: dict[int, SecurityMarket] = {}
     timer_sets: dict[int, EffectiveTimers] = {}
     validated: list[tuple[str, Strategy, _WeightDecisionDeclaration | None, _DecisionSettings]] = []
@@ -1106,7 +1124,14 @@ def _run_batch(
             if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
                 raise TypeError("strategy must not declare capital or commission")
             _reject_retired_capability(getattr(strategy, "clock", None))
-            security = admit_security_strategy(strategy, config, providers, base_dir=base_dir)
+            security = admit_security_strategy(
+                strategy,
+                config,
+                providers,
+                base_dir=base_dir,
+                work_dir=security_work_dir,
+                admission_state=admission_cache,
+            )
             if security is not None:
                 security_admissions[id(strategy)] = security
             weights = getattr(strategy, "target_kind", None) == "weights"
@@ -1163,6 +1188,7 @@ def _run_batch(
 
             validate_strategy(config, strategy, declaration, timing)
         validated.append((entry.klass, strategy, declaration, _DecisionSettings(timing, callback)))
+    security_work.cleanup()
 
     if any(declaration is None for _, _, declaration, _ in validated) and config.execution_params:
         raise BatchError("direct-quantity strategies do not yet support execution_params")
@@ -1229,15 +1255,6 @@ def _run_batch(
                 raise BatchError("overlapping products in a simulated physical account")
             occupied.update(declared_products)
 
-    manifests: dict[str, Mapping[str, Any]] = {}
-    for capability, path in config.dal.replay_manifests.items():
-        try:
-            manifest = json.loads((base_dir / path).read_text(encoding="utf-8"))
-            if not isinstance(manifest, dict):
-                raise TypeError("expected manifest object")
-            manifests[capability] = manifest
-        except (OSError, TypeError, ValueError) as exc:
-            raise BatchError(f"invalid DAL replay manifest for {capability}") from exc
     if output is not None and output.exists() and (output.is_symlink() or any(output.iterdir())):
         raise BatchError("output directory must be new or empty")
 
@@ -1248,13 +1265,6 @@ def _run_batch(
                 bind(share)
 
     instances: list[_PlannedStrategy] = []
-    admission_cache = AdmissionState(
-        config=config,
-        providers=providers,
-        base_dir=base_dir,
-        cache_dir=cache,
-        manifests=manifests,
-    )
     authority = resolve_authority_context(
         config, providers, base_dir, cache if cache is not None else resolve_cache_root()
     )
@@ -1587,6 +1597,8 @@ def _run_batch(
             events: dict[str, Sequence[Any]] = {}
             admitted_inputs: dict[str, PreflightResult] = {}
             provenance = list(instance.planning)
+            if instance.security is not None:
+                provenance.extend(instance.security.provenance)
             if authority_provenance is not None:
                 provenance.append(authority_provenance)
             planning_history = (
