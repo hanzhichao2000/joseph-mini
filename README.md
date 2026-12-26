@@ -1258,8 +1258,7 @@ A market-only direct strategy without execution inputs cannot price orders.
 
 The supported intraday weight path covers `same_close` and `next_open`.
 Daily open execution needs a separate open-time visibility check because the
-daily decision row can arrive after the fill. Daily futures clocks,
-composite and direct-quantity futures strategies remain outside this opt-in.
+daily decision row can arrive after the fill. Daily futures clocks and composite strategies remain outside this opt-in.
 A single selector instrument such as `CFFEX.IF%1` or `CFFEX.IF*1` with an
 activated Universe filter is also supported.
 

@@ -1067,151 +1067,166 @@ def _run_batch(
     counts = Counter(bindings)
     shares = [accounts[a].initial_capital / counts[a] for a in bindings]
     logging.getLogger(__name__).info("Using gateway %s", config.gateway)
-    for entry in config.strategies:
-        logging.getLogger(__name__).info(
-            "Bound strategy %s to portfolio %s and account %s",
-            entry.id,
-            entry.portfolio,
-            entry.account,
-        )
-    attach = None
-    if composed is None and (
-        config.factors or any("factor" in entry.params for entry in config.strategies)
-    ):
-        from joseph_mini.batch_signals import prepare_signals
-
-        attach = prepare_signals(config, base_dir)
-    universe_plugins: dict[str, Any] = {}
-    plugin_names = universe_filter_plugins(config)
-    if plugin_names is not None:
-        try:
-            from joseph_dal.universe_filter import activate_filters
-
-            universe_plugins = activate_filters(plugin_names)
-        except Exception as exc:
-            raise BatchError("cannot activate Universe plugins") from exc
-    providers, memory = batch_sources(
-        config, modules, dict(runtime.values) if runtime is not None else None
-    )
-    if memory and output is not None:
-        raise BatchError("uncached providers cannot publish to an output directory")
-    if prepare_only and memory:
-        raise BatchError("uncached providers cannot be prepared: nothing to cache")
-    if prepare_only and output is not None:
-        raise BatchError("output directory is not allowed with prepare-only")
-    if not memory and output is None and not prepare_only:
-        raise BatchError("output directory is required")
-    pinned = bool(
-        (config.dal.revisions.keys() - {FUTURE_CONTRACT_AUTHORITY}) or config.dal.replay_manifests
-    )
-    override = base_dir / config.dal.cache_dir if config.dal.cache_dir is not None else None
-    cache = None if pinned or memory else resolve_cache_root(override)
-    if (
-        output is not None
-        and cache is not None
-        and (cache.is_relative_to(output.resolve()) or output.resolve().is_relative_to(cache))
-    ):
-        raise BatchError("cache and output directories must be disjoint")
-
-    manifests: dict[str, Mapping[str, Any]] = {}
-    for capability, path in config.dal.replay_manifests.items():
-        try:
-            manifest = json.loads((base_dir / path).read_text(encoding="utf-8"))
-            if not isinstance(manifest, dict):
-                raise TypeError("expected manifest object")
-            manifests[capability] = manifest
-        except (OSError, TypeError, ValueError) as exc:
-            raise BatchError(f"invalid DAL replay manifest for {capability}") from exc
-    admission_cache = AdmissionState(
-        config=config,
-        providers=providers,
-        base_dir=base_dir,
-        cache_dir=cache,
-        manifests=manifests,
-    )
-    security_work = TemporaryDirectory(prefix="joseph-batch-security-")
-    security_work_dir = Path(security_work.name)
-    security_admissions: dict[int, SecurityMarket] = {}
-    timer_sets: dict[int, EffectiveTimers] = {}
-    validated: list[tuple[str, Strategy, _WeightDecisionDeclaration | None, _DecisionSettings]] = []
-    for entry in config.strategies:
-        factory = registered_factory(registrations, entry.klass) if not hosts else None
-        if not hosts and factory is None:
-            raise BatchError("unregistered strategy class")
-        try:
-            strategy = factory(**entry.params) if factory is not None else hosts[entry.id]
-            if not hosts:
-                bind_universe_symbols(strategy, config)
-            if attach is not None:
-                attach(strategy, entry)
-            if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
-                raise TypeError("strategy must not declare capital or commission")
-            _reject_retired_capability(getattr(strategy, "clock", None))
-            security = admit_security_strategy(
-                strategy,
-                config,
-                providers,
-                base_dir=base_dir,
-                work_dir=security_work_dir,
-                admission_state=admission_cache,
+    security_work = None
+    try:
+        for entry in config.strategies:
+            logging.getLogger(__name__).info(
+                "Bound strategy %s to portfolio %s and account %s",
+                entry.id,
+                entry.portfolio,
+                entry.account,
             )
-            if security is not None:
-                security_admissions[id(strategy)] = security
-            weights = getattr(strategy, "target_kind", None) == "weights"
-            intraday = hasattr(strategy, "on_opportunity")
-            callback = getattr(strategy, "on_opportunity", None)
-            timing = getattr(strategy, "decision_timing", "next_open")
-            if intraday:
-                if weights:
-                    raise BatchError("on_opportunity requires a direct-quantity strategy")
-                try:
-                    if not callable(callback):
-                        raise TypeError("missing callback")
-                    signature(callback).bind(object())
-                except (TypeError, ValueError) as exc:
-                    raise BatchError("on_opportunity must take a decision context") from exc
-            timer = is_timer_strategy(strategy, entry.timers)
-            if timer:
-                timer_sets[id(strategy)] = validate_timer_strategy(
-                    strategy, config, timing=timing, weights=weights, configured=entry.timers
-                )
-            allowed: tuple[str, ...] = (
-                ("same_close", "next_open") if weights or intraday or timer else ("same_close",)
-            )
-            if weights and timing == "next_close":
-                allowed += ("next_close",)
-            if (not intraday and not isinstance(strategy, Strategy)) or timing not in allowed:
-                raise TypeError("invalid precomputed target strategy")
-            if not isinstance(strategy.session_admission, bool) or not callable(strategy.demands):
-                raise TypeError("invalid strategy inputs")
-            if not weights and not callable(getattr(strategy, "prepare", None)):
-                raise TypeError("invalid strategy preparation")
-        except BatchError:
-            raise
-        except Exception as exc:
-            raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
-        declaration = None
-        if weights:
+        attach = None
+        if composed is None and (
+            config.factors or any("factor" in entry.params for entry in config.strategies)
+        ):
+            from joseph_mini.batch_signals import prepare_signals
+
+            attach = prepare_signals(config, base_dir)
+        universe_plugins: dict[str, Any] = {}
+        plugin_names = universe_filter_plugins(config)
+        if plugin_names is not None:
             try:
-                declaration = _WeightDecisionDeclaration.from_strategy(strategy)
-            except (_WeightDeclarationError, _MissingDecideError) as exc:
-                raise BatchError(str(exc)) from exc
+                from joseph_dal.universe_filter import activate_filters
+
+                universe_plugins = activate_filters(plugin_names)
+            except Exception as exc:
+                raise BatchError("cannot activate Universe plugins") from exc
+        providers, memory = batch_sources(
+            config, modules, dict(runtime.values) if runtime is not None else None
+        )
+        if memory and output is not None:
+            raise BatchError("uncached providers cannot publish to an output directory")
+        if prepare_only and memory:
+            raise BatchError("uncached providers cannot be prepared: nothing to cache")
+        if prepare_only and output is not None:
+            raise BatchError("output directory is not allowed with prepare-only")
+        if not memory and output is None and not prepare_only:
+            raise BatchError("output directory is required")
+        pinned = bool(
+            (config.dal.revisions.keys() - {FUTURE_CONTRACT_AUTHORITY})
+            or config.dal.replay_manifests
+        )
+        override = base_dir / config.dal.cache_dir if config.dal.cache_dir is not None else None
+        cache = None if pinned or memory else resolve_cache_root(override)
+        if (
+            output is not None
+            and cache is not None
+            and (cache.is_relative_to(output.resolve()) or output.resolve().is_relative_to(cache))
+        ):
+            raise BatchError("cache and output directories must be disjoint")
+
+        manifests: dict[str, Mapping[str, Any]] = {}
+        for capability, path in config.dal.replay_manifests.items():
+            try:
+                manifest = json.loads((base_dir / path).read_text(encoding="utf-8"))
+                if not isinstance(manifest, dict):
+                    raise TypeError("expected manifest object")
+                manifests[capability] = manifest
+            except (OSError, TypeError, ValueError) as exc:
+                raise BatchError(f"invalid DAL replay manifest for {capability}") from exc
+        admission_cache = AdmissionState(
+            config=config,
+            providers=providers,
+            base_dir=base_dir,
+            cache_dir=cache,
+            manifests=manifests,
+        )
+        security_work = TemporaryDirectory(prefix="joseph-batch-security-")
+        security_work_dir = Path(security_work.name)
+        security_admissions: dict[int, SecurityMarket] = {}
+        timer_sets: dict[int, EffectiveTimers] = {}
+        validated: list[
+            tuple[str, Strategy, _WeightDecisionDeclaration | None, _DecisionSettings]
+        ] = []
+        for entry in config.strategies:
+            factory = registered_factory(registrations, entry.klass) if not hosts else None
+            if not hosts and factory is None:
+                raise BatchError("unregistered strategy class")
+            try:
+                strategy = factory(**entry.params) if factory is not None else hosts[entry.id]
+                if not hosts:
+                    bind_universe_symbols(strategy, config)
+                if attach is not None:
+                    attach(strategy, entry)
+                if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
+                    raise TypeError("strategy must not declare capital or commission")
+                _reject_retired_capability(getattr(strategy, "clock", None))
+                security = admit_security_strategy(
+                    strategy,
+                    config,
+                    providers,
+                    base_dir=base_dir,
+                    work_dir=security_work_dir,
+                    admission_state=admission_cache,
+                )
+                if security is not None:
+                    security_admissions[id(strategy)] = security
+                weights = getattr(strategy, "target_kind", None) == "weights"
+                intraday = hasattr(strategy, "on_opportunity")
+                callback = getattr(strategy, "on_opportunity", None)
+                timing = getattr(strategy, "decision_timing", "next_open")
+                if intraday:
+                    if weights:
+                        raise BatchError("on_opportunity requires a direct-quantity strategy")
+                    try:
+                        if not callable(callback):
+                            raise TypeError("missing callback")
+                        signature(callback).bind(object())
+                    except (TypeError, ValueError) as exc:
+                        raise BatchError("on_opportunity must take a decision context") from exc
+                timer = is_timer_strategy(strategy, entry.timers)
+                if timer:
+                    timer_sets[id(strategy)] = validate_timer_strategy(
+                        strategy, config, timing=timing, weights=weights, configured=entry.timers
+                    )
+                allowed: tuple[str, ...] = (
+                    ("same_close", "next_open") if weights or intraday or timer else ("same_close",)
+                )
+                if weights and timing == "next_close":
+                    allowed += ("next_close",)
+                if (not intraday and not isinstance(strategy, Strategy)) or timing not in allowed:
+                    raise TypeError("invalid precomputed target strategy")
+                if not isinstance(strategy.session_admission, bool) or not callable(
+                    strategy.demands
+                ):
+                    raise TypeError("invalid strategy inputs")
+                if not weights and not callable(getattr(strategy, "prepare", None)):
+                    raise TypeError("invalid strategy preparation")
+            except BatchError:
+                raise
             except Exception as exc:
                 raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
-        if (
-            security is None
-            and declaration is not None
-            and FUTURE_CONTRACT_CATALOG in config.dal.sources
-            and EXECUTION_COSTS in config.dal.sources
-            and EXECUTION_TERMS not in config.dal.sources
-        ):
-            raise BatchError(FUTURES_COSTS_MIGRATION_ERROR)
-        if security is None and declaration is not None and EXECUTION_TERMS in config.dal.sources:
-            from joseph_mini.batch_futures_v2 import validate_strategy
+            declaration = None
+            if weights:
+                try:
+                    declaration = _WeightDecisionDeclaration.from_strategy(strategy)
+                except (_WeightDeclarationError, _MissingDecideError) as exc:
+                    raise BatchError(str(exc)) from exc
+                except Exception as exc:
+                    raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
+            if (
+                security is None
+                and declaration is not None
+                and FUTURE_CONTRACT_CATALOG in config.dal.sources
+                and EXECUTION_COSTS in config.dal.sources
+                and EXECUTION_TERMS not in config.dal.sources
+            ):
+                raise BatchError(FUTURES_COSTS_MIGRATION_ERROR)
+            if (
+                security is None
+                and declaration is not None
+                and EXECUTION_TERMS in config.dal.sources
+            ):
+                from joseph_mini.batch_futures_v2 import validate_strategy
 
-            validate_strategy(config, strategy, declaration, timing)
-        validated.append((entry.klass, strategy, declaration, _DecisionSettings(timing, callback)))
-    security_work.cleanup()
+                validate_strategy(config, strategy, declaration, timing)
+            validated.append(
+                (entry.klass, strategy, declaration, _DecisionSettings(timing, callback))
+            )
+    finally:
+        if security_work is not None:
+            security_work.cleanup()
 
     if any(declaration is None for _, _, declaration, _ in validated) and config.execution_params:
         raise BatchError("direct-quantity strategies do not yet support execution_params")
