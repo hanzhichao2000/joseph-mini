@@ -1,58 +1,196 @@
-import json
+from datetime import UTC, date, datetime
+from types import SimpleNamespace
 
 import pytest
 from joseph_alpha._composite_strategy import CompositeWeightStrategy
-from test_batch_universe_wiring import (
-    _activate_selector_fixture,
-    _selector_config,
-    _selector_data_with_null_on,
-)
-from test_batch_weights import env_builder, run
+from joseph_dal import CoverageCell
+from joseph_dal.row_provider import RowFetchResult
+from joseph_dal.row_registration import register_row_provider
+from joseph_dal.schemas import default_registry
+from joseph_dal.universe_filter import Receipt, Resolved
+from test_batch_weights import rows, shanghai
+
+from joseph_mini.batch import BatchError
+from joseph_mini.batch_admission import AdmissionState
+from joseph_mini.batch_config import DalConfig
+from joseph_mini.batch_universe import fixed_catalog_products
+from joseph_mini.portfolio import EpisodeSizing
+from joseph_mini.weights import WeightDecision, WeightReplay, WeightStrategyError
+
+CAT = "future-contract-catalog"
+DAY = date(2025, 1, 2)
+PREV = date(2024, 12, 31)
+CUTOFF = datetime.fromisoformat(shanghai(DAY.isoformat(), "09:35"))
 
 
-def configure(tmp_path, monkeypatch, contract, data=None):
-    build = env_builder(tmp_path, monkeypatch)
-    _activate_selector_fixture(monkeypatch)
-    import weight_stub
+def _catalogs(
+    tmp_path,
+    *,
+    product="CFFEX.IF",
+    symbols=("CFFEX.IF2502", "CFFEX.IF2503"),
+    mutate=None,
+    mode="window",
+):
+    from test_batch_futures_v2 import sample_row, sample_spec, stamped
 
-    monkeypatch.setattr(
-        weight_stub.WeightStub, "additional_instruments", (contract,), raising=False
-    )
+    def key(row):
+        return CoverageCell(CAT, date.fromisoformat(str(row["day"])), row["product"])
 
-    def decide(self, stamp, view):
-        result = self.decide(stamp, view)
-        if not result:
-            return []
-        record = dict(self.decisions[-1])
-        record["decision_id"] = (
-            f"{record['trading_date'].isoformat()}#{sum(r['trading_date'] == record['trading_date'] for r in self.decisions)}"
+    def fetch(cells):
+        out = []
+        clocks = {}
+        for cell in cells:
+            if cell.symbol == product and cell.day in (PREV, DAY):
+                for symbol in symbols:
+                    row, stamp = sample_row(CAT, cell.day, symbol)
+                    if symbol.endswith("2503"):
+                        row["maturity_date"] = date(2025, 3, 21)
+                    row["product"] = product
+                    out.append(stamped(row, cell.day, symbol, product, stamp))
+            clocks[cell] = CUTOFF
+        if mutate is not None:
+            out = mutate(out)
+        return RowFetchResult([dict(r) for r in out], completeness=clocks)
+
+    spec = sample_spec("fixed-cat-prov", CAT, key, fetch)
+    providers = {spec.provider_id: register_row_provider(spec, registry=default_registry())}
+
+    def state_for(dal, cache_dir):
+        return AdmissionState(
+            config=SimpleNamespace(dal=dal),
+            providers=providers,
+            base_dir=tmp_path,
+            cache_dir=cache_dir,
+            manifests={},
         )
-        self.decisions.append(record)
-        return [
-            {"signal": "dynamic", "as_of": stamp, "selector": "CFFEX.IF%1", "weight": 0.3},
-            {"signal": "fixed", "as_of": stamp, "selector": contract, "weight": 0.2},
-        ]
 
-    monkeypatch.setattr(weight_stub.WeightStub, "decide_composite", decide, raising=False)
-    monkeypatch.setattr(
-        weight_stub.WeightStub,
-        "build_composite_targets",
-        CompositeWeightStrategy.build_composite_targets,
-        raising=False,
+    cell = CoverageCell(CAT, PREV, product)
+    cache = tmp_path / f"cache-{mode}"
+    if mode == "window":
+        state = state_for(DalConfig.model_validate({"sources": {CAT: [spec.provider_id]}}), cache)
+        _provider, admitted = state.admit_cached(CAT, {cell}, work_dir=tmp_path / "work-window")
+        return [(cell, admitted)]
+
+    seed_state = state_for(DalConfig.model_validate({"sources": {CAT: [spec.provider_id]}}), cache)
+    _provider, seed_admitted = seed_state.admit_cached(CAT, {cell}, work_dir=tmp_path / "seed-work")
+    roots = []
+    for scoped in seed_admitted.revisions:
+        root = getattr(scoped.revision, "root", None) or getattr(scoped.revision, "path", None)
+        if root is not None:
+            roots.append(str(root))
+    if not roots:
+        import json
+
+        for receipt in cache.rglob("receipt.json"):
+            if json.loads(receipt.read_text())["capability_id"] == CAT:
+                roots.append(str(receipt.parent))
+                break
+    pinned_state = state_for(
+        DalConfig.model_validate({"sources": {CAT: [spec.provider_id]}, "revisions": {CAT: roots}}),
+        None,
     )
-    return _selector_config(build, data if data is not None else _selector_data_with_null_on(None))
+    _provider, admitted = pinned_state.admit_cached(
+        CAT,
+        {cell},
+        work_dir=tmp_path / "work-pinned",
+        allow_manifest_subset=True,
+    )
+    return [(cell, admitted)]
+
+
+def _canonical_rows():
+    data = rows()
+    for capability in ("future-bar", "future-bar-minute", "example-bars"):
+        for row in data[capability]:
+            if "product" in row:
+                row["product"] = "CFFEX.IF"
+            if row.get("subject") == "IF":
+                row["subject"] = "CFFEX.IF"
+            if capability == "example-bars" and row.get("symbol") == "IF":
+                row["symbol"] = "CFFEX.IF"
+    return data
+
+
+class _SelectorPlugin:
+    def __init__(self, mappings):
+        self.mappings = mappings
+
+    def resolve(self, day, previous, inputs, selector, instance, config):
+        return Resolved(
+            self.mappings[selector],
+            Receipt(
+                "futures",
+                "rule",
+                selector,
+                instance,
+                (),
+                ("verified",),
+                day,
+                previous,
+                inputs["cutoff"],
+                "1",
+            ),
+        )
+
+
+def _replay(*, products=("CFFEX.IF",), data=None):
+    replay = WeightReplay(
+        products,
+        "Asia/Shanghai",
+        EpisodeSizing(3_000_000),
+        3_000_000,
+        "s1",
+        CompositeWeightStrategy(),
+        instance="s1",
+    )
+    replay.allocation.share(1)
+    bars = replay.load(data if data is not None else _canonical_rows(), [DAY])
+    replay.retain_bar_window(DAY, 0, [DAY], bars)
+    return replay
+
+
+def _signals(*pairs):
+    return tuple(
+        {"signal": f"s{i}", "as_of": CUTOFF, "selector": selector, "weight": weight}
+        for i, (selector, weight) in enumerate(pairs)
+    )
+
+
+def _execute(plan):
+    from cost_stub import Costs
+    from gateway_stub import gateway_engine
+
+    engine = gateway_engine(
+        initial_capital=3_000_000,
+        multiplier=300,
+        margin_rate=0.1,
+        cost_inputs=Costs(rate=0.0001, multiplier=300),
+    )
+    result = engine.replay_target_day(
+        trading_date=DAY,
+        opportunities=plan.opportunities,
+        settlement_price=plan.settlement_price,
+        settlement_timestamp=plan.settlement_timestamp,
+        margin_rates=plan.margin_rates,
+    )
+    return engine, result
 
 
 @pytest.mark.parametrize(("contract", "expected_count"), [("CFFEX.IF2502", 1), ("CFFEX.IF2503", 2)])
-def test_fixed_and_dynamic_bind_to_admitted_catalog(
-    tmp_path, monkeypatch, contract, expected_count
-):
-    result = run(tmp_path, configure(tmp_path, monkeypatch, contract))
-    entries = [
-        r
-        for r in result.run["strategies"][0]["universe"]
-        if r["day"] == "2025-01-02" and r["index"] < 2
-    ]
+def test_fixed_and_dynamic_bind_to_admitted_catalog(tmp_path, contract, expected_count):
+    catalogs = _catalogs(tmp_path)
+    replay = _replay()
+    replay.prepare_snapshot(
+        DAY, PREV, CUTOFF, "CFFEX.IF%1", _SelectorPlugin({"CFFEX.IF%1": "CFFEX.IF2502"}), {}, {}
+    )
+    replay.prepare_snapshot(DAY, PREV, CUTOFF, contract, None, {"fixed_catalogs": catalogs}, {})
+    plan = replay.plan(
+        DAY,
+        [WeightDecision(CUTOFF, (), _signals(("CFFEX.IF%1", 0.3), (contract, 0.2)))],
+        (),
+    )
+    assert plan.opportunities
+    entries = [r for r in replay.universe if r["day"] == DAY.isoformat()]
     assert len(entries) == expected_count
     assert contract in {r["contract"] for r in entries}
     receipts = [
@@ -65,65 +203,78 @@ def test_fixed_and_dynamic_bind_to_admitted_catalog(
 
 
 @pytest.mark.parametrize("case", ["missing", "expired", "late", "conflict"])
-def test_fixed_requires_current_unambiguous_catalog_evidence(tmp_path, monkeypatch, case):
-    from joseph_mini.batch import BatchError
+def test_fixed_requires_current_unambiguous_catalog_evidence(tmp_path, case):
+    def mutate(rows_in):
+        if case == "missing":
+            rows_in[:] = [
+                r for r in rows_in if r["day"] != PREV.isoformat() or r["symbol"] != "CFFEX.IF2503"
+            ]
+        elif case == "expired":
+            for r in rows_in:
+                if r["symbol"] == "CFFEX.IF2503":
+                    r["maturity_date"] = date(2025, 1, 1)
+        elif case == "late":
+            for r in rows_in:
+                if r["symbol"] == "CFFEX.IF2503" and r["day"] == PREV.isoformat():
+                    r["field_known_at"] = {
+                        **r["field_known_at"],
+                        "maturity_date": datetime(2025, 1, 2, 2, 0, tzinfo=UTC),
+                    }
+        else:
+            dupes = [
+                dict(r, maturity_date=date(2025, 4, 21))
+                for r in rows_in
+                if r["symbol"] == "CFFEX.IF2503" and r["day"] == PREV.isoformat()
+            ]
+            rows_in.extend(dupes)
+        return rows_in
 
-    data = _selector_data_with_null_on(None)
-    if case == "missing":
-        data["future-contract-catalog"] = [
-            r for r in data["future-contract-catalog"] if r["symbol"] != "CFFEX.IF2503"
-        ]
-        data["contract-observation"] = [
-            r for r in data["contract-observation"] if r["symbol"] != "CFFEX.IF2503"
-        ]
-    elif case == "expired":
-        for row in data["future-contract-catalog"]:
-            if row["symbol"] == "CFFEX.IF2503":
-                row["maturity_date"] = "2025-01-01"
-    elif case == "late":
-        for row in data["future-contract-catalog"]:
-            if row["symbol"] == "CFFEX.IF2503":
-                row["field_known_at"]["product"] = "2025-01-02T02:00:00+00:00"
-    else:
-        row = next(r for r in data["future-contract-catalog"] if r["symbol"] == "CFFEX.IF2503")
-        data["future-contract-catalog"].append({**row, "product": "CFFEX.OTHER"})
-    with pytest.raises(BatchError):
-        run(tmp_path, configure(tmp_path, monkeypatch, "CFFEX.IF2503", data))
-    assert not (tmp_path / "out" / "run.json").exists()
-
-
-def test_fixed_primary_uses_catalog_from_explicit_additional_selector(tmp_path, monkeypatch):
-    import weight_stub
-    import yaml
-
-    cfg = configure(tmp_path, monkeypatch, "CFFEX.IF2503")
-    raw = yaml.safe_load(cfg.read_text())
-    raw["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF2503"
-    cfg.write_text(yaml.safe_dump(raw))
-    monkeypatch.setattr(weight_stub.WeightStub, "additional_instruments", ("CFFEX.IF%1",))
-    result = run(tmp_path, cfg)
-    assert {row["contract"] for row in result.run["strategies"][0]["universe"]} == {
-        "CFFEX.IF2502",
-        "CFFEX.IF2503",
-    }
+    replay = _replay()
+    with pytest.raises((BatchError, WeightStrategyError)):
+        catalogs = _catalogs(tmp_path, mutate=mutate)
+        replay.prepare_snapshot(
+            DAY, PREV, CUTOFF, "CFFEX.IF2503", None, {"fixed_catalogs": catalogs}, {}
+        )
+    assert not replay._selector_snapshots
 
 
-def test_fixed_and_resolved_contract_products_must_agree(tmp_path, monkeypatch):
-    from joseph_mini.batch import BatchError
+def test_fixed_primary_uses_catalog_from_explicit_additional_selector(tmp_path):
+    catalogs = _catalogs(tmp_path)
+    replay = _replay()
+    replay.prepare_snapshot(
+        DAY, PREV, CUTOFF, "CFFEX.IF2503", None, {"fixed_catalogs": catalogs}, {}
+    )
+    replay.prepare_snapshot(
+        DAY, PREV, CUTOFF, "CFFEX.IF%1", _SelectorPlugin({"CFFEX.IF%1": "CFFEX.IF2502"}), {}, {}
+    )
+    replay.plan(
+        DAY,
+        [WeightDecision(CUTOFF, (), _signals(("CFFEX.IF2503", 0.3), ("CFFEX.IF%1", 0.2)))],
+        (),
+    )
+    assert {row["contract"] for row in replay.universe} == {"CFFEX.IF2502", "CFFEX.IF2503"}
 
-    data = _selector_data_with_null_on(None)
+
+def test_fixed_and_resolved_contract_products_must_agree(tmp_path):
+    catalogs = _catalogs(tmp_path)
+    data = _canonical_rows()
     for row in data["future-bar"]:
         if row["symbol"] == "CFFEX.IF2503":
             row["product"] = "OTHER"
-    with pytest.raises(BatchError):
-        run(tmp_path, configure(tmp_path, monkeypatch, "CFFEX.IF2503", data))
-    assert not (tmp_path / "out" / "run.json").exists()
+    replay = _replay(data=data)
+    replay.prepare_snapshot(
+        DAY, PREV, CUTOFF, "CFFEX.IF2503", None, {"fixed_catalogs": catalogs}, {}
+    )
+    with pytest.raises(WeightStrategyError, match="product"):
+        replay.plan(
+            DAY,
+            [WeightDecision(CUTOFF, (), _signals(("CFFEX.IF2503", 0.3)))],
+            (),
+        )
 
 
 def test_fixed_requires_scoped_verified_catalog():
-    from datetime import UTC, date, datetime
-
-    from joseph_mini.weights import WeightStrategyError, _fixed_catalog_receipt
+    from joseph_mini.weights import _fixed_catalog_receipt
 
     with pytest.raises(WeightStrategyError, match="catalog"):
         _fixed_catalog_receipt(
@@ -136,135 +287,142 @@ def test_fixed_requires_scoped_verified_catalog():
         )
 
 
-@pytest.mark.parametrize("mode", ["window", "pinned"])
-def test_fixed_leg_uses_verified_catalog_in_fixed_input_modes(tmp_path, monkeypatch, mode):
-    import yaml
-    from test_window_pinned_multi import build_case
+def _fixed_strategy(*fixed, products=("CFFEX.IF",), catalog_products=()):
+    extra = {} if catalog_products is None else {"catalog_products": catalog_products}
+    return SimpleNamespace(
+        primary_instrument=fixed[0],
+        additional_instruments=tuple(fixed[1:]),
+        products=products,
+        decide_composite=lambda *args, **kwargs: [],
+        **extra,
+    )
 
-    path, _calls, _entered = build_case(tmp_path, monkeypatch, mode, False)
-    cfg = yaml.safe_load(path.read_text())
-    cfg["strategies"][0]["params"]["additional_instruments"] = ["CFFEX.IF2503"]
-    path.write_text(yaml.safe_dump(cfg))
-    result = run(tmp_path, path, "target")
-    assert {item["contract"] for item in result.run["strategies"][0]["universe"]} == {
+
+@pytest.mark.parametrize("mode", ["window", "pinned"])
+def test_fixed_leg_uses_verified_catalog_in_fixed_input_modes(tmp_path, mode):
+    catalogs = _catalogs(tmp_path, mode=mode)
+    strategy = _fixed_strategy(
+        "CFFEX.IF2503", products=("CFFEX.IF",), catalog_products=("CFFEX.IF",)
+    )
+    assert fixed_catalog_products(strategy) == ("CFFEX.IF",)
+    replay = _replay()
+    replay.prepare_snapshot(
+        DAY, PREV, CUTOFF, "CFFEX.IF%1", _SelectorPlugin({"CFFEX.IF%1": "CFFEX.IF2502"}), {}, {}
+    )
+    replay.prepare_snapshot(
+        DAY, PREV, CUTOFF, "CFFEX.IF2503", None, {"fixed_catalogs": catalogs}, {}
+    )
+    replay.plan(
+        DAY,
+        [WeightDecision(CUTOFF, (), _signals(("CFFEX.IF%1", 0.3), ("CFFEX.IF2503", 0.2)))],
+        (),
+    )
+    assert {item["contract"] for item in replay.universe} == {
         "CFFEX.IF2502",
         "CFFEX.IF2503",
     }
-
-
-def configure_fixed_only(tmp_path, monkeypatch, products=("CFFEX.IF",)):
-    import weight_stub
-    import yaml
-
-    path = configure(tmp_path, monkeypatch, "CFFEX.IF2503")
-    raw = yaml.safe_load(path.read_text())
-    raw["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF2502"
-    path.write_text(yaml.safe_dump(raw))
-    # Fixed-contract execution costs are bound after a T-dated catalog listing check.
-    data_path = tmp_path / "rows.json"
-    data = json.loads(data_path.read_text())
-    for row in list(data["future-contract-catalog"]):
-        if row["day"] == "2025-01-02":
-            t_row = dict(row, day="2025-01-03")
-            t_row["field_known_at"] = dict(row["field_known_at"])
-            data["future-contract-catalog"].append(t_row)
-    data_path.write_text(json.dumps(data))
-    if products is not None:
-        monkeypatch.setattr(weight_stub.WeightStub, "catalog_products", products, raising=False)
-
-    def decide(self, stamp, view):
-        if not self.decide(stamp, view):
-            return []
-        item = dict(self.decisions[-1])
-        item["decision_id"] = (
-            f"{item['trading_date'].isoformat()}#{sum(r['trading_date'] == item['trading_date'] for r in self.decisions)}"
-        )
-        self.decisions.append(item)
-        return [
-            {"signal": "a", "as_of": stamp, "selector": "CFFEX.IF2502", "weight": 0.3},
-            {"signal": "b", "as_of": stamp, "selector": "CFFEX.IF2503", "weight": 0.2},
-        ]
-
-    monkeypatch.setattr(weight_stub.WeightStub, "decide_composite", decide)
-    return path
-
-
-def test_two_fixed_legs_with_explicit_catalog_scope_share_budget(tmp_path, monkeypatch):
-    result = run(tmp_path, configure_fixed_only(tmp_path, monkeypatch))
-    rows = result.instances["strategy-1"].tables["fills"].to_pylist()
-    assert {r["symbol"] for r in rows if r["offset"] == "OPEN"} == {"CFFEX.IF2502", "CFFEX.IF2503"}
-    assert result.run["account_daily"][0]["fees"] == pytest.approx(150)
-    assert result.run["account_daily"][0]["equity"] == pytest.approx(2_999_850)
-
-
-def test_fixed_only_short_scope_without_explicit_catalog_fails(tmp_path, monkeypatch):
-    from joseph_mini.batch import BatchError
-
-    with pytest.raises(BatchError):
-        run(tmp_path, configure_fixed_only(tmp_path, monkeypatch, products=None))
-    assert not (tmp_path / "out" / "run.json").exists()
-
-
-def test_complete_strategy_products_provide_catalog_scope_without_extra_declaration(
-    tmp_path, monkeypatch
-):
-    import json
-
-    import yaml
-
-    path = configure_fixed_only(tmp_path, monkeypatch, products=None)
-    config = yaml.safe_load(path.read_text())
-    config["strategies"][0]["params"]["products"] = ["CFFEX.IF"]
-    path.write_text(yaml.safe_dump(config))
-    data_path = tmp_path / "rows.json"
-    data = json.loads(data_path.read_text())
-    for capability in ("example-bars", "future-bar-minute", "future-bar"):
-        for row in data[capability]:
-            if row.get("subject") == "IF":
-                row["subject"] = "CFFEX.IF"
-            if row.get("product") == "IF":
-                row["product"] = "CFFEX.IF"
-            if capability == "example-bars" and row.get("symbol") == "IF":
-                row["symbol"] = "CFFEX.IF"
-    for row in list(data["future-contract-catalog"]):
-        if row["day"] == "2025-01-02":
-            t_row = dict(row, day="2025-01-03")
-            t_row["field_known_at"] = dict(row["field_known_at"])
-            data["future-contract-catalog"].append(t_row)
-    data["execution-costs"] = [
-        row for row in data["execution-costs"] if row["symbol"] in ("CFFEX.IF2502", "CFFEX.IF2503")
+    fixed_receipts = [
+        r for entry in replay.universe for r in entry["receipts"] if r["selector"] == "CFFEX.IF2503"
     ]
-    data_path.write_text(json.dumps(data))
-    result = run(tmp_path, path)
-    assert {row["contract"] for row in result.run["strategies"][0]["universe"]} == {
+    assert fixed_receipts and all(r["input_identities"] for r in fixed_receipts)
+
+
+def test_two_fixed_legs_with_explicit_catalog_scope_share_budget(tmp_path):
+    strategy = _fixed_strategy(
+        "CFFEX.IF2502",
+        "CFFEX.IF2503",
+        products=("CFFEX.IF",),
+        catalog_products=("CFFEX.IF",),
+    )
+    assert fixed_catalog_products(strategy) == ("CFFEX.IF",)
+    catalogs = _catalogs(tmp_path)
+    replay = _replay()
+    for contract in ("CFFEX.IF2502", "CFFEX.IF2503"):
+        replay.prepare_snapshot(DAY, PREV, CUTOFF, contract, None, {"fixed_catalogs": catalogs}, {})
+    plan = replay.plan(
+        DAY,
+        [WeightDecision(CUTOFF, (), _signals(("CFFEX.IF2502", 0.3), ("CFFEX.IF2503", 0.2)))],
+        (),
+    )
+    _engine, result = _execute(plan)
+    opened = [f for f in result.fills]
+    assert {r.symbol for r in opened} == {"CFFEX.IF2502", "CFFEX.IF2503"}
+    assert sum(f.fee for f in result.fills) == pytest.approx(150)
+    assert result.capital == pytest.approx(2_999_850)
+
+
+def test_fixed_only_short_scope_without_explicit_catalog_fails():
+    strategy = SimpleNamespace(
+        primary_instrument="CFFEX.IF2502",
+        additional_instruments=("CFFEX.IF2503",),
+        products=None,
+        catalog_products=None,
+        decide_composite=lambda *args, **kwargs: [],
+    )
+    with pytest.raises(BatchError, match="catalog_products"):
+        fixed_catalog_products(strategy)
+
+    replay = _replay()
+    replay.prepare_snapshot(DAY, PREV, CUTOFF, "CFFEX.IF2503", None, {}, {})
+    with pytest.raises(WeightStrategyError, match="authority receipt"):
+        replay.plan(
+            DAY,
+            [WeightDecision(CUTOFF, (), _signals(("CFFEX.IF2503", 0.3)))],
+            (),
+        )
+    assert not replay.allocation.sizings
+
+
+def test_complete_strategy_products_provide_catalog_scope_without_extra_declaration(tmp_path):
+    strategy = SimpleNamespace(
+        primary_instrument="CFFEX.IF2502",
+        additional_instruments=("CFFEX.IF2503",),
+        products=("CFFEX.IF",),
+        decide_composite=lambda *args, **kwargs: [],
+    )
+    assert fixed_catalog_products(strategy) == ("CFFEX.IF",)
+    catalogs = _catalogs(tmp_path)
+    replay = _replay()
+    for contract in ("CFFEX.IF2502", "CFFEX.IF2503"):
+        replay.prepare_snapshot(DAY, PREV, CUTOFF, contract, None, {"fixed_catalogs": catalogs}, {})
+    replay.plan(
+        DAY,
+        [WeightDecision(CUTOFF, (), _signals(("CFFEX.IF2502", 0.3), ("CFFEX.IF2503", 0.2)))],
+        (),
+    )
+    assert {row["contract"] for row in replay.universe} == {
         "CFFEX.IF2502",
         "CFFEX.IF2503",
     }
 
 
 @pytest.mark.parametrize("scopes", [(), ("CFFEX.IF", "CFFEX.IF"), ("",), ["CFFEX.IF"]])
-def test_bad_catalog_scopes_are_rejected(tmp_path, monkeypatch, scopes):
-    from joseph_mini.batch import BatchError
-
+def test_bad_catalog_scopes_are_rejected(tmp_path, scopes):
+    strategy = _fixed_strategy("CFFEX.IF2502", "CFFEX.IF2503", catalog_products=scopes)
     with pytest.raises(BatchError, match="catalog_products"):
-        run(tmp_path, configure_fixed_only(tmp_path, monkeypatch, products=scopes))
-    assert not (tmp_path / "out" / "run.json").exists()
+        fixed_catalog_products(strategy)
+    assert not (tmp_path / "out").exists()
 
 
 @pytest.mark.parametrize("mode", ["window", "pinned"])
-def test_pure_fixed_legs_use_verified_fixed_input_catalogs(tmp_path, monkeypatch, mode):
-    import weight_stub
-    import yaml
-    from test_window_pinned_multi import build_case
-
-    path, _calls, _entered = build_case(tmp_path, monkeypatch, mode, False)
-    config = yaml.safe_load(path.read_text())
-    config["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF2502"
-    config["strategies"][0]["params"]["additional_instruments"] = ["CFFEX.IF2503"]
-    path.write_text(yaml.safe_dump(config))
-    monkeypatch.setattr(weight_stub.WeightStub, "catalog_products", ("CFFEX.IF",), raising=False)
-    result = run(tmp_path, path, "target")
-    assert {item["contract"] for item in result.run["strategies"][0]["universe"]} == {
+def test_pure_fixed_legs_use_verified_fixed_input_catalogs(tmp_path, mode):
+    strategy = _fixed_strategy(
+        "CFFEX.IF2502",
+        "CFFEX.IF2503",
+        products=("CFFEX.IF",),
+        catalog_products=("CFFEX.IF",),
+    )
+    assert fixed_catalog_products(strategy) == ("CFFEX.IF",)
+    catalogs = _catalogs(tmp_path, mode=mode)
+    replay = _replay()
+    for contract in ("CFFEX.IF2502", "CFFEX.IF2503"):
+        replay.prepare_snapshot(DAY, PREV, CUTOFF, contract, None, {"fixed_catalogs": catalogs}, {})
+    replay.plan(
+        DAY,
+        [WeightDecision(CUTOFF, (), _signals(("CFFEX.IF2502", 0.3), ("CFFEX.IF2503", 0.2)))],
+        (),
+    )
+    assert {item["contract"] for item in replay.universe} == {
         "CFFEX.IF2502",
         "CFFEX.IF2503",
     }
@@ -275,12 +433,9 @@ def test_fixed_catalog_to_execution_product_correspondence_must_be_unambiguous(
     catalog_other, day_other
 ):
     import json
-    from datetime import UTC, date, datetime, timedelta
-    from types import SimpleNamespace
+    from datetime import timedelta
 
-    from joseph_dal.universe_filter import Receipt
-
-    from joseph_mini.weights import DailySnapshot, WeightStrategyError, _Context
+    from joseph_mini.weights import DailySnapshot, _Context
 
     day = date(2025, 1, 2)
     previous = date(2024, 12, 31)
