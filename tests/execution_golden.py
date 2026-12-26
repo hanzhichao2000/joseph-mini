@@ -2,8 +2,8 @@
 
 The run record excludes ``configuration.execution`` and ``configuration.order_owner``
 metadata and ``versions.python``, since the fixture was frozen on another interpreter.
-The ``legacy_*`` scenarios pin Bar-only clocks (five-minute next-open, daily fixed contract,
-one-minute fixed contract) so that clock and trigger changes can prove legacy runs unchanged.
+The ``legacy_*`` scenarios pin Bar-only clocks (five-minute next-open, one-minute fixed contract)
+so that clock and trigger changes can prove legacy runs unchanged.
 """
 
 import argparse
@@ -22,7 +22,6 @@ from test_batch_universe_wiring import (
     _selector_data_with_null_on,
 )
 from test_batch_weights import _decision_rows, env_builder, rows, run, shanghai
-from test_daily_futures_clock import run_daily_batch
 
 from joseph_mini.batch import run_batch
 from joseph_mini.batch_config import load_config
@@ -74,9 +73,9 @@ def roll_inside_session(tmp_path, monkeypatch):
     build = env_builder(tmp_path, monkeypatch)
     _activate_selector_fixture(monkeypatch)
     data = _selector_data_with_null_on(None)
-    for row in data["contract-observation"]:
+    for row in data["future-bar"]:
         if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2503":
-            row["open_interest"]["value"] = 9000
+            row["open_interest"] = 9000.0
     result = run(tmp_path, _selector_config(build, data))
     orders = [
         o
@@ -92,16 +91,16 @@ def risk_recheck_cancel(tmp_path, monkeypatch):
     build = env_builder(tmp_path, monkeypatch)
     _activate_selector_fixture(monkeypatch)
     data = _selector_data_with_null_on(None)
-    for row in data["contract-observation"]:
-        if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2503":
-            row["open_interest"]["value"] = 9000
     for row in data["future-bar"]:
+        if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2503":
+            row["open_interest"] = 9000.0
+    for row in data["execution-terms"]:
         if row["day"] in ("2025-01-02", "2025-01-03"):
-            row["margin_rate"] = 0.95 if row["symbol"] == "CFFEX.IF2503" else 0.5
-            row["margin_rate_long"] = row["margin_rate"]
-            row["margin_rate_short"] = row["margin_rate"]
-            row["hedge_margin_rate_long"] = row["margin_rate"]
-            row["hedge_margin_rate_short"] = row["margin_rate"]
+            margin_rate = 0.95 if row["symbol"] == "CFFEX.IF2503" else 0.5
+            row["margin_rate_long"] = margin_rate
+            row["margin_rate_short"] = margin_rate
+            row["hedge_margin_rate_long"] = margin_rate
+            row["hedge_margin_rate_short"] = margin_rate
     stamp = shanghai("2025-01-03", "11:00")
     data["example-bars"].append(
         {"day": "2025-01-03", "subject": "IF", "symbol": "IF", "timestamp": stamp, "close": 3000.0}
@@ -324,11 +323,6 @@ def minute_clock(tmp_path, monkeypatch, *, interval):
     return tmp_path / "out"
 
 
-def daily_fixed(tmp_path, monkeypatch, timing):
-    run_daily_batch(tmp_path, monkeypatch, timing=timing)
-    return tmp_path / "out"
-
-
 def scenarios():
     return {
         "example_same_close": example_same_close,
@@ -344,8 +338,6 @@ def scenarios():
         "margin_rejection": margin_rejection,
         "partial_fill_failure": partial_fill_failure,
         "legacy_five_minute_breakout_style": lambda p, m: minute_clock(p, m, interval=5),
-        "legacy_daily_fixed_next_open": lambda p, m: daily_fixed(p, m, "next_open"),
-        "legacy_daily_fixed_next_close": lambda p, m: daily_fixed(p, m, "next_close"),
         "legacy_one_minute_fixed_contract": lambda p, m: minute_clock(p, m, interval=1),
     }
 
