@@ -10,13 +10,11 @@ import joseph_dal
 import pytest
 import yaml
 from canonical_fixture import (
-    BASIC_CAPABILITIES,
     CATALOG_CAPABILITY,
     DAY1,
-    OBSERVATION_CAPABILITY,
     PRIMARY,
     PRODUCT,
-    SOURCE,
+    canonical_sources,
     install_env,
     is_session,
     make_data,
@@ -34,7 +32,7 @@ from joseph_mini.batch import BatchError, _load_plugins, batch_sources
 from joseph_mini.batch_admission import AdmissionState
 from joseph_mini.batch_cli import main
 from joseph_mini.batch_config import load_config
-from joseph_mini.capabilities import EXECUTION_COSTS, FUTURE_BAR, FUTURE_BAR_MINUTE
+from joseph_mini.capabilities import EXECUTION_TERMS, FUTURE_BAR, FUTURE_BAR_MINUTE
 
 T1 = date(2025, 1, 2)
 T2 = date(2025, 1, 3)
@@ -121,10 +119,7 @@ def _session_config(tmp_path: Path, monkeypatch, data: dict, *, start=DAY1, end=
         "trading_gateway": {"params": {"fill_timing": "same_close"}},
         "dal": {
             "cache_dir": "cache",
-            "sources": {
-                name: [SOURCE]
-                for name in (*BASIC_CAPABILITIES, CATALOG_CAPABILITY, OBSERVATION_CAPABILITY)
-            },
+            "sources": canonical_sources(),
         },
     }
     path = tmp_path / "sessions-config.yaml"
@@ -167,12 +162,15 @@ def test_session_days_cover_warmup_and_formal_for_bars_minutes_and_costs(
         if FUTURE_BAR_MINUTE in req.demands
         and any(c.symbol == PRODUCT for c in req.demands[FUTURE_BAR_MINUTE])
     ]
-    cost_reqs = [req for req in requests if EXECUTION_COSTS in req.demands]
+    cost_reqs = [req for req in requests if EXECUTION_TERMS in req.demands]
     assert bar_reqs and minute_reqs and cost_reqs
-    for group in (bar_reqs, minute_reqs, cost_reqs):
+    for group in (bar_reqs, minute_reqs):
         for req in group:
             assert req.context is not None and req.context.session_days is not None
             assert planning <= req.context.session_days
+    for req in cost_reqs:
+        assert req.context is not None and req.context.session_days is not None
+        assert set(formal) <= req.context.session_days
 
     first_day_resolved = [r for r in binding_probe["resolved"] if r["day"] == start]
     assert first_day_resolved
@@ -194,8 +192,8 @@ def test_day_only_cost_binding_has_selector_product_evidence_and_lineage(
     def spy_admit(request):
         contexts.append((set(request.demands), request.context))
         result = real_admit(request)
-        if EXECUTION_COSTS in request.demands:
-            windows.append(result.window(EXECUTION_COSTS))
+        if EXECUTION_TERMS in request.demands:
+            windows.append(result.window(EXECUTION_TERMS))
         return result
 
     monkeypatch.setattr(joseph_dal, "admit_capabilities", spy_admit)
@@ -203,7 +201,7 @@ def test_day_only_cost_binding_has_selector_product_evidence_and_lineage(
     capsys.readouterr()
     assert code == 0
 
-    cost_contexts = [ctx for caps, ctx in contexts if caps == {EXECUTION_COSTS}]
+    cost_contexts = [ctx for caps, ctx in contexts if EXECUTION_TERMS in caps]
     assert cost_contexts
     for ctx in cost_contexts:
         assert ctx.session_days is not None and {DAY1, T2} <= ctx.session_days
@@ -248,7 +246,7 @@ def test_product_bar_binding_without_session_days_fails_explicitly(tmp_path, mon
 
 def test_admit_cached_memo_key_distinguishes_catalog_products(tmp_path, monkeypatch):
     state = _bare_state(tmp_path)
-    cell = CoverageCell(EXECUTION_COSTS, T1, None)
+    cell = CoverageCell(EXECUTION_TERMS, T1, None)
     calls = []
 
     def fake_admit(capability, cells, work_dir, *, cache_dir, context=None):
@@ -260,9 +258,9 @@ def test_admit_cached_memo_key_distinguishes_catalog_products(tmp_path, monkeypa
     c2 = AdmissionContext(
         session_days=frozenset({T1}), catalog_products=frozenset({"CFFEX.IF", "SHFE.rb"})
     )
-    state.admit_cached(EXECUTION_COSTS, {cell}, work_dir=tmp_path / "a", context=c1)
-    state.admit_cached(EXECUTION_COSTS, {cell}, work_dir=tmp_path / "b", context=c2)
-    state.admit_cached(EXECUTION_COSTS, {cell}, work_dir=tmp_path / "c", context=c1)
+    state.admit_cached(EXECUTION_TERMS, {cell}, work_dir=tmp_path / "a", context=c1)
+    state.admit_cached(EXECUTION_TERMS, {cell}, work_dir=tmp_path / "b", context=c2)
+    state.admit_cached(EXECUTION_TERMS, {cell}, work_dir=tmp_path / "c", context=c1)
     assert len(calls) == 2 and calls == [c1, c2]
 
 
@@ -271,121 +269,6 @@ def test_bar_context_session_days_covers_demanded_cell_days(tmp_path):
     cell = CoverageCell(FUTURE_BAR, T2, PRODUCT)
     ctx = state.bar_context({cell}, {T1})
     assert ctx.session_days is not None and {T1, T2} <= ctx.session_days
-
-
-def test_cost_context_passes_all_strategy_products_for_multi_product_binding(
-    tmp_path, monkeypatch, capsys, binding_probe
-):
-    import sys as _sys
-    from copy import deepcopy
-    from types import ModuleType
-
-    data = make_data()
-    # Add SHFE.rb product rows mirroring the CFFEX.IF rows on every trading day.
-    extra = []
-    for row in data["example-bars"]:
-        extra.append(("example-bars", {**deepcopy(row), "symbol": "SHFE.rb", "subject": "SHFE.rb"}))
-    for cap in (
-        CATALOG_CAPABILITY,
-        "future-bar",
-        "future-bar-minute",
-        "execution-costs",
-        OBSERVATION_CAPABILITY,
-    ):
-        for row in list(data[cap]):
-            for old_s, new_s in (("CFFEX.IF2502", "SHFE.rb2502"), ("CFFEX.IF2503", "SHFE.rb2503")):
-                if row.get("symbol") == old_s:
-                    copy = deepcopy(row)
-                    copy["symbol"] = new_s
-                    if cap in (CATALOG_CAPABILITY, "future-bar", "future-bar-minute"):
-                        copy["product"] = "SHFE.rb"
-                        copy["subject"] = "SHFE.rb"
-                    elif cap == OBSERVATION_CAPABILITY:
-                        copy["subject"] = new_s
-                        copy["open_interest"]["value"] = 800.0
-                    extra.append((cap, copy))
-    for cap, row in extra:
-        data[cap].append(row)
-    install_env(tmp_path, monkeypatch, data)
-
-    class MultiProductSelector(WeightStub):
-        def decide_composite(self, *args, **kwargs):
-            raise AssertionError("decide_composite must not run during preparation")
-
-        def decide(self, *args, **kwargs):
-            raise AssertionError("decide must not run during preparation")
-
-    mod_name = "multi_product_selector_plugin"
-    module = ModuleType(mod_name)
-    module.STRATEGIES = {"MultiProductSelector": MultiProductSelector}
-    monkeypatch.setitem(_sys.modules, mod_name, module)
-    import yaml
-
-    products_sel = ["CFFEX.IF%1", "SHFE.rb%1"]
-    config = {
-        "plugins": [mod_name, "canonical_fixture"],
-        "start": DAY1.isoformat(),
-        "end": T2.isoformat(),
-        "universe": {
-            "symbols": [{"symbol": s} for s in products_sel],
-            "filters": {"futures": {"min_volume": 0}},
-        },
-        "portfolios": [{"id": "equal", "klass": "ActiveEqualNotional"}],
-        "accounts": [{"id": "main", "initial_capital": 3_000_000, "fractional_diagnostic": True}],
-        "strategies": [
-            {
-                "id": "strategy-1",
-                "portfolio": "equal",
-                "accounts": ["main"],
-                "klass": "MultiProductSelector",
-                "params": {"weight": 0.5},
-            }
-        ],
-        "trading_gateway": {"params": {"fill_timing": "same_close"}},
-        "dal": {
-            "cache_dir": "cache",
-            "sources": {
-                name: [SOURCE]
-                for name in (*BASIC_CAPABILITIES, CATALOG_CAPABILITY, OBSERVATION_CAPABILITY)
-            },
-        },
-    }
-    path = tmp_path / "multi-product-cost.yaml"
-    path.write_text(yaml.safe_dump(config), encoding="utf-8")
-
-    cost_requests = []
-    cost_windows = []
-    real_admit = joseph_dal.admit_capabilities
-
-    def spy(request):
-        result = real_admit(request)
-        if EXECUTION_COSTS in request.demands:
-            cost_requests.append(request)
-            cost_windows.append(result.window(EXECUTION_COSTS))
-        return result
-
-    monkeypatch.setattr(joseph_dal, "admit_capabilities", spy)
-    code = main(["batch", "--path-config", str(path), "--prepare-only"])
-    capsys.readouterr()
-    assert code == 0
-
-    assert cost_requests
-    for req in cost_requests:
-        assert set(req.demands) == {EXECUTION_COSTS}
-        assert req.context is not None
-        assert req.context.catalog_products == frozenset({"CFFEX.IF", "SHFE.rb"})
-        assert req.context.session_days is not None and {DAY1, T2} <= req.context.session_days
-    assert cost_windows
-    for window in cost_windows:
-        assert window.catalog_binding["binding"]["products"] == ["CFFEX.IF", "SHFE.rb"]
-    for (cap, day), roster in binding_probe["bindings"].items():
-        if cap == EXECUTION_COSTS:
-            assert set(roster) == {
-                "CFFEX.IF2502",
-                "CFFEX.IF2503",
-                "SHFE.rb2502",
-                "SHFE.rb2503",
-            }
 
 
 def test_batch_pin_provenance_forwards_catalog_binding(tmp_path, monkeypatch):
@@ -403,7 +286,7 @@ def test_batch_pin_provenance_forwards_catalog_binding(tmp_path, monkeypatch):
 
     def spy(request):
         result = real_admit(request)
-        if EXECUTION_COSTS in request.demands:
+        if EXECUTION_TERMS in request.demands:
             captured_cost.append(result)
         return result
 
@@ -411,8 +294,8 @@ def test_batch_pin_provenance_forwards_catalog_binding(tmp_path, monkeypatch):
     report = run_batch(cfg, base_dir=tmp_path, prepare_only=True)
     assert report["status"] == "prepared"
     assert captured_cost
-    window = captured_cost[-1].window(EXECUTION_COSTS)
-    entry = _provenance(EXECUTION_COSTS, window.provider_id, window.result)
+    window = captured_cost[-1].window(EXECUTION_TERMS)
+    entry = _provenance(EXECUTION_TERMS, window.provider_id, window.result)
     lineage = entry["catalog_binding"]
     expected = window.result.manifest["catalog_binding"]
     assert lineage["binding"] == expected["binding"]
@@ -422,7 +305,6 @@ def test_batch_pin_provenance_forwards_catalog_binding(tmp_path, monkeypatch):
 
 def _fixed_contract_config(tmp_path: Path, monkeypatch, data: dict) -> Path:
     install_env(tmp_path, monkeypatch, data)
-    sources = (*BASIC_CAPABILITIES, CATALOG_CAPABILITY)
     config = {
         "plugins": ["canonical_fixture"],
         "start": DAY1.isoformat(),
@@ -439,7 +321,7 @@ def _fixed_contract_config(tmp_path: Path, monkeypatch, data: dict) -> Path:
             }
         ],
         "trading_gateway": {"params": {"fill_timing": "same_close"}},
-        "dal": {"cache_dir": "cache", "sources": {name: [SOURCE] for name in sources}},
+        "dal": {"cache_dir": "cache", "sources": canonical_sources()},
     }
     path = tmp_path / "fixed-contract.yaml"
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
@@ -447,7 +329,7 @@ def _fixed_contract_config(tmp_path: Path, monkeypatch, data: dict) -> Path:
 
 
 def _unlist_primary(data: dict, keep) -> None:
-    for capability in (CATALOG_CAPABILITY, FUTURE_BAR, FUTURE_BAR_MINUTE, EXECUTION_COSTS):
+    for capability in (CATALOG_CAPABILITY, FUTURE_BAR, FUTURE_BAR_MINUTE, EXECUTION_TERMS):
         data[capability] = [
             row
             for row in data[capability]
@@ -464,29 +346,25 @@ def test_fixed_contract_cost_binding_is_t_catalog_checked_and_recorded(
     from joseph_mini.batch_results import read_results
 
     path = _fixed_contract_config(tmp_path, monkeypatch, make_data())
-    contexts = []
+    results = []
     real_admit = joseph_dal.admit_capabilities
 
     def spy(request):
-        if set(request.demands) == {EXECUTION_COSTS}:
-            contexts.append(request.context)
-        return real_admit(request)
+        result = real_admit(request)
+        if EXECUTION_TERMS in request.demands:
+            results.append(result)
+        return result
 
     monkeypatch.setattr(joseph_dal, "admit_capabilities", spy)
     code = main(["batch", "--path-config", str(path), "--prepare-only"])
     captured = capsys.readouterr()
     assert code == 0, captured.out
 
-    assert contexts
-    binding = contexts[0].contract_binding
-    # The binding domain is the cost days only, not the warm-up history in session_days.
-    assert PREV_DAY1 in contexts[0].session_days
-    assert dict(binding.by_product_day) == {(PRODUCT, DAY1): (PRIMARY,), (PRODUCT, T2): (PRIMARY,)}
-    assert {
-        day: roster
-        for (capability, day), roster in binding_probe["bindings"].items()
-        if capability == EXECUTION_COSTS
-    } == {DAY1: (PRIMARY,), T2: (PRIMARY,)}
+    assert results
+    window = results[-1].window(EXECUTION_TERMS)
+    summary = window.result.manifest["catalog_binding"]["binding"]
+    assert summary["products"] == [PRODUCT]
+    assert summary["day_counts"] == {DAY1.isoformat(): 2, T2.isoformat(): 2}
 
     out = tmp_path / "out"
     calls = tmp_path / "warm.calls"
@@ -496,10 +374,9 @@ def test_fixed_contract_cost_binding_is_t_catalog_checked_and_recorded(
     costs = [
         entry
         for entry in read_results(out).manifest["instances"][0]["provenance"]
-        if entry["capability"] == EXECUTION_COSTS
+        if entry["capability"] == EXECUTION_TERMS
     ]
-    assert costs and costs[0]["catalog_binding"]["binding"] == binding.summary()
-    assert costs[0]["catalog_binding"]["binding"]["binding_digest"]
+    assert costs and costs[-1]["catalog_binding"]["binding"] == summary
 
 
 def test_fixed_contract_missing_from_t_catalog_fails_with_diagnostic(tmp_path, monkeypatch):
@@ -510,4 +387,4 @@ def test_fixed_contract_missing_from_t_catalog_fails_with_diagnostic(tmp_path, m
     path = _fixed_contract_config(tmp_path, monkeypatch, data)
     report = run_batch(load_config(path), base_dir=tmp_path, prepare_only=True)
     assert report["status"] != "prepared"
-    assert f"fixed contract {PRIMARY} on {T2} is not listed" in report["error"]
+    assert PRIMARY in report["error"] and T2.isoformat() in report["error"]

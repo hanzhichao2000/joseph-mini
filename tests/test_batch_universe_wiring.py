@@ -1,12 +1,11 @@
-import json
+from copy import deepcopy
 from datetime import date, datetime
 from importlib.metadata import version
 
 import pytest
 import yaml
-from joseph_dal import CapabilityDeclaration
-from joseph_dal.coverage import CatalogCompleteness, Coverage, CoverageCell
-from test_batch_weights import env_builder, rows, run
+from joseph_dal.coverage import CoverageCell
+from test_batch_weights import env_builder, rows, run, shanghai, trading_days
 
 from joseph_mini.batch import BatchError
 
@@ -60,114 +59,8 @@ def test_fixed_primary_runs_without_universe_plugin(tmp_path, monkeypatch):
 
 def test_selector_primary_runs_with_universe_plugin(tmp_path, monkeypatch):
     build = env_builder(tmp_path, monkeypatch)
-    import batch_fixture
-
-    provider = batch_fixture.FixtureProvider
-    additions = ("future-contract-catalog", "contract-observation")
-    monkeypatch.setattr(
-        provider,
-        "capabilities",
-        provider.capabilities
-        + tuple(
-            CapabilityDeclaration(
-                capability_id=name, schema_version="1", source="fixture", history_mode="by_date"
-            )
-            for name in additions
-        ),
-    )
-    original_coverage = provider.coverage
-    original_events = provider.iter_events
-
-    def coverage(revision):
-        result = original_coverage(revision)
-        if revision.record.capability_id != "future-contract-catalog":
-            return result
-        with revision.open_verified("rows.json") as stream:
-            catalog = json.load(stream)
-        known = (
-            datetime.fromisoformat(catalog[0]["known_at"])
-            if catalog
-            else datetime.fromisoformat(
-                f"{revision.record.window.start.isoformat()}T07:00:00+00:00"
-            )
-        )
-        requested = CoverageCell(
-            "future-contract-catalog", revision.record.window.start, "CFFEX.IF"
-        )
-        cells = result.cells or frozenset({requested})
-        evidence = tuple(
-            CatalogCompleteness(
-                cell, revision.record.revision_id, revision.record.content_digest, known
-            )
-            for cell in cells
-        )
-        return Coverage("fixture", "1", cells, True, complete=True, catalog_completeness=evidence)
-
-    def events(revision, capability):
-        for cell, stamp, row in original_events(revision, capability):
-            if capability == "future-contract-catalog":
-                for field in ("listing_date", "maturity_date"):
-                    row[field] = date.fromisoformat(row[field])
-                row["known_at"] = datetime.fromisoformat(row["known_at"])
-                row["field_known_at"] = {
-                    key: datetime.fromisoformat(value)
-                    for key, value in row["field_known_at"].items()
-                }
-            elif capability == "contract-observation":
-                for field in ("open_interest", "volume", "close"):
-                    if field in row:
-                        row[field]["known_at"] = datetime.fromisoformat(row[field]["known_at"])
-            yield cell, stamp, row
-
-    monkeypatch.setattr(provider, "coverage", staticmethod(coverage))
-    monkeypatch.setattr(provider, "iter_events", staticmethod(events))
-    data = rows()
-    data["future-contract-catalog"] = []
-    data["contract-observation"] = []
-    for day in ("2024-12-31", "2025-01-02"):
-        known = f"{day}T07:00:00+00:00"
-        for symbol, oi in (("CFFEX.IF2502", 2000), ("CFFEX.IF2503", 1000)):
-            data["future-contract-catalog"].append(
-                {
-                    "day": day,
-                    "subject": "CFFEX.IF",
-                    "timestamp": known,
-                    "symbol": symbol,
-                    "product": "CFFEX.IF",
-                    "listing_date": "2024-06-01",
-                    "maturity_date": "2025-02-21",
-                    "known_at": known,
-                    "field_known_at": {
-                        key: known for key in ("symbol", "product", "listing_date", "maturity_date")
-                    },
-                }
-            )
-            data["contract-observation"].append(
-                {
-                    "day": day,
-                    "subject": symbol,
-                    "timestamp": known,
-                    "symbol": symbol,
-                    "trading_date": day,
-                    "open_interest": {"value": oi, "known_at": known},
-                }
-            )
-    config_path = build(data, universe=None)
-    config = yaml.safe_load(config_path.read_text())
-    config["universe"] = {"plugins": ["futures"], "filters": {}}
-    config["dal"]["sources"].update({name: ["fixture"] for name in additions})
-    config["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF%1"
-    config_path.write_text(yaml.safe_dump(config))
-
-    from weight_stub import WeightStub
-
-    original = WeightStub.__init__
-
-    def init(self, primary_instrument, **kwargs):
-        original(self, **kwargs)
-        self.primary_instrument = primary_instrument
-
-    monkeypatch.setattr(WeightStub, "__init__", init)
+    _activate_selector_fixture(monkeypatch)
+    config_path = _selector_config(build, _selector_data_with_null_on(None))
     result = run(tmp_path, config_path)
     assert result.instances["strategy-1"].tables["fills"].num_rows > 0
     entries = result.run["strategies"][0]["universe"]
@@ -198,31 +91,23 @@ def test_all_selectors_reach_batch_replay(tmp_path, monkeypatch, selector, winne
     _activate_selector_fixture(monkeypatch)
     data = _selector_data_with_null_on(None)
     for row in data["future-contract-catalog"]:
-        if selector == "CFFEX.IF@1" and row["symbol"] == "CFFEX.IF2502":
+        if (
+            selector == "CFFEX.IF@1"
+            and row["symbol"] == "CFFEX.IF2502"
+            and row["day"] <= "2025-01-02"
+        ):
             row["maturity_date"] = "2025-01-02"
-    for row in data["contract-observation"]:
+    for row in data["future-bar"]:
         symbol = row["symbol"]
         if selector == "CFFEX.IF%1":
-            row["open_interest"]["value"] = 3000 if symbol == "CFFEX.IF2502" else 1000
+            row["open_interest"] = 3000.0 if symbol == "CFFEX.IF2502" else 1000.0
         elif selector == "CFFEX.IF$1":
-            row["volume"] = {
-                "value": 100 if symbol == "CFFEX.IF2502" else 10,
-                "known_at": row["open_interest"]["known_at"],
-            }
-            row["close"] = {
-                "value": 4000 if symbol == "CFFEX.IF2502" else 3000,
-                "known_at": row["open_interest"]["known_at"],
-            }
+            row["volume"] = 100.0 if symbol == "CFFEX.IF2502" else 10.0
+            row["close"] = 4000.0 if symbol == "CFFEX.IF2502" else 3000.0
         elif selector == "CFFEX.IF*1":
-            row["open_interest"]["value"] = 3000 if symbol == "CFFEX.IF2503" else 1000
-            row["volume"] = {
-                "value": 100 if symbol == "CFFEX.IF2503" else 10,
-                "known_at": row["open_interest"]["known_at"],
-            }
-            row["close"] = {
-                "value": 4000 if symbol == "CFFEX.IF2503" else 3000,
-                "known_at": row["open_interest"]["known_at"],
-            }
+            row["open_interest"] = 3000.0 if symbol == "CFFEX.IF2503" else 1000.0
+            row["volume"] = 100.0 if symbol == "CFFEX.IF2503" else 10.0
+            row["close"] = 4000.0 if symbol == "CFFEX.IF2503" else 3000.0
     config_path = _selector_config(build, data)
     config = yaml.safe_load(config_path.read_text())
     config["strategies"][0]["params"]["primary_instrument"] = selector
@@ -243,13 +128,23 @@ def test_futures_selector_rejects_invalid_field_clocks(tmp_path, monkeypatch, ki
     _activate_selector_fixture(monkeypatch)
     data = _selector_data_with_null_on(None)
     if kind.startswith("catalog"):
-        row = data["future-contract-catalog"][0]
+        row = next(
+            r
+            for r in data["future-contract-catalog"]
+            if r["day"] == "2024-12-31" and r["symbol"] == "CFFEX.IF2502"
+        )
         if kind == "catalog_missing":
             del row["field_known_at"]["maturity_date"]
         else:
-            row["field_known_at"]["maturity_date"] = "2025-01-02T15:00:00+00:00"
+            row["field_known_at"]["maturity_date"] = "2025-01-02T02:00:00+00:00"
+            row["timestamp"] = "2025-01-02T02:00:00+00:00"
+            for other in data["future-contract-catalog"]:
+                if other["day"] == "2025-01-02":
+                    other["timestamp"] = "2025-01-02T03:00:00+00:00"
     else:
-        data["contract-observation"][0]["open_interest"]["known_at"] = "2025-01-02T15:00:00+00:00"
+        for row in data["future-bar"]:
+            if row["day"] == "2024-12-31" and row["symbol"] == "CFFEX.IF2502":
+                row["availability"]["open_interest"] = "2025-01-02T03:00:00+00:00"
     calls = []
     demand = FuturesUniverseFilter.observation_demand
     resolve = FuturesUniverseFilter.resolve
@@ -266,8 +161,7 @@ def test_futures_selector_rejects_invalid_field_clocks(tmp_path, monkeypatch, ki
     monkeypatch.setattr(FuturesUniverseFilter, "resolve", track_resolve)
     with pytest.raises(BatchError):
         run(tmp_path, _selector_config(build, data))
-    assert "demand" in calls
-    assert ("resolve" in calls) == (kind == "observation_late")
+    assert "resolve" not in calls
 
 
 def test_null_day_without_clock_events_still_exits_holdings(tmp_path, monkeypatch):
@@ -319,9 +213,10 @@ def test_clockless_flat_session(tmp_path, monkeypatch, listed):
             if row["day"] == prior:
                 row["timestamp"] = row["known_at"] = known
                 row["field_known_at"] = dict.fromkeys(row["field_known_at"], known)
-        for row in data["contract-observation"]:
+        for row in data["future-bar"]:
             if row["day"] == prior:
-                row["timestamp"] = row["open_interest"]["known_at"] = known
+                row["timestamp"] = row["known_at"] = known
+                row["availability"] = dict.fromkeys(row["availability"], known)
     else:
         data["future-bar-minute"] = [
             row for row in data["future-bar-minute"] if row["day"] != first.isoformat()
@@ -342,11 +237,10 @@ def _selector_data_with_null_on(second_day):
     data = rows()
     data["future-contract-catalog"] = []
     data["contract-observation"] = []
-    for day in ("2024-12-31", "2025-01-02"):
-        known = f"{day}T07:00:00+00:00"
-        if day == second_day:
-            continue
+    for day in trading_days(last="2025-01-07"):
+        known = shanghai(day, "09:00")
         for symbol, oi in (("CFFEX.IF2502", 2000), ("CFFEX.IF2503", 1000)):
+            maturity = day if day == second_day else "2025-02-21"
             data["future-contract-catalog"].append(
                 {
                     "day": day,
@@ -355,10 +249,20 @@ def _selector_data_with_null_on(second_day):
                     "symbol": symbol,
                     "product": "CFFEX.IF",
                     "listing_date": "2024-06-01",
-                    "maturity_date": "2025-02-21",
+                    "maturity_date": maturity,
+                    "multiplier": 300.0,
+                    "tick_size": 0.2,
                     "known_at": known,
                     "field_known_at": {
-                        key: known for key in ("symbol", "product", "listing_date", "maturity_date")
+                        key: known
+                        for key in (
+                            "symbol",
+                            "product",
+                            "listing_date",
+                            "maturity_date",
+                            "multiplier",
+                            "tick_size",
+                        )
                     },
                 }
             )
@@ -376,97 +280,16 @@ def _selector_data_with_null_on(second_day):
 
 
 def _activate_selector_fixture(monkeypatch):
-    import batch_fixture
-
-    provider = batch_fixture.FixtureProvider
-    additions = ("future-contract-catalog", "contract-observation")
-    monkeypatch.setattr(
-        provider,
-        "capabilities",
-        provider.capabilities
-        + tuple(
-            CapabilityDeclaration(
-                capability_id=name, schema_version="1", source="fixture", history_mode="by_date"
-            )
-            for name in additions
-        ),
-    )
-    original_coverage = provider.coverage
-    original_events = provider.iter_events
-
-    def coverage(revision):
-        result = original_coverage(revision)
-        if revision.record.capability_id != "future-contract-catalog":
-            return result
-        with revision.open_verified("rows.json") as stream:
-            catalog = json.load(stream)
-        known = (
-            datetime.fromisoformat(catalog[0]["known_at"])
-            if catalog
-            else datetime.fromisoformat(
-                f"{revision.record.window.start.isoformat()}T07:00:00+00:00"
-            )
-        )
-        requested = CoverageCell(
-            "future-contract-catalog", revision.record.window.start, "CFFEX.IF"
-        )
-        cells = result.cells or frozenset({requested})
-        evidence = tuple(
-            CatalogCompleteness(
-                cell, revision.record.revision_id, revision.record.content_digest, known
-            )
-            for cell in cells
-        )
-        return Coverage("fixture", "1", cells, True, complete=True, catalog_completeness=evidence)
-
-    def events(revision, capability):
-        for cell, stamp, row in original_events(revision, capability):
-            if capability == "future-contract-catalog":
-                for field in ("listing_date", "maturity_date"):
-                    row[field] = date.fromisoformat(row[field])
-                row["known_at"] = datetime.fromisoformat(row["known_at"])
-                row["field_known_at"] = {
-                    key: datetime.fromisoformat(value)
-                    for key, value in row["field_known_at"].items()
-                }
-            elif capability == "contract-observation":
-                for field in ("open_interest", "volume", "close"):
-                    if field in row:
-                        row[field]["known_at"] = datetime.fromisoformat(row[field]["known_at"])
-            yield cell, stamp, row
-
-    original_acquire = provider.acquire
-
-    def acquire(self, cells, *, target_dir):
-        roots = original_acquire(self, cells, target_dir=target_dir)
-        if roots or next(iter(cells)).capability_id != "future-contract-catalog":
-            return roots
-        from joseph_dal import Window
-
-        days = [cell.day for cell in cells]
-        destination = target_dir / "future-contract-catalog-empty"
-        batch_fixture.publish_revision(
-            batch_fixture._Rows([]),
-            "future-contract-catalog",
-            Window(start=min(days), end=max(days)),
-            destination,
-            receipt_name="receipt.json",
-        )
-        return (destination,)
-
-    monkeypatch.setattr(provider, "acquire", acquire)
-    monkeypatch.setattr(provider, "coverage", staticmethod(coverage))
-    monkeypatch.setattr(provider, "iter_events", staticmethod(events))
-    return additions
+    return ()
 
 
 def _selector_config(build, data):
     config_path = build(data, universe=None)
     config = yaml.safe_load(config_path.read_text())
     config["universe"] = {"plugins": ["futures"], "filters": {}}
-    additions = ("future-contract-catalog", "contract-observation")
-    config["dal"]["sources"].update({name: ["fixture"] for name in additions})
     config["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF%1"
+    config["dal"]["sources"].pop("contract-observation", None)
+    config["dal"]["sources"].pop("execution-costs", None)
     config_path.write_text(yaml.safe_dump(config))
     return config_path
 
@@ -542,10 +365,15 @@ def test_null_universe_exits_existing_position(tmp_path, monkeypatch, missing):
         for row in data["future-bar"]:
             if (row["day"], row["symbol"]) == ("2025-01-03", "CFFEX.IF2502"):
                 row["settle"] = None
+                row["missing"] = ["settle"]
     config_path = _selector_config(build, data)
     if missing:
-        diagnosis = "missing future-bar-minute" if missing == "bar" else "settlement gap"
-        with pytest.raises(BatchError, match=rf"{diagnosis}.*CFFEX.IF2502"):
+        diagnosis = (
+            r"missing future-bar-minute.*CFFEX.IF2502"
+            if missing == "bar"
+            else r"CFFEX.IF2502.*missing settle"
+        )
+        with pytest.raises(BatchError, match=diagnosis):
             run(tmp_path, config_path)
         return
 
@@ -662,14 +490,13 @@ def test_null_instance_and_opening_share(tmp_path, monkeypatch, weight, requeste
     build = env_builder(tmp_path, monkeypatch)
     _activate_selector_fixture(monkeypatch)
     data = _selector_data_with_null_on(None)
-    for row in data["future-bar"]:
-        row["margin_rate"] = 1.0
-        row["margin_rate_long"] = row["margin_rate"]
-        row["margin_rate_short"] = row["margin_rate"]
-        row["hedge_margin_rate_long"] = row["margin_rate"]
-        row["hedge_margin_rate_short"] = row["margin_rate"]
-    for day in ("2024-12-31", "2025-01-02"):
-        known = f"{day}T07:00:00+00:00"
+    for row in data["execution-terms"]:
+        row["margin_rate_long"] = 1.0
+        row["margin_rate_short"] = 1.0
+        row["hedge_margin_rate_long"] = 1.0
+        row["hedge_margin_rate_short"] = 1.0
+    for day in ("2024-12-31", "2025-01-02", "2025-01-03"):
+        known = shanghai(day, "09:00")
         data["future-contract-catalog"].append(
             {
                 "day": day,
@@ -677,21 +504,42 @@ def test_null_instance_and_opening_share(tmp_path, monkeypatch, weight, requeste
                 "timestamp": known,
                 "symbol": "CFFEX.IM2506",
                 "product": "CFFEX.IM",
-                "listing_date": "2025-06-01",
-                "maturity_date": "2025-06-20",
+                "listing_date": "2024-06-01",
+                "maturity_date": day,
+                "multiplier": 300.0,
+                "tick_size": 0.2,
                 "known_at": known,
-                "field_known_at": {
-                    key: known for key in ("symbol", "product", "listing_date", "maturity_date")
-                },
+                "field_known_at": dict.fromkeys(
+                    (
+                        "symbol",
+                        "product",
+                        "listing_date",
+                        "maturity_date",
+                        "multiplier",
+                        "tick_size",
+                    ),
+                    known,
+                ),
             }
         )
-    for capability in ("example-bars", "future-bar"):
+    for capability in (
+        "example-bars",
+        "future-bar",
+        "future-bar-minute",
+        "execution-terms",
+    ):
         additions = []
         for row in data[capability]:
-            if row["subject"] != "IF":
+            if not (
+                row.get("subject") == "IF"
+                or (capability == "execution-terms" and row["symbol"].startswith("CFFEX.IF"))
+            ):
                 continue
-            cloned = dict(row, subject="IM")
+            cloned = deepcopy(row)
+            cloned["subject"] = "IM"
             cloned["symbol"] = cloned["symbol"].replace("IF", "IM")
+            if "product" in cloned:
+                cloned["product"] = "CFFEX.IM"
             additions.append(cloned)
         data[capability].extend(additions)
     config_path = _selector_config(build, data)
@@ -749,15 +597,12 @@ def test_prelisting_market_admission(tmp_path, monkeypatch, missing, diagnosis):
     build = env_builder(tmp_path, monkeypatch)
     _activate_selector_fixture(monkeypatch)
     data = _selector_data_with_null_on(None)
-    for row in data["contract-observation"]:
-        row.update(volume=row["open_interest"], close=row["open_interest"])
     for capability in (
         "example-bars",
         "future-bar",
         "future-bar-minute",
         "future-contract-catalog",
-        "contract-observation",
-        "execution-costs",
+        "execution-terms",
     ):
         for row in list(data[capability]):
             if "IF" not in row["symbol"]:
@@ -766,18 +611,33 @@ def test_prelisting_market_admission(tmp_path, monkeypatch, missing, diagnosis):
                 row["day"] == "2025-01-02" or (missing == "market" and "IF2502" in row["symbol"])
             ):
                 continue
-            if (
-                capability == "future-contract-catalog"
-                and missing == "catalog"
-                and row["day"] == "2024-12-31"
-            ):
-                continue
-            clone = dict(row)
+            if capability == "future-contract-catalog":
+                if missing == "catalog" and row["day"] == "2024-12-31":
+                    continue
+                if row["day"] < "2025-01-02":
+                    if not row["symbol"].endswith("2502"):
+                        continue
+                    clone = deepcopy(row)
+                    for key in ("subject", "symbol", "product"):
+                        if clone.get(key) is not None:
+                            clone[key] = clone[key].replace("IF", "IM")
+                    clone["symbol"] = "CFFEX.IM2412"
+                    clone["product"] = "CFFEX.IM"
+                    clone["subject"] = "CFFEX.IM"
+                    clone["listing_date"] = "2024-06-01"
+                    clone["maturity_date"] = row["day"]
+                    data[capability].append(clone)
+                    continue
+            clone = deepcopy(row)
             for key in ("subject", "symbol", "product"):
                 if clone.get(key) is not None:
                     clone[key] = clone[key].replace("IF", "IM")
             if capability == "future-contract-catalog":
+                clone["product"] = "CFFEX.IM"
+                clone["subject"] = "CFFEX.IM"
                 clone["listing_date"] = "2025-01-02"
+            elif capability == "future-bar":
+                clone["product"] = "CFFEX.IM"
             data[capability].append(clone)
 
     requested_bars = set()
@@ -835,23 +695,23 @@ def test_session_funding_moves_only_idle_principal(tmp_path, monkeypatch, first_
         "future-bar",
         "future-bar-minute",
         "future-contract-catalog",
-        "contract-observation",
-        "execution-costs",
+        "execution-terms",
     ):
         for row in full[capability]:
             if "IF" not in row["symbol"]:
                 continue
-            clone = dict(row)
+            clone = deepcopy(row)
             for key in ("subject", "symbol", "product"):
                 if clone.get(key) is not None:
                     clone[key] = clone[key].replace("IF", "IM")
+            if capability in ("future-bar", "future-contract-catalog"):
+                clone["product"] = "CFFEX.IM"
             data[capability].append(clone)
-    for row in data["future-bar"]:
-        row["margin_rate"] = 1.0
-        row["margin_rate_long"] = row["margin_rate"]
-        row["margin_rate_short"] = row["margin_rate"]
-        row["hedge_margin_rate_long"] = row["margin_rate"]
-        row["hedge_margin_rate_short"] = row["margin_rate"]
+    for row in data["execution-terms"]:
+        row["margin_rate_long"] = 1.0
+        row["margin_rate_short"] = 1.0
+        row["hedge_margin_rate_long"] = 1.0
+        row["hedge_margin_rate_short"] = 1.0
     for capability in ("example-bars", "future-bar-minute"):
         for row in data[capability]:
             if row["day"] == "2025-01-03" and row["subject"] == "IF":
@@ -946,26 +806,26 @@ def test_filled_flat_reopens_at_current_session_share(tmp_path, monkeypatch):
         "future-bar",
         "future-bar-minute",
         "future-contract-catalog",
-        "contract-observation",
-        "execution-costs",
+        "execution-terms",
     ):
         for row in list(data[capability]):
             if "IF" not in row["symbol"]:
                 continue
-            clone = dict(row)
+            clone = deepcopy(row)
             if capability == "future-contract-catalog" and row["day"] == "2025-01-02":
-                # Not yet listed on Jan 2, but still before the February maturity.
-                clone["listing_date"] = "2025-01-06"
+                # Matures at the end of Jan 2, so it is inactive for Jan 3 selection.
+                clone["maturity_date"] = "2025-01-02"
             for key in ("subject", "symbol", "product"):
                 if clone.get(key) is not None:
                     clone[key] = clone[key].replace("IF", "IM")
+            if capability in ("future-bar", "future-contract-catalog"):
+                clone["product"] = "CFFEX.IM"
             data[capability].append(clone)
-    for row in data["future-bar"]:
-        row["margin_rate"] = 1.0
-        row["margin_rate_long"] = row["margin_rate"]
-        row["margin_rate_short"] = row["margin_rate"]
-        row["hedge_margin_rate_long"] = row["margin_rate"]
-        row["hedge_margin_rate_short"] = row["margin_rate"]
+    for row in data["execution-terms"]:
+        row["margin_rate_long"] = 1.0
+        row["margin_rate_short"] = 1.0
+        row["hedge_margin_rate_long"] = 1.0
+        row["hedge_margin_rate_short"] = 1.0
     config_path = _selector_config(build, data)
     config = yaml.safe_load(config_path.read_text())
     config["strategies"].append(
@@ -1002,27 +862,36 @@ def test_filled_flat_reopens_at_current_session_share(tmp_path, monkeypatch):
 
 def _shfe_selector_data():
     data = rows()
+    data["future-bar"] = [row for row in data["future-bar"] if row["symbol"] != "CFFEX.IH2502"]
     for row in data["future-bar"]:
         row.update(subject="SHFE.rb", product="SHFE.rb")
         row["symbol"] = row["symbol"].replace("CFFEX.IF", "SHFE.rb")
-        row["maturity_date"] = "2025-02-21" if row["symbol"].endswith("2502") else "2025-03-21"
+        if row["symbol"].endswith("2502"):
+            row.update(open_interest=1000.0, volume=10.0, close=3000.0)
+        else:
+            row.update(open_interest=3000.0, volume=100.0, close=4000.0)
     for row in data["future-bar-minute"]:
         row.update(subject="SHFE.rb")
         row["symbol"] = row["symbol"].replace("CFFEX.IF", "SHFE.rb")
+    data["future-bar-minute"] = [
+        row for row in data["future-bar-minute"] if "IH" not in row["symbol"]
+    ]
     for row in data["example-bars"]:
         row.update(subject="SHFE.rb", symbol="SHFE.rb")
-    data["execution-costs"] = [
-        row for row in data["execution-costs"] if row["symbol"] != "CFFEX.IH2502"
-    ]
-    for row in data["execution-costs"]:
-        row["symbol"] = row["symbol"].replace("CFFEX.IF", "SHFE.rb")
+    terms = []
+    for row in data["execution-terms"]:
+        if row["symbol"] not in ("CFFEX.IF2502", "CFFEX.IF2503"):
+            continue
+        clone = deepcopy(row)
+        clone["symbol"] = clone["symbol"].replace("CFFEX.IF", "SHFE.rb")
+        terms.append(clone)
+    data["execution-terms"] = terms
     data["future-contract-catalog"] = []
-    data["contract-observation"] = []
     for day in ("2024-12-31", "2025-01-02", "2025-01-03"):
-        known = f"{day}T07:00:00+00:00"
-        for symbol, oi, volume, close, maturity in (
-            ("SHFE.rb2502", 1000, 10, 3000, "2025-02-21"),
-            ("SHFE.rb2503", 3000, 100, 4000, "2025-03-21"),
+        known = shanghai(day, "09:00")
+        for symbol, maturity in (
+            ("SHFE.rb2502", "2025-02-21"),
+            ("SHFE.rb2503", "2025-03-21"),
         ):
             data["future-contract-catalog"].append(
                 {
@@ -1033,22 +902,20 @@ def _shfe_selector_data():
                     "product": "SHFE.rb",
                     "listing_date": "2024-06-01",
                     "maturity_date": maturity,
+                    "multiplier": 300.0,
+                    "tick_size": 0.2,
                     "known_at": known,
-                    "field_known_at": {
-                        key: known for key in ("symbol", "product", "listing_date", "maturity_date")
-                    },
-                }
-            )
-            data["contract-observation"].append(
-                {
-                    "day": day,
-                    "subject": symbol,
-                    "timestamp": known,
-                    "symbol": symbol,
-                    "trading_date": day,
-                    "open_interest": {"value": oi, "known_at": known},
-                    "volume": {"value": volume, "known_at": known},
-                    "close": {"value": close, "known_at": known},
+                    "field_known_at": dict.fromkeys(
+                        (
+                            "symbol",
+                            "product",
+                            "listing_date",
+                            "maturity_date",
+                            "multiplier",
+                            "tick_size",
+                        ),
+                        known,
+                    ),
                 }
             )
     return data
@@ -1070,9 +937,6 @@ def test_universe_symbols_selector_uses_existing_dal_filter(
         "symbols": [{"symbol": selector, "name": "螺纹钢"}],
         "filters": {"futures": {"min_volume": 0}},
     }
-    config["dal"]["sources"].update(
-        {"future-contract-catalog": ["fixture"], "contract-observation": ["fixture"]}
-    )
     config["accounts"][0]["fractional_diagnostic"] = False
     config["strategies"][0]["params"] = {"weight": 0.6}
     config_path.write_text(yaml.safe_dump(config))
@@ -1099,9 +963,6 @@ def test_universe_symbols_futures_filter_applies_before_ranking(tmp_path, monkey
         "symbols": [{"symbol": "SHFE.rb@1"}],
         "filters": {"futures": {"min_volume": 50}},
     }
-    config["dal"]["sources"].update(
-        {"future-contract-catalog": ["fixture"], "contract-observation": ["fixture"]}
-    )
     config["accounts"][0]["fractional_diagnostic"] = False
     config["strategies"][0]["params"] = {"weight": 0.6}
     config_path.write_text(yaml.safe_dump(config))
