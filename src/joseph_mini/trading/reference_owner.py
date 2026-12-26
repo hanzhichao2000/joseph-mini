@@ -203,6 +203,23 @@ class _OwnerRiskEconomics:
             return float(Decimal(str(price)) * Decimal(str(quantity)) + Decimal(str(fee)))
 
 
+class _ActualPurchaseEconomics(_OwnerRiskEconomics):
+    def __init__(
+        self,
+        owner: MiniReferenceOrderOwner,
+        day: MiniDayContext,
+        at: datetime,
+        price: float,
+        quantity: float,
+        fee: float,
+    ) -> None:
+        super().__init__(owner, day, at)
+        self._actual_cost = float(Decimal(str(price)) * Decimal(str(quantity)) + Decimal(str(fee)))
+
+    def purchase_cost(self, symbol: str, mark: float, quantity: float, at: datetime) -> float:
+        return self._actual_cost
+
+
 class MiniReferenceOrderOwner:
     owner_id = "mini-reference"
     features = ("bar",)
@@ -252,6 +269,46 @@ class MiniReferenceOrderOwner:
         self._day = context
         self._last_positions = context.positions
         self._day_counter = 0
+
+    def review_purchase(
+        self, *, order_id: str, at: datetime, price: float, quantity: float, fee: float
+    ) -> str | None:
+        day = self._day
+        if day is None or not day.funded:
+            return None
+        order = self._known_orders[order_id]
+        review = self._hard_risk.review_execution(
+            order.model_copy(deep=True),
+            funded=True,
+            cash=day.ledger.balance()
+            - fsum(value for key, value in self._cash_holds.items() if key != order_id),
+            remaining=quantity,
+            latest_price=price,
+            economics=_ActualPurchaseEconomics(self, day, at, price, quantity, fee),
+            at=at,
+        )
+        if review.action == "cancel":
+            if review.reason is None:
+                raise OrderOwnerError("hard-risk cancellation requires a reason")
+            self._cancel_reasons[order_id] = review.reason
+            if order_id in self._held_orders:
+                _, _, (decision_day, index) = self._held_orders[order_id]
+                day.actions.append(
+                    OrderAction(
+                        decision_day,
+                        at,
+                        order_id,
+                        f"{decision_day.isoformat()}#{index}",
+                        "cancel",
+                        review.reason,
+                        0.0,
+                        0.0,
+                    )
+                )
+            return review.reason
+        if review.action != "keep":
+            raise OrderOwnerError("hard-risk execution review returned an invalid action")
+        return None
 
     def end_day(self) -> None:
         self._day = None
@@ -539,6 +596,9 @@ class MiniReferenceOrderOwner:
             if order.offset != "OPEN":
                 self._funded_cost(day, order.symbol, bar.timestamp)
                 continue
+            if getattr(day, "purchase_review_enabled", False):
+                cash -= self._cash_holds.get(order_id, 0.0)
+                continue
             state = self._oms.snapshot(order_id)
             remaining = state.quantity - state.filled_quantity
             review = self._hard_risk.review_execution(
@@ -820,10 +880,10 @@ class MiniReferenceOrderOwner:
                 if day.partial_close_id == report.order_id:
                     day.partial_close_id = None
                 ended.append(report.order_id)
+                self._cash_holds.pop(report.order_id, None)
         for order_id in dict.fromkeys(ended):
             self._held_orders.pop(order_id, None)
             self._reserved_margins.pop(order_id, None)
-            self._cash_holds.pop(order_id, None)
             self._cancel_reasons.pop(order_id, None)
             if order_id not in day.published:
                 day.published.add(order_id)

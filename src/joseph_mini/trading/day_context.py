@@ -79,6 +79,7 @@ class MiniDayContext:
     session_admission: bool
     has_target: bool
     funded: bool = False
+    purchase_review_enabled: bool = False
     finalizing: bool = False
     decision_order_ids: set[str] = field(default_factory=set)
     fills: list[Fill] = field(default_factory=list)
@@ -137,6 +138,16 @@ class FillAllocation:
         self._confirmed_order: str | None = None
         self._confirmed_count = 0
         self.available: dict[tuple[str, Direction], tuple[float, float]] = {}
+        self.purchase_reviewer = None
+
+    def review_purchase(
+        self, *, order_id: str, at: datetime, price: float, quantity: float, fee: float
+    ) -> str | None:
+        if self.purchase_reviewer is None:
+            return None
+        return self.purchase_reviewer(
+            order_id=order_id, at=at, price=price, quantity=quantity, fee=fee
+        )
 
     def __call__(
         self,
