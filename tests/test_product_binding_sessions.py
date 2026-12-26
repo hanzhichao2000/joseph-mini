@@ -364,7 +364,8 @@ def test_fixed_contract_cost_binding_is_t_catalog_checked_and_recorded(
     window = results[-1].window(EXECUTION_TERMS)
     summary = window.result.manifest["catalog_binding"]["binding"]
     assert summary["products"] == [PRODUCT]
-    assert summary["day_counts"] == {DAY1.isoformat(): 2, T2.isoformat(): 2}
+    assert summary["days"] == [DAY1.isoformat(), T2.isoformat()]
+    assert summary["binding_digest"]
 
     out = tmp_path / "out"
     calls = tmp_path / "warm.calls"
@@ -387,4 +388,5 @@ def test_fixed_contract_missing_from_t_catalog_fails_with_diagnostic(tmp_path, m
     path = _fixed_contract_config(tmp_path, monkeypatch, data)
     report = run_batch(load_config(path), base_dir=tmp_path, prepare_only=True)
     assert report["status"] != "prepared"
+    assert "insufficient coverage" in report["error"]
     assert PRIMARY in report["error"] and T2.isoformat() in report["error"]
