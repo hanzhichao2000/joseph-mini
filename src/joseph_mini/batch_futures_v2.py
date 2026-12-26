@@ -368,7 +368,22 @@ def admit_terms(
         if planned.declaration is not None
         else {day: at for day, at in cutoffs.items() if at is not None}
     )
-    symbols = instruments(strategy)
+    if planned.declaration is None:
+        primary = getattr(strategy, "primary_instrument", None)
+        symbols = tuple(
+            sorted(
+                {
+                    symbol
+                    for symbol in (
+                        primary,
+                        *(cell.symbol for cells in planned.demands.values() for cell in cells),
+                    )
+                    if isinstance(symbol, str) and canonical_physical_product(symbol) is not None
+                }
+            )
+        )
+    else:
+        symbols = instruments(strategy)
     by_product: dict[str, tuple[str, ...]] = {}
     for symbol in symbols:
         product = (

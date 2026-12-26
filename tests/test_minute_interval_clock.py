@@ -6,7 +6,7 @@ import pytest
 import weight_stub
 import yaml
 from joseph_dal.coverage import CoverageCell
-from test_batch_weights import CAPABILITIES, ROOT, rows, shanghai
+from test_batch_weights import CAPABILITIES, ROOT, default_sources, rows, shanghai
 
 from joseph_mini.batch import BatchError, run_batch
 from joseph_mini.batch_config import load_config
@@ -80,7 +80,7 @@ def build(tmp_path, monkeypatch):
             ],
             "dal": {
                 "cache_dir": "cache",
-                "sources": {c: ["fixture"] for c in (*CAPABILITIES, "spot-bar-minute")},
+                "sources": default_sources((*CAPABILITIES, "spot-bar-minute")),
             },
             "trading_gateway": {
                 "params": {"fill_timing": weight_stub.STRATEGIES["WeightStub"].decision_timing}

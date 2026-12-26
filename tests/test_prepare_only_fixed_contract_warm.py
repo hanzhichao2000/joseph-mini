@@ -36,7 +36,7 @@ def test_prepare_only_cost_failure_marks_earlier_demand_stages_completed(
     config_path = _fixed_config(tmp_path, monkeypatch)
     data_path = Path(os.environ["JOSEPH_BATCH_FIXTURE_DATA"])
     data = json.loads(data_path.read_text(encoding="utf-8"))
-    data["execution-costs"] = []
+    data["execution-terms"] = []
     data_path.write_text(json.dumps(data), encoding="utf-8")
 
     code = main(["batch", "--path-config", str(config_path), "--prepare-only"])
@@ -72,7 +72,7 @@ def test_prepare_only_then_separate_warm_process_matches_cold(tmp_path, monkeypa
         "example-bars",
         "future-bar",
         "future-bar-minute",
-        "execution-costs",
+        "execution-terms",
     ):
         entry = report["capabilities"][capability]
         assert set(entry) == {"cells", "revisions", "status", "source_counters"}

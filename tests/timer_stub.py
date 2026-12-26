@@ -21,6 +21,7 @@ class TimerStub:
     session_admission = False
     decision_timing = "next_open"
     planning = "calendar"
+    timezone = "Asia/Shanghai"
     warmup_sessions = 0
 
     def __init__(self, *, on_missing_input="fail", scenario="hourly"):
@@ -98,6 +99,9 @@ class TimerStub:
             )
             self.timer_subscriptions = (hourly, late)
         self.views = {}
+
+    def execution_cutoff(self, day):
+        return datetime.combine(day, time(9, 35), tzinfo=ZONE)
 
     def demands(self, start, end):
         return [
@@ -202,4 +206,9 @@ class UndecidedStub(TimerStub):
 
 
 STRATEGIES = {"TimerStub": TimerStub, "UndecidedStub": UndecidedStub}
-DAL_PROVIDERS = {"fixture": SplitProvider}
+DAL_PROVIDERS = {
+    "fixture": SplitProvider,
+    "fixture-future-bar": __import__("batch_fixture")._BAR_SPEC,
+    "fixture-catalog": __import__("batch_fixture")._CATALOG_SPEC,
+    "fixture-terms": __import__("batch_fixture")._TERMS_SPEC,
+}

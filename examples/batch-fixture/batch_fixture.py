@@ -17,7 +17,7 @@ from joseph_dal import (
     publish_revision,
 )
 from joseph_dal.coverage import Coverage
-from joseph_dal.row_provider import RowProviderSpec
+from joseph_dal.row_provider import RowFetchResult, RowProviderSpec
 from joseph_dal.schemas import default_registry
 
 from joseph_mini.batch import ReplayDay
@@ -36,34 +36,176 @@ def _fixture_dataset(capability):
 
 
 def _row_cell(capability, row):
-    day = date.fromisoformat(row["day"])
-    subject = row["product"] if capability == "future-contract-catalog" else None
-    return CoverageCell(capability, day, subject)
+    day = date.fromisoformat(str(row["day"])[:10])
+    if capability == "future-contract-catalog":
+        symbol = row["product"]
+    elif capability == "execution-terms":
+        symbol = row.get("subject")
+    elif capability == "future-bar":
+        symbol = row.get("subject")
+    else:
+        symbol = row["symbol"]
+    return CoverageCell(capability, day, symbol)
 
 
-def _terms_or_catalog_fetch(capability):
+def _spec_fetch(capability):
     def fetch(cells):
         _count("source")
-        rows = [row for row in _fixture_dataset(capability) if _row_cell(capability, row) in cells]
-        return sorted(rows, key=lambda row: row["day"])
+        dataset = _fixture_dataset(capability)
+        if capability == "execution-terms":
+            rows = []
+            seen = set()
+            for cell in sorted(cells, key=lambda item: (item.day, str(item.symbol))):
+                binding = current_contract_binding()
+                bound = binding.for_cell(cell) if binding is not None else None
+                for row in dataset:
+                    row_day = date.fromisoformat(str(row["day"])[:10])
+                    if row_day != cell.day:
+                        continue
+                    if bound is not None and row["symbol"] not in bound:
+                        continue
+                    key = (cell, row["symbol"])
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    rows.append({**row, "day": row_day, "subject": cell.symbol})
+            return rows
+        if capability == "future-bar":
+            rows = []
+            bar_fields = (
+                "product",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "open_interest",
+                "settle",
+                "amount",
+                "amount_basis",
+            )
+            seen = set()
+            for cell in sorted(cells, key=lambda item: (item.day, str(item.symbol))):
+                for row in dataset:
+                    day = date.fromisoformat(str(row["day"])[:10])
+                    if day != cell.day or cell.day is None:
+                        continue
+                    raw_product = str(row.get("product", "IF"))
+                    product = raw_product if "." in raw_product else f"CFFEX.{raw_product}"
+                    symbol = str(row["symbol"])
+                    target = cell.symbol
+                    matches = (
+                        symbol == target
+                        or raw_product == target
+                        or product == target
+                        or (target and symbol.startswith(target))
+                    )
+                    if not matches or (cell, symbol) in seen:
+                        continue
+                    seen.add((cell, symbol))
+                    known_raw = row.get("known_at")
+                    known = known_raw or row.get("timestamp")
+                    avail = row.get("availability") or {}
+                    fka = {
+                        name: avail.get(name, known)
+                        for name in bar_fields
+                        if avail.get(name, known) is not None
+                    }
+                    stamp_candidates = [
+                        value
+                        for value in (row.get("timestamp"), known, *fka.values())
+                        if isinstance(value, str)
+                    ]
+                    ts = max(stamp_candidates, key=lambda value: datetime.fromisoformat(value))
+                    extra_fields = {
+                        k: v
+                        for k, v in row.items()
+                        if k not in bar_fields
+                        and k
+                        not in (
+                            "day",
+                            "symbol",
+                            "subject",
+                            "timestamp",
+                            "known_at",
+                            "field_known_at",
+                            "availability",
+                            "listing_date",
+                            "maturity_date",
+                            "multiplier",
+                            "margin_rate",
+                            "margin_rate_long",
+                            "margin_rate_short",
+                            "hedge_margin_rate_long",
+                            "hedge_margin_rate_short",
+                            "trading_date",
+                        )
+                    }
+                    visible_extra = {}
+                    for k in extra_fields:
+                        clk = avail.get(k) if isinstance(avail, dict) else None
+                        if clk is not None and clk <= ts:
+                            fka[k] = clk
+                            visible_extra[k] = extra_fields[k]
+                    converted = {name: row[name] for name in bar_fields if name in row}
+                    converted.update(visible_extra)
+                    converted.setdefault("amount", 90000000.0)
+                    converted.setdefault("amount_basis", "vendor_reported")
+                    fka.setdefault("amount", ts)
+                    fka.setdefault("amount_basis", ts)
+                    fka = {
+                        name: clock
+                        for name, clock in fka.items()
+                        if clock is not None and clock <= ts
+                    }
+                    converted["availability"] = dict(fka)
+                    converted.update(
+                        day=day,
+                        symbol=symbol,
+                        subject=cell.symbol,
+                        product=(cell.symbol if cell.symbol in ("IF", "CFFEX.IF") else product),
+                        timestamp=ts,
+                        known_at=known_raw,
+                        field_known_at=fka,
+                    )
+                    if "missing" in row:
+                        converted["missing"] = row["missing"]
+                    rows.append(converted)
+        else:
+            rows = [row for row in dataset if _row_cell(capability, row) in cells]
+        rows.sort(key=lambda row: (str(row["day"]), str(row.get("symbol"))))
+        if capability == "future-contract-catalog":
+            clocks = {}
+            for row in rows:
+                cell = _row_cell(capability, row)
+                stamp = datetime.fromisoformat(str(row["known_at"]))
+                clocks[cell] = max(clocks.get(cell, stamp), stamp)
+            return RowFetchResult(rows, completeness=clocks)
+        return rows
 
     return fetch
 
 
 def _row_spec(provider_id, capability):
     schema = default_registry().for_capability(capability)
+    fields = tuple(
+        name
+        for name in schema.fields
+        if name not in schema.conditional_fields or name == "amount_basis"
+    )
     return RowProviderSpec(
         provider_id=provider_id,
         capability_id=capability,
-        fields=schema.fields,
-        pit_fields=schema.pit_fields,
+        fields=fields,
+        pit_fields=tuple(name for name in schema.pit_fields if name in fields),
         cell_key=lambda row, cap=capability: _row_cell(cap, row),
-        fetch=_terms_or_catalog_fetch(capability),
+        fetch=_spec_fetch(capability),
     )
 
 
 _CATALOG_SPEC = _row_spec("fixture-catalog", "future-contract-catalog")
 _TERMS_SPEC = _row_spec("fixture-terms", "execution-terms")
+_BAR_SPEC = _row_spec("fixture-future-bar", "future-bar")
 
 
 def _cell(capability, row):
@@ -293,5 +435,6 @@ DAL_PROVIDERS = {
     "fixture": FixtureProvider,
     _CATALOG_SPEC.provider_id: _CATALOG_SPEC,
     _TERMS_SPEC.provider_id: _TERMS_SPEC,
+    _BAR_SPEC.provider_id: _BAR_SPEC,
 }
 STRATEGIES = {"FixtureStrategy": FixtureStrategy, "IntradayStrategy": IntradayStrategy}

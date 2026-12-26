@@ -13,7 +13,7 @@
     "strategy-1/summary.json": "b5fc503757e0da3cb42dabd1e078d50521835cfb9c17e0e09efd3b5efc9c3538"
   },
   "example_same_close": {
-    "manifest.json": "9d4d463b81a2fc0d0acc520d27c909e5d6234440f92375cc619ec2effe3eac9a",
+    "manifest.json": "f9aade1e4e40e9251e61208bfea21cafcc98ff92180cf3e76ab58da18cc36a25",
     "run.json": "bca9b9807b83be474ad490b80c441a53461fbf3b0bdb4b0afc8f7d4b28f95f7a",
     "strategy-1/actions.parquet": "fda3e1612dec01ec799aaab1f3ec8168f2a0c26d11e55cdfc2ee58db523f5e3d",
     "strategy-1/allocations.parquet": "f827da7c42bf04cbba80ff15d8b42d59965bb238dbef204dcfb7f7f8ee724b91",
