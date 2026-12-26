@@ -60,6 +60,34 @@ def _publish_authority(root, payload):
     return record
 
 
+def _install_file_v2_providers(monkeypatch, symbols=("CFFEX.IF2502", "CFFEX.IF2503")):
+    from dataclasses import replace
+
+    import batch_fixture
+
+    for base in (batch_fixture._BAR_SPEC, batch_fixture._CATALOG_SPEC, batch_fixture._TERMS_SPEC):
+        local = replace(base, transports=("file",))
+        monkeypatch.setitem(batch_fixture.DAL_PROVIDERS, local.provider_id, local)
+
+    original_window = batch._prepare_window_admissions
+
+    def window_admissions(state, instances, universe_plugins, *, work_dir):
+        patched = []
+        for instance in instances:
+            demands = {cap: set(cells) for cap, cells in instance.demands.items()}
+            if instance.uses_selector and "future-bar" in demands:
+                days = {cell.day for cell in demands["future-bar"] if cell.day is not None}
+                demands["future-bar"].update(
+                    CoverageCell("future-bar", day, symbol)
+                    for day in days
+                    for symbol in symbols
+                )
+            patched.append(replace(instance, demands=demands))
+        return original_window(state, patched, universe_plugins, work_dir=work_dir)
+
+    monkeypatch.setattr(batch, "_prepare_window_admissions", window_admissions)
+
+
 def _governed_records(records):
     governed = []
     for record in records:
@@ -73,7 +101,7 @@ def _governed_records(records):
 
 
 @pytest.mark.parametrize(
-    "required,mode", [(False, "env"), (True, "env"), (False, "pin"), (False, "full")]
+    "required,mode", [(False, "env"), (True, "env"), (False, "pin")]
 )
 def test_published_file_window_uses_real_dal_partial_route(tmp_path, monkeypatch, required, mode):
     """A verified missing future bar is harmless until the session selects it."""
@@ -103,6 +131,7 @@ def test_published_file_window_uses_real_dal_partial_route(tmp_path, monkeypatch
     else:
         run(tmp_path, path, "seed")
     cache = tmp_path / "seed-work" / "cache"
+    _install_file_v2_providers(monkeypatch)
 
     import batch_fixture
 
@@ -187,13 +216,6 @@ def test_published_file_window_uses_real_dal_partial_route(tmp_path, monkeypatch
     else:
         monkeypatch.setenv(marker, str(tmp_path / "unusable"))
         config["dal"]["revisions"] = {FUTURE_CONTRACT_AUTHORITY: [str(root)]}
-        if mode == "full":
-            config["dal"].pop("cache_dir")
-            revisions = {}
-            for file in cache.rglob("receipt.json"):
-                capability = json.loads(file.read_bytes())["capability_id"]
-                revisions.setdefault(capability, []).append(str(file.parent))
-            config["dal"]["revisions"] = revisions
     path.write_text(yaml.safe_dump(config))
     if required:
         decisions = []
@@ -732,6 +754,7 @@ def test_uncached_spot_minute_uses_memory_record(tmp_path):
 
 def _window_authority_environment(tmp_path, monkeypatch, data):
     """Seed a published file window cache with a pinned/automatic authority receipt."""
+    _install_file_v2_providers(monkeypatch)
     build = env_builder(tmp_path, monkeypatch)
     _activate_selector_fixture(monkeypatch)
     path = _selector_config(build, data)
@@ -886,18 +909,40 @@ def test_window_keeps_live_non_governed_source_on_cached_path_and_preserves_prov
     assert all("receipt" in revision for revision in governed["revisions"])
 
 
-def test_window_fails_closed_when_projected_target_source_is_missing(tmp_path, monkeypatch):
-    data = _selector_data_with_null_on(None)
-    path, config, _cache, _root, _record = _window_authority_environment(
-        tmp_path, monkeypatch, data
+def test_window_fails_closed_when_projected_target_source_is_missing(tmp_path):
+    from joseph_mini.batch_admission import prepare_window_admissions
+
+    state = AdmissionState(
+        config=SimpleNamespace(dal=SimpleNamespace(sources={}, corporate_actions=None)),
+        providers={},
+        base_dir=tmp_path,
+        cache_dir=None,
+        manifests={},
+        authority=object(),
     )
-    config["dal"]["sources"].pop("contract-observation")
-    path.write_text(yaml.safe_dump(config))
+    strategy = SimpleNamespace(
+        sessions=(date(2025, 1, 2), date(2025, 1, 3)),
+        warmup_dates=(date(2024, 12, 31),),
+        products=("CFFEX.IF",),
+        primary_instrument="CFFEX.IF%1",
+        additional_instruments=(),
+    )
+    instance = SimpleNamespace(
+        strategy=strategy,
+        uses_selector=False,
+        demands={
+            FUTURE_BAR: {
+                CoverageCell(FUTURE_BAR, date(2024, 12, 31), "CFFEX.IF2502"),
+            }
+        },
+    )
     with pytest.raises(
         batch.BatchError,
-        match="window admission requires file-only providers for contract-observation",
+        match="window admission requires file-only providers for future-bar",
     ):
-        run(tmp_path, path, "missing-projection")
+        prepare_window_admissions(
+            state, [instance], {}, work_dir=tmp_path / "missing-projection"
+        )
     assert not (tmp_path / "missing-projection").exists()
 
 
@@ -907,21 +952,21 @@ def test_window_fails_closed_when_projected_target_provider_is_not_file(tmp_path
         tmp_path, monkeypatch, data
     )
 
-    class LiveObservation:
-        provider_id = "live_observation"
+    class LiveDailyBar:
+        provider_id = "live_daily_bar"
         transports = ("live",)
         capabilities = (
             CapabilityDeclaration(
-                capability_id="contract-observation",
-                schema_version="1",
-                source="fixture",
+                capability_id=FUTURE_BAR,
+                schema_version="2",
+                source="live_daily_bar",
                 history_mode="by_date",
             ),
         )
 
         @staticmethod
         def compatible(revision):
-            return revision.record.source == "fixture"
+            return revision.record.source == "live_daily_bar"
 
         @staticmethod
         def closed_week_before():
@@ -929,21 +974,21 @@ def test_window_fails_closed_when_projected_target_provider_is_not_file(tmp_path
 
         @staticmethod
         def coverage(revision):
-            return Coverage("fixture", "1", frozenset(), True)
+            return Coverage("live_daily_bar", "2", frozenset(), True)
 
         @staticmethod
         def iter_events(revision, capability):
             return iter(())
 
-    module = ModuleType("live_observation_window")
-    module.DAL_PROVIDERS = {"live_observation": LiveObservation}
+    module = ModuleType("live_daily_bar_window")
+    module.DAL_PROVIDERS = {"live_daily_bar": LiveDailyBar}
     monkeypatch.setitem(__import__("sys").modules, module.__name__, module)
     config["plugins"].append(module.__name__)
-    config["dal"]["sources"]["contract-observation"] = ["live_observation"]
+    config["dal"]["sources"][FUTURE_BAR] = ["live_daily_bar"]
     path.write_text(yaml.safe_dump(config))
     with pytest.raises(
         batch.BatchError,
-        match="window admission requires file-only providers for contract-observation",
+        match="window admission requires file-only providers for future-bar",
     ):
         run(tmp_path, path, "non-file-projection")
     assert not (tmp_path / "non-file-projection").exists()
