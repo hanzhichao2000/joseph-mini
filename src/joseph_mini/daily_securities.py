@@ -9,7 +9,7 @@ from datetime import date, datetime
 from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, cast
+from typing import Any, Literal, cast
 from zoneinfo import ZoneInfo
 
 from joseph_dal import (
@@ -29,10 +29,15 @@ from joseph_mini.capabilities import (
     SPOT_BAR,
     TRADING_CALENDAR,
 )
+from joseph_mini.oms.timers import TradingSessions
 from joseph_mini.portfolio import SessionCapital
 from joseph_mini.trading.day_engine import DayResult
-from joseph_mini.trading.models import Position
+from joseph_mini.trading.models import Bar, Position
 from joseph_mini.trading.sizing import WholeLots
+
+
+class OpeningPoint(Bar):
+    is_opening_point: Literal[True] = True
 
 
 class DailyCommission:
@@ -405,6 +410,7 @@ class SecurityMarket:
     status_days: set[tuple[date, str]] = field(default_factory=set)
     evidence_clocks: dict[date, datetime] = field(default_factory=dict)
     provenance: list[dict[str, Any]] = field(default_factory=list)
+    opening_sessions: TradingSessions | None = None
 
     def plan_source(self, strategy: Any, sessions: Sequence[date], warmup: Sequence[date]) -> None:
         self.sessions, self.warmup = tuple(sessions), tuple(warmup)
@@ -501,6 +507,9 @@ def admit_security_market(
         or (not manifest_mode and provider.validate_daily_universe(config.model_dump()) is not True)
     ):
         raise ValueError("daily security is outside the provider catalog")
+    opening_points = (
+        getattr(config.trading_gateway, "effective", {}).get("accepts_opening_points") is True
+    )
     if (
         strategy.target_kind != "weights"
         or strategy.planning != "calendar"
@@ -522,9 +531,19 @@ def admit_security_market(
         or not _admitted_portfolios(config, strategy)
         or config.session_close
         or config.settlement_cutoffs
-        or not 0 < config.trading_gateway.params.get("participation", 0) <= 1
+        or (
+            not opening_points
+            and not 0 < config.trading_gateway.params.get("participation", 0) <= 1
+        )
     ):
         raise ValueError("unsupported daily security execution settings")
+    if opening_points and config.trading_sessions is None:
+        raise ValueError("opening points require trading_sessions")
+    template = None
+    if opening_points:
+        template = config.trading_sessions.template()
+        if any(w.previous_evening or w.end <= w.start for w in template.windows):
+            raise ValueError("opening points require same-day trading windows")
     expected = None
     if not manifest_mode and getattr(config.dal, "corporate_actions", None) is not None:
         from joseph_dal import resolve_expected_record
@@ -593,6 +612,7 @@ def admit_security_market(
         status_days=status_days,
         evidence_clocks=clocks,
         provenance=role_provenance,
+        opening_sessions=template,
     )
 
 
@@ -1121,6 +1141,41 @@ def plan_security_engine_day(
         lot_size=security.lot_size,
         auxiliary=security.auxiliary,
     )
+    opening_bars = None
+    if security.opening_sessions is not None:
+        template = security.opening_sessions
+        start = min(window.start for window in template.windows if not window.previous_evening)
+        opened = datetime.combine(day, start, tzinfo=ZoneInfo(template.timezone))
+        opened = replay._local(opened)
+        if opened.date() != day:
+            raise ValueError("opening point must be on the trading day in strategy timezone")
+        if opened >= replay._local(security_day_stamp(security, day)):
+            raise ValueError("opening point must precede daily close")
+        points = {}
+        for group in plan.bars:
+            for symbol, bar in group.items():
+                row = security.rows[day][symbol]
+                if not row.get("tradable", True):
+                    if row.get("split", 1) != 1:
+                        raise ValueError(
+                            "opening-point execution cannot handle a split during suspension"
+                        )
+                    continue
+                if any(row.get(key) is None for key in ("open", "high", "low", "close")):
+                    raise ValueError(f"opening point requires raw OHLC for {symbol} on {day}")
+                points[symbol] = OpeningPoint(
+                    **bar.model_dump(
+                        exclude={"timestamp", "open_time", "open", "high", "low", "close", "volume"}
+                    ),
+                    timestamp=opened,
+                    open_time=opened,
+                    open=bar.open,
+                    high=bar.open,
+                    low=bar.open,
+                    close=bar.open,
+                    volume=0,
+                )
+        opening_bars = [points]
     records: list[dict[str, Any]] = []
     if review is not None and targets is not None:
         records = daily_decision_records(
@@ -1139,6 +1194,7 @@ def plan_security_engine_day(
             next_open=False,
             funded=True,
             decision_bars_to_feed=False,
+            contract_bars=opening_bars,
             portfolio_transfer=transfer,
             sizer=WholeLots(),
         ),
