@@ -98,7 +98,6 @@ def coalesce_scoped_revisions(
 _DAL_LAYER_ROOTS = frozenset(
     {
         "joseph_dal",
-        "joseph_dal_tsl",
         "joseph_dal_tiingo",
         "joseph_api",
     }
@@ -130,7 +129,7 @@ def _admission_error_message(exc: Exception) -> str:
     """
     if type(exc).__module__.split(".")[0] in _DAL_LAYER_ROOTS:
         return str(exc)
-    if isinstance(exc, _DESIGNED_DIAGNOSTICS) and _raised_in_dal_layer(exc):
+    if type(exc) in _DESIGNED_DIAGNOSTICS and _raised_in_dal_layer(exc):
         return str(exc)
     return type(exc).__name__
 
