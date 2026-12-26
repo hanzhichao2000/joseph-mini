@@ -433,12 +433,13 @@ def admit_terms(
             timezone=strategy.timezone,
             opening_cutoffs=opens,
         )
-        for day in sorted(days):
-            cutoff = cutoffs.get(day)
-            if cutoff is None:
-                raise BatchError(f"missing decision clock for futures terms on {day}")
-            for symbol in symbols:
-                if not is_selector(symbol):
+        physical_symbols = tuple(symbol for symbol in symbols if not is_selector(symbol))
+        if physical_symbols:
+            for day in sorted(days):
+                cutoff = cutoffs.get(day)
+                if cutoff is None:
+                    raise BatchError(f"missing decision clock for futures terms on {day}")
+                for symbol in physical_symbols:
                     terms.validate(day, symbol, cutoff)
         return terms
     except ValueError as exc:

@@ -39,13 +39,40 @@ def _row_cell(capability, row):
     day = date.fromisoformat(str(row["day"])[:10])
     if capability == "future-contract-catalog":
         symbol = row["product"]
-    elif capability == "execution-terms":
-        symbol = row.get("subject")
-    elif capability == "future-bar":
+    elif capability in ("execution-terms", "future-bar"):
         symbol = row.get("subject")
     else:
         symbol = row["symbol"]
     return CoverageCell(capability, day, symbol)
+
+
+def _dt(value):
+    if value is None or isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(str(value))
+
+
+def _d(value):
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    return date.fromisoformat(str(value)[:10])
+
+
+def _typed(row, *, cat=False):
+    out = dict(row)
+    for key in ("day", "listing_date", "maturity_date", "effective_from", "effective_to"):
+        if key in out and out[key] is not None:
+            out[key] = _d(out[key])
+    for key in ("timestamp", "known_at"):
+        if key in out:
+            out[key] = _dt(out[key])
+    if "field_known_at" in out and isinstance(out["field_known_at"], dict):
+        out["field_known_at"] = {k: _dt(v) for k, v in out["field_known_at"].items()}
+        if cat:
+            out["field_known_at"].setdefault("symbol", out["known_at"])
+    if "availability" in out and isinstance(out["availability"], dict):
+        out["availability"] = {k: _dt(v) for k, v in out["availability"].items()}
+    return out
 
 
 def _spec_fetch(capability):
@@ -68,7 +95,7 @@ def _spec_fetch(capability):
                     if key in seen:
                         continue
                     seen.add(key)
-                    rows.append({**row, "day": row_day, "subject": cell.symbol})
+                    rows.append(_typed({**row, "day": row_day, "subject": cell.symbol}))
             return rows
         if capability == "future-bar":
             rows = []
@@ -99,6 +126,11 @@ def _spec_fetch(capability):
                         or raw_product == target
                         or product == target
                         or (target and symbol.startswith(target))
+                        or (
+                            target
+                            and "." not in target
+                            and symbol.split(".", 1)[-1].startswith(target)
+                        )
                     )
                     if not matches or (cell, symbol) in seen:
                         continue
@@ -142,17 +174,21 @@ def _spec_fetch(capability):
                         )
                     }
                     visible_extra = {}
-                    for k in extra_fields:
+                    for k, value in extra_fields.items():
                         clk = avail.get(k) if isinstance(avail, dict) else None
                         if clk is not None and clk <= ts:
                             fka[k] = clk
-                            visible_extra[k] = extra_fields[k]
+                            visible_extra[k] = value
                     converted = {name: row[name] for name in bar_fields if name in row}
                     converted.update(visible_extra)
+                    base_price = converted.get("settle", 3000.0)
+                    for price_key in ("open", "high", "low", "close"):
+                        converted.setdefault(price_key, base_price)
+                        fka.setdefault(price_key, known or ts)
                     converted.setdefault("amount", 90000000.0)
                     converted.setdefault("amount_basis", "vendor_reported")
-                    fka.setdefault("amount", ts)
-                    fka.setdefault("amount_basis", ts)
+                    fka.setdefault("amount", known or ts)
+                    fka.setdefault("amount_basis", known or ts)
                     fka = {
                         name: clock
                         for name, clock in fka.items()
@@ -170,9 +206,9 @@ def _spec_fetch(capability):
                     )
                     if "missing" in row:
                         converted["missing"] = row["missing"]
-                    rows.append(converted)
+                    rows.append(_typed(converted))
         else:
-            rows = [row for row in dataset if _row_cell(capability, row) in cells]
+            rows = [_typed(row, cat=True) for row in dataset if _row_cell(capability, row) in cells]
         rows.sort(key=lambda row: (str(row["day"]), str(row.get("symbol"))))
         if capability == "future-contract-catalog":
             clocks = {}
@@ -213,14 +249,28 @@ def _cell(capability, row):
         capability,
         date.fromisoformat(row["day"]),
         row["subject"],
-        5 if capability in {"spot-bar-minute", "future-bar-minute"} else None,
+        row.get("interval", 5) if capability in {"spot-bar-minute", "future-bar-minute"} else None,
     )
+
+
+def _row_cells(capability, row):
+    base = _cell(capability, row)
+    cells = {base}
+    physical = row.get("symbol")
+    if (
+        capability == "future-bar-minute"
+        and isinstance(physical, str)
+        and physical != base.symbol
+        and physical.split(".", 1)[0] in ("CFFEX", "SHFE", "DCE", "CZCE", "INE", "GFEX")
+    ):
+        cells.add(CoverageCell(capability, base.day, physical, base.interval))
+    return cells
 
 
 class FixtureProvider:
     provider_id = "fixture"
     transports = ("live",)
-    supported_intervals = (5,)
+    supported_intervals = (1, 5)
     auth = AuthDeclaration("fixture", ("marker",))
     capabilities = tuple(
         CapabilityDeclaration(
@@ -257,7 +307,9 @@ class FixtureProvider:
         ) as stream:
             rows = json.load(stream)
         capability = revision.record.capability_id
-        return Coverage("fixture", "1", frozenset(_cell(capability, row) for row in rows), True)
+        return Coverage(
+            "fixture", "1", frozenset(c for row in rows for c in _row_cells(capability, row)), True
+        )
 
     @staticmethod
     def iter_events(revision, capability):
@@ -266,7 +318,9 @@ class FixtureProvider:
         ) as stream:
             rows = json.load(stream)
         for row in rows:
-            yield _cell(capability, row), datetime.fromisoformat(row["timestamp"]), row
+            stamp = datetime.fromisoformat(row["timestamp"])
+            for cell in sorted(_row_cells(capability, row), key=lambda item: str(item.symbol)):
+                yield cell, stamp, row
 
     def acquire(self, cells, *, target_dir):
         _count("source")
@@ -275,7 +329,7 @@ class FixtureProvider:
         rows = [
             row
             for row in json.loads(dataset).get(capability, [])
-            if _cell(capability, row) in cells
+            if _row_cells(capability, row) & cells
         ]
         if not rows:
             return ()

@@ -199,6 +199,28 @@ from joseph_mini.weights import (
 )
 
 CALENDAR = TRADING_CALENDAR
+
+
+def _bar_demand_context(
+    admission_cache: Any,
+    cells: Iterable[CoverageCell],
+    planning_history: Iterable[date],
+    timezone_name: str,
+) -> Any:
+    from zoneinfo import ZoneInfo
+
+    context = admission_cache.bar_context(cells, planning_history)
+    days = [
+        cell.day for cell in cells if cell.capability_id == CONTRACT_DAY and cell.day is not None
+    ]
+    cutoff = context.cutoff or (
+        datetime.combine(max(days), datetime.max.time(), tzinfo=ZoneInfo(timezone_name))
+        if days
+        else None
+    )
+    return context if context.cutoff is not None else replace(context, cutoff=cutoff)
+
+
 _run_direct_days = run_direct_days
 
 
@@ -1609,13 +1631,19 @@ def _run_batch(
             for demand_index, (capability, cells) in enumerate(sorted(instance.demands.items())):
                 if declaration is not None and capability in admission_cache.windows:
                     continue
+                demand_context = _bar_demand_context(
+                    admission_cache,
+                    cells,
+                    planning_history,
+                    getattr(strategy, "timezone", "Asia/Shanghai"),
+                )
                 provider, admitted = admission_cache.admit_cached(
                     capability,
                     cells,
                     work_dir=Path(temp) / "replay" / instance_id / str(demand_index),
                     cache_dir=cache,
                     allow_manifest_subset=instance.uses_selector,
-                    context=admission_cache.bar_context(cells, planning_history),
+                    context=demand_context,
                 )
                 if (
                     instance.security is not None
