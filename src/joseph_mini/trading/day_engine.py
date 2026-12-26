@@ -514,6 +514,7 @@ def replay_day(
     _next_open: bool = False,
     _next_close: bool = False,
     _funded: bool = False,
+    _due_distributions: Sequence[tuple[str, float]] = (),
     _decision_bars_to_feed: bool = True,
     _decision_times: Sequence[datetime] | None = None,
     _submissions: Sequence[tuple[datetime, datetime]] | None = None,
@@ -989,6 +990,9 @@ def replay_day(
             timeline = timeline | {settlement_timestamp}
         if _submissions is not None:
             timeline = timeline | {release for release, _ in _submissions}
+        dividend_only_stamp = bool(_due_distributions and settlement_timestamp not in timeline)
+        if _due_distributions:
+            timeline = timeline | {settlement_timestamp}
         pending_wakeups = getattr(owner, "pending_wakeups", None) if _owner_wakeups else None
         horizon = max((settlement_timestamp, *(_decision_times or ())))
         queue = sorted(timeline)
@@ -996,6 +1000,7 @@ def replay_day(
             context.wake_from = queue[0]
         previous_stamp: datetime | None = None
         while True:
+            ahead: set[datetime] = set()
             if pending_wakeups is not None:
                 # An owner wake-up follows every bar, decision and submission of its moment;
                 # times it adds are always later, so they join the timeline still ahead.
@@ -1012,6 +1017,11 @@ def replay_day(
             if not queue:
                 break
             batch_stamp = previous_stamp = queue.pop(0)
+            if batch_stamp == settlement_timestamp:
+                for code, amount in _due_distributions:
+                    ledger.append(EntryType.DIVIDEND, amount, symbol=code, timestamp=batch_stamp)
+                if dividend_only_stamp and batch_stamp not in ahead:
+                    continue
             multipliers.update(updates.get(batch_stamp, {}))
             moment = arriving.get(batch_stamp, {})
             for _, (_, _, _, opportunity) in decisions.get(batch_stamp, ()):
@@ -2110,11 +2120,10 @@ class TradingDayEngine:
                         "new_units": adjusted,
                     }
                 )
+        due_distributions = []
         for due, code, amount in distributions:
             if due <= trading_date:
-                ledger.append(
-                    EntryType.DIVIDEND, amount, symbol=code, timestamp=settlement_timestamp
-                )
+                due_distributions.append((code, amount))
                 actions_applied.append(
                     {
                         "action": "dividend_paid",
@@ -2169,6 +2178,7 @@ class TradingDayEngine:
                 _next_open=next_open,
                 _next_close=next_close,
                 _funded=funded,
+                _due_distributions=due_distributions,
                 _decision_bars_to_feed=decision_bars_to_feed,
                 _decision_times=post_settlement_decision_times,
                 _submissions=submissions,

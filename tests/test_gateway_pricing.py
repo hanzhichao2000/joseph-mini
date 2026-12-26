@@ -845,3 +845,49 @@ def test_post_close_decision_at_settlement_tick_uses_settled_equity():
         ),
     )
     assert seen == [1000]
+
+
+def test_due_dividend_is_available_only_at_settlement():
+    host = funded_engine(0)
+    day = engine_bar(2, "10:00", ETF, 10).trading_date
+    host._distributions = [(day, ETF, 10.0)]
+    morning = engine_bar(2, "10:00", ETF, 10)
+    close = engine_bar(2, "15:00", ETF, 10)
+    result = host.replay_batch_day(
+        trading_date=day,
+        settlement_timestamp=close.timestamp,
+        settlement_price={ETF: 10},
+        margin_rates={ETF: 0},
+        opportunities=[(ETF, 1, {ETF}, {ETF: morning}), (ETF, 1, {ETF}, {ETF: close})],
+        contract_bars=[{ETF: morning}, {ETF: close}],
+        next_open=False,
+        funded=True,
+        sizer=WholeLots(),
+        lot_size=1,
+    )
+    assert [(f.timestamp, f.fill_quantity) for f in result.fills] == [(close.timestamp, 1)]
+    assert result.cash == 0
+
+
+def test_due_dividend_is_booked_without_market_events():
+    host = funded_engine(0)
+    close = engine_bar(2, "15:00", ETF, 10)
+    host._distributions = [(close.trading_date, ETF, 10.0)]
+    result = host.replay_batch_day(
+        trading_date=close.trading_date,
+        settlement_timestamp=close.timestamp,
+        settlement_price={},
+        margin_rates={},
+        opportunities=[],
+        contract_bars=[],
+        next_open=False,
+        funded=True,
+        sizer=WholeLots(),
+        lot_size=1,
+    )
+    assert result.cash == 10
+    assert [
+        (entry.timestamp, entry.amount)
+        for entry in result.entries
+        if entry.entry_type == "DIVIDEND"
+    ] == [(close.timestamp, 10)]
