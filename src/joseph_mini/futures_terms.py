@@ -29,7 +29,7 @@ def next_open_bar_end(row: Row) -> datetime:
         raise ValueError(f"invalid timestamp or bar_timestamp for {row.get('symbol')}") from exc
     if end != stamp:
         raise ValueError(
-            f"dal.futures_v2 next_open requires bar_timestamp equal to timestamp "
+            f"futures next_open requires bar_timestamp equal to timestamp "
             f"for {row.get('symbol')} on {row.get('day')}"
         )
     return end
@@ -72,12 +72,14 @@ class FuturesTerms:
         margin_class: str,
         *,
         timezone: str = "Asia/Shanghai",
-        opening_cutoffs: Mapping[date, datetime] | None = None,
+        opening_cutoffs: Mapping[Any, datetime] | None = None,
     ) -> None:
         try:
             self._lookup = import_module("joseph_dal.futures_schema").trading_inputs
         except (ImportError, AttributeError) as exc:
-            raise ValueError("futures_v2 requires DAL futures_schema.trading_inputs") from exc
+            raise ValueError(
+                "futures execution requires DAL futures_schema.trading_inputs"
+            ) from exc
         if margin_class not in ("speculative", "hedging"):
             raise ValueError(f"invalid futures margin class {margin_class!r}")
         self.margin_class = margin_class
@@ -90,8 +92,9 @@ class FuturesTerms:
     def _resolve(self, day: date, symbol: str, cutoff: datetime) -> tuple[dict[str, Any], datetime]:
         # Session terms must already be known at the first possible overnight fill,
         # even when a gateway reports the fill using the bar close timestamp.
-        if day in self._opening_cutoffs:
-            cutoff = min(cutoff, self._opening_cutoffs[day])
+        opening = self._opening_cutoffs.get((day, symbol), self._opening_cutoffs.get(day))
+        if opening is not None:
+            cutoff = min(cutoff, opening)
         catalogs = self._catalog.get((day, symbol), [])
         terms = self._terms.get((day, symbol), [])
         kwargs = {"symbol": symbol, "day": day, "cutoff": cutoff, "account": self._account}

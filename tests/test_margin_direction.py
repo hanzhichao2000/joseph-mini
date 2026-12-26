@@ -18,8 +18,7 @@ RATES = {
 
 def _data():
     data = rows()
-    for row in data["future-bar"]:
-        row["margin_rate"] = 0.99
+    for row in data["execution-terms"]:
         row.update(RATES)
     return data
 
@@ -56,17 +55,20 @@ def test_position_margin_uses_leg_direction_and_account_class(
 
 def test_missing_short_rate_has_no_fallback(tmp_path, monkeypatch):
     data = _data()
-    for row in data["future-bar"]:
-        del row["margin_rate_short"]
-    with pytest.raises(BatchError, match="missing margin_rate_short for CFFEX.IF2502"):
+    for row in data["execution-terms"]:
+        row["margin_rate_short"] = None
+        row["missing"] = ["margin_rate_short"]
+    with pytest.raises(BatchError, match="margin_rate_short") as caught:
         _positions(tmp_path, monkeypatch, weight=0.6, data=data)
+    assert "CFFEX.IF2502" in str(caught.value)
 
 
 def test_hedging_account_does_not_fall_back_to_speculative_pair(tmp_path, monkeypatch):
     data = _data()
-    for row in data["future-bar"]:
-        del row["hedge_margin_rate_long"]
-    with pytest.raises(BatchError, match="missing hedge_margin_rate_long"):
+    for row in data["execution-terms"]:
+        row["hedge_margin_rate_long"] = None
+        row["missing"] = ["hedge_margin_rate_long"]
+    with pytest.raises(BatchError, match="hedge_margin_rate_long"):
         _positions(tmp_path, monkeypatch, weight=0.6, margin_class="hedging", data=data)
 
 

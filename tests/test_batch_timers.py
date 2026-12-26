@@ -3,7 +3,7 @@ import random
 
 import pytest
 import yaml
-from test_batch_weights import env_builder, rows, shanghai
+from test_batch_weights import FIXTURE_PROVIDER_FOR, env_builder, rows, shanghai
 
 from joseph_mini.batch import BatchError, run_batch
 from joseph_mini.batch_config import ConfigError, load_config
@@ -63,27 +63,62 @@ def build(
 ):
     data = rows()
     data["future-bar-minute"] = bars or minute_rows(late, clocks, interval)
-    data["execution-costs"] = [
-        {
-            "day": day,
-            "subject": None,
-            "timestamp": shanghai(prior, "15:00"),
-            "symbol": symbol,
-            "trading_date": day,
-            "known_at": shanghai(prior, "15:00"),
-            "rate": 0.0001,
-            "fixed_per_lot": 0,
-            "multiplier": 10.0,
-        }
-        for day, prior in (("2025-01-02", "2024-12-31"), ("2025-01-03", "2025-01-02"))
-        for symbol in CONTRACTS
-    ]
+    terms_template = data["execution-terms"][0]
+    terms_fields = list(terms_template["field_known_at"])
+    data["execution-terms"] = []
+    data["future-contract-catalog"] = []
+    for day, prior in (("2025-01-02", "2024-12-31"), ("2025-01-03", "2025-01-02")):
+        clock = shanghai(prior, "09:00")
+        for symbol in CONTRACTS:
+            row = {
+                **terms_template,
+                "day": day,
+                "effective_from": day,
+                "effective_to": day,
+                "symbol": symbol,
+                "timestamp": clock,
+                "known_at": clock,
+                "field_known_at": dict.fromkeys(terms_fields, clock),
+            }
+            data["execution-terms"].append(row)
+        for symbol in CONTRACTS:
+            product = symbol.rstrip("0123456789")
+            data["future-contract-catalog"].append(
+                {
+                    "day": day,
+                    "subject": product,
+                    "product": product,
+                    "symbol": symbol,
+                    "listing_date": "2024-06-01",
+                    "maturity_date": "2025-03-21",
+                    "multiplier": 10.0,
+                    "tick_size": 0.2,
+                    "timestamp": clock,
+                    "known_at": clock,
+                    "field_known_at": {
+                        name: clock
+                        for name in (
+                            "product",
+                            "listing_date",
+                            "maturity_date",
+                            "multiplier",
+                            "tick_size",
+                        )
+                    },
+                }
+            )
     path = env_builder(tmp_path, monkeypatch)(data)
     config = yaml.safe_load(path.read_text())
     config["plugins"] = ["timer_stub"]
     config["strategies"][0]["klass"] = "TimerStub"
     config["strategies"][0]["params"] = params or {}
     config["trading_gateway"] = {"params": {"fill_timing": "next_open"}}
+    config["dal"]["sources"] = {
+        "trading-calendar": ["fixture"],
+        "future-bar-minute": ["fixture"],
+        "execution-terms": ["fixture-terms"],
+        "future-contract-catalog": ["fixture-catalog"],
+    }
     if sessions is not None:
         config["trading_sessions"] = sessions
     path.write_text(yaml.safe_dump(config))
@@ -232,7 +267,9 @@ def test_night_session_template_admits_a_pinned_calendar(tmp_path, monkeypatch):
         )
     config = yaml.safe_load(path.read_text())
     config["dal"] = {
-        "sources": {capability: ["fixture"] for capability in pins},
+        "sources": {
+            capability: [FIXTURE_PROVIDER_FOR.get(capability, "fixture")] for capability in pins
+        },
         "revisions": pins,
     }
     path.write_text(yaml.safe_dump(config))

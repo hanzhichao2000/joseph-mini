@@ -1,44 +1,149 @@
 """Use admitted session catalogs and directional execution terms in Batch."""
 
+from collections.abc import Mapping
 from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from joseph_dal import ContractBinding, CoverageCell
+from joseph_dal import CoverageCell, is_selector, parse_selector
 
 from joseph_mini.batch_admission import AdmissionState
-from joseph_mini.batch_config import BatchConfig, canonical_physical_product
+from joseph_mini.batch_config import (
+    CONTRACT_OBSERVATION_MIGRATION_ERROR,
+    FUTURES_COSTS_MIGRATION_ERROR,
+    BatchConfig,
+    canonical_physical_product,
+)
 from joseph_mini.batch_providers import BatchError
 from joseph_mini.batch_universe import instruments
 from joseph_mini.capabilities import (
     CONTRACT_OBSERVATION,
+    EXECUTION_TERMS,
     FUTURE_BAR,
     FUTURE_BAR_MINUTE,
     FUTURE_CONTRACT_CATALOG,
 )
 from joseph_mini.futures_terms import FuturesTerms, next_open_bar_end
 
-TERMS = "execution-terms"
-
 
 def validate_strategy(config: BatchConfig, strategy: Any, declaration: Any, timing: str) -> None:
+    from joseph_mini.futures_host import FuturesHost
+
     if declaration is None or timing not in ("same_close", "next_open"):
         raise BatchError(
-            "dal.futures_v2 supports same_close or intraday next_open weight strategies"
+            "futures execution supports same_close or intraday next_open weight strategies"
         )
+    names = instruments(strategy)
+    is_host = isinstance(strategy, FuturesHost)
     if (
-        len(instruments(strategy)) != 1
-        or canonical_physical_product(strategy.primary_instrument) is None
-        or callable(getattr(strategy, "decide_composite", None))
+        not names
+        or any(canonical_physical_product(name) is None and not is_selector(name) for name in names)
+        or (
+            not is_host
+            and (len(names) != 1 or callable(getattr(strategy, "decide_composite", None)))
+        )
     ):
-        raise BatchError("dal.futures_v2 requires a single fixed physical futures contract")
+        raise BatchError(
+            "futures execution requires a single fixed physical futures contract or selector"
+        )
     if declaration.clock == FUTURE_BAR:
-        raise BatchError("dal.futures_v2 requires an intraday decision clock")
+        raise BatchError("futures execution requires an intraday decision clock")
     if CONTRACT_OBSERVATION in config.dal.sources:
-        raise BatchError("dal.futures_v2 uses future-bar instead of contract-observation")
-    if TERMS not in config.dal.sources:
-        raise BatchError(f"dal.futures_v2 requires a source for {TERMS}")
+        raise BatchError(
+            "futures execution uses future-bar instead of contract-observation; "
+            f"{CONTRACT_OBSERVATION_MIGRATION_ERROR}"
+        )
+    if EXECUTION_TERMS not in config.dal.sources:
+        raise BatchError(
+            f"futures execution requires a source for {EXECUTION_TERMS}; {FUTURES_COSTS_MIGRATION_ERROR}"
+        )
+
+
+def _host_opening_cutoffs(
+    planned: Any,
+    state: AdmissionState,
+    work_dir: Path,
+    cache_dir: Path | None,
+    days: set[date],
+    physical: dict[date, set[str]] | None = None,
+    decisions: Mapping[date, datetime] | None = None,
+) -> dict[Any, datetime]:
+    """Bound every possible host leg by an admitted physical opening bar.
+
+    With ``decisions`` (each day's first necessary decision point) every leg must carry
+    a complete bar by that point. A bar opening exactly at
+    the decision point is the next bar and cannot stand in for a missing first bar, so
+    the day's first visible bar is never assumed to be the right one. Night sessions and
+    asynchronous opens keep their own earlier first bar; no clock time is invented.
+    """
+    from joseph_mini.batch import _merged_events
+
+    if planned.settings.timing != "next_open" or not days:
+        return {}
+    names = instruments(planned.strategy)
+    selector_products = {parse_selector(name)[0] for name in names if is_selector(name)}
+    fixed = {name for name in names if not is_selector(name)}
+    cells: set[CoverageCell] = set()
+    for day in days:
+        roster = (
+            state.catalog_roster(
+                day,
+                tuple(sorted(selector_products)),
+                work_dir=work_dir / "open-roster" / day.isoformat(),
+                cache_dir=cache_dir,
+            )
+            if selector_products and physical is None
+            else {}
+        )
+        symbols = (
+            physical.get(day, set())
+            if physical is not None
+            else (fixed | set().union(*roster.values()) if roster else fixed)
+        )
+        cells.update(
+            CoverageCell(FUTURE_BAR_MINUTE, day, name, planned.minute_interval) for name in symbols
+        )
+    if not cells:
+        raise BatchError("missing execution bars for futures host")
+    _, admitted = state.admit_cached(
+        FUTURE_BAR_MINUTE,
+        cells,
+        work_dir=work_dir / "opening-bars",
+        cache_dir=cache_dir,
+        allow_manifest_subset=True,
+        context=state.bar_context(cells, (*getattr(planned.strategy, "warmup_dates", ()), *days)),
+    )
+    opens: dict[Any, datetime] = {}
+    seen: set[CoverageCell] = set()
+    with closing(_merged_events(FUTURE_BAR_MINUTE, admitted, cells)) as stream:
+        for _, row in stream:
+            day = date.fromisoformat(str(row["day"]))
+            symbol = str(row.get("symbol") or "")
+            cell = CoverageCell(FUTURE_BAR_MINUTE, day, symbol, planned.minute_interval)
+            if cell not in cells:
+                continue
+            try:
+                stamp = next_open_bar_end(row)
+            except ValueError as exc:
+                raise BatchError(str(exc)) from exc
+            interval = row.get("interval", planned.minute_interval)
+            if (
+                type(interval) is not int
+                or interval != planned.minute_interval
+                or interval <= 0
+                or row.get("_point_observation")
+            ):
+                raise BatchError(f"invalid opening bar for {symbol} on {day}")
+            start = stamp - timedelta(minutes=interval)
+            key = (day, symbol) if physical is not None else day
+            opens[key] = min(opens.get(key, start), start)
+            if decisions is None or day not in decisions or stamp <= decisions[day]:
+                seen.add(cell)
+    if missing := cells - seen:
+        cell = min(missing, key=lambda item: (item.day, item.symbol))
+        raise BatchError(f"missing opening bar for {cell.symbol} on {cell.day}")
+    return opens
 
 
 def _overnight_opens(
@@ -55,7 +160,19 @@ def _overnight_opens(
         return {}
     required = days - {min(days)}
     symbol = planned.strategy.primary_instrument
-    cells = planned.demands.get(FUTURE_BAR_MINUTE, set())
+    selector_product = parse_selector(symbol)[0] if is_selector(symbol) else None
+    cells = set(planned.demands.get(FUTURE_BAR_MINUTE, set()))
+    if selector_product is not None:
+        cells = {
+            CoverageCell(FUTURE_BAR_MINUTE, day, contract, planned.minute_interval)
+            for day in days
+            for contract in state.catalog_roster(
+                day,
+                (selector_product,),
+                work_dir=work_dir / "open-roster" / day.isoformat(),
+                cache_dir=cache_dir,
+            ).get(selector_product, set())
+        }
     if not cells:
         raise BatchError(f"missing execution bars for {symbol}")
     _, admitted = state.admit_cached(
@@ -69,7 +186,10 @@ def _overnight_opens(
     opens: dict[date, datetime] = {}
     with closing(_merged_events(FUTURE_BAR_MINUTE, admitted, cells)) as stream:
         for _, row in stream:
-            if row.get("symbol") != symbol:
+            if selector_product is not None:
+                if canonical_physical_product(str(row.get("symbol") or "")) != selector_product:
+                    continue
+            elif row.get("symbol") != symbol:
                 continue
             day = date.fromisoformat(str(row["day"]))
             if day not in days:
@@ -95,6 +215,129 @@ def _overnight_opens(
     return opens
 
 
+class _HostMemberTerms(FuturesTerms):
+    """Admit only the selected and actually obligated contracts of each session."""
+
+    def __init__(
+        self,
+        planned: Any,
+        margin_class: str,
+        state: AdmissionState,
+        work_dir: Path,
+        cache_dir: Path | None,
+        provenance: list[dict[str, Any]],
+    ) -> None:
+        super().__init__([], [], margin_class, timezone=planned.strategy.timezone)
+        self.planned, self.state, self.work_dir = planned, state, work_dir
+        self.cache_dir, self.provenance = cache_dir, provenance
+        self._prepared_maturities: dict[str, tuple[date, date]] = {}
+
+    def prepare_candidates(self, day: date) -> set[str]:
+        return {
+            symbol
+            for symbol, (first, maturity) in self._prepared_maturities.items()
+            if first < day <= maturity
+        }
+
+    def admit_day(self, day: date, symbols: set[str], cutoff: datetime) -> None:
+        from joseph_dal import PhysicalMemberDemand
+
+        if not symbols:
+            return
+        if cutoff.utcoffset() is None:
+            raise BatchError(f"missing decision clock for futures terms on {day}")
+        opens = _host_opening_cutoffs(
+            self.planned,
+            self.state,
+            self.work_dir / day.isoformat(),
+            self.cache_dir,
+            {day},
+            {day: symbols},
+            decisions={day: cutoff},
+        )
+        if any(stamp > cutoff for stamp in opens.values()):
+            raise BatchError(f"opening bar is later than the decision clock on {day}")
+        members = []
+        for symbol in sorted(symbols):
+            product = canonical_physical_product(symbol)
+            if product is None:
+                raise BatchError(f"invalid physical contract {symbol}")
+            effective = min(cutoff, opens.get((day, symbol), cutoff))
+            members.append(PhysicalMemberDemand(day, product, symbol, effective))
+        request_cutoff = max(member.cutoff for member in members)
+        cells = {CoverageCell(EXECUTION_TERMS, day, None)}
+        try:
+            admitted = self.state._admit_raw(
+                {EXECUTION_TERMS: cells},
+                self.work_dir / day.isoformat() / "terms",
+                cache_dir=self.cache_dir,
+                context=self.state.context_for(
+                    {day}, instrument_kind="futures", cutoff=request_cutoff
+                ),
+                physical_member_demands=tuple(members),
+            )
+            window = admitted.window(EXECUTION_TERMS)
+            self.provenance.append(
+                self.state.read_provenance(EXECUTION_TERMS, window.provider_id, window.result)
+            )
+            terms_rows = list(window.events())
+            for member in members:
+                proof = admitted.physical_member_proofs[
+                    (day, member.product, member.symbol, member.cutoff)
+                ]
+                previous = self._prepared_maturities.get(member.symbol)
+                self._prepared_maturities[member.symbol] = (
+                    min(day, previous[0]) if previous else day,
+                    proof.maturity_date,
+                )
+                row = {
+                    name: getattr(proof, name)
+                    for name in (
+                        "day",
+                        "product",
+                        "symbol",
+                        "listing_date",
+                        "maturity_date",
+                        "multiplier",
+                        "tick_size",
+                    )
+                }
+                self.provenance.append(
+                    {
+                        "capability": FUTURE_CONTRACT_CATALOG,
+                        "physical_member": {
+                            "day": day.isoformat(),
+                            "product": member.product,
+                            "symbol": member.symbol,
+                            "cutoff": member.cutoff.isoformat(),
+                            "source": proof.source,
+                            "revision_id": proof.revision_id,
+                            "content_digest": proof.content_digest,
+                            "known_at": (
+                                proof.known_at.isoformat() if proof.known_at is not None else None
+                            ),
+                            "field_clocks": {
+                                k: v.isoformat() for k, v in proof.field_clocks.items()
+                            },
+                        },
+                    }
+                )
+                row["field_known_at"] = dict(proof.field_clocks)
+                if proof.known_at is not None:
+                    row["known_at"] = proof.known_at
+                self._catalog[(day, member.symbol)] = [row]
+                self._terms[(day, member.symbol)] = [
+                    r for r in terms_rows if r.get("symbol") == member.symbol
+                ]
+            self._opening_cutoffs.update(opens)
+            for member in members:
+                self.validate(day, member.symbol, member.cutoff)
+        except BatchError:
+            raise
+        except Exception as exc:
+            raise BatchError(f"physical execution terms admission failed on {day}: {exc}") from exc
+
+
 def admit_terms(
     planned: Any,
     margin_class: str,
@@ -106,72 +349,98 @@ def admit_terms(
     cost_cells: set[CoverageCell],
 ) -> FuturesTerms:
     from joseph_mini.batch import _merged_events
+    from joseph_mini.futures_host import FuturesHost
 
     days = {cell.day for cell in cost_cells if cell.day is not None}
-    config = state.config
+    if (
+        isinstance(planned.strategy, FuturesHost)
+        and state.config.dal.manifest is not None
+        and any(is_selector(name) for name in instruments(planned.strategy))
+    ):
+        return _HostMemberTerms(planned, margin_class, state, work_dir, cache_dir, provenance)
     strategy = planned.strategy
-    opens = _overnight_opens(planned, state, work_dir, cache_dir, days)
-    symbols = instruments(strategy)
+    opens = (
+        (
+            _host_opening_cutoffs(planned, state, work_dir, cache_dir, days)
+            if isinstance(planned.strategy, FuturesHost)
+            else _overnight_opens(planned, state, work_dir, cache_dir, days)
+        )
+        if planned.declaration is not None
+        else {day: at for day, at in cutoffs.items() if at is not None}
+    )
+    if planned.declaration is None:
+        primary = getattr(strategy, "primary_instrument", None)
+        symbols = tuple(
+            sorted(
+                {
+                    symbol
+                    for symbol in (
+                        primary,
+                        *(cell.symbol for cells in planned.demands.values() for cell in cells),
+                    )
+                    if isinstance(symbol, str) and canonical_physical_product(symbol) is not None
+                }
+            )
+        )
+    else:
+        symbols = instruments(strategy)
     by_product: dict[str, tuple[str, ...]] = {}
     for symbol in symbols:
-        product = canonical_physical_product(symbol)
-        if product is None:
-            raise BatchError("dal.futures_v2 requires fixed physical futures contracts")
-        by_product[product] = (*by_product.get(product, ()), symbol)
-    binding = ContractBinding(
-        {(product, day): contracts for product, contracts in by_product.items() for day in days}
-    )
-    cat_cells = {
-        CoverageCell(FUTURE_CONTRACT_CATALOG, day, product)
-        for product, day in binding.by_product_day
-    }
-    term_cells = {CoverageCell(TERMS, day, None) for day in days}
-    demands = {FUTURE_CONTRACT_CATALOG: cat_cells, TERMS: term_cells}
-    admitted: dict[str, tuple[str, Any]] = {}
-    if TERMS in (config.dal.lake_snapshots or {}):
-        # DAL binds each session's contracts from the pinned catalog in the same request.
-        admitted = state.admit_group(
-            demands,
-            work_dir / TERMS,
-            cache_dir=cache_dir,
-            context=state.context_for(
-                days, instrument_kind="futures", catalog_products=frozenset(by_product)
-            ),
+        product = (
+            parse_selector(symbol)[0] if is_selector(symbol) else canonical_physical_product(symbol)
         )
-    for capability, cells in demands.items():
-        if capability not in admitted:
-            admitted[capability] = state.admit_cached(
-                capability,
-                cells,
-                work_dir=work_dir / capability,
-                cache_dir=cache_dir,
-                context=state.context_for(
-                    days,
-                    instrument_kind="futures",
-                    contract_binding=binding if capability == TERMS else None,
-                ),
-                allow_manifest_subset=True,
-            )
-    rows = {}
-    for capability, cells in demands.items():
-        provider, result = admitted[capability]
-        provenance.append(state.read_provenance(capability, provider, result))
-        with closing(_merged_events(capability, result, cells)) as stream:
-            rows[capability] = [row for _, row in stream]
+        if product is None:
+            raise BatchError("futures execution requires physical futures contracts or selectors")
+        by_product[product] = (*by_product.get(product, ()), symbol)
+    is_host = isinstance(strategy, FuturesHost)
+    groups = [{day} for day in sorted(days)] if is_host else [days]
+    rows: dict[str, list[Any]] = {FUTURE_CONTRACT_CATALOG: []}
+    rows[EXECUTION_TERMS] = []
+    for group in groups:
+        demands = {
+            FUTURE_CONTRACT_CATALOG: {
+                CoverageCell(FUTURE_CONTRACT_CATALOG, day, product)
+                for product in by_product
+                for day in group
+            }
+        }
+        demands[EXECUTION_TERMS] = {CoverageCell(EXECUTION_TERMS, day, None) for day in group}
+        context_options: dict[str, Any] = {
+            "instrument_kind": "futures",
+            "catalog_products": frozenset(by_product),
+        }
+        path = work_dir / EXECUTION_TERMS
+        if is_host:
+            (day,) = group
+            cutoff = cutoffs.get(day)
+            if cutoff is None or cutoff.utcoffset() is None:
+                raise BatchError(f"missing decision clock for futures terms on {day}")
+            context_options["cutoff"] = min(cutoff, opens.get(day, cutoff))
+            path /= day.isoformat()
+        admitted = state.admit_group(
+            demands, path, cache_dir=cache_dir, context=state.context_for(group, **context_options)
+        )
+        for capability, cells in demands.items():
+            provider, preflight = admitted[capability]
+            provenance.append(state.read_provenance(capability, provider, preflight))
+            with closing(_merged_events(capability, preflight, cells)) as stream:
+                rows[capability].extend(row for _, row in stream)
     try:
-        result = FuturesTerms(
+        terms = FuturesTerms(
             rows[FUTURE_CONTRACT_CATALOG],
-            rows[TERMS],
+            rows[EXECUTION_TERMS],
             margin_class,
             timezone=strategy.timezone,
             opening_cutoffs=opens,
         )
-        for day in sorted(days):
-            cutoff = cutoffs.get(day)
-            if cutoff is None:
-                raise BatchError(f"missing decision clock for futures terms on {day}")
-            for symbol in symbols:
-                result.validate(day, symbol, cutoff)
-        return result
+        physical_symbols = tuple(symbol for symbol in symbols if not is_selector(symbol))
+        if physical_symbols:
+            for day in sorted(days):
+                cutoff = cutoffs.get(day)
+                if cutoff is None:
+                    raise BatchError(f"missing decision clock for futures terms on {day}")
+                for symbol in physical_symbols:
+                    terms.validate(day, symbol, cutoff)
+        return terms
     except ValueError as exc:
         raise BatchError(str(exc)) from exc

@@ -1,90 +1,101 @@
+from types import SimpleNamespace
+
 import pytest
 from joseph_alpha._composite_strategy import CompositeWeightStrategy
-from test_batch_universe_wiring import (
-    _activate_selector_fixture,
-    _selector_config,
-    _selector_data_with_null_on,
+from test_fixed_composite import (
+    CUTOFF,
+    DAY,
+    PREV,
+    _canonical_rows,
+    _catalogs,
+    _execute,
+    _replay,
+    _SelectorPlugin,
+    _signals,
 )
-from test_batch_weights import env_builder, run
+
+from joseph_mini.batch_weight_replay import WeightReplayPlanner
+from joseph_mini.portfolio import EpisodeSizing
+from joseph_mini.weights import WeightDecision, WeightReplay, WeightStrategyError
 
 
-def install_composite(monkeypatch, first="CFFEX.IF%1", second="CFFEX.IF%2"):
-    import weight_stub
-
-    def decide_composite(self, stamp, view):
-        weights = self.decide(stamp, view)
-        if not weights:
-            return []
-        row = dict(self.decisions[-1])
-        row["decision_id"] = (
-            row["decision_id"].split("#")[0]
-            + "#"
-            + str(sum(item["trading_date"] == row["trading_date"] for item in self.decisions))
-        )
-        self.decisions.append(row)
-        return [
-            {"signal": "first", "as_of": stamp, "selector": first, "weight": 0.3},
-            {"signal": "second", "as_of": stamp, "selector": second, "weight": 0.2},
-        ]
-
-    monkeypatch.setattr(weight_stub.WeightStub, "decide_composite", decide_composite, raising=False)
-    monkeypatch.setattr(
-        weight_stub.WeightStub,
-        "build_composite_targets",
-        CompositeWeightStrategy.build_composite_targets,
-        raising=False,
+def test_two_selectors_resolve_and_keep_one_account():
+    replay = _replay()
+    replay.prepare_snapshot(
+        DAY, PREV, CUTOFF, "CFFEX.IF%1", _SelectorPlugin({"CFFEX.IF%1": "CFFEX.IF2502"}), {}, {}
     )
-    monkeypatch.setattr(
-        weight_stub.WeightStub, "additional_instruments", ("CFFEX.IF%2",), raising=False
+    replay.prepare_snapshot(
+        DAY, PREV, CUTOFF, "CFFEX.IF%2", _SelectorPlugin({"CFFEX.IF%2": "CFFEX.IF2503"}), {}, {}
     )
-
-
-def test_actual_batch_resolves_two_selectors_and_keeps_one_account(tmp_path, monkeypatch):
-    build = env_builder(tmp_path, monkeypatch)
-    _activate_selector_fixture(monkeypatch)
-    install_composite(monkeypatch)
-    path = _selector_config(build, _selector_data_with_null_on(None))
-    result = run(tmp_path, path)
-    entries = result.run["strategies"][0]["universe"]
-    assert {entry["contract"] for entry in entries} == {"CFFEX.IF2502", "CFFEX.IF2503"}
-    assert {receipt["selector"] for entry in entries for receipt in entry["receipts"]} == {
+    plan = replay.plan(
+        DAY,
+        [WeightDecision(CUTOFF, (), _signals(("CFFEX.IF%1", 0.3), ("CFFEX.IF%2", 0.2)))],
+        (),
+    )
+    assert {entry["contract"] for entry in replay.universe} == {
+        "CFFEX.IF2502",
+        "CFFEX.IF2503",
+    }
+    assert {receipt["selector"] for entry in replay.universe for receipt in entry["receipts"]} == {
         "CFFEX.IF%1",
         "CFFEX.IF%2",
     }
-    fills = result.instances["strategy-1"].tables["fills"].to_pylist()
-    assert {fill["symbol"] for fill in fills} == {"CFFEX.IF2502", "CFFEX.IF2503"}
-    assert len(result.run["account_daily"]) == 2
-    assert [row["fees"] for row in result.run["account_daily"]] == pytest.approx([150, 0])
-    assert [row["equity"] for row in result.run["account_daily"]] == pytest.approx(
-        [2_999_850, 2_999_850]
-    )
+    _engine, result = _execute(plan)
+    fills = result.fills
     assert sorted(
-        (fill["symbol"], fill["fill_quantity"], fill["fee"])
-        for fill in fills
-        if fill["offset"] == "OPEN"
-    ) == [("CFFEX.IF2502", 1, 90), ("CFFEX.IF2503", pytest.approx(2 / 3), 60)]
+        (f.symbol, pytest.approx(f.fill_quantity), pytest.approx(f.fee)) for f in fills
+    ) == sorted(
+        [
+            ("CFFEX.IF2502", pytest.approx(1.0), pytest.approx(90.0)),
+            ("CFFEX.IF2503", pytest.approx(2 / 3), pytest.approx(60.0)),
+        ]
+    )
+    assert sum(f.fee for f in fills) == pytest.approx(150.0)
+    assert result.capital == pytest.approx(2_999_850.0)
 
 
-def test_snapshot_set_is_rolled_back_if_second_resolution_fails(tmp_path, monkeypatch):
-    from joseph_mini.weights import WeightReplay, WeightStrategyError
+def test_snapshot_set_is_rolled_back_if_second_resolution_fails():
+    replay = _replay()
+    planner = object.__new__(WeightReplayPlanner)
+    planner.strategy = SimpleNamespace(
+        primary_instrument="CFFEX.IF%1",
+        additional_instruments=("CFFEX.IF%2",),
+        products=("CFFEX.IF",),
+        decide_composite=lambda *args, **kwargs: [],
+    )
+    planner.calendar = (PREV, DAY)
+    planner.replay = replay
+    planner.provenance = []
+    planner.current_snapshots = {}
 
-    build = env_builder(tmp_path, monkeypatch)
-    _activate_selector_fixture(monkeypatch)
-    install_composite(monkeypatch)
-    path = _selector_config(build, _selector_data_with_null_on(None))
-    saved = []
-    original = WeightReplay.prepare_snapshot
-
-    def broken(self, day, previous_day, cutoff, selector, plugin, inputs, config):
-        saved.append(self)
+    def resolve_one(day, previous_day, cutoff, selector, catalogs):
         if selector.endswith("%2"):
+            replay.prepare_snapshot(
+                day,
+                previous_day,
+                cutoff,
+                "CFFEX.IF%1",
+                _SelectorPlugin({"CFFEX.IF%1": "CFFEX.IF2502"}),
+                {},
+                {},
+            )
             raise WeightStrategyError("synthetic second selector failure")
-        return original(self, day, previous_day, cutoff, selector, plugin, inputs, config)
 
-    monkeypatch.setattr(WeightReplay, "prepare_snapshot", broken)
-    with pytest.raises(Exception, match="synthetic second selector failure"):
-        run(tmp_path, path)
-    assert saved and not saved[0]._daily_snapshots and not saved[0]._selector_snapshots
+    planner._resolve_one = resolve_one
+    with pytest.raises(WeightStrategyError, match="synthetic second selector failure"):
+        planner.before_day(DAY, CUTOFF)
+    assert not replay._daily_snapshots and not replay._selector_snapshots
+    assert not planner.current_snapshots and not planner.provenance
+
+
+def _shfe_data():
+    data = _canonical_rows()
+    for capability in ("future-bar", "future-bar-minute"):
+        for row in data[capability]:
+            row["symbol"] = row["symbol"].replace("CFFEX.IF", "SHFE.rb")
+            row["subject"] = "SHFE.rb"
+            row["product"] = "SHFE.rb"
+    return data
 
 
 @pytest.mark.parametrize(
@@ -96,36 +107,51 @@ def test_snapshot_set_is_rolled_back_if_second_resolution_fails(tmp_path, monkey
         ("SHFE.rb2502", "SHFE.rb2503", False),
     ],
 )
-def test_explicit_duplicate_products_resolve_and_net(
-    tmp_path, monkeypatch, first, second, same_contract
-):
-    import yaml
-    from test_batch_universe_wiring import _shfe_selector_data
-
-    build = env_builder(tmp_path, monkeypatch)
-    _activate_selector_fixture(monkeypatch)
-    install_composite(monkeypatch, first, second)
-    data = _shfe_selector_data()
-    path = _selector_config(build, data)
-    config = yaml.safe_load(path.read_text())
-    config["strategies"][0]["params"] = {}
-    config["accounts"][0]["fractional_diagnostic"] = False
-    config["accounts"][0]["initial_capital"] = 9_000_000
-    config["universe"] = {
-        "allow_duplicate_products": True,
-        "symbols": [{"symbol": first}, {"symbol": second}],
+def test_explicit_duplicate_products_resolve_and_net(tmp_path, first, second, same_contract):
+    mappings = {
+        "SHFE.rb%1": "SHFE.rb2503",
+        "SHFE.rb*1": "SHFE.rb2503",
+        "SHFE.rb@1": "SHFE.rb2502",
     }
-    path.write_text(yaml.safe_dump(config))
-    result = run(tmp_path, path)
-    entries = result.run["strategies"][0]["universe"]
-    assert {r["selector"] for e in entries for r in e["receipts"]} == {first, second}
-    fills = result.instances["strategy-1"].tables["fills"].to_pylist()
-    opened = [f for f in fills if f["offset"] == "OPEN"]
-    expected = {"SHFE.rb2503"} if same_contract else {"SHFE.rb2502", "SHFE.rb2503"}
-    assert {f["symbol"] for f in opened} == expected
-    assert len(opened) == len(expected)
-    expected_quantities = (
-        {"SHFE.rb2503": 5} if same_contract else {"SHFE.rb2502": 3, "SHFE.rb2503": 2}
+    plugin = _SelectorPlugin(mappings)
+    catalogs = _catalogs(
+        tmp_path,
+        product="SHFE.rb",
+        symbols=("SHFE.rb2502", "SHFE.rb2503"),
     )
-    assert {f["symbol"]: f["fill_quantity"] for f in opened} == expected_quantities
-    assert sum(f["fee"] for f in opened) == pytest.approx(450)
+    replay = WeightReplay(
+        ("SHFE.rb",),
+        "Asia/Shanghai",
+        EpisodeSizing(3_000_000),
+        3_000_000,
+        "s1",
+        CompositeWeightStrategy(),
+        instance="s1",
+    )
+    replay.allocation.share(1)
+    bars = replay.load(_shfe_data(), [DAY])
+    replay.retain_bar_window(DAY, 0, [DAY], bars)
+    for name in (first, second):
+        inputs = (
+            {"fixed_catalogs": catalogs}
+            if "%" not in name and "*" not in name and "@" not in name
+            else {}
+        )
+        replay.prepare_snapshot(DAY, PREV, CUTOFF, name, plugin, inputs, {})
+
+    plan = replay.plan(
+        DAY,
+        [WeightDecision(CUTOFF, (), _signals((first, 0.3), (second, 0.2)))],
+        (),
+    )
+    opened = list(plan.opportunities)
+    if same_contract:
+        assert {item[0] for item in opened} == {"SHFE.rb2503"} and len(opened) == 1
+    else:
+        assert {item[0] for item in opened} == {"SHFE.rb2502", "SHFE.rb2503"} and len(opened) == 2
+    quantities = {item[0]: item[1] for item in opened}
+    if same_contract:
+        assert quantities["SHFE.rb2503"] == pytest.approx(5 / 3)
+    else:
+        assert quantities["SHFE.rb2502"] == pytest.approx(1.0)
+        assert quantities["SHFE.rb2503"] == pytest.approx(2 / 3)

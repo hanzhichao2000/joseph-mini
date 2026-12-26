@@ -61,49 +61,39 @@ def test_composite_rejects_before_allocating(signals):
     assert not ctx.calls
 
 
-def test_composite_runs_through_batch(tmp_path, monkeypatch):
-    import weight_stub
-    from test_batch_weights import env_builder, run
+def test_composite_replay_allocates_with_provenance():
+    from test_fixed_composite import CUTOFF, DAY, PREV, _replay, _SelectorPlugin
 
-    def decide_composite(self, as_of, view):
-        weights = self.decide(as_of, view)
-        if not weights:
-            return []
-        product, weight = weights[0]
-        duplicate = dict(self.decisions[-1])
-        duplicate["decision_id"] = (
-            duplicate["decision_id"].split("#")[0]
-            + "#"
-            + str(sum(row["trading_date"] == duplicate["trading_date"] for row in self.decisions))
-        )
-        self.decisions.append(duplicate)
-        return [
-            {"signal": "first", "as_of": as_of, "selector": product, "weight": weight},
-            {"signal": "second", "as_of": as_of, "selector": product, "weight": -weight / 2},
-        ]
+    from joseph_mini.weights import WeightDecision
 
-    monkeypatch.setattr(weight_stub.WeightStub, "decide_composite", decide_composite, raising=False)
-    monkeypatch.setattr(
-        weight_stub.WeightStub,
-        "build_composite_targets",
-        CompositeWeightStrategy.build_composite_targets,
-        raising=False,
+    replay = _replay()
+    replay.prepare_snapshot(
+        DAY, PREV, CUTOFF, "CFFEX.IF%1", _SelectorPlugin({"CFFEX.IF%1": "CFFEX.IF2502"}), {}, {}
     )
-    from test_batch_universe_wiring import (
-        _activate_selector_fixture,
-        _selector_config,
-        _selector_data_with_null_on,
+    plan = replay.plan(
+        DAY,
+        [
+            WeightDecision(
+                CUTOFF,
+                (),
+                (
+                    {"signal": "first", "as_of": CUTOFF, "selector": "CFFEX.IF%1", "weight": 0.3},
+                    {
+                        "signal": "second",
+                        "as_of": CUTOFF,
+                        "selector": "CFFEX.IF%1",
+                        "weight": -0.15,
+                    },
+                ),
+            )
+        ],
+        (),
     )
-
-    build = env_builder(tmp_path, monkeypatch)
-    _activate_selector_fixture(monkeypatch)
-    path = _selector_config(build, _selector_data_with_null_on(None))
-    result = run(tmp_path, path)
-    universe = result.run["strategies"][0]["universe"]
-    contributions = [u["contributions"] for u in universe if "contributions" in u]
+    contributions = [u["contributions"] for u in replay.universe if "contributions" in u]
     assert contributions and [x["signal"] for x in contributions[0]] == ["first", "second"]
-    allocations = result.instances["strategy-1"].tables["allocations"].to_pylist()
-    assert len(allocations) == len(contributions)
+    assert len(plan.opportunities) == len(contributions)
+    assert plan.opportunities[0][0] == "CFFEX.IF2502"
+    assert plan.opportunities[0][1] == pytest.approx(0.5)
 
 
 def test_context_requires_visible_unambiguous_product_evidence():

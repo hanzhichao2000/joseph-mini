@@ -16,6 +16,8 @@ from joseph_dal import (
     publish_revision,
 )
 from joseph_dal.coverage import CatalogCompleteness, Coverage
+from joseph_dal.row_provider import RowFetchResult, RowProviderSpec
+from joseph_dal.schemas import default_registry
 from weight_stub import WeightStub
 
 SOURCE = "canonicalfixture"
@@ -184,7 +186,7 @@ def make_data(
                     "close": 3000.0,
                 }
             )
-        known = datetime.combine(day, time(7, 0), tzinfo=UTC)
+        known = datetime.combine(day, time(1, 0), tzinfo=UTC)
         known_iso = known.isoformat()
         for symbol, interest in ((PRIMARY, 2000.0), (OTHER, 1000.0)):
             catalog.append(
@@ -197,9 +199,18 @@ def make_data(
                     "known_at": known_iso,
                     "listing_date": "2024-06-01",
                     "maturity_date": "2025-02-21",
+                    "multiplier": 300.0,
+                    "tick_size": 0.2,
                     "field_known_at": {
                         name: known_iso
-                        for name in ("symbol", "product", "listing_date", "maturity_date")
+                        for name in (
+                            "symbol",
+                            "product",
+                            "listing_date",
+                            "maturity_date",
+                            "multiplier",
+                            "tick_size",
+                        )
                     },
                 }
             )
@@ -221,10 +232,255 @@ def make_data(
         "future-bar-minute": minute_bars,
         "execution-costs": costs,
         CATALOG_CAPABILITY: catalog,
+        "execution-terms": _default_terms_rows(trading),
         OBSERVATION_CAPABILITY: observations,
         DAILY_SIGNAL_CAPABILITY: daily_signal,
         FUTURES_OPEN_CAPABILITY: futures_open,
     }
+
+
+TERMS_CAPABILITY = "execution-terms"
+BAR_PROVIDER = "canon-future-bar"
+CAT_PROVIDER = "canon-catalog"
+TERMS_PROVIDER = "canon-terms"
+V2_BASE_CAPABILITIES = (
+    "trading-calendar",
+    "example-bars",
+    "future-bar-minute",
+    "future-bar",
+    TERMS_CAPABILITY,
+)
+
+
+def canonical_sources(*extra: str, exclude=()) -> dict[str, list[str]]:
+    provider_for = {
+        "future-bar": BAR_PROVIDER,
+        CATALOG_CAPABILITY: CAT_PROVIDER,
+        TERMS_CAPABILITY: TERMS_PROVIDER,
+    }
+    caps = dict.fromkeys((*V2_BASE_CAPABILITIES, CATALOG_CAPABILITY, *extra))
+    return {cap: [provider_for.get(cap, SOURCE)] for cap in caps if cap not in exclude}
+
+
+def _default_terms_rows(days):
+    rows = []
+    schema = default_registry().for_capability(TERMS_CAPABILITY)
+    for day in days:
+        stamp = shanghai(day, "09:00")
+        for symbol in (PRIMARY, OTHER):
+            row = dict.fromkeys(schema.fields, 0.0)
+            row.update(
+                day=day.isoformat(),
+                symbol=symbol,
+                subject=None,
+                effective_from=day.isoformat(),
+                effective_to=day.isoformat(),
+                rate=0.0001,
+                fixed_per_lot=0.0,
+                close_rate=0.0001,
+                close_today_rate=0.0001,
+                close_fixed_per_lot=0.0,
+                close_today_fixed_per_lot=0.0,
+                margin_rate_long=0.1,
+                margin_rate_short=0.1,
+                hedge_margin_rate_long=0.1,
+                hedge_margin_rate_short=0.1,
+                timestamp=stamp,
+                known_at=stamp,
+                field_known_at=dict.fromkeys(schema.fields, stamp),
+            )
+            rows.append(row)
+    return rows
+
+
+def _dt(value):
+    if value is None or isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(str(value))
+
+
+def _d(value):
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    return date.fromisoformat(str(value)[:10])
+
+
+def _typed_row(row, cat=False):
+    out = dict(row)
+    for key in ("day", "listing_date", "maturity_date", "effective_from", "effective_to"):
+        if key in out and out[key] is not None:
+            out[key] = _d(out[key])
+    for key in ("timestamp", "known_at"):
+        if key in out:
+            out[key] = _dt(out[key])
+    if isinstance(out.get("field_known_at"), dict):
+        out["field_known_at"] = {k: _dt(v) for k, v in out["field_known_at"].items()}
+        if cat:
+            out["field_known_at"].setdefault("symbol", out["known_at"])
+    if isinstance(out.get("availability"), dict):
+        out["availability"] = {k: _dt(v) for k, v in out["availability"].items()}
+    return out
+
+
+def _row_day(row):
+    return _d(row["day"])
+
+
+def _bar_cell_key(row):
+    return CoverageCell("future-bar", _row_day(row), row.get("subject"))
+
+
+def _cat_cell_key(row):
+    return CoverageCell(CATALOG_CAPABILITY, _row_day(row), row["product"])
+
+
+def _term_cell_key(row):
+    return CoverageCell(TERMS_CAPABILITY, _row_day(row), row.get("subject"))
+
+
+def _canon_fetch(capability):
+    def fetch(cells):
+        log_path = os.environ.get(CALLS_ENV)
+        if log_path:
+            entry = {
+                "capability": capability,
+                "days": sorted({cell.day.isoformat() for cell in cells if cell.day is not None}),
+                "cells": len(cells),
+                "subjects": sorted({cell.symbol for cell in cells if cell.symbol is not None}),
+            }
+            with Path(log_path).open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(entry, sort_keys=True) + "\n")
+        data = json.loads(Path(os.environ[DATA_ENV]).read_text(encoding="utf-8"))
+        dataset = data.get(capability, [])
+        if capability == CATALOG_CAPABILITY:
+            rows = []
+            clocks = {}
+            for raw in dataset:
+                cell = CoverageCell(capability, _row_day(raw), raw["product"])
+                if cell not in cells:
+                    continue
+                row = dict(raw)
+                row.setdefault("multiplier", 300.0)
+                row.setdefault("tick_size", 0.2)
+                fka = dict(row.get("field_known_at") or {})
+                known = row.get("known_at") or row.get("timestamp")
+                for name in ("product", "listing_date", "maturity_date"):
+                    fka.setdefault(name, known)
+                row["field_known_at"] = fka
+                typed = _typed_row(row, cat=True)
+                rows.append(typed)
+                stamp = typed["known_at"]
+                if isinstance(stamp, datetime):
+                    clocks[cell] = max(clocks.get(cell, stamp), stamp)
+            rows.sort(key=lambda r: (r["day"], r["symbol"]))
+            return RowFetchResult(rows, completeness=clocks)
+        if capability == "future-bar":
+            bar_fields = (
+                "product",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "open_interest",
+                "settle",
+                "amount",
+                "amount_basis",
+            )
+            rows = []
+            seen = set()
+            for cell in sorted(cells, key=lambda item: (item.day, str(item.symbol))):
+                for raw in dataset:
+                    if _row_day(raw) != cell.day or cell.day is None:
+                        continue
+                    symbol = str(raw["symbol"])
+                    target = cell.symbol
+                    if not (
+                        symbol == target
+                        or raw.get("product") == target
+                        or (target and symbol.startswith(target))
+                    ):
+                        continue
+                    if (cell, symbol) in seen:
+                        continue
+                    seen.add((cell, symbol))
+                    known = raw.get("known_at") or raw.get("timestamp")
+                    avail = raw.get("availability") or {}
+                    fka = {
+                        name: _dt(avail.get(name, known))
+                        for name in bar_fields
+                        if avail.get(name, known) is not None
+                    }
+                    candidates = [
+                        v
+                        for v in (raw.get("timestamp"), known, *avail.values())
+                        if isinstance(v, str)
+                    ]
+                    ts = (
+                        max(candidates, key=lambda v: datetime.fromisoformat(v))
+                        if candidates
+                        else known
+                    )
+                    product = str(raw.get("product", PRODUCT))
+                    converted = {name: raw[name] for name in bar_fields if name in raw}
+                    converted.setdefault("amount", 90000000.0)
+                    converted.setdefault("amount_basis", "vendor_reported")
+                    fka.setdefault("amount", _dt(ts))
+                    fka.setdefault("amount_basis", _dt(ts))
+                    fka = {k: v for k, v in fka.items() if v is not None and v <= _dt(ts)}
+                    converted.update(
+                        day=_d(raw["day"]),
+                        symbol=symbol,
+                        subject=cell.symbol,
+                        product=product,
+                        timestamp=_dt(ts),
+                        known_at=_dt(known),
+                        field_known_at=fka,
+                        availability=dict(fka),
+                    )
+                    rows.append(converted)
+            return rows
+        # execution-terms
+        rows = []
+        seen_terms = set()
+        for cell in sorted(cells, key=lambda item: (item.day, str(item.symbol))):
+            binding = current_contract_binding()
+            bound = binding.for_cell(cell) if binding is not None else None
+            for raw in dataset:
+                if _row_day(raw) != cell.day:
+                    continue
+                if bound is not None and raw["symbol"] not in bound:
+                    continue
+                key = (cell, raw["symbol"])
+                if key in seen_terms:
+                    continue
+                seen_terms.add(key)
+                rows.append(_typed_row({**raw, "day": _row_day(raw), "subject": cell.symbol}))
+        return rows
+
+    return fetch
+
+
+def _spec(provider_id, capability, cell_key):
+    schema = default_registry().for_capability(capability)
+    fields = tuple(
+        name
+        for name in schema.fields
+        if name not in schema.conditional_fields or name == "amount_basis"
+    )
+    return RowProviderSpec(
+        provider_id=provider_id,
+        capability_id=capability,
+        fields=fields,
+        pit_fields=tuple(name for name in schema.pit_fields if name in fields),
+        cell_key=cell_key,
+        fetch=_canon_fetch(capability),
+    )
+
+
+_BAR_DAILY_SPEC = _spec(BAR_PROVIDER, "future-bar", _bar_cell_key)
+_CAT_SPEC = _spec(CAT_PROVIDER, CATALOG_CAPABILITY, _cat_cell_key)
+_TERMS_SPEC = _spec(TERMS_PROVIDER, TERMS_CAPABILITY, _term_cell_key)
 
 
 def install_env(tmp_path: Path, monkeypatch, data: dict) -> Path:
@@ -445,5 +701,10 @@ class WarmupWeightStrategy(WeightStub):
         ]
 
 
-DAL_PROVIDERS = {SOURCE: CanonicalFixtureProvider}
+DAL_PROVIDERS = {
+    SOURCE: CanonicalFixtureProvider,
+    BAR_PROVIDER: _BAR_DAILY_SPEC,
+    CAT_PROVIDER: _CAT_SPEC,
+    TERMS_PROVIDER: _TERMS_SPEC,
+}
 STRATEGIES = {"WeightStub": WeightStub, "WarmupWeightStrategy": WarmupWeightStrategy}

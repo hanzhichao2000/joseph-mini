@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from joseph_dal import UniverseSymbolsConfig, parse_selector
 
+from joseph_mini.as_of import _instant, _trading_day
 from joseph_mini.batch_config import (
     BatchConfig,
     ConfigError,
@@ -44,16 +45,33 @@ class SelectorEvidenceError(ValueError):
 
 
 class _Subject:
-    def __init__(self, view: Any, products: tuple[str, ...]):
+    def __init__(
+        self,
+        view: Any,
+        products: tuple[str, ...],
+        clock_subjects: frozenset[str],
+        session_day: date | None = None,
+    ):
         self.view = view
-        self.products = frozenset(products)
+        self.products = frozenset(products) | clock_subjects
         self.verified_clock = view.verified_clock
+        self.session_day = (
+            session_day if session_day is not None else getattr(view, "session_day", None)
+        )
 
     def rows(self, clock: str) -> tuple[Any, ...]:
-        return tuple(r for r in self.view.rows(clock) if r["subject"] in self.products)
+        return tuple(
+            row
+            for row in self.view.rows(clock)
+            if (row.get("subject") or row.get("symbol") or row.get("instrument")) in self.products
+        )
 
     def rows_after(self, clock: str, after: datetime) -> tuple[Any, ...]:
-        return tuple(r for r in self.view.rows_after(clock, after) if r["subject"] in self.products)
+        return tuple(
+            row
+            for row in self.view.rows_after(clock, after)
+            if (row.get("subject") or row.get("symbol") or row.get("instrument")) in self.products
+        )
 
 
 class FuturesHost:
@@ -127,6 +145,7 @@ class FuturesHost:
         # Strategy claims are retained for the replay to verify against admitted inputs.
         self.selector_evidence: dict[str, Any] = {}
         self.held_selectors: set[str] = set()
+        self._clock_grids: dict[str, Mapping[Any, Any]] = {}
 
     @property
     def has_listing_budget(self) -> bool:
@@ -149,6 +168,7 @@ class FuturesHost:
         self._tradable = self._budget = self.universe
         self.selector_evidence.clear()
         self.held_selectors.clear()
+        self._clock_grids.clear()
         for c in self.children.values():
             c.plan(sessions, warmup_sessions)
 
@@ -242,21 +262,25 @@ class FuturesHost:
             return None
         grid: dict[Any, Any] = {}
         fields: set[str] = set()
-        dates: dict[date, Any] = {}
-        for c in self.children.values():
+        subscriptions = {}
+        for key, c in self.children.items():
             requested, required = c.incremental_clock_request()
+            subscriptions[key] = requested
             if {cell.day for cell in requested} != {*self.warmup_dates, *self.sessions}:
                 raise ValueError("incomplete futures clock days")
             for cell, stamps in requested.items():
                 if (
                     cell.day is None
-                    or any(t.astimezone(ZoneInfo(self.timezone)).date() != cell.day for t in stamps)
-                    or cell.symbol != c.products[0]
-                    or dates.setdefault(cell.day, stamps) != stamps
+                    or any(not isinstance(t, datetime) or t.utcoffset() is None for t in stamps)
+                    or cell.capability_id != self.clock
+                    or not isinstance(cell.symbol, str)
+                    or not cell.symbol
+                    or (cell in grid and grid[cell] != stamps)
                 ):
                     raise ValueError("futures clocks do not align")
                 grid[cell] = stamps
             fields.update(required)
+        self._clock_grids = subscriptions
         return grid, fields
 
     def decide(self, as_of: datetime, view: Any) -> Any:
@@ -265,8 +289,16 @@ class FuturesHost:
     def decide_composite(self, as_of: datetime, view: Any) -> list[dict[str, Any]]:
         if view.verified_clock != self.clock:
             raise ValueError("shared portfolio requires verified clock")
+        if _instant(as_of) is None:
+            raise ValueError("shared portfolio requires timezone-aware decision time")
         local = as_of.astimezone(ZoneInfo(self.timezone)).replace(tzinfo=None)
-        day = local.date()
+        sessions = getattr(self, "sessions", ())
+        session_day = getattr(view, "session_day", None)
+        if session_day is None and sessions:
+            raise ValueError("shared portfolio requires a verified session day")
+        day = local.date() if session_day is None else session_day
+        if type(day) is not date or (sessions and day not in sessions):
+            raise ValueError("shared portfolio requires a verified session day")
         if any(self._budget_from.values()) and self._bound_day != day:
             raise ValueError("missing current listing evidence")
         updates = {}
@@ -318,22 +350,75 @@ class FuturesHost:
             return supplied
 
         def publications() -> Any:
+            if not callable(getattr(view, "rows", None)):
+                for key, child in self.children.items():
+                    fallback_subject = _Subject(view, child.products, frozenset(), day)
+                    yield (
+                        key,
+                        child,
+                        fallback_subject,
+                        child.publish(as_of, fallback_subject, strategy_id=key),
+                    )
+                return
+            try:
+                clock_rows = view.rows(self.clock)
+            except (KeyError, ValueError) as exc:
+                raise ValueError("verified clock rows are missing") from exc
+            visible = set()
+            for row in clock_rows:
+                if not isinstance(row, Mapping):
+                    raise TypeError("invalid verified clock row")
+                stamp = _instant(row.get("timestamp"))
+                subject = row.get("subject") or row.get("symbol") or row.get("instrument")
+                if stamp is None or not isinstance(subject, str) or not subject:
+                    continue
+                if _trading_day(row.get("day"), self.clock) == day and stamp == _instant(as_of):
+                    visible.add(subject)
             for key, child in self.children.items():
-                subject = _Subject(view, child.products)
+                requested = self._clock_grids.get(key)
+                if requested is not None:
+                    symbols = {
+                        cell.symbol
+                        for cell, stamps in requested.items()
+                        if cell.day == day
+                        and _instant(as_of) in {_instant(stamp) for stamp in stamps}
+                    }
+                else:
+                    demands = getattr(child, "demands", None)
+                    if not callable(demands):
+                        continue
+                    symbols = {
+                        cell.symbol
+                        for cell in demands(day, day)
+                        if cell.capability_id == self.clock and cell.day == day
+                    }
+                subjects = frozenset(symbol for symbol in symbols if isinstance(symbol, str))
+                if not subjects.intersection(visible):
+                    continue
+                subject = _Subject(view, child.products, subjects, day)
                 yield key, child, subject, child.publish(as_of, subject, strategy_id=key)
 
-        published = publications()
+        entries = list(publications())
+        if not entries:
+            return []
+        touched = {
+            instrument
+            for _, child, _, _ in entries
+            for instrument in (
+                child.primary_instrument,
+                *getattr(child, "additional_instruments", ()),
+            )
+        }
         has_evidence = any(
             callable(getattr(child, "selection_evidence", None)) for child in self.children.values()
         )
-        if has_evidence:
-            entries = list(published)
-            if any(item[3] is None for item in entries) and any(
-                item[3] is not None for item in entries
-            ):
-                raise ValueError("selector strategies require synchronized updates")
-            published = iter(entries)
-        for key, c, subject, snap in published:
+        if (
+            has_evidence
+            and any(item[3] is None for item in entries)
+            and any(item[3] is not None for item in entries)
+        ):
+            raise ValueError("selector strategies require synchronized updates")
+        for key, c, subject, snap in entries:
             instruments = (c.primary_instrument, *getattr(c, "additional_instruments", ()))
             if snap is None:
                 if has_evidence and self.held_selectors.intersection(instruments):
@@ -351,18 +436,20 @@ class FuturesHost:
             if has_evidence:
                 merge_evidence(read_evidence(c, subject, snap))
             updates[key] = snap
+        if has_evidence and self._day == day:
+            for selector, prior in self.selector_evidence.items():
+                if selector not in touched and selector not in evidence:
+                    evidence[selector] = deepcopy(prior)
         if not updates:
             if has_evidence:
-                if not self.held_selectors <= set(self._tradable):
-                    raise ValueError("held selector is not tradable")
-                missing = self.held_selectors - evidence.keys()
+                missing = (self.held_selectors & touched) - evidence.keys()
                 if missing:
                     raise SelectorEvidenceError(
                         f"missing selection evidence for selector {min(missing)}"
                     )
             self.selector_evidence = evidence
             return []
-        current = self.latest | updates
+        current = (self.latest if getattr(self, "_day", None) == day else {}) | updates
         result = self.portfolio.compose(current, as_of=as_of, universe=self._budget)
         targets = {item.asset: item for item in result.targets}
         if (
@@ -388,15 +475,15 @@ class FuturesHost:
         rows = []
         records = []
         if has_evidence:
-            if not self.held_selectors <= set(self._tradable):
-                raise ValueError("held selector is not tradable")
-            missing = (set(targets) | self.held_selectors) - evidence.keys()
+            missing = ((set(targets) | self.held_selectors) & touched) - evidence.keys()
             if missing:
                 raise SelectorEvidenceError(
                     f"missing selection evidence for selector {min(missing)}"
                 )
         index = self._index if getattr(self, "_day", None) == day else 0
         for product, selector in zip(self.products, self.universe, strict=True):
+            if selector not in touched:
+                continue
             if selector not in self._tradable:
                 continue
             if has_evidence and selector not in targets and selector not in self.held_selectors:

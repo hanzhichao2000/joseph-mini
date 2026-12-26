@@ -3,7 +3,6 @@ import json
 
 import pytest
 import yaml
-from test_batch_universe_wiring import _activate_selector_fixture, _selector_data_with_null_on
 from test_batch_weights import shanghai
 from test_minute_interval_clock import DAYS, build, dataset, run  # noqa: F401
 
@@ -40,59 +39,33 @@ def timer_rows(late=None, clocks=CLOCKS):
     ]
 
 
-def select_by_open_interest(monkeypatch, data):
-    """Serve the futures selector inputs through the minute fixture provider; the previous
-    day's open interest selects CFFEX.IF2502 for 2 January and CFFEX.IF2503 for 3 January."""
-    import batch_fixture
-
-    additions = _activate_selector_fixture(monkeypatch)
-    base = batch_fixture.FixtureProvider
-    provider = importlib.import_module("minute_interval_stub").IntervalProvider
-    monkeypatch.setattr(provider, "capabilities", base.capabilities)
-    for name in ("coverage", "iter_events"):
-        original, selector = getattr(provider, name), getattr(base, name)
-
-        def route(revision, *args, original=original, selector=selector):
-            chosen = selector if revision.record.capability_id in additions else original
-            return chosen(revision, *args)
-
-        monkeypatch.setattr(provider, name, staticmethod(route))
-    original_acquire = provider.acquire
-
-    def acquire(self, cells, *, target_dir):
-        if next(iter(cells)).capability_id in additions:
-            return base.acquire(self, cells, target_dir=target_dir)
-        return original_acquire(self, cells, target_dir=target_dir)
-
-    monkeypatch.setattr(provider, "acquire", acquire)
-    select_by_open_interest_rows(data)
-    return additions
-
-
 def select_by_open_interest_rows(data):
-    selected = _selector_data_with_null_on(None)
-    for row in selected["contract-observation"]:
+    for row in data["future-bar"]:
         if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2503":
-            row["open_interest"]["value"] = 3000
-    data["future-contract-catalog"] = selected["future-contract-catalog"]
-    data["contract-observation"] = selected["contract-observation"]
+            row["open_interest"] = 3000.0
 
 
 @pytest.fixture
 def timer_config(build, monkeypatch):  # noqa: F811
-    active: list = []
+    import batch_fixture
+    from minute_interval_stub import IntervalProvider
+
+    monkeypatch.setattr(
+        IntervalProvider, "coverage", staticmethod(batch_fixture.FixtureProvider.coverage)
+    )
+    monkeypatch.setattr(
+        IntervalProvider,
+        "iter_events",
+        staticmethod(batch_fixture.FixtureProvider.iter_events),
+    )
+    monkeypatch.setattr(IntervalProvider, "acquire", batch_fixture.FixtureProvider.acquire)
 
     def make(data=None, **params):
         data = dataset(data or timer_rows())
-        if not active:
-            active.append(select_by_open_interest(monkeypatch, data))
-        else:
-            select_by_open_interest_rows(data)
-        additions = active[0]
+        select_by_open_interest_rows(data)
         path = build(data, ("WeightTimerStub",))
         config = yaml.safe_load(path.read_text())
         config["universe"] = {"plugins": ["futures"], "filters": {}}
-        config["dal"]["sources"].update({name: ["fixture"] for name in additions})
         config["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF%1"
         config["trading_sessions"] = SESSIONS
         config["trading_gateway"] = {"params": {"fill_timing": "next_open"}}

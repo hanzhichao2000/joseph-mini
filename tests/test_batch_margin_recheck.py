@@ -144,27 +144,32 @@ def test_day_end_recheck_before_session_end(monkeypatch):
 def test_batch_publishes_margin_cancellation(tmp_path, monkeypatch):
     import weight_stub
     from test_batch_next_open import NextOpenStub
-    from test_batch_universe_wiring import (
-        _activate_selector_fixture,
-        _selector_config,
-        _selector_data_with_null_on,
-    )
-    from test_batch_weights import env_builder, run, shanghai
+    from test_batch_weights import env_builder, rows, run, shanghai
+    from test_prepare_only_selector_deferred import install_v2_bundle
+
+    def bar_edit(day, symbol, row):
+        if day == "2025-01-02" and symbol == "CFFEX.IF2503":
+            row["open_interest"] = 9000.0
+
+    def terms_edit(day, symbol, row):
+        if day in ("2025-01-02", "2025-01-03"):
+            rate = 0.95 if symbol == "CFFEX.IF2503" else 0.5
+            for field in (
+                "margin_rate_long",
+                "margin_rate_short",
+                "hedge_margin_rate_long",
+                "hedge_margin_rate_short",
+            ):
+                row[field] = rate
 
     monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", NextOpenStub)
+    bundle_plugin, sources = install_v2_bundle(
+        monkeypatch, bar_edit=bar_edit, terms_edit=terms_edit
+    )
     build = env_builder(tmp_path, monkeypatch)
-    _activate_selector_fixture(monkeypatch)
-    data = _selector_data_with_null_on(None)
-    for row in data["contract-observation"]:
-        if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2503":
-            row["open_interest"]["value"] = 9000
-    for row in data["future-bar"]:
-        if row["day"] in ("2025-01-02", "2025-01-03"):
-            row["margin_rate"] = 0.95 if row["symbol"] == "CFFEX.IF2503" else 0.5
-            row["margin_rate_long"] = row["margin_rate"]
-            row["margin_rate_short"] = row["margin_rate"]
-            row["hedge_margin_rate_long"] = row["margin_rate"]
-            row["hedge_margin_rate_short"] = row["margin_rate"]
+    data = rows()
+    extra_minutes = [{**row, "subject": row["symbol"]} for row in data["future-bar-minute"]]
+    data["future-bar-minute"].extend(extra_minutes)
     stamp = shanghai("2025-01-03", "11:00")
     data["example-bars"].append(
         {"day": "2025-01-03", "subject": "IF", "symbol": "IF", "timestamp": stamp, "close": 3000.0}
@@ -182,8 +187,12 @@ def test_batch_publishes_margin_cancellation(tmp_path, monkeypatch):
             "volume": 100.0,
         }
     )
-    config_path = _selector_config(build, data)
+    data["future-bar-minute"].append({**data["future-bar-minute"][-1], "subject": A})
+    config_path = build(data, sources=sources, universe=None)
     config = yaml.safe_load(config_path.read_text())
+    config["plugins"].insert(0, bundle_plugin)
+    config["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF%1"
+    config["universe"] = {"plugins": ["futures"], "filters": {}}
     config["accounts"][0]["initial_capital"] = 100_000
     config_path.write_text(yaml.safe_dump(config))
     tables = run(tmp_path, config_path).instances["strategy-1"].tables

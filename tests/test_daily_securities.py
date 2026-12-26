@@ -18,6 +18,7 @@ DAYS = ("2024-12-30", "2024-12-31", "2025-01-02", "2025-01-03")
 
 
 class DailyETF:
+    instrument_kind = "etf"
     target_kind = "weights"
     clock = "spot-bar"
     decision_timing = "next_close"
@@ -147,8 +148,6 @@ def batch(tmp_path, monkeypatch):
         )
         config["strategies"][0].update(klass="DailyETF", params={"weight": weight})
         config["portfolios"][0]["klass"] = "EqualNotional"
-        if overrides.pop("futures_v2", False):
-            config["dal"]["futures_v2"] = True
         if overrides.pop("without_cost_source", False):
             del config["dal"]["sources"]["execution-costs"]
         config.update(overrides)
@@ -1594,8 +1593,627 @@ def test_renamed_daily_clock_keeps_funded_economics(batch, tmp_path):
 
 
 def test_spot_costs_without_futures_terms(batch):
-    from joseph_dal import AdmissionRequest
+    assert batch() == 0
 
-    if not hasattr(AdmissionRequest, "futures_v2"):
-        pytest.skip("requires versioned futures schemas")
-    assert batch(futures_v2=True) == 0
+
+@pytest.mark.parametrize("kind", ["tradable_spot", "etf", "index"])
+def test_securities_cost_context_matches_declared_kind(batch, monkeypatch, kind):
+    from joseph_mini.batch_admission import AdmissionState
+
+    if kind != "etf":
+        monkeypatch.setattr(DailyETF, "instrument_kind", kind)
+    original = AdmissionState.admit_cached
+    seen = []
+
+    def capture(self, capability, *args, **kwargs):
+        if capability == "execution-costs":
+            context = kwargs["context"]
+            seen.append(context.instrument_kind)
+            assert context.contract_binding is None
+        assert capability != "future-contract-catalog"
+        return original(self, capability, *args, **kwargs)
+
+    monkeypatch.setattr(AdmissionState, "admit_cached", capture)
+    assert batch() == 0
+    assert seen and set(seen) == {kind}
+
+
+# --- Controlled DAL four-role manifest fixtures (synthetic, not vendor proof) ---
+from datetime import datetime
+
+MS_DAYS = ("2025-01-06", "2025-01-07", "2025-01-08", "2025-01-09")
+MS_SYMS = ("NYSE_ARCA.A", "NYSE_ARCA.B")
+
+
+class ManifestScripted(Scripted):
+    """Scripted daily target strategy for controlled manifest fixtures."""
+
+    primary_instrument = MS_SYMS[0]
+    security_events: ClassVar[dict] = {}
+
+    def decide(self, as_of, view):
+        self.trace.append({"as_of": as_of, "rows": len(list(view.rows(self.clock)))})
+        return list(self.weight[as_of.date().isoformat()].items())
+
+
+def _ts(day_str: str) -> datetime:
+    return datetime.fromisoformat(local(day_str, "21:00"))
+
+
+def _build_controlled_manifest(
+    tmp_path,
+    monkeypatch,
+    *,
+    pre_adjusted: bool = False,
+    omit_status_symbol: str | None = None,
+    omit_status_role: bool = False,
+    status_error: str | None = None,
+):
+    """Persist four controlled fixture roles through real DAL receipts and a pinned bundle.
+
+    These rows are synthetic controlled inputs; they never claim CNE vendor-native
+    corporate-action or status evidence.
+    """
+    import sys
+    from types import ModuleType
+
+    from joseph_dal import role_from_preflight_manifest, write_bundle_manifest
+    from joseph_dal.batch import select_preflight
+    from joseph_dal.row_provider import RowProviderFactory, RowProviderSpec
+    from joseph_dal.schemas import default_registry
+
+    d0, d1, d2, d3 = (date.fromisoformat(d) for d in MS_DAYS)
+    prices_a = {d0: 10.0, d1: 10.0, d2: 9.8, d3: 9.8}
+    prices_b = {d0: 10.0, d2: 10.0, d3: 10.0}  # no B bar on halt day D1
+
+    bar_fields = (
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "amount",
+        "asset_type",
+        "tradable",
+    )
+    spot_rows = []
+    for symbol, book in ((MS_SYMS[0], prices_a), (MS_SYMS[1], prices_b)):
+        for day, close in book.items():
+            ts = _ts(day.isoformat())
+            row = {
+                "day": day,
+                "symbol": symbol,
+                "subject": symbol,
+                "open": close,
+                "high": close + 0.1,
+                "low": close - 0.1,
+                "close": close,
+                "volume": 1_000_000.0,
+                "amount": close * 1_000_000.0,
+                "asset_type": "ETF",
+                "tradable": True,
+                "timestamp": ts,
+                "known_at": ts,
+                "field_known_at": {"close": ts, "amount": ts},
+            }
+            if pre_adjusted and symbol == MS_SYMS[0] and day == d2:
+                row["adj_close"] = 5.0
+            spot_rows.append(row)
+
+    cal_rows = [
+        {
+            "day": date.fromisoformat(d),
+            "is_trading": True,
+            "timestamp": _ts(d),
+            "known_at": _ts(d),
+            "field_known_at": {"is_trading": _ts(d)},
+        }
+        for d in MS_DAYS
+    ]
+
+    action_rows = [
+        {
+            "day": d1,
+            "symbol": MS_SYMS[0],
+            "event_id": "controlled-div-1",
+            "event_type": "dividend",
+            "publication_date": d1,
+            "ex_date": d2,
+            "payment_date": d3,
+            "cash_dividend": 0.5,
+            "timestamp": _ts(d1.isoformat()),
+            "known_at": _ts(d1.isoformat()),
+            "field_known_at": {
+                "event_type": _ts(d1.isoformat()),
+                "publication_date": _ts(d1.isoformat()),
+                "cash_dividend": _ts(d1.isoformat()),
+            },
+        }
+    ]
+
+    status_rows = []
+    for symbol in MS_SYMS:
+        if symbol == omit_status_symbol:
+            continue
+        for day_str in MS_DAYS:
+            day = date.fromisoformat(day_str)
+            tradable = not (symbol == MS_SYMS[1] and day == d1)
+            ts = _ts(day_str)
+            if symbol == MS_SYMS[0] and day == d1:
+                if status_error == "missing":
+                    continue
+                if status_error == "late":
+                    ts = datetime.fromisoformat(local(day_str, "21:01"))
+            status_rows.append(
+                {
+                    "day": day,
+                    "symbol": symbol,
+                    "listing_date": d0,
+                    "listed": True,
+                    "tradable": tradable,
+                    "timestamp": ts,
+                    "known_at": ts,
+                    "field_known_at": dict.fromkeys(("listing_date", "listed", "tradable"), ts),
+                }
+            )
+
+    role_specs = [
+        (
+            "spot-bar",
+            "controlled_spot_price",
+            spot_rows,
+            bar_fields,
+            ("close", "amount"),
+            lambda r: CoverageCell("spot-bar", _day_of(r["day"]), r["symbol"]),
+        ),
+        (
+            "trading-calendar",
+            "controlled_calendar",
+            cal_rows,
+            ("is_trading",),
+            ("is_trading",),
+            lambda r: CoverageCell("trading-calendar", _day_of(r["day"]), None),
+        ),
+        (
+            "corporate-action",
+            "controlled_corporate_action",
+            action_rows,
+            (
+                "event_id",
+                "event_type",
+                "publication_date",
+                "ex_date",
+                "payment_date",
+                "cash_dividend",
+            ),
+            ("event_type", "publication_date", "ex_date", "payment_date", "cash_dividend"),
+            lambda r: CoverageCell("corporate-action", _day_of(r["publication_date"]), r["symbol"]),
+        ),
+        (
+            "security-status",
+            "controlled_security_status",
+            status_rows,
+            ("listing_date", "listed", "tradable"),
+            (),
+            lambda r: CoverageCell("security-status", _day_of(r["day"]), r["symbol"]),
+        ),
+    ]
+
+    sources = {}
+    factories = []
+    roles = {}
+    fetch_calls: list = []
+    for cap, pid, rows_data, fields, pit_fields, key_fn in role_specs:
+        sources[cap] = [pid]
+        if omit_status_role and cap == "security-status":
+            continue
+
+        def make_create(
+            rows_fixed=rows_data,
+            key_fixed=key_fn,
+            f_fixed=fields,
+            pf_fixed=pit_fields,
+            cap_fixed=cap,
+            pid_fixed=pid,
+        ):
+            def create():
+                def fetch(cells):
+                    fetch_calls.append((cap_fixed, tuple(sorted(str(c.symbol) for c in cells))))
+                    return [r for r in rows_fixed if key_fixed(r) in cells]
+
+                return RowProviderSpec(
+                    provider_id=pid_fixed,
+                    capability_id=cap_fixed,
+                    fields=f_fixed,
+                    pit_fields=pf_fixed,
+                    cell_key=key_fixed,
+                    fetch=fetch,
+                    source_identity=f"controlled.{cap_fixed}",
+                    transports=("file",),
+                    supported_intervals=(),
+                )
+
+            return create
+
+        factory = RowProviderFactory(pid, cap, make_create())
+        factories.append(factory)
+        spec = factory.create()
+        from joseph_dal.row_registration import register_row_provider
+
+        reg = register_row_provider(spec, registry=default_registry())
+        demand_cells = {key_fn(r) for r in rows_data}
+        _, pre = select_preflight(
+            demand_cells,
+            [pid],
+            {pid: reg},
+            work_dir=tmp_path / f"seed-{cap}",
+            cache_dir=None,
+            provider_settings={pid: {"location": str(tmp_path / "receipt-store")}},
+            persist_manifest=True,
+        )
+        roles[cap] = role_from_preflight_manifest(pre.manifest)
+
+    bundle_ref = write_bundle_manifest(tmp_path / "bundle.json", roles)
+    module = ModuleType("controlled_sec_manifest_plugin")
+    module.DAL_PROVIDERS = {f.provider_id: f for f in factories}
+    module.STRATEGIES = {"ManifestScripted": ManifestScripted}
+    module.FACTORS = {}
+    monkeypatch.setitem(sys.modules, "controlled_sec_manifest_plugin", module)
+
+    weights = {
+        MS_DAYS[0]: {MS_SYMS[0]: 1.0, MS_SYMS[1]: 0.0},
+        MS_DAYS[1]: {MS_SYMS[0]: 0.5, MS_SYMS[1]: 0.5},
+        MS_DAYS[2]: {MS_SYMS[0]: 0.5, MS_SYMS[1]: 0.5},
+        MS_DAYS[3]: {MS_SYMS[0]: 0.5, MS_SYMS[1]: 0.5},
+    }
+    cfg = {
+        "start": MS_DAYS[0],
+        "end": MS_DAYS[-1],
+        "plugins": ["controlled_sec_manifest_plugin"],
+        "portfolios": [{"id": "equal", "klass": "EqualNotional"}],
+        "accounts": [{"id": "main", "initial_capital": 100_000}],
+        "strategies": [
+            {
+                "id": "strategy-1",
+                "portfolio": "equal",
+                "accounts": ["main"],
+                "klass": "ManifestScripted",
+                "params": {"weight": weights, "symbols": list(MS_SYMS), "warmup": 0},
+            }
+        ],
+        "universe": [{"symbol": s, "name": "Controlled ETF"} for s in MS_SYMS],
+        "trading_gateway": {
+            "klass": "NaiveBarGateway",
+            "params": {
+                "participation": 1.0,
+                "commission_bp": 0,
+                "fill_timing": "next_close",
+                "bar_class": "daily",
+            },
+        },
+        "dal": {
+            "manifest": {"path": str(bundle_ref.path), "sha256": bundle_ref.sha256},
+            "sources": sources,
+        },
+    }
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg))
+    return cfg_path, bundle_ref, fetch_calls
+
+
+def _day_of(value):
+    return date.fromisoformat(value) if isinstance(value, str) else value
+
+
+def test_manifest_security_prepare_run_eight_tables_dividend_and_suspension(tmp_path, monkeypatch):
+    cfg_path, _ref, _calls = _build_controlled_manifest(tmp_path, monkeypatch)
+    out_dir = tmp_path / "out"
+    assert main(["batch", "--path-config", str(cfg_path), "--prepare-only"]) == 0
+    assert main(["batch", "--path-config", str(cfg_path), "--dir-output", str(out_dir)]) == 0
+    result = read_results(out_dir)
+    tables = result.instances["strategy-1"].tables
+    for name in (
+        "daily",
+        "positions",
+        "fills",
+        "ledger",
+        "orders",
+        "allocations",
+        "actions",
+        "decisions",
+    ):
+        assert name in tables, f"missing table {name}; have {sorted(tables)}"
+    daily = tables["daily"].to_pylist()
+    assert len(daily) == 4
+    ledger = tables["ledger"].to_pylist()
+    div_cash = [r for r in ledger if r["entry_type"] == "DIVIDEND"]
+    assert len(div_cash) == 1
+    assert str(div_cash[0]["trading_date"]) == MS_DAYS[3]
+    assert div_cash[0]["amount"] > 0
+
+    fills = tables["fills"].to_pylist()
+    orders = tables["orders"].to_pylist()
+    assert not any(
+        str(f["trading_date"]) == MS_DAYS[1] and f["symbol"] == MS_SYMS[1] for f in fills
+    )
+    assert not any(
+        str(o["trading_date"]) == MS_DAYS[1] and o["symbol"] == MS_SYMS[1] for o in orders
+    )
+    skipped = [
+        json.loads(r["payload"]).get("skipped_suspended", [])
+        for r in tables["decisions"].to_pylist()
+        if str(r["execution_date"]) == MS_DAYS[1]
+    ]
+    assert any(MS_SYMS[1] in s for s in skipped)
+
+    action_rows = tables["actions"].to_pylist()
+    assert isinstance(action_rows, list)
+
+
+def test_manifest_security_no_proprietary_methods_and_raw_price_once_adjustment(
+    tmp_path, monkeypatch
+):
+    cfg_path, _ref, _calls = _build_controlled_manifest(tmp_path, monkeypatch)
+    from joseph_mini.batch_config import load_config
+
+    cfg = load_config(cfg_path, start=MS_DAYS[0], end=MS_DAYS[-1])
+    from joseph_dal.schemas import default_registry as dal_default_registry
+
+    providers = joseph_batch.discover_batch_providers(
+        [__import__("sys").modules["controlled_sec_manifest_plugin"]],
+        provider_ids={p for ids in cfg.dal.sources.values() for p in ids},
+        provider_settings=cfg.dal.providers,
+        schemas=dal_default_registry(),
+    )
+    # Plain provider registrations have none of the proprietary action/universe methods.
+    for pid in cfg.dal.sources["spot-bar"]:
+        prov = providers[pid].provider
+        for attr in ("verified_daily_terms", "daily_terms", "validate_daily_universe"):
+            assert not hasattr(prov, attr)
+
+    strategy = ManifestScripted(
+        {d: {MS_SYMS[0]: 1.0} for d in MS_DAYS},
+        MS_SYMS,
+    )
+    market = joseph_batch.admit_security_strategy(strategy, cfg, providers, base_dir=tmp_path)
+    assert market is not None and market.manifest_mode is True
+    assert market.listings == {s: date.fromisoformat(MS_DAYS[0]) for s in MS_SYMS}
+    ex_ev = market.security_events[(date.fromisoformat(MS_DAYS[2]), MS_SYMS[0])]
+    assert ex_ev["dividend"] == 0.5
+    assert isinstance(ex_ev["payment"], str) and date.fromisoformat(
+        ex_ev["payment"]
+    ) == date.fromisoformat(MS_DAYS[3])
+    assert market.security_events[(date.fromisoformat(MS_DAYS[1]), MS_SYMS[1])]["tradable"] is False
+
+    market.plan_source(strategy, [date.fromisoformat(d) for d in MS_DAYS], [])
+    # Convert day to datetime.date to verify date-typed DAL days work alongside ISO strings.
+    price_rows = []
+    for d, sym, close in (
+        (MS_DAYS[0], MS_SYMS[0], 10.0),
+        (MS_DAYS[1], MS_SYMS[0], 10.0),
+        (MS_DAYS[2], MS_SYMS[0], 9.8),
+        (MS_DAYS[3], MS_SYMS[0], 9.8),
+    ):
+        ts = _ts(d)
+        price_rows.append(
+            {
+                "day": date.fromisoformat(d),
+                "symbol": sym,
+                "subject": sym,
+                "close": close,
+                "volume": 1000.0,
+                "asset_type": "ETF",
+                "timestamp": ts.isoformat(),
+                "known_at": ts.isoformat(),
+            }
+        )
+    normalized = list(
+        __import__(
+            "joseph_mini.daily_securities", fromlist=["normalize_daily_rows"]
+        ).normalize_daily_rows(
+            price_rows,
+            [date.fromisoformat(d) for d in MS_DAYS],
+            (MS_SYMS[0],),
+            {MS_SYMS[0]: market.listings[MS_SYMS[0]]},
+            {k: v for k, v in market.security_events.items() if k[1] == MS_SYMS[0]},
+            False,
+            frozenset(),
+            raw_price_only=True,
+        )
+    )
+    assert [round(r["close"], 6) for r in normalized] == [10.0, 10.0, 9.8, 9.8]
+    adj = [r["adj_close"] for r in normalized]
+    assert adj[1] == pytest.approx(adj[0])
+    assert adj[2] > adj[1]
+    assert adj[3] == pytest.approx(adj[2])
+
+
+def test_manifest_security_rejects_pre_adjusted_missing_status_and_bad_digest(
+    tmp_path, monkeypatch
+):
+    cfg_path, _ref, _ = _build_controlled_manifest(tmp_path / "adj", monkeypatch, pre_adjusted=True)
+    assert (
+        main(["batch", "--path-config", str(cfg_path), "--dir-output", str(tmp_path / "adj-out")])
+        != 0
+    )
+
+    cfg2, _ref2, _ = _build_controlled_manifest(
+        tmp_path / "miss", monkeypatch, omit_status_symbol=MS_SYMS[1]
+    )
+    assert (
+        main(["batch", "--path-config", str(cfg2), "--dir-output", str(tmp_path / "miss-out")]) != 0
+    )
+
+    cfg3, _ref3, _ = _build_controlled_manifest(
+        tmp_path / "norole", monkeypatch, omit_status_role=True
+    )
+    assert (
+        main(["batch", "--path-config", str(cfg3), "--dir-output", str(tmp_path / "norole-out")])
+        != 0
+    )
+
+    cfg4, ref4, _ = _build_controlled_manifest(tmp_path / "tamper", monkeypatch)
+    bundle_path = ref4.path
+    bundle_path.write_bytes(bundle_path.read_bytes() + b" ")
+    assert (
+        main(["batch", "--path-config", str(cfg4), "--dir-output", str(tmp_path / "tamper-out")])
+        != 0
+    )
+
+
+def test_non_manifest_corporate_actions_config_unchanged(tmp_path, monkeypatch):
+    # Legacy non-manifest path still consumes provider terms and CorporateActionsConfig rules.
+    listings = {s: date.fromisoformat(MS_DAYS[0]) for s in MS_SYMS}
+    from joseph_mini.daily_securities import _daily_terms
+
+    provider = type("LegacyProv", (), {"daily_terms": lambda self, cfg: (listings, {})})()
+    got = _daily_terms(provider, type("Cfg", (), {"model_dump": lambda self: {}})())
+    assert got[0] == listings
+
+
+def test_manifest_security_work_dir_reuse_and_zero_temp_leak(tmp_path, monkeypatch):
+    import tempfile
+
+    from joseph_dal.schemas import default_registry as dal_default_registry
+
+    from joseph_mini.batch_config import load_config
+
+    cfg_path, _ref, _calls = _build_controlled_manifest(tmp_path, monkeypatch)
+    cfg = load_config(cfg_path, start=MS_DAYS[0], end=MS_DAYS[-1])
+    providers = joseph_batch.discover_batch_providers(
+        [__import__("sys").modules["controlled_sec_manifest_plugin"]],
+        provider_ids={p for ids in cfg.dal.sources.values() for p in ids},
+        provider_settings=cfg.dal.providers,
+        schemas=dal_default_registry(),
+    )
+    strategy = ManifestScripted({d: {MS_SYMS[0]: 1.0} for d in MS_DAYS}, MS_SYMS)
+
+    leak_tmp = tmp_path / "isolated-tmp"
+    leak_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(leak_tmp))
+
+    market_auto = joseph_batch.admit_security_strategy(strategy, cfg, providers, base_dir=tmp_path)
+    assert market_auto is not None and market_auto.manifest_mode is True
+    assert list(leak_tmp.iterdir()) == [], (
+        f"temporary directory leaked: {[p.name for p in leak_tmp.iterdir()]}"
+    )
+
+    reuse_work = tmp_path / "caller-work"
+    reuse_work.mkdir()
+    marker = reuse_work / "keep.txt"
+    marker.write_text("caller owned")
+    market_reuse = joseph_batch.admit_security_strategy(
+        strategy, cfg, providers, base_dir=tmp_path, work_dir=reuse_work
+    )
+    assert market_reuse is not None
+    assert reuse_work.exists() and marker.read_text() == "caller owned"
+    assert (reuse_work / "security-roles").is_dir()
+    assert list(leak_tmp.iterdir()) == []
+
+
+def test_manifest_security_skips_raising_proprietary_methods_negative_control(
+    tmp_path, monkeypatch
+):
+    from joseph_dal.schemas import default_registry as dal_default_registry
+
+    import joseph_mini.daily_securities as ds
+    from joseph_mini.batch_config import load_config
+
+    cfg_path, _ref, _calls = _build_controlled_manifest(tmp_path, monkeypatch)
+    cfg = load_config(cfg_path, start=MS_DAYS[0], end=MS_DAYS[-1])
+    providers = joseph_batch.discover_batch_providers(
+        [__import__("sys").modules["controlled_sec_manifest_plugin"]],
+        provider_ids={p for ids in cfg.dal.sources.values() for p in ids},
+        provider_settings=cfg.dal.providers,
+        schemas=dal_default_registry(),
+    )
+    price_reg = providers[cfg.dal.sources["spot-bar"][0]]
+    called: list[str] = []
+
+    def exploding_terms(*args, **kwargs):
+        called.append("proprietary")
+        raise RuntimeError("proprietary terms method must not run in manifest mode")
+
+    monkeypatch.setattr(
+        price_reg.provider, "daily_terms", staticmethod(exploding_terms), raising=False
+    )
+    monkeypatch.setattr(
+        price_reg.provider, "verified_daily_terms", staticmethod(exploding_terms), raising=False
+    )
+
+    def exploding_helper(*args, **kwargs):
+        called.append("_daily_terms")
+        raise RuntimeError("_daily_terms must not be called in manifest mode")
+
+    monkeypatch.setattr(ds, "_daily_terms", exploding_helper)
+    strategy = ManifestScripted({d: {MS_SYMS[0]: 1.0} for d in MS_DAYS}, MS_SYMS)
+    market = ds.admit_security_strategy(strategy, cfg, providers, base_dir=tmp_path)
+    assert market is not None and market.manifest_mode is True
+    assert market.listings and market.security_events
+    assert called == []
+
+
+def test_manifest_with_corporate_actions_config_rejected_before_data_access(tmp_path, monkeypatch):
+    from joseph_mini.batch_config import load_config
+
+    cfg_path, _ref, fetch_calls = _build_controlled_manifest(tmp_path, monkeypatch)
+    raw = yaml.safe_load(cfg_path.read_text())
+    raw["dal"]["corporate_actions"] = {"source": "spot-bar"}
+    path = tmp_path / "conflict-config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+
+    before = len(fetch_calls)
+    with pytest.raises(ValueError, match="corporate actions") as info:
+        load_config(path, start=MS_DAYS[0], end=MS_DAYS[-1])
+    assert "corporate actions" in str(info.value)
+    assert main(["batch", "--path-config", str(path), "--prepare-only"]) != 0
+    assert len(fetch_calls) == before
+
+
+@pytest.mark.parametrize("status_error", ["missing", "late"])
+def test_manifest_requires_status_by_each_session_close(tmp_path, monkeypatch, status_error):
+    path, _, _ = _build_controlled_manifest(tmp_path, monkeypatch, status_error=status_error)
+    assert main(["batch", "--path-config", str(path), "--prepare-only"]) != 0
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) != 0
+
+
+def test_manifest_security_roles_recorded_in_admission_and_provenance(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from joseph_mini.batch_config import load_config
+
+    cfg_path, _ref, _calls = _build_controlled_manifest(tmp_path, monkeypatch)
+    captured = []
+    original = joseph_batch.admit_security_strategy
+
+    def spy_admit(*args, **kwargs):
+        captured.append((kwargs.get("work_dir"), kwargs.get("admission_state")))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(joseph_batch, "admit_security_strategy", spy_admit)
+
+    out = tmp_path / "out"
+    assert main(["batch", "--path-config", str(cfg_path), "--dir-output", str(out)]) == 0
+    assert len(captured) == 1
+    work_dir, state = captured[0]
+    assert work_dir is not None and state is not None
+    assert not Path(work_dir).exists()
+
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    provenance = manifest["instances"][0]["provenance"]
+    for role in ("security-status", "corporate-action"):
+        entries = [item for item in provenance if item.get("capability") == role]
+        assert len(entries) == 1
+        assert entries[0]["revisions"]
+
+    report = joseph_batch.run_batch(
+        load_config(cfg_path, start=MS_DAYS[0], end=MS_DAYS[-1]),
+        base_dir=tmp_path / "prepare-work",
+        date_source="cli",
+        prepare_only=True,
+    )
+    assert report["status"] == "prepared"
+    for role in ("security-status", "corporate-action"):
+        assert report["capabilities"][role]["cells"] > 0
+        assert report["capabilities"][role]["revisions"]
+        assert "source_counters" in report["capabilities"][role]

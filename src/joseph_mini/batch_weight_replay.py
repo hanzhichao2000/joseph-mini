@@ -42,7 +42,6 @@ from joseph_mini.batch_universe import has_selector_evidence as _has_selector_ev
 from joseph_mini.batch_universe import instruments as _instruments
 from joseph_mini.batch_weight_decisions import _WeightInputs
 from joseph_mini.capabilities import (
-    CONTRACT_OBSERVATION,
     FUTURE_BAR,
     FUTURE_CONTRACT_CATALOG,
     future_bar_minute_cell,
@@ -90,8 +89,11 @@ def _admit_selector_inputs(
     expiry_schedule: Mapping[date, tuple[bool, datetime | None]],
     provenance: list[dict[str, Any]],
 ) -> tuple[Any, dict[str, Any], dict[str, Any], Any]:
-    """Admit one selector's T-1 catalog and observation inputs at the replay cutoff."""
-    from joseph_dal.universe_filter import require_filter
+    """Admit one selector's T-1 catalog and physical daily-bar inputs at the cutoff."""
+    from inspect import signature
+
+    from joseph_dal.daily_selection import DailyBars
+    from joseph_dal.universe_filter import DataDemand, require_filter
 
     from joseph_mini import batch as batch_module
 
@@ -112,6 +114,7 @@ def _admit_selector_inputs(
             work_dir=work_dir / day.isoformat() / "catalog",
             cache_dir=cache,
             allow_manifest_subset=True,
+            context=admission_cache.context_for(calendar, cutoff=cutoff, instrument_kind="futures"),
         )
         provenance.append(
             batch_module._read_provenance(capability, provider, catalog, admission_cache)
@@ -134,32 +137,66 @@ def _admit_selector_inputs(
                 else calendar
             ),
         }
-        demand = plugin.observation_demand(day, previous_day, visible_catalog, cutoff, selector)
-        if demand.items:
-            capability = CONTRACT_OBSERVATION
-            provider, observations = admission_cache.admit_cached(
-                capability,
-                demand.items,
-                work_dir=work_dir / day.isoformat() / "observations",
+        extra_params = signature(plugin.observation_demand).parameters
+        demand = plugin.observation_demand(
+            day,
+            previous_day,
+            visible_catalog,
+            cutoff,
+            selector,
+            **({"config": options} if "config" in extra_params else {}),
+        )
+        by_capability: dict[str, set[CoverageCell]] = {}
+        for cell in demand.items:
+            by_capability.setdefault(cell.capability_id, set()).add(cell)
+        for input_capability, items in sorted(by_capability.items()):
+            context = admission_cache.context_for(
+                calendar, cutoff=cutoff, instrument_kind="futures"
+            )
+            provider, bars_result = admission_cache.admit_cached(
+                input_capability,
+                items,
+                work_dir=work_dir / day.isoformat() / input_capability,
                 cache_dir=cache,
                 allow_manifest_subset=True,
+                context=context,
             )
             provenance.append(
-                batch_module._read_provenance(capability, provider, observations, admission_cache)
+                batch_module._read_provenance(
+                    input_capability, provider, bars_result, admission_cache
+                )
             )
-            admitted_inputs["observations"] = (
-                _selector_manifest_scope(capability, provider, observations, demand.items)
-                if capability in manifests
-                else observations
+            scoped_result = (
+                _selector_manifest_scope(input_capability, provider, bars_result, items)
+                if input_capability in manifests
+                else bars_result
             )
+            if input_capability == FUTURE_BAR:
+                cat_cell = CoverageCell(
+                    FUTURE_CONTRACT_CATALOG, previous_day, parse_selector(selector)[0]
+                )
+                source = bars_result.revisions[0].revision.record.source
+                daily_bars = DailyBars(catalog, cat_cell, cutoff, source)
+                daily_bars.prepare(
+                    DataDemand(frozenset(items)),
+                    _admit_from_result(scoped_result),
+                    cutoff=cutoff,
+                )
+                admitted_inputs["daily_bars"] = daily_bars
+            else:
+                admitted_inputs["observations"] = scoped_result
     except BatchError:
         raise
     except Exception as exc:
         raise BatchError(
-            f"Universe catalog or observation admission failed for "
+            f"Universe catalog or daily input admission failed for "
             f"{instance_id} on {day} ({selector})"
         ) from exc
     return plugin, admitted_inputs, options, catalog_demand.items
+
+
+def _admit_from_result(result: Any) -> Callable[[frozenset[CoverageCell]], Any]:
+    return lambda _missing: result
 
 
 def _resolve_snapshot(
@@ -582,10 +619,17 @@ class WeightReplayPlanner:
                 raise BatchError(
                     f"missing {CONTRACT_DAY} for {', '.join(sorted(contracts - known))} on {day}"
                 )
-        cells = {
-            future_bar_minute_cell(CONTRACT_BARS, day, product, self.inputs.minute_interval)
-            for product in products
-        }
+        cells = (
+            {
+                CoverageCell(CONTRACT_BARS, day, contract, self.inputs.minute_interval)
+                for contract in contracts
+            }
+            if self.config.dal.manifest is not None
+            else {
+                future_bar_minute_cell(CONTRACT_BARS, day, product, self.inputs.minute_interval)
+                for product in products
+            }
+        )
         missing_cells = cells - self.inputs.cells.get(CONTRACT_BARS, set())
         if missing_cells and not market_loaded:
             if CONTRACT_BARS in self.inputs.windows and not contracts:
@@ -740,6 +784,22 @@ class SelectorPrepareError(BatchError):
         self.stage_status = stage_status
 
 
+def _validate_host_prepare_terms(
+    terms: Any, day: date, needed: set[str], cutoffs: Sequence[datetime]
+) -> None:
+    if not isinstance(terms, FuturesTerms):
+        raise SelectorPrepareError("futures host requires admitted execution terms")
+    if needed and not cutoffs:
+        raise SelectorPrepareError(f"missing selector cutoff on {day}")
+    for contract in sorted(needed):
+        try:
+            terms.validate(day, contract, min(cutoffs))
+        except ValueError as exc:
+            raise SelectorPrepareError(
+                f"execution terms validation failed for {contract} on {day}: {exc}"
+            ) from exc
+
+
 def prepare_selector_coverage(
     config: BatchConfig,
     instance: Any,
@@ -751,6 +811,7 @@ def prepare_selector_coverage(
     admission_cache: AdmissionState,
     universe_plugins: Mapping[str, Any],
     cache: Path | None,
+    futures_terms: Any = None,
 ) -> None:
     """Admit T-1 catalog/observations and call DAL resolve per replay day without decisions."""
     from joseph_mini.batch import _merged_events
@@ -767,15 +828,6 @@ def prepare_selector_coverage(
     days, calendar = replay_calendar(strategy, instance.security)
     if not days:
         raise SelectorPrepareError("selector preparation has no replay sessions")
-    observation_available = (
-        CONTRACT_OBSERVATION in config.dal.sources
-        or CONTRACT_OBSERVATION in admission_cache.pinned
-        or CONTRACT_OBSERVATION in admission_cache.windows
-    )
-    if not observation_available:
-        raise SelectorPrepareError(
-            "configure a source for contract-observation", stage_status="unresolved"
-        )
     selectors = tuple(item for item in _instruments(strategy) if _is_selector(item))
     if not selectors:
         return
@@ -904,7 +956,8 @@ def prepare_selector_coverage(
             continue
 
         roster: dict[str, set[str]] = {}
-        if do_t_catalog_check or is_physical_path:
+        member_terms = callable(getattr(futures_terms, "admit_day", None))
+        if (do_t_catalog_check or is_physical_path) and not member_terms:
             try:
                 roster = admission_cache.catalog_roster(
                     day,
@@ -929,6 +982,27 @@ def prepare_selector_coverage(
                             f"prepare_coverage contract {contract} on {day} is not covered by "
                             "T-dated catalog binding"
                         )
+
+        if futures_terms is not None:
+            listed_today = set().union(*roster.values()) if roster else set()
+            previously_selected = {
+                contract
+                for earlier, contracts in selection_by_day.items()
+                if earlier < day
+                for contract in contracts
+            }
+            needed = selected_today | (previously_selected & listed_today) | set(prepare_coverage)
+            if member_terms:
+                needed |= {name for name in _instruments(strategy) if not _is_selector(name)}
+                needed |= futures_terms.prepare_candidates(day)
+            cutoffs = [
+                snapshot.cutoff
+                for (snapshot_day, _), snapshot in local_replay._selector_snapshots.items()
+                if snapshot_day == day
+            ]
+            if member_terms and needed and cutoffs:
+                futures_terms.admit_day(day, needed, min(cutoffs))
+            _validate_host_prepare_terms(futures_terms, day, needed, cutoffs)
 
         if is_physical_path:
             listed_today = set().union(*roster.values()) if roster else set()
@@ -1118,7 +1192,9 @@ def _replay_weights(
                     planner.declaration.clock,
                 )
             unfinished = scheduler.unfinished_contracts
-            carried = {position.symbol for position in positions} | set(unfinished)
+            carried = {position.symbol for position in positions if position.quantity > 0} | set(
+                unfinished
+            )
             if (planner.daily_open or planner.daily_close) and cutoff is None:
                 raise BatchError(f"missing daily decision clock on {day}")
             market_loaded = planner.uses_selector and cutoff is None and bool(carried)
@@ -1217,6 +1293,21 @@ def _replay_weights(
                         session_cutoff = min(
                             stamp for stamp, row in stamped if WeightReplay._row_day(row) == day
                         )
+            admit_day = getattr(planner.cost_inputs, "admit_day", None)
+            if callable(admit_day):
+                required = (
+                    carried
+                    | {
+                        item.contract
+                        for item in planner.current_snapshots.get(day, ())
+                        if item.contract is not None
+                    }
+                    | {name for name in _instruments(planner.strategy) if not _is_selector(name)}
+                )
+                if required:
+                    if session_cutoff is None:
+                        raise BatchError(f"missing decision clock for futures terms on {day}")
+                    admit_day(day, required, session_cutoff)
             if planner.history_view is not None:
                 from joseph_mini.daily_futures import selection_history
 

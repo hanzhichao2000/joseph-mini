@@ -1,95 +1,80 @@
 import json
+from datetime import date
 from pathlib import Path
 
 import pytest
 import yaml
+from test_batch_futures_v2 import BAR, CAT, _write_bundle, configure_bundle
 from test_batch_weights import run
-from test_replay_manifest_multiselector import manifest_case
 
 from joseph_mini.batch import BatchError
 
 
-def fixed_manifest(tmp_path, monkeypatch, pure):
-    import weight_stub
-
-    path, _calls = manifest_case(tmp_path, monkeypatch)
-    config = yaml.safe_load(path.read_text())
-    if pure:
-        config["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF2502"
-        monkeypatch.setattr(
-            weight_stub.WeightStub, "catalog_products", ("CFFEX.IF",), raising=False
-        )
-    config["strategies"][0]["params"]["additional_instruments"] = ["CFFEX.IF2503"]
-    path.write_text(yaml.safe_dump(config))
-    return path
-
-
-@pytest.mark.parametrize("pure", [False, True])
-def test_fixed_catalog_replays_full_manifest_for_two_days(tmp_path, monkeypatch, pure):
-    path = fixed_manifest(tmp_path, monkeypatch, pure)
-    result = run(tmp_path, path, "fixed-manifest")
-    assert {row["contract"] for row in result.run["strategies"][0]["universe"]} == {
-        "CFFEX.IF2502",
-        "CFFEX.IF2503",
-    }
-    assert result.run["account_daily"][0]["fees"] == pytest.approx(150)
+def test_fixed_bundle_replays_two_days_from_one_bundle(tmp_path, monkeypatch):
+    path, ref, _pins = configure_bundle(tmp_path, monkeypatch)
+    result = run(tmp_path, path, "fixed-bundle")
+    assert result.instances["strategy-1"].tables["daily"]["trading_date"].to_pylist() == [
+        date(2025, 1, 2),
+        date(2025, 1, 3),
+    ]
+    fills = result.instances["strategy-1"].tables["fills"].to_pylist()
+    assert fills and {row["symbol"] for row in fills} == {"CFFEX.IF2502"}
+    roles = json.loads(Path(ref.path).read_text())["roles"]
+    assert {"2025-01-02", "2025-01-03"} <= {cell["day"] for cell in roles[CAT]["scope"]}
 
 
 @pytest.mark.parametrize("damage", ["wrong-source", "missing-day", "bad-record"])
-def test_fixed_catalog_replay_requires_complete_unmodified_manifest(tmp_path, monkeypatch, damage):
-    path = fixed_manifest(tmp_path, monkeypatch, True)
+def test_fixed_catalog_replay_requires_unmodified_manifest_bundle(tmp_path, monkeypatch, damage):
+    path, ref, _pins = configure_bundle(tmp_path, monkeypatch)
     config = yaml.safe_load(path.read_text())
-    location = Path(config["dal"]["replay_manifests"]["future-contract-catalog"])
-    manifest = json.loads(location.read_text())
+    bpath = Path(ref.path)
+    bdoc = json.loads(bpath.read_text())
+    role = bdoc["roles"][CAT]
     if damage == "wrong-source":
-        manifest["source"] = "incorrect-source"
+        role["root"] = bdoc["roles"][BAR]["root"]
     elif damage == "bad-record":
-        manifest["revisions"][-1]["record"]["content_digest"] = "0" * 64
+        root = Path(role["root"])
+        snapshot = json.loads((root / f"{role['pin']}.json").read_text())
+        referenced_roots = sorted(
+            {
+                rev["root"]
+                for batch in snapshot["batches"]
+                for chunk in batch["manifest"]["chunks"]
+                for rev in chunk["revisions"]
+            }
+        )
+        target = next(
+            parquet
+            for rev_root in referenced_roots
+            for parquet in sorted((root / rev_root).glob("partitions/*.parquet"))
+        )
+        target.write_bytes(target.read_bytes() + b"tamper")
     else:
-        manifest["demand"] = [r for r in manifest["demand"] if r["day"] != "2025-01-02"]
-        for revision in manifest["revisions"]:
-            revision["scope"] = [r for r in revision["scope"] if r["day"] != "2025-01-02"]
-        manifest["revisions"] = [r for r in manifest["revisions"] if r["scope"]]
-    location.write_text(json.dumps(manifest))
+        role["scope"] = [cell for cell in role["scope"] if cell["day"] != "2025-01-02"]
+    _new_ref, new_pin = _write_bundle(tmp_path / f"{damage}-bundle.json", bdoc["roles"])
+    config["dal"]["manifest"] = new_pin
+    config_path = tmp_path / f"{damage}-config.yaml"
+    config_path.write_text(yaml.safe_dump(config))
     with pytest.raises(BatchError, match="future-contract-catalog"):
-        run(tmp_path, path, "invalid-fixed-manifest")
-    assert not (tmp_path / "invalid-fixed-manifest" / "manifest.json").exists()
+        run(tmp_path, config_path, "invalid-bundle")
+    assert not (tmp_path / "invalid-bundle" / "manifest.json").exists()
 
 
-def test_fixed_catalog_receipt_reads_only_requested_day_but_run_keeps_full_provenance(
-    tmp_path, monkeypatch
-):
-    from joseph_dal.streaming import open_stream
+def test_fixed_catalog_bundle_scope_and_replay_provenance_cover_catalog_days(tmp_path, monkeypatch):
+    path, ref, _pins = configure_bundle(tmp_path, monkeypatch)
+    before = Path(ref.path).read_bytes()
+    result = run(tmp_path, path, "bundle-provenance")
+    assert Path(ref.path).read_bytes() == before
 
-    from joseph_mini import weights
-
-    path = fixed_manifest(tmp_path, monkeypatch, True)
-    original = weights._fixed_catalog_receipt
-    days = []
-
-    def checking(selector, day, previous, cutoff, instance, catalogs):
-        for cell, result in catalogs:
-            assert {d["day"] for d in result.manifest["demand"]} == {previous.isoformat()}
-            assert all(part.day == previous for scoped in result.revisions for part in scoped.scope)
-            stream = open_stream(result.revisions, "future-contract-catalog")
-            try:
-                rows = []
-                while stream.peek() is not None:
-                    rows.append(stream.next())
-            finally:
-                stream.close()
-            assert rows and all(row["day"] == previous.isoformat() for row in rows)
-            days.append(previous)
-        return original(selector, day, previous, cutoff, instance, catalogs)
-
-    monkeypatch.setattr(weights, "_fixed_catalog_receipt", checking)
-    result = run(tmp_path, path, "scoped-fixed")
-    assert {d.isoformat() for d in days} == {"2024-12-31", "2025-01-02"}
+    roles = json.loads(before)["roles"]
+    assert {"2024-12-31", "2025-01-02"} <= {cell["day"] for cell in roles[CAT]["scope"]}
     records = [
         p
         for p in result.manifest["instances"][0]["provenance"]
         if p.get("capability") == "future-contract-catalog"
     ]
-    assert {"2024-12-31", "2025-01-02"} <= {
+    assert records
+    assert all(rev["content_digest"] and rev["source"] for p in records for rev in p["revisions"])
+    assert {"2025-01-02", "2025-01-03"} <= {
         cell["day"] for record in records for rev in record["revisions"] for cell in rev["scope"]
     }

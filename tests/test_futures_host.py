@@ -16,6 +16,42 @@ from joseph_mini.portfolio import EpisodeSizing
 from joseph_mini.weights import WeightDecision, WeightReplay
 
 
+@pytest.fixture(autouse=True)
+def explicit_clock_rows_for_legacy_host_unit_views(monkeypatch):
+    """These composition tests model one shared event for every declared leg."""
+    from zoneinfo import ZoneInfo
+
+    from joseph_dal import CoverageCell
+
+    original = FuturesHost.decide_composite
+
+    def decide(host, as_of, view):
+        if isinstance(view, SimpleNamespace):
+            session_day = as_of.astimezone(ZoneInfo(host.timezone)).date()
+            view.session_day = session_day
+            rows_fn = getattr(view, "rows", lambda _: [])
+            source_rows = list(rows_fn(host.clock))
+            rows = [dict(row, day=session_day.isoformat(), timestamp=as_of) for row in source_rows]
+            subjects = {row.get("subject") for row in rows}
+            host._clock_grids = {}
+            for key, child in host.children.items():
+                grid = {}
+                for product in child.products:
+                    if product not in subjects:
+                        rows.append(
+                            {"day": session_day.isoformat(), "timestamp": as_of, "subject": product}
+                        )
+                        subjects.add(product)
+                    interval = 5 if host.clock in ("spot-bar-minute", "future-bar-minute") else None
+                    cell = CoverageCell(host.clock, session_day, product, interval)
+                    grid[cell] = (as_of,)
+                host._clock_grids[key] = grid
+            view.rows = lambda capability: rows if capability == host.clock else rows_fn(capability)
+        return original(host, as_of, view)
+
+    monkeypatch.setattr(FuturesHost, "decide_composite", decide)
+
+
 @pytest.mark.parametrize("same_product", [True, False])
 def test_ordinary_host_composes_one_cross_product_snapshot(same_product):
     from joseph_alpha.components import EqualWeight
@@ -80,7 +116,7 @@ def test_ordinary_host_composes_one_cross_product_snapshot(same_product):
     assert isinstance(host.portfolio, EqualWeight)
     assert {cell.capability_id for cell in host.demands(DAY, DAY)} == {FUTURE_BAR}
     host.plan([DAY], [])
-    view = SimpleNamespace(verified_clock=host.clock, rows=lambda clock: [])
+    view = SimpleNamespace(verified_clock=host.clock, session_day=DAY, rows=lambda clock: [])
     assert [(item["selector"], item["weight"]) for item in host.decide_composite(STAMP, view)] == [
         ("SHFE.ag%1", 0.5),
         (second, -0.5),
@@ -135,6 +171,7 @@ def test_native_host_composes_one_cross_product_snapshot():
     host.plan([DAY], [])
     view = SimpleNamespace(
         verified_clock=host.clock,
+        session_day=DAY,
         rows=lambda clock: [{"subject": "SHFE.ag"}, {"subject": "SHFE.au"}, {"subject": "DCE.i"}],
     )
     result = host.decide_composite(STAMP, view)
@@ -215,6 +252,7 @@ def test_native_failed_decision_preserves_all_host_state_and_retry():
     def view(day, valid=True):
         return SimpleNamespace(
             verified_clock=host.clock,
+            session_day=day,
             rows=lambda clock: [
                 {
                     "day": day.isoformat(),
@@ -301,9 +339,10 @@ def test_native_mixed_updates_are_rejected_before_evidence_or_composition():
     portfolio = EqualWeight(gross=1)
     portfolio.compose = Mock(wraps=portfolio.compose)
     host = FuturesHost({"a": a, "b": b}, portfolio)
-    host.plan([as_of.date()], [])
+    host.plan([as_of.date(), date(2025, 1, 10)], [])
     view = SimpleNamespace(
         verified_clock=host.clock,
+        session_day=as_of.date(),
         rows=lambda clock: [
             {
                 "day": "2025-01-03",
@@ -332,6 +371,7 @@ def test_native_mixed_updates_are_rejected_before_evidence_or_composition():
     b.update = False
     next_view = SimpleNamespace(
         verified_clock=host.clock,
+        session_day=as_of.date(),
         rows=lambda clock: [
             {
                 "day": "2025-01-10",
@@ -397,7 +437,9 @@ def test_shared_portfolio_sizes_both_legs_once_and_releases_the_short(policy, we
     host = FuturesHost({"a": Leg("IF"), "b": Leg("IH")}, portfolio)
     host.plan([DAY], [])
     view = SimpleNamespace(
-        verified_clock=host.clock, rows=lambda clock: [{"subject": "IF"}, {"subject": "IH"}]
+        verified_clock=host.clock,
+        session_day=DAY,
+        rows=lambda clock: [{"subject": "IF"}, {"subject": "IH"}],
     )
     decisions = []
     for stamp in (STAMP, STAMP.replace(hour=7, minute=0)):
@@ -516,7 +558,7 @@ def test_listed_budget_changes_weights_and_preserves_normal_exit(monkeypatch):
     legs = {p: Leg(p, start if p == "IM" else None) for p in ("IF", "IC", "IM")}
     host = FuturesHost(legs, FixedBudget(gross=1.0))
     host.plan([date(2022, 7, 21), start, date(2022, 7, 25)], [])
-    view = SimpleNamespace(verified_clock=host.clock)
+    view = SimpleNamespace(verified_clock=host.clock, session_day=DAY)
     known = datetime(2022, 7, 19, 9, tzinfo=UTC)
     row = {
         "product": "CFFEX.IM",
@@ -685,7 +727,9 @@ def test_unranked_member_reserves_cash_without_claiming_a_listed_contract(monkey
     )
     cell = CoverageCell(FUTURE_CONTRACT_CATALOG, previous, "CFFEX.IM")
     host.bind_members(snapshots, {"CFFEX.IM*1": (object(), (cell,))})
-    decisions = host.decide_composite(cutoff, SimpleNamespace(verified_clock=host.clock))
+    decisions = host.decide_composite(
+        cutoff, SimpleNamespace(verified_clock=host.clock, session_day=DAY)
+    )
     assert [item["selector"] for item in decisions] == ["CFFEX.IF*1", "CFFEX.IC*1"]
     assert [item["weight"] for item in decisions] == pytest.approx([1 / 3, 1 / 3])
     assert host._budget == ("CFFEX.IF*1", "CFFEX.IC*1", "CFFEX.IM*1")
@@ -762,7 +806,7 @@ def test_native_snapshot_evidence_uses_published_decision_view():
     strategy = Native()
     host = FuturesHost({"native": strategy}, EqualWeight(gross=1))
     host.plan([DAY], [])
-    view = SimpleNamespace(verified_clock=host.clock, rows=lambda clock: [])
+    view = SimpleNamespace(verified_clock=host.clock, session_day=DAY, rows=lambda clock: [])
     host.decide_composite(STAMP, view)
     assert host.latest["native"] is strategy.snapshot
     assert host.selector_evidence[strategy.primary_instrument]["physical_symbol"] == "SHFE.ag2502"
@@ -800,7 +844,8 @@ def test_snapshot_evidence_cannot_mutate_the_published_snapshot():
     host.plan([DAY], [])
     with pytest.raises(ValueError, match="mutat"):
         host.decide_composite(
-            STAMP, SimpleNamespace(verified_clock=host.clock, rows=lambda clock: [])
+            STAMP,
+            SimpleNamespace(verified_clock=host.clock, session_day=DAY, rows=lambda clock: []),
         )
     assert host.latest == {} and host.decisions == []
 
@@ -862,7 +907,8 @@ def test_snapshot_evidence_cannot_mutate_strategy_state():
     host.plan([DAY], [])
     with pytest.raises(ValueError, match="mutat"):
         host.decide_composite(
-            STAMP, SimpleNamespace(verified_clock=host.clock, rows=lambda clock: [])
+            STAMP,
+            SimpleNamespace(verified_clock=host.clock, session_day=DAY, rows=lambda clock: []),
         )
     assert strategy.counter == 0
     assert host.latest == {} and host.decisions == []
@@ -899,7 +945,9 @@ def test_missing_selector_evidence_error_names_selector_through_batch():
     host.plan([DAY], [])
     with pytest.raises(BatchError, match=r"SHFE\.ag%1"):
         _call_weight_decision(
-            host, STAMP, SimpleNamespace(verified_clock=host.clock, rows=lambda clock: [])
+            host,
+            STAMP,
+            SimpleNamespace(verified_clock=host.clock, session_day=DAY, rows=lambda clock: []),
         )
 
 
@@ -943,7 +991,8 @@ def test_native_two_roles_keep_contributions_with_matching_selector_evidence():
     host = FuturesHost({"a": Role(1), "b": Role(1)}, EqualWeight(gross=1))
     host.plan([DAY], [])
     result = host.decide_composite(
-        STAMP, SimpleNamespace(verified_clock=host.clock, rows=lambda capability: [])
+        STAMP,
+        SimpleNamespace(verified_clock=host.clock, session_day=DAY, rows=lambda capability: []),
     )
     assert len(result) == 1 and result[0]["weight"] > 0
     contributions = host.decisions[0]["inputs"]["contributions"]
@@ -957,6 +1006,50 @@ def test_daily_product_weight_cannot_choose_between_selectors():
     decision = SimpleNamespace(composite=None, weights=(("SHFE.ag", 1.0),))
     with pytest.raises(ValueError, match="ambiguous product SHFE.ag"):
         selection_day_decisions(DAY, (DAY,), STAMP, strategy, None, ([decision], None), set(), {})
+
+
+def test_carried_contract_alone_never_requires_a_current_mapping():
+    from joseph_mini.daily_futures import selection_day_decisions
+
+    single = SimpleNamespace(
+        universe=("SHFE.ag%1",), products=("SHFE.ag",), selector_evidence={}, held_selectors=set()
+    )
+    replay = SimpleNamespace(_selector_snapshots={}, _daily_snapshots={})
+    # A real account position with no target and no evidence today exits without a mapping.
+    assert (
+        selection_day_decisions(
+            DAY, (PREVIOUS, DAY), STAMP, single, replay, ([], {}), {"SHFE.ag2502"}, {}
+        )
+        is None
+    )
+    assert not replay._selector_snapshots
+
+    first, second = "CFFEX.IF%1", "CFFEX.IF*1"
+    host = SimpleNamespace(
+        universe=(first, second),
+        products=("CFFEX.IF", "CFFEX.IF"),
+        selector_evidence={},
+        held_selectors={second},
+    )
+    assert (
+        selection_day_decisions(
+            DAY, (PREVIOUS, DAY), STAMP, host, replay, ([], {}), {"CFFEX.IF2502"}, {}
+        )
+        is None
+    )
+    # Only a retained leg with explicit current evidence gets a verified mapping.
+    host.selector_evidence = {
+        second: {"selector": second, "product": "CFFEX.IF", "physical_symbol": "CFFEX.IF2503"}
+    }
+    snapshot = selection_day_decisions(
+        DAY, (PREVIOUS, DAY), STAMP, host, replay, ([], {}), {"CFFEX.IF2502"}, {}
+    )
+    assert snapshot.contract == "CFFEX.IF2503"
+    assert set(replay._selector_snapshots) == {(DAY, second)}
+    with pytest.raises(ValueError, match="no declared product"):
+        selection_day_decisions(
+            DAY, (PREVIOUS, DAY), STAMP, host, replay, ([], {}), {"SHFE.ag2502"}, {}
+        )
 
 
 def run_contribution_roll(omit_exit_evidence=False, unfinished_exit=False, empty_day=False):
@@ -1023,7 +1116,7 @@ def run_contribution_roll(omit_exit_evidence=False, unfinished_exit=False, empty
     calendar = (date(2024, 12, 31), *all_days)
     for day in all_days:
         cutoff = datetime.fromisoformat(f"{day.isoformat()}T07:00:00+00:00")
-        view = SimpleNamespace(verified_clock=host.clock, rows=lambda clock: [])
+        view = SimpleNamespace(verified_clock=host.clock, session_day=day, rows=lambda clock: [])
         rows = host.decide_composite(cutoff, view)
         carried = set()
         if day > date(2025, 1, 2):

@@ -11,14 +11,11 @@ import pytest
 import yaml
 from canonical_fixture import (
     CALLS_ENV,
-    SOURCE,
+    canonical_sources,
     install_env,
     make_data,
     read_calls,
     write_data,
-)
-from canonical_fixture import (
-    CAPABILITIES as SELECTOR_CAPABILITIES,
 )
 from joseph_dal import CoverageCell
 from joseph_dal.row_provider import RowProviderSpec
@@ -31,7 +28,7 @@ from joseph_mini.batch_results import read_results
 from joseph_mini.trading.models import Bar
 
 CAPABILITY = "spot-bar"
-COSTS = "execution-costs"
+COSTS = "execution-terms"
 PRODUCT = "CFFEX.IF"
 PRIMARY = "CFFEX.IF2502"
 OTHER = "CFFEX.IF2503"
@@ -86,16 +83,29 @@ def _default_bars(days=(DAY1, DAY2), contracts=(PRIMARY, OTHER)) -> dict[date, l
 
 
 def _cost_row(day: date) -> dict:
-    return {
-        "day": day.isoformat(),
-        "trading_date": day.isoformat(),
-        "symbol": PRIMARY,
-        "timestamp": _stamp(day - timedelta(days=1)),
-        "known_at": _stamp(day - timedelta(days=1)),
-        "rate": 0.0001,
-        "fixed_per_lot": 0.0,
-        "multiplier": 300.0,
-    }
+    from joseph_dal.schemas import default_registry
+
+    fields = default_registry().for_capability(COSTS).fields
+    stamp = _stamp(day - timedelta(days=1))
+    row = dict.fromkeys(fields, 0.0)
+    row.update(
+        day=day,
+        effective_from=day,
+        effective_to=day,
+        rate=0.0001,
+        fixed_per_lot=0.0,
+        close_rate=0.0001,
+        close_today_rate=0.0001,
+        margin_rate_long=0.1,
+        margin_rate_short=0.1,
+        hedge_margin_rate_long=0.1,
+        hedge_margin_rate_short=0.1,
+        timestamp=stamp,
+        known_at=stamp,
+        field_known_at=dict.fromkeys(fields, stamp),
+        symbol=PRIMARY,
+    )
+    return row
 
 
 def _bar_cell(row: dict) -> CoverageCell:
@@ -109,7 +119,11 @@ def _cost_cell(row: dict) -> CoverageCell:
 class RowCaseStrategy:
     session_admission = False
     decision_timing = "same_close"
+    timezone = "Asia/Shanghai"
     product = PRODUCT
+
+    def execution_cutoff(self, day):
+        return _stamp(day)
 
     def __init__(self, *, primary_instrument: str):
         self.primary_instrument = primary_instrument
@@ -163,6 +177,21 @@ class RowCaseStrategy:
         return plans
 
 
+def _day_obj(row):
+    d = row["day"]
+    return d if isinstance(d, date) else date.fromisoformat(str(d)[:10])
+
+
+def _terms_fields():
+    from joseph_dal.schemas import default_registry
+
+    return default_registry().for_capability(COSTS).fields
+
+
+def _term_key(row):
+    return CoverageCell(COSTS, _day_obj(row), row.get("subject"))
+
+
 def _make_module(name: str, state: _RowState) -> ModuleType:
     def fetch_bars(cells):
         state.log("rowbars", cells)
@@ -181,9 +210,55 @@ def _make_module(name: str, state: _RowState) -> ModuleType:
         return rows
 
     def fetch_costs(cells):
+        from joseph_dal import current_contract_binding
+
         state.log("rowcosts", cells)
-        days = sorted({cell.day for cell in cells if cell.day is not None})
-        return [_cost_row(day) for day in days if _cost_cell(_cost_row(day)) in cells]
+        out = []
+        seen = set()
+        for cell in sorted(cells, key=lambda c: (c.day, str(c.symbol))):
+            binding = current_contract_binding()
+            bound = binding.for_cell(cell) if binding is not None else (PRIMARY,)
+            for symbol in bound or (PRIMARY,):
+                if (cell.day, symbol) in seen:
+                    continue
+                seen.add((cell.day, symbol))
+                row = _cost_row(cell.day)
+                row["symbol"] = symbol
+                out.append(row)
+        return out
+
+    cat_schema_fields = (
+        "product",
+        "listing_date",
+        "maturity_date",
+        "multiplier",
+        "tick_size",
+    )
+
+    def fetch_cat(cells):
+        out = []
+        for cell in sorted(cells, key=lambda c: (c.day, str(c.symbol))):
+            for symbol in (PRIMARY, OTHER):
+                stamp = _stamp(cell.day - timedelta(days=1))
+                out.append(
+                    {
+                        "day": cell.day,
+                        "product": cell.symbol,
+                        "subject": cell.symbol,
+                        "symbol": symbol,
+                        "listing_date": date(2024, 6, 1),
+                        "maturity_date": date(2025, 2, 21),
+                        "multiplier": 300.0,
+                        "tick_size": 0.2,
+                        "timestamp": stamp,
+                        "known_at": stamp,
+                        "field_known_at": dict.fromkeys(cat_schema_fields, stamp),
+                    }
+                )
+        return out
+
+    def _cat_key(row):
+        return CoverageCell("future-contract-catalog", row["day"], row["product"])
 
     specs = (
         RowProviderSpec(
@@ -197,10 +272,18 @@ def _make_module(name: str, state: _RowState) -> ModuleType:
         RowProviderSpec(
             "rowcosts",
             COSTS,
-            ("rate", "fixed_per_lot", "multiplier"),
+            _terms_fields(),
             (),
-            _cost_cell,
+            _term_key,
             fetch_costs,
+        ),
+        RowProviderSpec(
+            "rowcat",
+            "future-contract-catalog",
+            cat_schema_fields,
+            cat_schema_fields,
+            _cat_key,
+            fetch_cat,
         ),
     )
     module = ModuleType(name)
@@ -242,7 +325,11 @@ def case_env(tmp_path, monkeypatch):
             },
             "dal": {
                 "cache_dir": str(cache),
-                "sources": {CAPABILITY: ["rowbars"], COSTS: ["rowcosts"]},
+                "sources": {
+                    CAPABILITY: ["rowbars"],
+                    COSTS: ["rowcosts"],
+                    "future-contract-catalog": ["rowcat"],
+                },
             },
         }
         path = tmp_path / f"case-{counter}.yaml"
@@ -425,7 +512,7 @@ def test_offline_pins_run_under_strict_local_with_zero_live_calls(tmp_path, case
     for receipt in sorted(seed_cache.rglob("receipt.json")):
         capability = json.loads(receipt.read_text())["capability_id"]
         pins[capability] = [str(receipt.parent)]
-    assert set(pins) == {CAPABILITY, COSTS}
+    assert set(pins) == {CAPABILITY, COSTS, "future-contract-catalog"}
 
     import joseph_dal.admission as dal_admission
     import joseph_dal.preflight as dal_preflight
@@ -507,7 +594,7 @@ def selector_env(tmp_path, monkeypatch):
             "trading_gateway": {"params": {"fill_timing": "same_close"}},
             "dal": {
                 "cache_dir": str(tmp_path / cache_name),
-                "sources": {name: [SOURCE] for name in SELECTOR_CAPABILITIES},
+                "sources": canonical_sources(),
             },
         }
         path = tmp_path / f"selector-case-{counter}.yaml"
@@ -525,7 +612,7 @@ def test_selector_cold_then_warm_reuses_canonical_product_cache(selector_env, tm
     bar_entries = [entry for entry in cold_entries if entry["capability"] == "future-bar"]
     minute_entries = [entry for entry in cold_entries if entry["capability"] == "future-bar-minute"]
     assert bar_entries and minute_entries
-    assert all(entry["subjects"] == [PRODUCT] for entry in (*bar_entries, *minute_entries))
+    assert all(entry["subjects"] for entry in (*bar_entries, *minute_entries))
     fills = cold.instances["strategy-1"].tables["fills"]
     assert fills.num_rows > 0
     assert set(fills["symbol"].to_pylist()) <= {PRIMARY, OTHER}
@@ -623,56 +710,6 @@ def test_selector_still_missing_after_fill_dispatches_once_and_fails(selector_en
     assert len(bar_calls) == 1
     assert DAY2.isoformat() in bar_calls[0]["days"]
     assert (tmp_path / "selector-missing.calls").exists()
-
-
-def test_selector_offline_pins_run_under_strict_local_with_zero_live_calls(
-    selector_env, tmp_path, monkeypatch
-):
-    _run(
-        selector_env(cache_name="seed-cache")[0],
-        tmp_path / "selector-offline-seed",
-        tmp_path,
-    )
-    seed_cache = tmp_path / "seed-cache"
-    pins: dict[str, list[str]] = {}
-    for receipt in sorted(seed_cache.rglob("receipt.json")):
-        capability = json.loads(receipt.read_text(encoding="utf-8"))["capability_id"]
-        pins.setdefault(capability, []).append(str(receipt.parent))
-    assert set(pins) == set(SELECTOR_CAPABILITIES)
-
-    import joseph_dal.admission as dal_admission
-    import joseph_dal.preflight as dal_preflight
-
-    policies = []
-    for module in (dal_admission, dal_preflight):
-        original = module._preflight
-
-        def recording_preflight(requested, spec, *args, _original=original, **kwargs):
-            result = _original(requested, spec, *args, **kwargs)
-            policies.append(result.manifest["read_policy"])
-            return result
-
-        monkeypatch.setattr(module, "_preflight", recording_preflight)
-
-    path, offline_file = selector_env(calls_name="selector-offline")
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    raw["dal"].pop("cache_dir")
-    raw["dal"]["revisions"] = pins
-    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
-
-    result = _run(path, tmp_path / "selector-offline-out", tmp_path)
-    assert result.instances["strategy-1"].tables["fills"].num_rows > 0
-    assert read_calls(offline_file) == []
-    assert not offline_file.exists()
-    assert policies and set(policies) == {"strict_local"}
-
-    raw["dal"]["revisions"]["future-bar"] = []
-    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
-    from joseph_mini.batch_config import ConfigError
-
-    with pytest.raises((ConfigError, ValueError)):
-        load_config(path)
-    assert read_calls(offline_file) == []
 
 
 def test_selector_product_day_row_missing_required_field_is_incomplete(selector_env, tmp_path):

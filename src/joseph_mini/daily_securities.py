@@ -3,17 +3,32 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from math import isfinite
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
-from joseph_dal import CoverageCell, capability_descriptor_for_receipt
+from joseph_dal import (
+    CoverageCell,
+    capability_descriptor_for_receipt,
+    default_capability_registry,
+)
+from joseph_dal.manifest_replay import load_bundle_plan
 
 from joseph_mini.as_of import AsOfView, _instant, _visible_row
+from joseph_mini.batch_admission import AdmissionState
 from joseph_mini.batch_replay import EngineDay, ReplayDay
-from joseph_mini.capabilities import EXECUTION_COSTS, SPOT_BAR
+from joseph_mini.capabilities import (
+    CORPORATE_ACTION,
+    EXECUTION_COSTS,
+    SECURITY_STATUS,
+    SPOT_BAR,
+    TRADING_CALENDAR,
+)
 from joseph_mini.portfolio import SessionCapital
 from joseph_mini.trading.day_engine import DayResult
 from joseph_mini.trading.models import Position
@@ -83,6 +98,35 @@ def _daily_terms(
         if not callable(daily_terms):
             return None
         listings, events = daily_terms(config.model_dump())
+    listings, validated = _validate_terms_mappings(listings, events)
+    if expected is None:
+        return listings, {
+            key: {"tradable": action["tradable"]}
+            for key, action in validated.items()
+            if "tradable" in action
+        }
+    return listings, validated
+
+
+def _day_value(value: Any) -> date:
+    if type(value) is date:
+        return value
+    if isinstance(value, str):
+        return date.fromisoformat(value)
+    raise ValueError("expected a datetime.date or ISO date string")
+
+
+def _stamp_value(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        return datetime.fromisoformat(value)
+    raise ValueError("expected a datetime or ISO timestamp string")
+
+
+def _validate_terms_mappings(
+    listings: Any, events: Any
+) -> tuple[dict[str, date], dict[tuple[date, str], dict[str, Any]]]:
     if not isinstance(listings, Mapping) or not isinstance(events, Mapping):
         raise TypeError("daily terms must be listings and security event mappings")
     for symbol, listed in listings.items():
@@ -119,13 +163,193 @@ def _daily_terms(
             raise ValueError("invalid security event")
         if action.get("dividend") and "payment" not in action:
             raise ValueError("invalid security event")
-    if expected is None:
-        events = {
-            key: {"tradable": action["tradable"]}
-            for key, action in events.items()
-            if "tradable" in action
-        }
-    return dict(listings), dict(events)
+    return dict(listings), {key: dict(action) for key, action in events.items()}
+
+
+def _admit_manifest_security_roles(
+    config: Any,
+    providers: Mapping[str, Any],
+    zone: ZoneInfo,
+    *,
+    work_dir: Any = None,
+    base_dir: Any = None,
+    admission_state: AdmissionState | None = None,
+) -> tuple[
+    dict[str, date],
+    dict[tuple[date, str], dict[str, Any]],
+    tuple[date, date] | None,
+    set[tuple[date, str]],
+    dict[date, datetime],
+    list[dict[str, Any]],
+]:
+    """Admit corporate-action and security-status roles from a pinned DAL manifest bundle."""
+    universe_symbols = {item.symbol for item in config.universe}
+    end_day = _day_value(config.end)
+    cutoff = datetime.combine(end_day, datetime.max.time(), tzinfo=zone)
+    sources = {role: tuple(ids) for role, ids in config.dal.sources.items()}
+    state = (
+        admission_state
+        if admission_state is not None
+        else AdmissionState(
+            config=config,
+            providers=providers,
+            base_dir=Path(base_dir) if base_dir is not None else Path.cwd(),
+            cache_dir=None,
+            manifests={},
+        )
+    )
+    context = state.context_for(cutoff=cutoff)
+    provenance: list[dict[str, Any]] = []
+    if work_dir is not None:
+        active_dir = Path(work_dir) / "security-roles"
+        active_dir.mkdir(parents=True, exist_ok=True)
+        work_context: Any = nullcontext(active_dir)
+    else:
+        work_context = TemporaryDirectory(prefix="joseph-mini-sec-roles-")
+    with work_context as active_work:
+        role_work = Path(active_work)
+        request = state._request(
+            {},
+            role_work,
+            allow_partial=False,
+            required_demands=None,
+            context=context,
+            capability_contexts=None,
+            cache_dir=None,
+            expected_records={},
+        )
+        # Use DAL's authenticated role scopes, including sparse publication days.
+        roles = load_bundle_plan(request, default_capability_registry(), sources).roles
+        required = {SPOT_BAR}
+        required.add(TRADING_CALENDAR)
+        required.add(CORPORATE_ACTION)
+        required.add(SECURITY_STATUS)
+        if missing := required - roles.keys():
+            raise ValueError(f"missing security roles: {sorted(missing)}")
+
+        def scope(role: str) -> frozenset[CoverageCell]:
+            return frozenset(
+                c
+                for c in roles[role].covered
+                if c.symbol in universe_symbols and c.day is not None and c.day <= end_day
+            )
+
+        status_cells = scope(SECURITY_STATUS)
+        action_cells = scope(CORPORATE_ACTION)
+        demands: dict[str, frozenset[CoverageCell]] = {}
+        if status_cells:
+            demands[SECURITY_STATUS] = status_cells
+        if action_cells:
+            demands[CORPORATE_ACTION] = action_cells
+        admitted = (
+            state._admit_raw(demands, role_work, cache_dir=None, context=context)
+            if demands
+            else None
+        )
+        if admitted is not None:
+            for capability in demands:
+                role_window = admitted.window(capability)
+                provenance.append(
+                    state.read_provenance(capability, role_window.provider_id, role_window.result)
+                )
+        status_rows = (
+            list(admitted.capability(SECURITY_STATUS).events(status_cells, cutoff=cutoff))
+            if admitted is not None and SECURITY_STATUS in demands
+            else []
+        )
+        action_rows = (
+            list(admitted.capability(CORPORATE_ACTION).events(action_cells, cutoff=cutoff))
+            if admitted is not None and CORPORATE_ACTION in demands
+            else []
+        )
+
+    status_days: set[tuple[date, str]] = set()
+    clocks: dict[date, datetime] = {}
+
+    def require_visible(day: date, row: Mapping[str, Any]) -> None:
+        for value in (row["known_at"], *row.get("field_known_at", {}).values()):
+            stamp = _stamp_value(value)
+            if stamp.utcoffset() is None or stamp.astimezone(zone).date() > day:
+                raise ValueError(f"security evidence unavailable on {day}")
+            clocks[day] = max(clocks.get(day, stamp), stamp)
+
+    status_by_symbol: dict[str, dict[date, Mapping[str, Any]]] = {s: {} for s in universe_symbols}
+    for row in status_rows:
+        if not isinstance(row, Mapping) or not isinstance(row.get("symbol"), str):
+            raise TypeError("invalid admitted security-status row")
+        symbol = row["symbol"]
+        if symbol not in status_by_symbol:
+            continue
+        day = _day_value(row["day"])
+        if day in status_by_symbol[symbol] and status_by_symbol[symbol][day] != row:
+            raise ValueError(f"conflicting security-status rows for {symbol} on {day}")
+        require_visible(day, row)
+        status_days.add((day, symbol))
+        status_by_symbol[symbol][day] = row
+
+    listings: dict[str, date] = {}
+    events: dict[tuple[date, str], dict[str, Any]] = {}
+    all_status_days: set[date] = set()
+    for symbol, by_day in status_by_symbol.items():
+        if not by_day:
+            raise ValueError(f"no admitted security-status evidence for {symbol}")
+        listing_dates = {_day_value(row["listing_date"]) for row in by_day.values()}
+        if len(listing_dates) != 1:
+            raise ValueError(f"conflicting listing_date in security-status for {symbol}")
+        listing_date = next(iter(listing_dates))
+        listed_days = sorted(day for day, row in by_day.items() if row.get("listed") is True)
+        if (
+            not listed_days
+            or listed_days[0] < listing_date
+            or (listing_date in by_day and listed_days[0] != listing_date)
+        ):
+            raise ValueError(f"listed=True first day differs from listing_date for {symbol}")
+        listings[symbol] = listing_date
+        for day, row in by_day.items():
+            if type(row.get("listed")) is not bool or type(row.get("tradable")) is not bool:
+                raise ValueError("security-status listed and tradable must be bool")
+            all_status_days.add(day)
+            if day >= listing_date:
+                events[(day, symbol)] = {"tradable": row["tradable"]}
+
+    for row in action_rows:
+        if not isinstance(row, Mapping) or not isinstance(row.get("symbol"), str):
+            raise TypeError("invalid admitted corporate-action row")
+        symbol = row["symbol"]
+        if symbol not in universe_symbols:
+            continue
+        cash_dividend = row.get("cash_dividend")
+        ratio = row.get("conversion_ratio")
+        has_dividend = cash_dividend is not None and cash_dividend != 0
+        has_split = ratio is not None and ratio != 1
+        if not has_dividend and not has_split:
+            continue
+        if row.get("ex_date") is None:
+            raise ValueError("corporate-action dividend/split lacks ex_date evidence")
+        ex_day = _day_value(row["ex_date"])
+        require_visible(ex_day, row)
+        action: dict[str, Any] = {}
+        if has_dividend and cash_dividend is not None:
+            action["dividend"] = float(cash_dividend)
+        if has_split and ratio is not None:
+            action["split"] = float(ratio)
+        if row.get("round_up") is not None:
+            action["round_up"] = row["round_up"]
+        if row.get("payment_date") is not None:
+            action["payment"] = _day_value(row["payment_date"]).isoformat()
+        target = events.get((ex_day, symbol), {})
+        merged = dict(target)
+        for field_name, value in action.items():
+            if field_name in merged and merged[field_name] != value:
+                raise ValueError(f"conflicting corporate-action events on {ex_day} for {symbol}")
+            merged[field_name] = value
+        events[(ex_day, symbol)] = merged
+
+    listings, events = _validate_terms_mappings(listings, events)
+    if set(listings) != universe_symbols:
+        raise ValueError("incomplete admitted listing scope for manifest security universe")
+    window = (min(all_status_days), max(all_status_days)) if all_status_days else None
+    return listings, events, window, status_days, clocks, provenance
 
 
 def _admitted_portfolios(config: Any, strategy: Any) -> bool:
@@ -177,9 +401,18 @@ class SecurityMarket:
     warmup: tuple[date, ...] = ()
     lookback: int = 0
     rows: Mapping[date, Mapping[str, dict[str, Any]]] = field(default_factory=dict)
+    manifest_mode: bool = False
+    status_days: set[tuple[date, str]] = field(default_factory=set)
+    evidence_clocks: dict[date, datetime] = field(default_factory=dict)
+    provenance: list[dict[str, Any]] = field(default_factory=list)
 
     def plan_source(self, strategy: Any, sessions: Sequence[date], warmup: Sequence[date]) -> None:
         self.sessions, self.warmup = tuple(sessions), tuple(warmup)
+        if self.manifest_mode:
+            for day in (*warmup, *sessions):
+                for symbol in self.symbols:
+                    if (day, symbol) not in self.status_days:
+                        raise ValueError(f"missing security-status for {symbol} on {day}")
         self.lookback = plan_daily_source(
             strategy,
             self.sessions,
@@ -212,6 +445,7 @@ class SecurityMarket:
             self.security_events,
             self.memory,
             self.auxiliary,
+            raw_price_only=self.manifest_mode,
         )
         self.rows = index_daily_rows(
             raw,
@@ -222,6 +456,11 @@ class SecurityMarket:
             self.auxiliary,
             ZoneInfo(strategy.timezone),
         )
+
+        if self.manifest_mode:
+            for day in calendar:
+                if self.rows.get(day) and self.evidence_clocks[day] > security_day_stamp(self, day):
+                    raise ValueError(f"security evidence unavailable at session close on {day}")
 
     def declared_products(self) -> set[str]:
         return {symbol.rsplit(".", 1)[-1].upper() for symbol in self.symbols}
@@ -235,7 +474,13 @@ class SecurityMarket:
 
 
 def admit_security_market(
-    strategy: Any, config: Any, providers: Any, *, base_dir: Any = None
+    strategy: Any,
+    config: Any,
+    providers: Any,
+    *,
+    base_dir: Any = None,
+    work_dir: Any = None,
+    admission_state: AdmissionState | None = None,
 ) -> SecurityMarket | None:
     """Validate daily declarations and return admitted terms without wrapping the source."""
     if not isinstance(config.universe, list):
@@ -248,11 +493,12 @@ def admit_security_market(
     if len(sources) != 1:
         raise ValueError("one registered daily security provider required")
     provider = providers[sources[0]].provider
+    manifest_mode = getattr(config.dal, "manifest", None) is not None
     if (
         clock not in providers[sources[0]].capabilities
         or not config.universe
         or strategy.primary_instrument not in {item.symbol for item in config.universe}
-        or provider.validate_daily_universe(config.model_dump()) is not True
+        or (not manifest_mode and provider.validate_daily_universe(config.model_dump()) is not True)
     ):
         raise ValueError("daily security is outside the provider catalog")
     if (
@@ -281,7 +527,7 @@ def admit_security_market(
     ):
         raise ValueError("unsupported daily security execution settings")
     expected = None
-    if getattr(config.dal, "corporate_actions", None) is not None:
+    if not manifest_mode and getattr(config.dal, "corporate_actions", None) is not None:
         from joseph_dal import resolve_expected_record
 
         expected = resolve_expected_record(
@@ -294,8 +540,11 @@ def admit_security_market(
         )
     from joseph_dal.cache_policy import resolve_cache_policy
 
-    memory_bound = not resolve_cache_policy(providers[sources[0]], config.dal.providers).effective
-    terms = ({}, {}) if memory_bound else _daily_terms(provider, config, expected, clock)
+    memory_bound = (
+        False
+        if manifest_mode
+        else not resolve_cache_policy(providers[sources[0]], config.dal.providers).effective
+    )
     auxiliary = {
         symbol
         for entry in config.strategies
@@ -304,19 +553,35 @@ def admit_security_market(
     }
     if any(auxiliary.intersection(entry.instruments) for entry in config.strategies):
         raise ValueError("read-only auxiliary instrument cannot be a trading target")
-    action_window = (
-        (expected.window.start, expected.window.end)
-        if expected is not None and expected.window is not None
-        else None
-    )
-    listings, actions = (
-        terms
-        if terms is not None
-        else (
-            dict(getattr(strategy, "listings", {}) or {}),
-            dict(getattr(strategy, "security_events", {}) or {}),
+    status_days: set[tuple[date, str]] = set()
+    clocks: dict[date, datetime] = {}
+    role_provenance: list[dict[str, Any]] = []
+    if manifest_mode:
+        listings, actions, action_window, status_days, clocks, role_provenance = (
+            _admit_manifest_security_roles(
+                config,
+                providers,
+                ZoneInfo(strategy.timezone),
+                work_dir=work_dir,
+                base_dir=base_dir,
+                admission_state=admission_state,
+            )
         )
-    )
+    else:
+        terms = ({}, {}) if memory_bound else _daily_terms(provider, config, expected, clock)
+        action_window = (
+            (expected.window.start, expected.window.end)
+            if expected is not None and expected.window is not None
+            else None
+        )
+        listings, actions = (
+            terms
+            if terms is not None
+            else (
+                dict(getattr(strategy, "listings", {}) or {}),
+                dict(getattr(strategy, "security_events", {}) or {}),
+            )
+        )
     return SecurityMarket(
         tuple(item.symbol for item in config.universe),
         listings,
@@ -325,6 +590,10 @@ def admit_security_market(
         frozenset(auxiliary) | frozenset(getattr(strategy, "auxiliary_instruments", ())),
         action_window,
         lot_size,
+        manifest_mode=manifest_mode,
+        status_days=status_days,
+        evidence_clocks=clocks,
+        provenance=role_provenance,
     )
 
 
@@ -495,12 +764,13 @@ def normalize_daily_rows(
     security_events: Mapping[tuple[date, str], Mapping[str, Any]],
     memory_rows: bool,
     auxiliary: frozenset[str],
+    raw_price_only: bool = False,
 ) -> Any:
     """Keep memory rows authoritative; legacy terms can supply suspensions and actions."""
     terms = security_events
     raw = {}
     for row in rows:
-        key = (date.fromisoformat(row["day"]), row["symbol"])
+        key = (_day_value(row["day"]), row["symbol"])
         if key in raw:
             raise ValueError("duplicate daily observation")
         raw[key] = row
@@ -514,12 +784,14 @@ def normalize_daily_rows(
             if set(action) - {"tradable", "split", "dividend", "round_up", "payment"}:
                 raise ValueError("invalid security event")
             row = raw.pop((day, symbol), None)
+            if raw_price_only and row is not None and row.get("adj_close") is not None:
+                raise ValueError("pre-adjusted daily close is refused in manifest mode")
             last = prior.get(symbol)
             if action.get("tradable", True) is False:
                 if row is not None or last is None:
                     raise ValueError("invalid suspension")
                 stamp = (
-                    datetime.fromisoformat(last["timestamp"])
+                    _stamp_value(last["timestamp"])
                     .replace(year=day.year, month=day.month, day=day.day)
                     .isoformat()
                 )
@@ -620,10 +892,10 @@ def index_daily_rows(
 ) -> dict[date, dict[str, dict[str, Any]]]:
     indexed: dict[date, dict[str, dict[str, Any]]] = {}
     for row in normalized:
-        day = date.fromisoformat(row["day"])
+        day = _day_value(row["day"])
         symbol = row["symbol"]
-        stamp = datetime.fromisoformat(row["timestamp"])
-        known = datetime.fromisoformat(row["known_at"])
+        stamp = _stamp_value(row["timestamp"])
+        known = _stamp_value(row["known_at"])
         if row.get("asset_type") == "INDEX":
             if (
                 symbol not in symbols
@@ -761,7 +1033,7 @@ def publish_daily(
     memory_rows: bool,
     auxiliary: frozenset[str],
 ) -> tuple[dict[str, float] | None, dict[str, Any]]:
-    stamps = {datetime.fromisoformat(row["timestamp"]) for row in rows[day].values()}
+    stamps = {_stamp_value(row["timestamp"]) for row in rows[day].values()}
     if len(stamps) != 1:
         raise ValueError("daily instrument closes must align")
     stamp = next(iter(stamps))
@@ -830,7 +1102,7 @@ def prepare_security_reviews(
 
 
 def security_day_stamp(security: SecurityMarket, day: date) -> datetime:
-    stamps = {datetime.fromisoformat(row["timestamp"]) for row in security.rows[day].values()}
+    stamps = {_stamp_value(row["timestamp"]) for row in security.rows[day].values()}
     if len(stamps) != 1:
         from joseph_mini.batch_providers import BatchError
 
@@ -895,10 +1167,23 @@ class DailySecurity:
 
 
 def admit_security_strategy(
-    strategy: Any, config: Any, providers: Any, *, base_dir: Any = None
+    strategy: Any,
+    config: Any,
+    providers: Any,
+    *,
+    base_dir: Any = None,
+    work_dir: Any = None,
+    admission_state: AdmissionState | None = None,
 ) -> SecurityMarket | None:
     if isinstance(strategy, DailySecurity) and strategy.decision_timing == "next_close":
         from joseph_mini.batch_providers import BatchError
 
         raise BatchError("unsupported timing next_close for direct DailySecurity")
-    return admit_security_market(strategy, config, providers, base_dir=base_dir)
+    return admit_security_market(
+        strategy,
+        config,
+        providers,
+        base_dir=base_dir,
+        work_dir=work_dir,
+        admission_state=admission_state,
+    )

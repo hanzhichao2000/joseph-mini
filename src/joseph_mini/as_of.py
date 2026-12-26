@@ -61,6 +61,7 @@ class AsOfView:
 
     as_of: datetime
     verified_clock: str | None
+    session_day: date | None
     _rows: Mapping[str, tuple[Mapping[str, object], ...]] = field(repr=False)
     _timestamps: Mapping[str, tuple[datetime | None, ...]] = field(repr=False)
     _ordered_clock: str | None = field(default=None, repr=False, compare=False)
@@ -98,6 +99,7 @@ class AsOfView:
             )
         object.__setattr__(self, "as_of", as_of)
         object.__setattr__(self, "verified_clock", verified_clock)
+        object.__setattr__(self, "session_day", day)
         object.__setattr__(self, "_ordered_clock", None)
         object.__setattr__(self, "_rows", MappingProxyType(rows))
         object.__setattr__(
@@ -119,6 +121,7 @@ class AsOfView:
         dated_capabilities: AbstractSet[str],
         as_of: datetime,
         verified_clock: str | None = None,
+        session_day: date | None = None,
         frozen: dict[int, tuple[tuple[object, ...], Mapping[str, object]]] | None = None,
     ) -> "AsOfView":
         cutoff = _instant(as_of)
@@ -139,6 +142,7 @@ class AsOfView:
         view = object.__new__(cls)
         object.__setattr__(view, "as_of", as_of)
         object.__setattr__(view, "verified_clock", verified_clock)
+        object.__setattr__(view, "session_day", session_day)
         object.__setattr__(view, "_ordered_clock", None)
         object.__setattr__(view, "_rows", MappingProxyType(rows))
         object.__setattr__(view, "_timestamps", MappingProxyType(timestamps))
@@ -151,10 +155,12 @@ class AsOfView:
         as_of: datetime,
         rows: tuple[Mapping[str, object], ...],
         timestamps: tuple[datetime, ...],
+        session_day: date,
     ) -> "AsOfView":
         view = object.__new__(cls)
         object.__setattr__(view, "as_of", as_of)
         object.__setattr__(view, "verified_clock", clock)
+        object.__setattr__(view, "session_day", session_day)
         object.__setattr__(view, "_ordered_clock", clock)
         object.__setattr__(view, "_rows", MappingProxyType({clock: rows}))
         object.__setattr__(view, "_timestamps", MappingProxyType({clock: timestamps}))
@@ -327,6 +333,7 @@ def decision_view(view: AsOfView, validate: object) -> AsOfView:
     result = object.__new__(_DecisionView)
     object.__setattr__(result, "as_of", view.as_of)
     object.__setattr__(result, "verified_clock", view.verified_clock)
+    object.__setattr__(result, "session_day", view.session_day)
     object.__setattr__(result, "_ordered_clock", view._ordered_clock)
     object.__setattr__(result, "_rows", MappingProxyType(rows))
     object.__setattr__(result, "_timestamps", view._timestamps)

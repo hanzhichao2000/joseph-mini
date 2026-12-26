@@ -72,8 +72,10 @@ def test_replay_uses_the_execution_instance_checked_for_capabilities(tmp_path, m
         created.append(algorithm)
         return joseph_exec.Execution(algorithm)
 
+    from test_batch_futures_v2 import configure
+
     monkeypatch.setattr(joseph_exec, "open_execution", factory)
-    path = env_builder(tmp_path, monkeypatch)(rows())
+    path, _ = configure(tmp_path, monkeypatch)
     config = load_config(path, start="2025-01-02", end="2025-01-03")
     run_batch(config, base_dir=tmp_path / "work", output=tmp_path / "out")
     assert len(created) == 1

@@ -27,7 +27,7 @@ from test_batch_universe_wiring import (
     _selector_data_with_null_on,
 )
 from test_batch_weights import env_builder, rows, run
-from test_window_production_route import _publish_authority
+from test_window_production_route import _install_file_v2_providers, _publish_authority
 
 from joseph_mini import batch
 
@@ -108,6 +108,7 @@ def _window_config(tmp_path, monkeypatch, config_path, cache, *, name="window_au
     import batch_fixture
     from joseph_dal.republication import authority_lineage
 
+    _install_file_v2_providers(monkeypatch)
     fixture = batch_fixture.FixtureProvider
     monkeypatch.setattr(fixture, "transports", ("file",))
     monkeypatch.setattr(fixture, "published_only", True, raising=False)
@@ -173,7 +174,7 @@ def test_window_replay_enters_replay_verification_and_reduces_receipt_walks(tmp_
 
     def admit(request):
         result = original_admit(request)
-        if len(result.windows) > 1:
+        if request.allow_partial and len(result.windows) > 1:
             for window in result.windows.values():
                 for candidate in window.candidates:
                     revisions.extend(scoped.revision for scoped in candidate.result.revisions)
@@ -202,7 +203,10 @@ def test_window_replay_enters_replay_verification_and_reduces_receipt_walks(tmp_
     receipts = {
         json.loads(path.read_text())["capability_id"]: path for path in cache.rglob("receipt.json")
     }
-    assert receipts["execution-costs"].parent.parent == receipts[FUTURE_BAR_MINUTE].parent.parent
+    assert (
+        receipts["execution-terms"].parent.parent.parent
+        == receipts[FUTURE_BAR_MINUTE].parent.parent.parent
+    )
     assert all(
         table.equals(actual.instances["strategy-1"].tables[name])
         for name, table in baseline.instances["strategy-1"].tables.items()
@@ -375,7 +379,7 @@ def test_selector_fresh_shared_cache_replays_without_new_admissions(tmp_path, mo
     run(tmp_path, config_path, "selector-window")
     assert admissions and not any(started for started, _ in admissions)
     assert any(
-        {"future-contract-catalog", "contract-observation"} <= set(capabilities)
+        {"future-contract-catalog", "future-bar"} <= set(capabilities)
         for _, capabilities in admissions
     )
     paths = list((tmp_path / "selector-baseline" / "strategy-1").glob("*.parquet"))

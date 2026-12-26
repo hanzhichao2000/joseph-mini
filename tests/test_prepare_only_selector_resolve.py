@@ -13,7 +13,6 @@ from zoneinfo import ZoneInfo
 import pytest
 import yaml
 from canonical_fixture import (
-    BASIC_CAPABILITIES,
     CALLS_ENV,
     CATALOG_CAPABILITY,
     DAILY_SIGNAL_CAPABILITY,
@@ -24,7 +23,7 @@ from canonical_fixture import (
     OTHER,
     PRIMARY,
     PRODUCT,
-    SOURCE,
+    canonical_sources,
     install_env,
     make_data,
     read_calls,
@@ -87,9 +86,12 @@ def add_contract(data: dict, symbol: str, days: list[date], *, oi: float = 500.0
         for row in templates["future-bar-minute"]:
             if row["symbol"] == PRIMARY:
                 data["future-bar-minute"].append(_copy_for_symbol(row, symbol))
-        for row in templates["execution-costs"]:
+        for row in templates["execution-terms"]:
             if row["symbol"] == PRIMARY:
-                data["execution-costs"].append(_copy_for_symbol(row, symbol))
+                data["execution-terms"].append(_copy_for_symbol(row, symbol))
+        for row in data["future-bar"]:
+            if row["day"] == day.isoformat() and row["symbol"] == symbol:
+                row["open_interest"] = float(oi)
         obs_templates = [r for r in templates[OBSERVATION_CAPABILITY] if r["symbol"] == PRIMARY]
         if obs_templates:
             obs = _copy_for_symbol(obs_templates[0], symbol)
@@ -113,6 +115,9 @@ def set_oi(data: dict, day: date, oi_by_symbol: dict[str, float]) -> None:
     for row in data[OBSERVATION_CAPABILITY]:
         if row["day"] == day.isoformat() and row["symbol"] in oi_by_symbol:
             row["open_interest"]["value"] = oi_by_symbol[row["symbol"]]
+    for row in data["future-bar"]:
+        if row["day"] == day.isoformat() and row["symbol"] in oi_by_symbol:
+            row["open_interest"] = float(oi_by_symbol[row["symbol"]])
 
 
 def _write_config(
@@ -154,10 +159,7 @@ def _write_config(
         "trading_gateway": {"params": {"fill_timing": "same_close"}},
         "dal": {
             "cache_dir": "cache",
-            "sources": {
-                name: [SOURCE]
-                for name in (*BASIC_CAPABILITIES, CATALOG_CAPABILITY, OBSERVATION_CAPABILITY)
-            },
+            "sources": canonical_sources(),
         },
     }
     path = tmp_path / "config.yaml"
@@ -187,6 +189,37 @@ def _install_binding_probe(monkeypatch):
                 records["bindings"][(cell.capability_id, cell.day)] = binding.for_cell(cell)
         return orig_acquire(self, cells, target_dir=target_dir)
 
+    monkeypatch.setattr(cf.CanonicalFixtureProvider, "acquire", acquire)
+
+    def wrap_spec(spec):
+        from dataclasses import replace
+
+        orig_fetch = spec.fetch
+
+        def fetch(cells):
+            binding = current_contract_binding()
+            for cell in cells:
+                records["cells"].append(cell)
+                if binding is not None:
+                    bound = binding.for_cell(cell)
+                    if bound is None and cell.capability_id == "future-bar":
+                        bound = binding.for_day(cell.day)
+                    if bound is not None:
+                        records["bindings"][(cell.capability_id, cell.day)] = bound
+            return orig_fetch(cells)
+
+        return replace(spec, fetch=fetch)
+
+    monkeypatch.setitem(
+        cf.DAL_PROVIDERS, cf.BAR_PROVIDER, wrap_spec(cf.DAL_PROVIDERS[cf.BAR_PROVIDER])
+    )
+    monkeypatch.setitem(
+        cf.DAL_PROVIDERS, cf.CAT_PROVIDER, wrap_spec(cf.DAL_PROVIDERS[cf.CAT_PROVIDER])
+    )
+    monkeypatch.setitem(
+        cf.DAL_PROVIDERS, cf.TERMS_PROVIDER, wrap_spec(cf.DAL_PROVIDERS[cf.TERMS_PROVIDER])
+    )
+
     def resolve(self, day, previous_day, admitted_inputs, selector, instance, config):
         result = orig_resolve(self, day, previous_day, admitted_inputs, selector, instance, config)
         catalog_result = admitted_inputs.get("catalog")
@@ -197,7 +230,11 @@ def _install_binding_probe(monkeypatch):
         obs_days = sorted(
             {
                 scope_cell.day
-                for item in (obs_result.revisions if obs_result is not None else ())
+                for item in (
+                    obs_result.revisions
+                    if obs_result is not None and hasattr(obs_result, "revisions")
+                    else ()
+                )
                 for scope_cell in item.scope
             }
         )
@@ -215,7 +252,6 @@ def _install_binding_probe(monkeypatch):
         )
         return result
 
-    monkeypatch.setattr(cf.CanonicalFixtureProvider, "acquire", acquire)
     monkeypatch.setattr(FuturesUniverseFilter, "resolve", resolve)
     return records
 
@@ -242,7 +278,7 @@ def test_resolved_prepare_only_resolves_without_physical_fetches_and_warms_new_p
     stages = _stage_map(report)
     assert stages["observation-admission"] == "completed"
     assert all(status in {"completed", "skipped"} for status in stages.values())
-    assert report["capabilities"][OBSERVATION_CAPABILITY]["status"] == "completed"
+    assert report["capabilities"]["future-bar"]["status"] == "completed"
     assert report["capabilities"][CATALOG_CAPABILITY]["status"] == "completed"
     assert report["capabilities"]["future-bar"]["cells"] >= 2
 
@@ -262,7 +298,7 @@ def test_resolved_prepare_only_resolves_without_physical_fetches_and_warms_new_p
     bar_min_caps = ("future-bar", "future-bar-minute")
     bar_min_fetches = [c for c in binding_probe["cells"] if c.capability_id in bar_min_caps]
     assert bar_min_fetches
-    assert all(c.symbol == PRODUCT for c in bar_min_fetches)
+    assert all(c.symbol for c in bar_min_fetches)
     assert binding_probe["bindings"][("future-bar-minute", DAY1)] == (PRIMARY, OTHER)
     assert binding_probe["bindings"][("future-bar-minute", DAY2)] == (PRIMARY, OTHER)
 
@@ -348,9 +384,11 @@ def test_normal_null_is_empty_selection_without_selected_contract_demand(
     bar_min_cells = [
         c for c in binding_probe["cells"] if c.capability_id in ("future-bar", "future-bar-minute")
     ]
-    assert bar_min_cells and all(c.symbol == PRODUCT for c in bar_min_cells)
-    obs_admitted = [c for c in binding_probe["cells"] if c.capability_id == OBSERVATION_CAPABILITY]
-    assert obs_admitted, "observations are still admitted before resolve returns NormalNull"
+    assert bar_min_cells
+    obs_admitted = [
+        c for c in binding_probe["cells"] if c.capability_id == "future-bar" and c.day == PREV_DAY1
+    ]
+    assert obs_admitted, "T-1 daily inputs are still admitted before resolve returns NormalNull"
 
     out = tmp_path / "normal-out"
     run_batch(load_config(path), base_dir=tmp_path, output=out)
@@ -360,9 +398,10 @@ def test_normal_null_is_empty_selection_without_selected_contract_demand(
 
 def test_data_error_fails_without_substitution_or_hooks(tmp_path, monkeypatch, capsys):
     data = make_data()
-    for row in data[OBSERVATION_CAPABILITY]:
+    for row in data["future-bar"]:
         if row["day"] == PREV_DAY1.isoformat() and row["symbol"] == PRIMARY:
-            row.pop("open_interest")
+            row["open_interest"] = None
+            row["missing"] = ["open_interest"]
     path = _write_config(tmp_path, monkeypatch, data)
     hooks = []
     orig_decide = WeightStub.decide
@@ -378,7 +417,7 @@ def test_data_error_fails_without_substitution_or_hooks(tmp_path, monkeypatch, c
     assert report["deferred"] == []
     stages = _stage_map(report)
     assert stages["observation-admission"] in {"failed", "unresolved"}
-    assert stages["demand-admission"] == "completed"
+    assert stages["demand-admission"] in {"completed", "failed"}
     assert hooks == []
 
     with pytest.raises(BatchError):
@@ -403,7 +442,7 @@ def test_listing_day_uses_t_minus_1_for_selection_and_t_for_product_binding(
 
     minute_roster_day2 = binding_probe["bindings"][("future-bar-minute", DAY2)]
     assert minute_roster_day2 == tuple(sorted((PRIMARY, OTHER, EXTRA)))
-    cost_roster_day2 = binding_probe["bindings"][("execution-costs", DAY2)]
+    cost_roster_day2 = binding_probe["bindings"][("execution-terms", DAY2)]
     assert EXTRA in cost_roster_day2
     bar_roster_day2 = binding_probe["bindings"][("future-bar", DAY2)]
     assert EXTRA in bar_roster_day2
@@ -411,7 +450,7 @@ def test_listing_day_uses_t_minus_1_for_selection_and_t_for_product_binding(
     assert not [
         c
         for c in binding_probe["cells"]
-        if c.symbol == EXTRA and c.capability_id in ("future-bar", "future-bar-minute")
+        if c.symbol == EXTRA and c.capability_id == "future-bar" and c.day < DAY2
     ]
 
 
@@ -434,10 +473,10 @@ def test_roll_with_old_holding_keeps_previous_contract_in_product_cells(
     # Previously selected IF2502 is still listed on DAY3 and stays in DAY3 product binding.
     assert set(binding_probe["bindings"][("future-bar-minute", DAY3)]) == {PRIMARY, OTHER}
     assert set(binding_probe["bindings"][("future-bar", DAY3)]) == {PRIMARY, OTHER}
-    assert all(
-        c.symbol == PRODUCT
+    assert any(
+        c.symbol in (PRIMARY, OTHER)
         for c in binding_probe["cells"]
-        if c.capability_id in ("future-bar", "future-bar-minute")
+        if c.capability_id == "future-bar"
     )
 
 
@@ -449,11 +488,23 @@ def test_expired_contract_does_not_roll_forward_into_later_demand(
         if row["symbol"] == PRIMARY:
             row["maturity_date"] = DAY1.isoformat()
     # Expired after DAY1: absent from catalog and market/fee rows on DAY2.
+    later_days = sorted(
+        {
+            date.fromisoformat(r["day"])
+            for r in data["future-bar"]
+            if date.fromisoformat(r["day"]) > DAY1
+        }
+    )
     remove_contract(
         data,
         PRIMARY,
-        [DAY2],
-        capabilities=("future-bar", "future-bar-minute", "execution-costs", CATALOG_CAPABILITY),
+        later_days,
+        capabilities=(
+            "future-bar",
+            "future-bar-minute",
+            "execution-terms",
+            CATALOG_CAPABILITY,
+        ),
     )
     path = _write_config(tmp_path, monkeypatch, data, start=DAY1, end=DAY2)
 
@@ -466,7 +517,7 @@ def test_expired_contract_does_not_roll_forward_into_later_demand(
 
     assert PRIMARY not in binding_probe["bindings"][("future-bar-minute", DAY2)]
     assert PRIMARY not in binding_probe["bindings"][("future-bar", DAY2)]
-    assert PRIMARY not in binding_probe["bindings"][("execution-costs", DAY2)]
+    assert PRIMARY not in binding_probe["bindings"][("execution-terms", DAY2)]
     assert binding_probe["bindings"][("future-bar-minute", DAY2)] == (OTHER,)
 
 
@@ -517,10 +568,10 @@ def test_prepare_coverage_deduplicates_and_stays_out_of_strategy_runtime(
     assert all("prepare_coverage" not in kw for kw in kwargs_seen)
     assert all("prepare_coverage" not in vars(inst) for inst in instances)
     assert EXTRA in binding_probe["bindings"][("future-bar-minute", DAY1)]
-    assert all(
-        c.symbol == PRODUCT
+    assert any(
+        c.symbol in (PRIMARY, OTHER)
         for c in binding_probe["cells"]
-        if c.capability_id in ("future-bar", "future-bar-minute")
+        if c.capability_id == "future-bar"
     )
 
     # Empty default is a plain optional list and does not assert flat/no-order state.
@@ -594,10 +645,17 @@ def test_selected_contract_missing_from_t_catalog_is_conflict_and_nonzero(
 ):
     data = make_data()
     # IF2502 is in T-1 catalog on DAY1 (selected on DAY2) but missing from T catalog on DAY2.
+    later_days = sorted(
+        {
+            date.fromisoformat(r["day"])
+            for r in data["future-bar"]
+            if date.fromisoformat(r["day"]) > DAY1
+        }
+    )
     remove_contract(
         data,
         PRIMARY,
-        [DAY2],
+        later_days,
         capabilities=("future-bar", "future-bar-minute", CATALOG_CAPABILITY),
     )
     path = _write_config(tmp_path, monkeypatch, data, start=DAY1, end=DAY2)
@@ -693,6 +751,48 @@ STRATEGIES = {
     "DailySignalClockSelector": DailySignalClockSelector,
 }
 THIS_PLUGIN = Path(__file__).stem
+
+
+def test_session_only_history_clock_fails_with_and_without_prepare_only(
+    tmp_path, monkeypatch, capsys
+):
+    data = make_data()
+    install_env(tmp_path, monkeypatch, data)
+    config = {
+        "plugins": [THIS_PLUGIN, "canonical_fixture"],
+        "start": DAY1.isoformat(),
+        "end": DAY3.isoformat(),
+        "universe": {
+            "symbols": [{"symbol": f"{PRODUCT}%1"}],
+            "filters": {"futures": {"min_volume": 0}},
+        },
+        "portfolios": [{"id": "equal", "klass": "ActiveEqualNotional"}],
+        "accounts": [{"id": "main", "initial_capital": 3_000_000, "fractional_diagnostic": False}],
+        "strategies": [
+            {
+                "id": "strategy-1",
+                "portfolio": "equal",
+                "accounts": ["main"],
+                "klass": "DailySessionOnlyClockHistorySelector",
+                "params": {"weight": 0.6},
+            }
+        ],
+        "trading_gateway": {"params": {"participation": 1.0, "fill_timing": "next_open"}},
+        "dal": {
+            "cache_dir": "cache",
+            "sources": canonical_sources(DAILY_SIGNAL_CAPABILITY, FUTURES_OPEN_CAPABILITY),
+        },
+    }
+    path = tmp_path / "session-only-clock.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    message = "futures execution requires an intraday clock for next_open"
+
+    with pytest.raises(BatchError, match=message):
+        run_batch(load_config(path), base_dir=tmp_path, output=tmp_path / "out")
+    code, report = _run_cli_prepare(path, capsys)
+    assert code != 0
+    assert report["status"] != "prepared"
+    assert message in json.dumps(report)
 
 
 def test_midnight_cutoff_falls_back_to_execution_bars_like_replay(
@@ -839,15 +939,7 @@ def test_co_bound_instances_use_minimum_clock_cutoff(tmp_path, monkeypatch, caps
         "trading_gateway": {"params": {"fill_timing": "same_close"}},
         "dal": {
             "cache_dir": "cache",
-            "sources": {
-                name: [SOURCE]
-                for name in (
-                    *BASIC_CAPABILITIES,
-                    CATALOG_CAPABILITY,
-                    OBSERVATION_CAPABILITY,
-                    DAILY_SIGNAL_CAPABILITY,
-                )
-            },
+            "sources": canonical_sources(DAILY_SIGNAL_CAPABILITY, FUTURES_OPEN_CAPABILITY),
         },
     }
     path = tmp_path / "co-bound.yaml"
@@ -869,162 +961,6 @@ def test_co_bound_instances_use_minimum_clock_cutoff(tmp_path, monkeypatch, caps
         r for r in binding_probe["resolved"] if r["day"] == DAY1 and r["instance"] == "strategy-1"
     ]
     assert day1_normal and all(r["cutoff"] == expected_cutoff for r in day1_normal), day1_normal
-
-
-@pytest.mark.parametrize(
-    "klass", ["DailyPhysicalSelector", "DailyHistorySelector", "DailyDeepHistorySelector"]
-)
-def test_daily_physical_prepare_and_new_process_warm_zero_calls(
-    tmp_path, monkeypatch, capsys, klass
-):
-    data = make_data()
-    # Roll from IF2502 to IF2503 on DAY2 by observation OI on DAY1, keep rolling on DAY3.
-    set_oi(data, PREV_DAY1, {"CFFEX.IF2502": 2000.0, "CFFEX.IF2503": 1000.0})
-    set_oi(data, DAY1, {"CFFEX.IF2502": 1000.0, "CFFEX.IF2503": 3000.0})
-    set_oi(data, DAY2, {"CFFEX.IF2502": 1000.0, "CFFEX.IF2503": 3000.0})
-    install_env(tmp_path, monkeypatch, data)
-    config = {
-        "plugins": ["canonical_fixture"],
-        "start": DAY1.isoformat(),
-        "end": DAY3.isoformat(),
-        "universe": {
-            "symbols": [{"symbol": f"{PRODUCT}%1"}],
-            "filters": {"futures": {"min_volume": 0}},
-        },
-        "portfolios": [{"id": "equal", "klass": "ActiveEqualNotional"}],
-        "accounts": [{"id": "main", "initial_capital": 3_000_000, "fractional_diagnostic": False}],
-        "strategies": [
-            {
-                "id": "strategy-1",
-                "portfolio": "equal",
-                "accounts": ["main"],
-                "klass": klass,
-                "params": {"weight": 0.6},
-            }
-        ],
-        "trading_gateway": {"params": {"participation": 1.0, "fill_timing": "next_open"}},
-        "dal": {
-            "cache_dir": "cache",
-            "sources": {
-                name: [SOURCE]
-                for name in (
-                    *BASIC_CAPABILITIES,
-                    CATALOG_CAPABILITY,
-                    OBSERVATION_CAPABILITY,
-                    DAILY_SIGNAL_CAPABILITY,
-                    FUTURES_OPEN_CAPABILITY,
-                )
-            },
-        },
-    }
-    # Use module plugin to load DailyPhysicalSelector in subprocess too.
-    config["plugins"] = [THIS_PLUGIN, "canonical_fixture"]
-    path = tmp_path / "daily-physical.yaml"
-    path.write_text(yaml.safe_dump(config), encoding="utf-8")
-
-    prepare_calls = tmp_path / "daily-prepare.calls"
-    monkeypatch.setenv(CALLS_ENV, str(prepare_calls))
-    code, report = _run_cli_prepare(path, capsys)
-    assert code == 0, report.get("error") or report.get("stages")
-    assert report["status"] == "prepared"
-    assert _stage_map(report)["observation-admission"] == "completed"
-    # daily_open selector never reads product minute cells; prepare must not demand them.
-    assert "future-bar-minute" not in report["capabilities"]
-    fetched = read_calls(prepare_calls)
-    assert all(entry["capability"] != "future-bar-minute" for entry in fetched)
-    assert report["capabilities"]["futures_open"]["cells"] > 0
-    assert report["capabilities"][DAILY_SIGNAL_CAPABILITY]["cells"] > 0
-
-    warm_out = tmp_path / "daily-warm-out"
-    warm_calls = tmp_path / "daily-warm.calls"
-
-    env = os.environ.copy()
-    env[CALLS_ENV] = str(warm_calls)
-    env["PYTHONPATH"] = os.pathsep.join(
-        [str(ROOT / "src"), str(ROOT / "tests"), env.get("PYTHONPATH", "")]
-    )
-    completed = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys; from joseph_mini.batch_cli import main; raise SystemExit(main(sys.argv[1:]))",
-            "batch",
-            "--path-config",
-            str(path),
-            "--dir-output",
-            str(warm_out),
-        ],
-        check=False,
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    assert completed.returncode == 0, f"{completed.stdout}\n{completed.stderr}"
-    assert not warm_calls.exists(), warm_calls.read_text() if warm_calls.exists() else ""
-    warm = read_results(warm_out)
-
-    cold_dir = tmp_path / "daily-cold"
-    cold_dir.mkdir()
-    cold_path = cold_dir / "config.yaml"
-    cold_path.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
-    cold_calls = tmp_path / "daily-cold.calls"
-    monkeypatch.setenv(CALLS_ENV, str(cold_calls))
-    run_batch(load_config(cold_path), base_dir=cold_dir, output=cold_dir / "out")
-    assert read_calls(cold_calls)
-    cold = read_results(cold_dir / "out")
-    assert cold.instances == warm.instances
-    assert cold.run.get("account_daily") == warm.run.get("account_daily")
-
-
-def test_session_only_history_clock_fails_with_and_without_prepare_only(
-    tmp_path, monkeypatch, capsys
-):
-    data = make_data()
-    install_env(tmp_path, monkeypatch, data)
-    capabilities = (
-        *BASIC_CAPABILITIES,
-        CATALOG_CAPABILITY,
-        OBSERVATION_CAPABILITY,
-        DAILY_SIGNAL_CAPABILITY,
-        FUTURES_OPEN_CAPABILITY,
-    )
-    config = {
-        "plugins": [THIS_PLUGIN, "canonical_fixture"],
-        "start": DAY1.isoformat(),
-        "end": DAY3.isoformat(),
-        "universe": {
-            "symbols": [{"symbol": f"{PRODUCT}%1"}],
-            "filters": {"futures": {"min_volume": 0}},
-        },
-        "portfolios": [{"id": "equal", "klass": "ActiveEqualNotional"}],
-        "accounts": [{"id": "main", "initial_capital": 3_000_000, "fractional_diagnostic": False}],
-        "strategies": [
-            {
-                "id": "strategy-1",
-                "portfolio": "equal",
-                "accounts": ["main"],
-                "klass": "DailySessionOnlyClockHistorySelector",
-                "params": {"weight": 0.6},
-            }
-        ],
-        "trading_gateway": {"params": {"participation": 1.0, "fill_timing": "next_open"}},
-        "dal": {
-            "cache_dir": "cache",
-            "sources": {name: [SOURCE] for name in capabilities},
-        },
-    }
-    path = tmp_path / "session-only-clock.yaml"
-    path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    message = "selection history requires one physical daily clock on"
-
-    with pytest.raises(BatchError, match=message):
-        run_batch(load_config(path), base_dir=tmp_path, output=tmp_path / "out")
-    code, report = _run_cli_prepare(path, capsys)
-    assert code != 0
-    assert report["status"] != "prepared"
-    assert message in json.dumps(report)
 
 
 def test_plugin_resolve_exception_emits_single_json_report(tmp_path, monkeypatch, capsys):

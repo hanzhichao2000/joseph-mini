@@ -46,6 +46,30 @@ class WeightStrategyError(ValueError):
     """A weight strategy or its framework inputs are unusable; the message is safe to show."""
 
 
+def _opening_cutoffs(
+    day: date,
+    opportunities: Sequence[tuple[str, float, set[str], dict[str, Bar]]],
+    unfinished: Iterable[str],
+    bars_by_symbol: Mapping[str, Sequence[Bar]],
+    aware: Any,
+) -> dict[str, datetime]:
+    cutoffs: dict[str, datetime] = {}
+    for _, _, managed, bars in opportunities:
+        for name in managed:
+            bar = bars.get(name)
+            if bar is None:
+                raise WeightStrategyError(f"missing opening bar for {name} on {day}")
+            at = aware(bar.open_time)
+            cutoffs[name] = min(cutoffs.get(name, at), at)
+    for name in unfinished:
+        pending_bars = bars_by_symbol.get(name)
+        if not pending_bars:
+            raise WeightStrategyError(f"missing opening bar for {name} on {day}")
+        at = aware(min(bar.open_time for bar in pending_bars))
+        cutoffs[name] = min(cutoffs.get(name, at), at)
+    return cutoffs
+
+
 @dataclass(frozen=True)
 class DailySnapshot:
     day: date
@@ -770,9 +794,21 @@ class WeightReplay:
             raise WeightStrategyError(f"missing future-bar rows for {day}")
         if snapshot is None and decisions:
             raise WeightStrategyError("missing daily snapshot")
-        held = {position.symbol for position in positions}
+        held = {position.symbol for position in positions if position.quantity}
         # Overnight orders can fill before today's first target is executed.
         carried = held | set(unfinished_contracts)
+        from joseph_mini.daily_futures import _physical_matches_product
+
+        for symbol in carried:
+            matching_products = [
+                product for product in self.products if _physical_matches_product(symbol, product)
+            ]
+            if not matching_products:
+                raise WeightStrategyError(f"held contract {symbol} has no declared product")
+            if len(matching_products) > 1:
+                raise WeightStrategyError(
+                    f"held contract {symbol} requires explicit physical ownership"
+                )
         opportunities: list[tuple[str, float, set[str], dict[str, Bar]]] = []
         opportunity_times: list[datetime] = []
         consumed = 0
@@ -785,15 +821,17 @@ class WeightReplay:
         if snapshot is not None and snapshot.contract is None:
             if any(decision.composite for decision in decisions):
                 raise WeightStrategyError("composite selector has no authoritative mapping")
-            known = (
-                {snapshot.selector}
-                if not any(marker in snapshot.selector for marker in ("%", "@", "$", "*"))
-                else {
-                    item.contract
-                    for item in self._daily_snapshots.values()
-                    if item.selector == snapshot.selector and item.contract is not None
-                }
+            from joseph_mini.daily_futures import _physical_matches_product
+
+            selector_products = dict(
+                zip(getattr(self.builder, "universe", ()), self.products, strict=False)
             )
+            product = snapshot.declared_product or selector_products.get(snapshot.selector)
+            if product is None and len(self.products) == 1:
+                product = self.products[0]
+            if product is None:
+                raise WeightStrategyError("missing declared product for selector")
+            known = {symbol for symbol in carried if _physical_matches_product(symbol, product)}
             rule, receipt = _universe_evidence(snapshot)
             self.universe.append(
                 {
@@ -817,8 +855,10 @@ class WeightReplay:
                         for bar in self.bars_by_day.get(day, {}).get(symbol, ())
                         if bar.timestamp >= earliest
                     ),
-                    default=earliest,
+                    default=None,
                 )
+                if stamp is None:
+                    continue
                 opportunities.append(
                     (symbol, 0.0, {symbol}, self._opportunity(day, stamp, {symbol}))
                 )
@@ -985,27 +1025,13 @@ class WeightReplay:
                     "decision_id": f"{day.isoformat()}#{index}",
                 }
                 assert snapshot is not None
-                source_selectors = (
-                    {item["selector"] for item in sources[offset]}
-                    if sources is not None
-                    else {snapshot.selector}
-                )
-                if sources is not None and any(
-                    (day, selector) not in self._selector_snapshots for selector in source_selectors
-                ):
-                    source_selectors.update(
-                        item.selector
-                        for (source_day, _), item in self._selector_snapshots.items()
-                        if source_day == day and item.contract == contract
-                    )
-                known = {
-                    item.contract
-                    for (snapshot_day, _), item in self._selector_snapshots.items()
-                    if snapshot_day <= day
-                    and item.selector in source_selectors
-                    and item.contract is not None
+                from joseph_mini.daily_futures import _physical_matches_product
+
+                old_contracts = {
+                    symbol
+                    for symbol in carried - current_contracts - claimed_old
+                    if _physical_matches_product(symbol, product)
                 }
-                old_contracts = ((carried & known) - current_contracts) - claimed_old
                 claimed_old.update(old_contracts)
                 managed = {contract} | old_contracts
                 opportunities.append(
@@ -1053,13 +1079,20 @@ class WeightReplay:
             bar.timestamp for bars in self.bars_by_day.get(day, {}).values() for bar in bars
         )
         required = carried | {name for _, _, managed, _ in opportunities for name in managed}
-        economic_updates = {
-            stamp: {
-                name: float(self._economic_field(day, name, "multiplier", self._aware(stamp)))
-                for name in required
+        economic_updates = {}
+        for stamp in stamps:
+            due = {
+                name
+                for name, bars in self.bars_by_day.get(day, {}).items()
+                if name in required and any(bar.timestamp == stamp for bar in bars)
             }
-            for stamp in stamps
-        }
+            for when, (_, _, managed, _) in zip(opportunity_times, opportunities, strict=True):
+                if when == stamp:
+                    due.update(managed)
+            economic_updates[stamp] = {
+                name: float(self._economic_field(day, name, "multiplier", self._aware(stamp)))
+                for name in due
+            }
         for name in held | {opportunity[0] for opportunity in opportunities}:
             if name not in economics:
                 raise WeightStrategyError(f"missing future-bar row for {name} on {day}")
@@ -1094,16 +1127,26 @@ class WeightReplay:
             settlement_timestamp = self._local(snapshot.cutoff)
         settlement_cutoff = self._aware(settlement_timestamp)
         settlement_prices = self._settlement_prices(day_rows, required, day, settlement_cutoff)
-        fill_cutoff = self._aware(min(stamps, default=settlement_timestamp))
+        default_fill_cutoff = self._aware(min(stamps, default=settlement_timestamp))
+        fill_cutoffs: dict[str, datetime] = {}
         if (
             self.futures_terms is not None
             and getattr(self.builder, "decision_timing", None) == "next_open"
         ):
-            for name in unfinished_contracts:
-                bars = self.bars_by_day.get(day, {}).get(name)
-                if not bars:
-                    raise WeightStrategyError(f"missing opening bar for {name} on {day}")
-                fill_cutoff = min(fill_cutoff, self._aware(min(bar.open_time for bar in bars)))
+            fill_cutoffs = _opening_cutoffs(
+                day, opportunities, unfinished_contracts, self.bars_by_day.get(day, {}), self._aware
+            )
+            opening_fallback = min(fill_cutoffs.values(), default=default_fill_cutoff)
+            for name in required:
+                if name not in fill_cutoffs:
+                    bars = self.bars_by_day.get(day, {}).get(name)
+                    fill_cutoffs[name] = (
+                        self._aware(min(bar.open_time for bar in bars))
+                        if bars
+                        else opening_fallback
+                    )
+        else:
+            fill_cutoffs = dict.fromkeys(required, default_fill_cutoff)
         post_rates: dict[str, MarginRates] = {}
         if post_close and opportunity_times:
             index = self.calendar.index(day)
@@ -1121,16 +1164,14 @@ class WeightReplay:
             )
             for name in required
         }
-        initial_rates = (
-            {
-                name: (
-                    self._margin_rates(day, name, fill_cutoff) if name in carried else rates[name]
-                )
-                for name in required
-            }
-            if post_close
-            else rates
-        )
+        initial_rates = {
+            name: (
+                self._margin_rates(day, name, fill_cutoffs[name])
+                if name in carried
+                else rates[name]
+            )
+            for name in required
+        }
         replay = ReplayDay(
             opportunities=opportunities,
             settlement_price=settlement_prices,
@@ -1145,7 +1186,7 @@ class WeightReplay:
             fill_margin_rates=(
                 initial_rates
                 if post_close
-                else {name: self._margin_rates(day, name, fill_cutoff) for name in required}
+                else {name: self._margin_rates(day, name, fill_cutoffs[name]) for name in required}
             ),
             decision_times=opportunity_times if post_close else (),
             post_settlement_margin_rates=post_rates,
@@ -1593,7 +1634,7 @@ def _ordered_weight_days(
                         and (shared or host._has_selector_evidence(strategy))
                     ):
                         continue
-                    view = host._decision_view(history.view(clock, stamp, start, stop))
+                    view = host._decision_view(history.view(clock, stamp, start, stop, day))
                     recorded = len(getattr(strategy, "decisions", ()))
                     decision = host._call_weight_decision(strategy, stamp, view)
                     evidence_hook = getattr(strategy, "selection_evidence", None)

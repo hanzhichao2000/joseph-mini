@@ -123,17 +123,11 @@ normal run needs before replay without running the batch. Do not pass
 Both combinations are checked as usage errors before any data access. The flag
 performs the same calendar planning, pinned and window pre-admissions, decision
 clock, per-instance demand and execution-cost admissions, plus whole-window
-catalog and minute cells that replay would otherwise admit day by day. Product
-`future-bar`/`future-bar-minute` and day-only `execution-costs` admissions carry
-the planning `session_days` (warm-up plus formal sessions) on `AdmissionContext`
-(and day-only costs carry `strategy.products` via `catalog_products`) so DAL can
-bind T-dated catalog contracts. Without a selector, when every instrument is a
-physical futures contract and the catalog is a configured source (not pinned,
-manifest or window), day-only costs instead carry an explicit per-(product, cost
-day) binding of only those contracts. Each must be listed in that day's catalog,
-and the run provenance records the binding summary as `catalog_binding`. Selector daily physical-execution strategies
-prepare their selected, still-listed and declared physical cells instead of
-unread product minute cells. It refuses uncached (`cache: false` or
+catalog and minute cells that replay would otherwise admit day by day. Futures
+planning carries the complete warm-up and formal `session_days` in
+`AdmissionContext`. Selector preparation uses the previous trading session's
+catalog and physical daily bars, then admits the physical execution inputs needed
+by replay. It refuses uncached (`cache: false` or
 in-memory) providers because there is no cache to prepare, and it never reserves
 or publishes an output directory, runs strategy decisions or orders, or strips
 PIT availability markers.
@@ -149,15 +143,15 @@ admission policy, or null when none or several policies were observed), plus DAL
 cache provenance when present. Only instances with a dynamic selector without
 selection evidence get an `observation-admission` stage; pure fixed composites
 and fixed contracts never do. For such selectors, preparation admits T-1 catalog
-and T-1 observations at replay's cutoff on the replay calendar and calls DAL's
+and T-1 physical daily bars at replay's cutoff on the replay calendar and calls DAL's
 `resolve` per day with the instance identity. `Resolved` contracts and the optional
 per-strategy `prepare_coverage` list of canonical physical contracts (such as
 initial-position, open-order or external-instrument declarations) are covered by
 the product bar/minute cells replay reads (or standalone physical cells for
 physical-execution paths); `NormalNull` is an empty selection and `DataError`
 fails without substitution. `observation-admission` is `completed`
-only when observation admission and per-day `resolve` both finish. Missing required
-observation/selection scope or a coverage/catalog conflict is `unresolved` (or
+only when input admission and per-day `resolve` both finish. Missing required
+selection input scope or a coverage/catalog conflict is `unresolved` (or
 `failed`) with `status` not `prepared` and non-zero exit. `prepare_coverage`
 defaults to `[]`, is never passed to strategy factories/decisions or injected into
 trading state (and its empty value does not assert flat/no-order state), never
@@ -929,16 +923,11 @@ the strategy can use the proceeds to buy more. A cancelled purchase leaves
 that opportunity open. A subsequent buy fill restores the usual holding
 rule, as does reaching the target. A zero weight still requests an exit.
 
-An optional `dal.corporate_actions: {source: spot-bar}` selects terms from
-the same pinned daily revision and requires an independent expected record and
-a provider implementing `verified_daily_terms(config)`. The returned listings
-must cover the universe, events must be in scope and the admitted record must
-match the external pin and cover both warm-up and replay. The notebook reports
-counts across the selected source revision separately from effects on accounts.
-The provider must validate its
-revision and event coverage; missing evidence must not be represented as zero events.
-Without this option, provider listing and suspension terms still apply; unverified
-corporate-action terms are not applied.
+In manifest mode, daily securities use independently pinned `spot-bar`,
+`trading-calendar`, `corporate-action`, and `security-status` evidence. Status
+supplies listing and tradability; corporate-action rows supply distributions and
+conversions. A missing role or incomplete evidence fails admission. Legacy
+non-manifest configurations retain their existing corporate-action path.
 
 ### Composed daily decisions
 
@@ -1086,6 +1075,9 @@ in its `window_end_open_positions` warning.
 
 ### Daily futures at the next open
 
+This daily observation path belongs to the legacy contract. Versioned
+execution terms require an intraday decision clock for `next_open`.
+
 A weight strategy with `next_open` can use native daily bars keyed by trading date
 and physical contract. Its declared clock may use any source identifier; Mini uses the
 admitted event's daily granularity to select the daily-bar adapter. Their fields
@@ -1212,9 +1204,26 @@ receipt or actual payment times. Splits in traded symbols stop this run.
 
 ### Versioned futures inputs in Batch
 
-Set `dal.futures_v2: true` only with a DAL that supports versioned futures
-admission. The default is false. Older DAL installations reject the opt-in at
-configuration time. Keep the existing calendar, strategy clock and minute
+The locked dependency set selects DAL's versioned registry (joseph-dal on
+`main` at `090ee0dc69d6dd922bdbe6b66b17d9f9bd0f71eb`; `futures_v2` is removed).
+Pin the original environment and configuration together for historical replay.
+The candidate rejects legacy futures observations and cost rows before acquisition.
+A local replay bundle uses an independently supplied SHA-256 of the file bytes.
+
+```yaml
+dal:
+  sources:
+    spot-bar: [prices]
+  manifest:
+    path: frozen.json
+    sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+```
+
+Use a verified digest in place of the example. The reference excludes
+`revisions`, `expected_records` and `replay_manifests`; combining it with any
+of those fields fails configuration validation before data access.
+
+Keep the existing calendar, strategy clock and minute
 sources. Configure these entries under `dal.sources` for a futures weight
 strategy with one fixed physical contract such as `CFFEX.IF2502` per instance.
 
@@ -1225,7 +1234,10 @@ strategy with one fixed physical contract such as `CFFEX.IF2502` per instance.
   do not request them. Securities retain their existing commission or
   `execution-costs` inputs.
 
-Preparation checks terms at the first admitted decision clock for each session.
+For next-open execution, every requested member must have a complete bar by the
+first admitted decision of the session. A later bar cannot replace that input.
+Contracts may open at different times. Preparation checks terms at the first
+admitted decision clock for each session.
 For intraday `next_open`, every session after the first can receive a pending
 order from the previous session. The session's fees and margins must also be
 available by the first physical execution bar's open, derived from its timestamp
@@ -1238,64 +1250,104 @@ are unsupported because their arrival time cannot establish the market open.
 Missing or late required fields fail
 without falling back to older daily fields or futures `execution-costs`.
 
+Direct-quantity futures strategies using these terms declare a fixed
+`primary_instrument`, the venue `timezone` and `execution_cutoff(day)`. The
+callback supplies the earliest possible execution time for the session as
+a timezone-aware datetime. Terms must already be visible at that instant.
+A market-only direct strategy without execution inputs cannot price orders.
+
 The supported intraday weight path covers `same_close` and `next_open`.
 Daily open execution needs a separate open-time visibility check because the
-daily decision row can arrive after the fill. Daily futures clocks, selectors,
-composite and direct-quantity futures strategies remain outside this opt-in.
+daily decision row can arrive after the fill. Daily futures clocks and composite strategies remain outside this opt-in.
+A single selector instrument such as `CFFEX.IF%1` or `CFFEX.IF*1` with an
+activated Universe filter is also supported.
 
-#### Pinned lake snapshots
+#### Manifest bundles and snapshot roles
 
-`dal.lake_snapshots` maps a capability to a published lake snapshot:
+`dal.manifest` references one local JSON bundle of fixed roles keyed by
+canonical capability ID, authenticated by the independently configured
+`sha256` of its file bytes. Each role holds either snapshot `root`/`pin`/`scope`
+or receipt `revisions` references (`root`, `revision_id`, `content_digest` and
+`scope`), never both. Build and write bundles with DAL's manifest helpers; Batch
+never rewrites or trusts a bundle's own digest claims.
+
+Switching between a direct provider and a snapshot provider is a YAML-only
+change to `dal.sources` and `dal.providers` (plus `dal.manifest`). Add
+`joseph_dal_lake` to `plugins` and point each snapshot role's single provider
+ID at a file-only snapshot factory with matching `root` and `pin` settings:
 
 ```yaml
 dal:
-  futures_v2: true
   sources:
     future-contract-catalog: [lake_future_contract_catalog]
     execution-terms: [lake_execution_terms]
+    future-bar: [lake_future_bar]
   providers:
-    lake_future_contract_catalog: {root: /data/catalog, pin: <catalog-digest>, futures_v2: true}
-    lake_execution_terms: {root: /data/terms, pin: <terms-digest>, futures_v2: true}
-  lake_snapshots:
-    future-contract-catalog: {root: /data/catalog, digest: <catalog-digest>}
-    execution-terms: {root: /data/terms, digest: <terms-digest>}
+    lake_future_contract_catalog: {root: /data/catalog, pin: <catalog-digest>}
+    lake_execution_terms: {root: /data/terms, pin: <terms-digest>}
+    lake_future_bar: {root: /data/bars, pin: <bar-digest>}
+  manifest:
+    path: /data/bundle.json
+    sha256: <64-hex-bundle-digest>
 ```
 
-Add `joseph_dal_lake` to the existing plugins list. Replace each placeholder
-with the corresponding 64-character hexadecimal snapshot digest in both
-sections. The reader uses `providers` to open the snapshot. Batch checks that
-identity against `lake_snapshots`. Use absolute paths as shown. A relative
-provider root resolves from the process working directory, while a relative
-snapshot root resolves from the batch base directory.
+Every demanded capability must have a role in the bundle and every role must
+have exactly one provider in `dal.sources`. Batch passes `manifest`,
+`instrument_kind` and session/cutoff context through generic DAL admission with
+`read_policy` `strict_local`, retaining all configured role sources even when a
+request demands one capability. DAL independently verifies file digests, role
+pins and role scope, and refuses demands outside role scope. Mini never narrows
+requests by provider name or storage type. The removed `lake_snapshots` key is
+not accepted and fails extra-field configuration validation.
 
-Batch accepts the map only when all of these hold:
+For catalog and terms, Batch submits catalog product cells and day-only terms
+cells in one group with `catalog_products` and no explicit contract binding, so
+DAL verifies storage scope and binds or projects contracts itself. For a
+selector, Batch admits the T-1 catalog and required T-1 physical `future-bar`
+inputs at each session's cutoff and calls DAL's filter resolution entry. It
+never requests `contract-observation` in this path. `NormalNull` adds no
+selected-contract demand; `DataError` fails without substitution. A
+maturity-only selector requests no daily-bar input when its filter needs none.
 
-- `dal.futures_v2` is enabled.
-- Every strategy has one fixed physical contract, with no universe, selector or
-  additional instruments.
-- Only `future-bar`, `future-contract-catalog` and `execution-terms` are
-  configured. The catalog and terms must be configured together.
+`--prepare-only` uses the same admission and account parameters as a normal run.
+Fixed contracts explicitly enumerate whole-window physical minute-bar and
+daily-bar cells plus terms; selector preparation admits T-1 catalog and T-1
+physical daily bars and resolves selection per day. `session_days` covers warmup
+and formal sessions and the first selection day uses its true preceding trading
+session. The machine-readable JSON report gives per-capability cell counts under
+`capabilities`. Completed stages report `completed`; incomplete upstream or
+dependent required stages report `partial`, `failed` or `unresolved` with a
+non-zero CLI exit and no fallback provider or script bypass.
 
-Batch reads the catalog and terms in one admission request. It passes the
-session days and catalog products but no explicit contract binding, so DAL
-binds contracts from the pinned catalog. Only the fixed contract's terms are
-settled. Other catalog contracts are ignored. Each request pins a snapshot to
-that request's demand cells exactly, which can narrow the snapshot but never
-widen it. A demand outside the snapshot fails preparation.
+### BREAKING / migration (V2-only futures)
 
-The first read uses `local_first` through the file-only reader. DAL's
-`strict_local` policy refuses that dispatch. To replay offline, record the
-admission manifests in `dal.replay_manifests` and drop `dal.cache_dir`. Lake
-requests then run under `strict_local` with no cache.
+Futures execution and selection are V2-only in Batch. The following keys and
+inputs are removed and fail configuration or admission before data access:
 
-Batch refuses rather than drops these combinations with lake snapshots:
+- `dal.futures_v2` and `dal.lake_snapshots` are no longer accepted.
+- Futures `execution-costs` without `execution-terms` is rejected; migrate
+  futures rate and directional margin (speculative and hedging classes) to
+  `execution-terms`. Securities keep their existing `execution-costs` or
+  `commission_bp` settings.
+- `contract-observation` is retired for selector selection; selector admission
+  reads the T-1 `future-contract-catalog` and T-1 physical `future-bar` daily
+  rows. `future-bar` fixtures must use the v2 row schema.
 
-- `dal.revisions` or `dal.expected_records`
-- a `future-contract-authority` source
-- an explicit contract binding
-- partial coverage, such as terms without the catalog, or a lake request that
-  also needs an input without a snapshot
-- a catalog or terms snapshot that lacks the fixed contract
+Replacements: configure `execution-terms` for futures fees and directional
+margin, use `dal.manifest` (`path` and `sha256` of the bundle file) for fixed
+replay instead of legacy snapshot pins or per-capability pins, and build row
+providers or local fixtures against DAL's `default_registry()` v2 fields rather
+than hand-written schema-1 rows. Replay historical runs only with the original
+lock SHA and the original YAML. Consumers tracking `main` must refresh their DAL
+and Mini locks together so both dependencies resolve matching commits.
 
-Without `dal.lake_snapshots`, behavior is unchanged. Configured lake providers
-still require DAL integrity checks.
+### Daily securities with a fixed manifest
+
+Configure independent `spot-bar`, `trading-calendar`, `security-status` and
+`corporate-action` sources. Omit the legacy `corporate_actions` setting.
+DAL verifies each role. Supply status for every symbol and session including
+warm-up and pre-listing days. Status and effective events must be visible by
+the session close. A suspended security uses the prior mark and cannot trade.
+Use raw prices. Events are located by publication day, applied on the effective
+date and paid once on the payment date. Conversions require an explicit
+boolean `round_up` value.

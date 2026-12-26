@@ -61,6 +61,7 @@ from joseph_mini.batch_admission import (
     scope_rows as _scope_rows,  # noqa: F401
 )
 from joseph_mini.batch_config import (
+    FUTURES_COSTS_MIGRATION_ERROR,
     AccountConfig,
     BatchConfig,
     ConfigError,
@@ -149,8 +150,9 @@ from joseph_mini.batch_weight_replay import (
     prepare_selector_coverage,
 )
 from joseph_mini.capabilities import (
-    CONTRACT_OBSERVATION,
     EXECUTION_COSTS,
+    EXECUTION_TERMS,
+    FUTURE_BAR,
     FUTURE_BAR_MINUTE,
     FUTURE_BAR_MINUTE_INTERVAL,
     FUTURE_CONTRACT_AUTHORITY,
@@ -176,7 +178,7 @@ from joseph_mini.daily_securities import (
 )
 from joseph_mini.decision_host import build_decision_hosts, decision_registries, registered_factory
 from joseph_mini.futures_host import (
-    FuturesHost,  # noqa: F401
+    FuturesHost,
     _read_selection_evidence,  # noqa: F401
     _record_selection_evidence,  # noqa: F401
     bind_futures,
@@ -197,6 +199,28 @@ from joseph_mini.weights import (
 )
 
 CALENDAR = TRADING_CALENDAR
+
+
+def _bar_demand_context(
+    admission_cache: Any,
+    cells: Iterable[CoverageCell],
+    planning_history: Iterable[date],
+    timezone_name: str,
+) -> Any:
+    from zoneinfo import ZoneInfo
+
+    context = admission_cache.bar_context(cells, planning_history)
+    days = [
+        cell.day for cell in cells if cell.capability_id == CONTRACT_DAY and cell.day is not None
+    ]
+    cutoff = context.cutoff or (
+        datetime.combine(max(days), datetime.max.time(), tzinfo=ZoneInfo(timezone_name))
+        if days
+        else None
+    )
+    return context if context.cutoff is not None else replace(context, cutoff=cutoff)
+
+
 _run_direct_days = run_direct_days
 
 
@@ -400,7 +424,7 @@ def batch_sources(
             modules,
             offline_config=offline,
             provider_ids=ids,
-            schemas=default_registry(**dal.schema_options),
+            schemas=default_registry(),
             provider_settings=dal.providers,
         )
         if ids - providers.keys():
@@ -475,6 +499,13 @@ def _prepare_pinned_calendar(
     )
 
 
+class _NoExecutionInputs:
+    """Market-only requests have no authority to price orders."""
+
+    def cost(self, symbol: str, trading_day: date, at: datetime) -> Any:
+        raise BatchError(f"missing execution-terms for {symbol} on {trading_day}")
+
+
 def _execution_cost_inputs(
     config: BatchConfig,
     strategy: Strategy,
@@ -497,14 +528,26 @@ def _execution_cost_inputs(
     if security and (commission := security_commission(config)) is not None:
         return commission
     cost_cells = _execution_cost_cells(strategy, start, end)
-    if config.dal.futures_v2 and not security:
+    if not security and EXECUTION_TERMS in config.dal.sources:
         from joseph_mini.batch_futures_v2 import admit_terms
 
-        if planned is None or planned.declaration is None:
-            raise BatchError("versioned futures require a planned weight strategy")
-        cutoffs = _prepare_clock_cutoffs(
-            [planned], admission_cache, work_dir=work_dir / "clock", cache=cache_dir
-        )[0]
+        if planned is None:
+            raise BatchError("futures execution requires a planned strategy")
+        if planned.declaration is None:
+            clock = getattr(strategy, "execution_cutoff", None)
+            if not callable(clock):
+                raise BatchError("direct futures execution requires execution_cutoff(day)")
+            cutoffs: dict[date, datetime | None] = {}
+            for cell in cost_cells:
+                if cell.day is not None:
+                    stamp = clock(cell.day)
+                    if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+                        raise BatchError(f"invalid execution cutoff on {cell.day}")
+                    cutoffs[cell.day] = stamp
+        else:
+            cutoffs = _prepare_clock_cutoffs(
+                [planned], admission_cache, work_dir=work_dir / "clock", cache=cache_dir
+            )[0]
         return admit_terms(
             planned,
             margin_class,
@@ -515,15 +558,14 @@ def _execution_cost_inputs(
             cutoffs,
             cost_cells,
         )
-    if config.dal.futures_v2 and security:
-        context = admission_cache.context_for(
-            {cell.day for cell in cost_cells if cell.day is not None},
-            instrument_kind="tradable_spot",
-        )
-    else:
-        context = admission_cache.cost_context(
-            strategy, cost_cells, work_dir=work_dir / FUTURE_CONTRACT_CATALOG, cache_dir=cache_dir
-        )
+    if not security:
+        if EXECUTION_COSTS in config.dal.sources or planned and planned.declaration is not None:
+            raise BatchError(FUTURES_COSTS_MIGRATION_ERROR)
+        return _NoExecutionInputs()
+    context = admission_cache.context_for(
+        {cell.day for cell in cost_cells if cell.day is not None},
+        instrument_kind=getattr(strategy, "instrument_kind", None),
+    )
     provider, admitted = admission_cache.admit_cached(
         EXECUTION_COSTS,
         cost_cells,
@@ -784,37 +826,6 @@ def _missing_margin_field(row: Mapping[str, Any], name: str) -> bool:
     )
 
 
-def _validate_weight_margin_fields(
-    admitted: PreflightResult, cells: set[CoverageCell], margin_class: str
-) -> None:
-    if admitted.manifest.get("mode") == "memory":
-        return
-    prefix = "hedge_" if margin_class == "hedging" else ""
-    required = (f"{prefix}margin_rate_long", f"{prefix}margin_rate_short")
-    for scoped in admitted.revisions:
-        wanted = scoped.scope & cells
-        if not wanted:
-            continue
-        scoped_decoder = getattr(scoped.provider, "iter_events_scoped", None)
-        if callable(scoped_decoder):
-            events = scoped_decoder(scoped.revision, CONTRACT_DAY, cells=wanted)
-        else:
-            events = (
-                (cell, stamp, row)
-                for cell, stamp, row in scoped.provider.iter_events(scoped.revision, CONTRACT_DAY)
-                if cell in wanted
-            )
-        with closing(events):
-            for cell, _, row in events:
-                for name in required:
-                    if _missing_margin_field(row, name):
-                        raise _RequiredMarginFieldError(
-                            f"missing {name} for {row.get('symbol') or cell.symbol}: "
-                            f"capability={cell.capability_id}, symbol={row.get('symbol') or cell.symbol}, "
-                            f"day={cell.day.isoformat() if cell.day else None}, field={name}"
-                        )
-
-
 def _pit_availability_summary(
     capability: str, results: Sequence[PreflightResult]
 ) -> dict[str, int] | None:
@@ -883,9 +894,9 @@ def _build_prepare_report(
         capabilities[capability] = entry
 
     observation_available = (
-        CONTRACT_OBSERVATION in config.dal.sources
-        or CONTRACT_OBSERVATION in admission_cache.pinned
-        or CONTRACT_OBSERVATION in admission_cache.windows
+        FUTURE_BAR in config.dal.sources
+        or FUTURE_BAR in admission_cache.pinned
+        or FUTURE_BAR in admission_cache.windows
     )
     deferred: list[dict[str, Any]] = []
 
@@ -1056,117 +1067,166 @@ def _run_batch(
     counts = Counter(bindings)
     shares = [accounts[a].initial_capital / counts[a] for a in bindings]
     logging.getLogger(__name__).info("Using gateway %s", config.gateway)
-    for entry in config.strategies:
-        logging.getLogger(__name__).info(
-            "Bound strategy %s to portfolio %s and account %s",
-            entry.id,
-            entry.portfolio,
-            entry.account,
-        )
-    attach = None
-    if composed is None and (
-        config.factors or any("factor" in entry.params for entry in config.strategies)
-    ):
-        from joseph_mini.batch_signals import prepare_signals
-
-        attach = prepare_signals(config, base_dir)
-    universe_plugins: dict[str, Any] = {}
-    plugin_names = universe_filter_plugins(config)
-    if plugin_names is not None:
-        try:
-            from joseph_dal.universe_filter import activate_filters
-
-            universe_plugins = activate_filters(plugin_names, **config.dal.schema_options)
-        except Exception as exc:
-            raise BatchError("cannot activate Universe plugins") from exc
-    providers, memory = batch_sources(
-        config, modules, dict(runtime.values) if runtime is not None else None
-    )
-    if memory and output is not None:
-        raise BatchError("uncached providers cannot publish to an output directory")
-    if prepare_only and memory:
-        raise BatchError("uncached providers cannot be prepared: nothing to cache")
-    if prepare_only and output is not None:
-        raise BatchError("output directory is not allowed with prepare-only")
-    if not memory and output is None and not prepare_only:
-        raise BatchError("output directory is required")
-    pinned = bool(
-        (config.dal.revisions.keys() - {FUTURE_CONTRACT_AUTHORITY}) or config.dal.replay_manifests
-    )
-    override = base_dir / config.dal.cache_dir if config.dal.cache_dir is not None else None
-    cache = None if pinned or memory else resolve_cache_root(override)
-    if (
-        output is not None
-        and cache is not None
-        and (cache.is_relative_to(output.resolve()) or output.resolve().is_relative_to(cache))
-    ):
-        raise BatchError("cache and output directories must be disjoint")
-
-    security_admissions: dict[int, SecurityMarket] = {}
-    timer_sets: dict[int, EffectiveTimers] = {}
-    validated: list[tuple[str, Strategy, _WeightDecisionDeclaration | None, _DecisionSettings]] = []
-    for entry in config.strategies:
-        factory = registered_factory(registrations, entry.klass) if not hosts else None
-        if not hosts and factory is None:
-            raise BatchError("unregistered strategy class")
-        try:
-            strategy = factory(**entry.params) if factory is not None else hosts[entry.id]
-            if not hosts:
-                bind_universe_symbols(strategy, config)
-            if attach is not None:
-                attach(strategy, entry)
-            if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
-                raise TypeError("strategy must not declare capital or commission")
-            _reject_retired_capability(getattr(strategy, "clock", None))
-            security = admit_security_strategy(strategy, config, providers, base_dir=base_dir)
-            if security is not None:
-                security_admissions[id(strategy)] = security
-            weights = getattr(strategy, "target_kind", None) == "weights"
-            intraday = hasattr(strategy, "on_opportunity")
-            callback = getattr(strategy, "on_opportunity", None)
-            timing = getattr(strategy, "decision_timing", "next_open")
-            if intraday:
-                if weights:
-                    raise BatchError("on_opportunity requires a direct-quantity strategy")
-                try:
-                    if not callable(callback):
-                        raise TypeError("missing callback")
-                    signature(callback).bind(object())
-                except (TypeError, ValueError) as exc:
-                    raise BatchError("on_opportunity must take a decision context") from exc
-            timer = is_timer_strategy(strategy, entry.timers)
-            if timer:
-                timer_sets[id(strategy)] = validate_timer_strategy(
-                    strategy, config, timing=timing, weights=weights, configured=entry.timers
-                )
-            allowed: tuple[str, ...] = (
-                ("same_close", "next_open") if weights or intraday or timer else ("same_close",)
+    security_work = None
+    try:
+        for entry in config.strategies:
+            logging.getLogger(__name__).info(
+                "Bound strategy %s to portfolio %s and account %s",
+                entry.id,
+                entry.portfolio,
+                entry.account,
             )
-            if weights and timing == "next_close":
-                allowed += ("next_close",)
-            if (not intraday and not isinstance(strategy, Strategy)) or timing not in allowed:
-                raise TypeError("invalid precomputed target strategy")
-            if not isinstance(strategy.session_admission, bool) or not callable(strategy.demands):
-                raise TypeError("invalid strategy inputs")
-            if not weights and not callable(getattr(strategy, "prepare", None)):
-                raise TypeError("invalid strategy preparation")
-        except BatchError:
-            raise
-        except Exception as exc:
-            raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
-        declaration = None
-        if weights:
+        attach = None
+        if composed is None and (
+            config.factors or any("factor" in entry.params for entry in config.strategies)
+        ):
+            from joseph_mini.batch_signals import prepare_signals
+
+            attach = prepare_signals(config, base_dir)
+        universe_plugins: dict[str, Any] = {}
+        plugin_names = universe_filter_plugins(config)
+        if plugin_names is not None:
             try:
-                declaration = _WeightDecisionDeclaration.from_strategy(strategy)
-            except (_WeightDeclarationError, _MissingDecideError) as exc:
-                raise BatchError(str(exc)) from exc
+                from joseph_dal.universe_filter import activate_filters
+
+                universe_plugins = activate_filters(plugin_names)
+            except Exception as exc:
+                raise BatchError("cannot activate Universe plugins") from exc
+        providers, memory = batch_sources(
+            config, modules, dict(runtime.values) if runtime is not None else None
+        )
+        if memory and output is not None:
+            raise BatchError("uncached providers cannot publish to an output directory")
+        if prepare_only and memory:
+            raise BatchError("uncached providers cannot be prepared: nothing to cache")
+        if prepare_only and output is not None:
+            raise BatchError("output directory is not allowed with prepare-only")
+        if not memory and output is None and not prepare_only:
+            raise BatchError("output directory is required")
+        pinned = bool(
+            (config.dal.revisions.keys() - {FUTURE_CONTRACT_AUTHORITY})
+            or config.dal.replay_manifests
+        )
+        override = base_dir / config.dal.cache_dir if config.dal.cache_dir is not None else None
+        cache = None if pinned or memory else resolve_cache_root(override)
+        if (
+            output is not None
+            and cache is not None
+            and (cache.is_relative_to(output.resolve()) or output.resolve().is_relative_to(cache))
+        ):
+            raise BatchError("cache and output directories must be disjoint")
+
+        manifests: dict[str, Mapping[str, Any]] = {}
+        for capability, path in config.dal.replay_manifests.items():
+            try:
+                manifest = json.loads((base_dir / path).read_text(encoding="utf-8"))
+                if not isinstance(manifest, dict):
+                    raise TypeError("expected manifest object")
+                manifests[capability] = manifest
+            except (OSError, TypeError, ValueError) as exc:
+                raise BatchError(f"invalid DAL replay manifest for {capability}") from exc
+        admission_cache = AdmissionState(
+            config=config,
+            providers=providers,
+            base_dir=base_dir,
+            cache_dir=cache,
+            manifests=manifests,
+        )
+        security_work = TemporaryDirectory(prefix="joseph-batch-security-")
+        security_work_dir = Path(security_work.name)
+        security_admissions: dict[int, SecurityMarket] = {}
+        timer_sets: dict[int, EffectiveTimers] = {}
+        validated: list[
+            tuple[str, Strategy, _WeightDecisionDeclaration | None, _DecisionSettings]
+        ] = []
+        for entry in config.strategies:
+            factory = registered_factory(registrations, entry.klass) if not hosts else None
+            if not hosts and factory is None:
+                raise BatchError("unregistered strategy class")
+            try:
+                strategy = factory(**entry.params) if factory is not None else hosts[entry.id]
+                if not hosts:
+                    bind_universe_symbols(strategy, config)
+                if attach is not None:
+                    attach(strategy, entry)
+                if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
+                    raise TypeError("strategy must not declare capital or commission")
+                _reject_retired_capability(getattr(strategy, "clock", None))
+                security = admit_security_strategy(
+                    strategy,
+                    config,
+                    providers,
+                    base_dir=base_dir,
+                    work_dir=security_work_dir,
+                    admission_state=admission_cache,
+                )
+                if security is not None:
+                    security_admissions[id(strategy)] = security
+                weights = getattr(strategy, "target_kind", None) == "weights"
+                intraday = hasattr(strategy, "on_opportunity")
+                callback = getattr(strategy, "on_opportunity", None)
+                timing = getattr(strategy, "decision_timing", "next_open")
+                if intraday:
+                    if weights:
+                        raise BatchError("on_opportunity requires a direct-quantity strategy")
+                    try:
+                        if not callable(callback):
+                            raise TypeError("missing callback")
+                        signature(callback).bind(object())
+                    except (TypeError, ValueError) as exc:
+                        raise BatchError("on_opportunity must take a decision context") from exc
+                timer = is_timer_strategy(strategy, entry.timers)
+                if timer:
+                    timer_sets[id(strategy)] = validate_timer_strategy(
+                        strategy, config, timing=timing, weights=weights, configured=entry.timers
+                    )
+                allowed: tuple[str, ...] = (
+                    ("same_close", "next_open") if weights or intraday or timer else ("same_close",)
+                )
+                if weights and timing == "next_close":
+                    allowed += ("next_close",)
+                if (not intraday and not isinstance(strategy, Strategy)) or timing not in allowed:
+                    raise TypeError("invalid precomputed target strategy")
+                if not isinstance(strategy.session_admission, bool) or not callable(
+                    strategy.demands
+                ):
+                    raise TypeError("invalid strategy inputs")
+                if not weights and not callable(getattr(strategy, "prepare", None)):
+                    raise TypeError("invalid strategy preparation")
+            except BatchError:
+                raise
             except Exception as exc:
                 raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
-        if config.dal.futures_v2 and security is None:
-            from joseph_mini.batch_futures_v2 import validate_strategy
+            declaration = None
+            if weights:
+                try:
+                    declaration = _WeightDecisionDeclaration.from_strategy(strategy)
+                except (_WeightDeclarationError, _MissingDecideError) as exc:
+                    raise BatchError(str(exc)) from exc
+                except Exception as exc:
+                    raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
+            if (
+                security is None
+                and declaration is not None
+                and FUTURE_CONTRACT_CATALOG in config.dal.sources
+                and EXECUTION_COSTS in config.dal.sources
+                and EXECUTION_TERMS not in config.dal.sources
+            ):
+                raise BatchError(FUTURES_COSTS_MIGRATION_ERROR)
+            if (
+                security is None
+                and declaration is not None
+                and EXECUTION_TERMS in config.dal.sources
+            ):
+                from joseph_mini.batch_futures_v2 import validate_strategy
 
-            validate_strategy(config, strategy, declaration, timing)
-        validated.append((entry.klass, strategy, declaration, _DecisionSettings(timing, callback)))
+                validate_strategy(config, strategy, declaration, timing)
+            validated.append(
+                (entry.klass, strategy, declaration, _DecisionSettings(timing, callback))
+            )
+    finally:
+        if security_work is not None:
+            security_work.cleanup()
 
     if any(declaration is None for _, _, declaration, _ in validated) and config.execution_params:
         raise BatchError("direct-quantity strategies do not yet support execution_params")
@@ -1233,15 +1293,6 @@ def _run_batch(
                 raise BatchError("overlapping products in a simulated physical account")
             occupied.update(declared_products)
 
-    manifests: dict[str, Mapping[str, Any]] = {}
-    for capability, path in config.dal.replay_manifests.items():
-        try:
-            manifest = json.loads((base_dir / path).read_text(encoding="utf-8"))
-            if not isinstance(manifest, dict):
-                raise TypeError("expected manifest object")
-            manifests[capability] = manifest
-        except (OSError, TypeError, ValueError) as exc:
-            raise BatchError(f"invalid DAL replay manifest for {capability}") from exc
     if output is not None and output.exists() and (output.is_symlink() or any(output.iterdir())):
         raise BatchError("output directory must be new or empty")
 
@@ -1252,13 +1303,6 @@ def _run_batch(
                 bind(share)
 
     instances: list[_PlannedStrategy] = []
-    admission_cache = AdmissionState(
-        config=config,
-        providers=providers,
-        base_dir=base_dir,
-        cache_dir=cache,
-        manifests=manifests,
-    )
     authority = resolve_authority_context(
         config, providers, base_dir, cache if cache is not None else resolve_cache_root()
     )
@@ -1386,9 +1430,13 @@ def _run_batch(
                             ),
                         )
                         daily_clock = _is_daily_clock_stream(clock_admission, declaration.clock)
-                        if daily_clock and config.dal.futures_v2 and security is None:
+                        if (
+                            daily_clock
+                            and security is None
+                            and EXECUTION_TERMS in config.dal.sources
+                        ):
                             raise BatchError(
-                                "dal.futures_v2 requires an intraday clock for next_open"
+                                "futures execution requires an intraday clock for next_open"
                             )
                     if security is None and (daily_clock or settings.timing == "next_close"):
                         from joseph_mini.daily_futures import plan_execution_inputs
@@ -1398,9 +1446,24 @@ def _run_batch(
                         )
                     minute_interval = framework_minute_interval(declaration.clock, strategy_cells)
                     framework_minutes: list[CoverageCell] = []
+                    framework_history = history
+                    if (
+                        uses_selector
+                        and isinstance(strategy, FuturesHost)
+                        and declaration.clock != CONTRACT_DAY
+                        and not any(
+                            getattr(child, "selection_history", False)
+                            for child in strategy.children.values()
+                        )
+                    ):
+                        # Declared signal warmup remains in strategy_cells. Framework
+                        # execution history includes the prior session so the
+                        # replay can verify the first resolved contract's product.
+                        first = history.index(sessions[0]) if sessions else len(history)
+                        framework_history = history[max(0, first - 1) :]
                     for product in products:
                         for cell in _framework_cells(
-                            history,
+                            framework_history,
                             ()
                             if uses_selector or daily_clock or settings.timing == "next_close"
                             else sessions,
@@ -1408,12 +1471,38 @@ def _run_batch(
                             minute_interval,
                         ):
                             if (
-                                config.dal.futures_v2
-                                and security is None
-                                and cell.capability_id == CONTRACT_DAY
+                                security is None
+                                and EXECUTION_TERMS in config.dal.sources
                                 and not uses_selector
+                                and (
+                                    cell.capability_id == CONTRACT_DAY
+                                    or (
+                                        config.dal.manifest is not None
+                                        and cell.capability_id == FUTURE_BAR_MINUTE
+                                    )
+                                )
                             ):
                                 for symbol in _instruments(strategy):
+                                    physical = CoverageCell(
+                                        cell.capability_id, cell.day, symbol, cell.interval
+                                    )
+                                    demands.setdefault(cell.capability_id, set()).add(physical)
+                                    if physical.interval is not None:
+                                        framework_minutes.append(physical)
+                                continue
+                            if (
+                                uses_selector
+                                and config.dal.manifest is not None
+                                and cell.capability_id == CONTRACT_DAY
+                                and cell.day is not None
+                            ):
+                                roster = admission_cache.catalog_roster(
+                                    cell.day,
+                                    (product,),
+                                    work_dir=Path(temp) / "plan-catalog" / cell.day.isoformat(),
+                                    cache_dir=cache,
+                                ).get(product, set())
+                                for symbol in sorted(roster):
                                     demands.setdefault(CONTRACT_DAY, set()).add(
                                         CoverageCell(CONTRACT_DAY, cell.day, symbol)
                                     )
@@ -1546,6 +1635,8 @@ def _run_batch(
             events: dict[str, Sequence[Any]] = {}
             admitted_inputs: dict[str, PreflightResult] = {}
             provenance = list(instance.planning)
+            if instance.security is not None:
+                provenance.extend(instance.security.provenance)
             if authority_provenance is not None:
                 provenance.append(authority_provenance)
             planning_history = (
@@ -1554,56 +1645,32 @@ def _run_batch(
             )
             for demand_index, (capability, cells) in enumerate(sorted(instance.demands.items())):
                 if declaration is not None and capability in admission_cache.windows:
-                    if capability == CONTRACT_DAY and not config.dal.futures_v2:
-                        provider, admitted = admission_cache.admit_cached(
-                            capability,
-                            cells,
-                            work_dir=Path(temp) / "replay" / instance_id / str(demand_index),
-                            cache_dir=cache,
-                            allow_manifest_subset=instance.uses_selector,
-                            context=admission_cache.bar_context(cells, planning_history),
-                        )
-                        _validate_weight_margin_fields(
-                            admitted,
-                            {
-                                cell
-                                for cell in cells
-                                if cell.day is not None and start <= cell.day <= end
-                            },
-                            accounts[bindings[index - 1]].margin_class,
-                        )
                     continue
+                demand_context = _bar_demand_context(
+                    admission_cache,
+                    cells,
+                    planning_history,
+                    getattr(strategy, "timezone", "Asia/Shanghai"),
+                )
                 provider, admitted = admission_cache.admit_cached(
                     capability,
                     cells,
                     work_dir=Path(temp) / "replay" / instance_id / str(demand_index),
                     cache_dir=cache,
                     allow_manifest_subset=instance.uses_selector,
-                    context=admission_cache.bar_context(cells, planning_history),
+                    context=demand_context,
                 )
-                if (
-                    declaration is not None
-                    and capability == CONTRACT_DAY
-                    and not config.dal.futures_v2
-                ):
-                    _validate_weight_margin_fields(
-                        admitted,
-                        {
-                            cell
-                            for cell in cells
-                            if cell.day is not None and start <= cell.day <= end
-                        },
-                        accounts[bindings[index - 1]].margin_class,
-                    )
                 if (
                     instance.security is not None
                     and declaration is not None
                     and capability == declaration.clock
                 ):
                     source = _provenance(capability, provider, admitted)
-                    if not prepare_only:
+                    if not prepare_only or instance.security.manifest_mode:
                         with closing(stream := _merged_events(capability, admitted)):
                             events[capability] = daily_at_close_rows(stream)
+                        if prepare_only:
+                            instance.security.load(strategy, events, capability)
                 elif declaration is None:
                     if prepare_only:
                         source = _provenance(capability, provider, admitted)
@@ -1642,11 +1709,12 @@ def _run_batch(
             "completed" if any(i.declaration is not None for i in instances) else "skipped"
         )
         stage_statuses["demand-admission"] = "completed"
+        prepare_costs: dict[int, CostInputs] = {}
         if prepare_only:
             if _tracker is not None:
                 _tracker["current"] = "execution-cost-admission"
             for index, instance in enumerate(instances):
-                _execution_cost_inputs(
+                prepare_costs[index] = _execution_cost_inputs(
                     config,
                     instance.strategy,
                     start,
@@ -1665,7 +1733,7 @@ def _run_batch(
         stage_statuses["execution-cost-admission"] = (
             "completed"
             if any(
-                cap in (EXECUTION_COSTS, "execution-terms")
+                cap == EXECUTION_COSTS or cap == EXECUTION_TERMS
                 for cap, _, _ in admission_cache.admitted_results
             )
             else "skipped"
@@ -1711,7 +1779,7 @@ def _run_batch(
                     _future_bar_minute_cells(
                         strategy, session_days, interval=instance.minute_interval
                     )
-                    if not (daily_open or daily_close)
+                    if not (daily_open or daily_close) and config.dal.manifest is None
                     else set()
                 )
                 if minute_cells:
@@ -1775,6 +1843,11 @@ def _run_batch(
                         admission_cache=admission_cache,
                         universe_plugins=universe_plugins,
                         cache=cache,
+                        futures_terms=(
+                            prepare_costs.get(index)
+                            if isinstance(instance.strategy, FuturesHost)
+                            else None
+                        ),
                     )
                 except SelectorPrepareError as exc:
                     stage_statuses["observation-admission"] = exc.stage_status
@@ -1787,6 +1860,8 @@ def _run_batch(
                     raise BatchError(f"selector preparation failed: {exc}") from exc
             if observation_instances:
                 stage_statuses["observation-admission"] = "completed"
+            if any(cap == EXECUTION_TERMS for cap, _, _ in admission_cache.admitted_results):
+                stage_statuses["execution-cost-admission"] = "completed"
             if _tracker is not None:
                 _tracker["in_admission"] = False
             return _build_prepare_report(

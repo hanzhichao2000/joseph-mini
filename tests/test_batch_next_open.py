@@ -455,17 +455,12 @@ def test_rejected_intraday_order_is_not_enqueued(monkeypatch):
 
 
 def test_a_roll_target_submits_both_legs_at_the_decision_bar(tmp_path, env, next_open, monkeypatch):
-    from test_batch_universe_wiring import (
-        _activate_selector_fixture,
-        _selector_config,
-        _selector_data_with_null_on,
-    )
+    from test_batch_universe_wiring import _selector_config, _selector_data_with_null_on
 
-    _activate_selector_fixture(monkeypatch)
     data = _selector_data_with_null_on(None)
-    for row in data["contract-observation"]:
+    for row in data["future-bar"]:
         if row["day"] == "2025-01-02" and row["symbol"] == "CFFEX.IF2503":
-            row["open_interest"]["value"] = 9000
+            row["open_interest"] = 9000.0
     # IF2503 becomes the main contract on 2025-01-03: the morning target rolls the position.
     result = run(tmp_path, _selector_config(env, data))
     orders = [

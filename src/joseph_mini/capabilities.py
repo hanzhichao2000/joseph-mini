@@ -20,6 +20,7 @@ from joseph_dal import (
     FUTURES_OPEN,
     INDEX_CONSTITUENTS,
     PROVIDER_ENTRY_POINT_GROUP,
+    SECURITY_STATUS,
     SPOT_BAR,
     SPOT_BAR_MINUTE,
     TRADING_CALENDAR,
@@ -27,12 +28,14 @@ from joseph_dal import (
     capability_descriptor,
     collect_capability_declarations,
 )
+from joseph_dal.capability_ids import EXECUTION_TERMS
 
 __all__ = [
     "CONTRACT_OBSERVATION",
     "CORPORATE_ACTION",
     "CUSTOMIZED_DATA",
     "EXECUTION_COSTS",
+    "EXECUTION_TERMS",
     "FUTURES_OPEN",
     "FUTURE_BAR",
     "FUTURE_BAR_MINUTE",
@@ -41,6 +44,7 @@ __all__ = [
     "FUTURE_CONTRACT_CATALOG",
     "FUTURE_MEMBER_POSITIONS",
     "INDEX_CONSTITUENTS",
+    "SECURITY_STATUS",
     "SPOT_BAR",
     "SPOT_BAR_MINUTE",
     "TRADING_CALENDAR",

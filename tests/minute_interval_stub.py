@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import ClassVar
 
-from batch_fixture import FixtureProvider, _Rows
+from batch_fixture import _BAR_SPEC, _CATALOG_SPEC, _TERMS_SPEC, FixtureProvider, _Rows
 from joseph_dal import Window, publish_revision
 from joseph_dal.coverage import Coverage, CoverageCell
 from weight_stub import ZONE, WeightStub
@@ -208,4 +208,9 @@ STRATEGIES = {
     "MixedDemandStub": MixedDemandStub,
     "DualIntervalStub": DualIntervalStub,
 }
-DAL_PROVIDERS = {"fixture": IntervalProvider}
+DAL_PROVIDERS = {
+    "fixture": IntervalProvider,
+    _BAR_SPEC.provider_id: _BAR_SPEC,
+    _CATALOG_SPEC.provider_id: _CATALOG_SPEC,
+    _TERMS_SPEC.provider_id: _TERMS_SPEC,
+}
