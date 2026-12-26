@@ -749,6 +749,14 @@ to affordable whole units; an unaffordable pending buy is cancelled in full with
 `insufficient cash at execution`; affordable siblings remain; margin, leverage, lot, recheck,
 and suspended-basket semantics keep their existing rules.
 
+When the gateway explicitly supports purchase review, funded buy orders are reviewed
+at execution using the actual price, quantity and fee, while other active orders retain
+their cash reservations. Older gateways retain the existing close-price review.
+The gateway must deliver each reviewed order's terminal report before reviewing the
+next purchase. After a partial fill it must cancel the remaining quantity and deliver
+the terminal report first; interleaving another purchase review with an unfinished
+partial order is not supported.
+
 The former `joseph_mini.trading.hard_risk` module and
 `joseph_mini.trading.day_engine.SimpleMarginChecker` export are retired. Import
 `SimpleMarginChecker` and `MarginCheckResult` from the experimental module instead. Direct

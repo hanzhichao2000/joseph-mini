@@ -752,3 +752,123 @@ def test_raw_snapshot_cost_is_detached_from_caller_mutation():
     assert snapshot.cost("SSE.A", AT).fixed_per_lot == 2
     with pytest.raises(ValueError, match="scope"):
         snapshot.estimate_fee(replace(config, fixed_per_lot=999), AT, 10, 1)
+
+
+def test_actual_purchase_review_preserves_other_reservations():
+    from datetime import date
+    from types import SimpleNamespace
+
+    from cost_stub import Costs
+    from test_margin_release_points import A, engine_bar
+
+    module = import_module("joseph_mini.experimental.hard_risk")
+    owner = module.ExperimentalMiniReferenceOrderOwner(
+        session=_recording_session_with_estimates(Costs(multiplier=1))
+    )
+    day = SimpleNamespace(
+        funded=True,
+        trading_date=date(2025, 1, 3),
+        ledger=SimpleNamespace(balance=lambda: 100.0),
+        multipliers={A: 1.0},
+        fill_rates={A: 0.0},
+        integer_lots=True,
+        leverage_limit=None,
+        margin_basis="gross",
+        cost_inputs=Costs(multiplier=1),
+        cost=lambda symbol, at: Costs(multiplier=1).cost(symbol, at.date(), at),
+        actions=[],
+    )
+    owner._day = day
+    for index in range(2):
+        order = Order(
+            order_id=str(index),
+            timestamp=AT,
+            symbol=A,
+            side="BUY",
+            offset="OPEN",
+            order_type="MARKET",
+            quantity=4,
+        )
+        owner._known_orders[order.order_id] = order
+        owner._cash_holds[order.order_id] = 40.0
+        owner._held_orders[order.order_id] = (
+            order,
+            engine_bar(2, "15:00", A, 10),
+            (date(2025, 1, 2), index),
+        )
+    assert owner.review_purchase(order_id="0", at=AT, price=12.5, quantity=4, fee=0) is None
+    assert owner.review_purchase(order_id="0", at=AT, price=15, quantity=4, fee=1) == (
+        "insufficient cash at execution"
+    )
+    assert day.actions[-1].reason == "insufficient cash at execution"
+
+
+def test_streamed_fill_releases_hold_before_next_review(monkeypatch):
+    from datetime import date
+
+    from joseph_api.execution import ExecutionReportKind
+    from test_gateway_pricing import WholeLots, engine_bar, funded_engine
+
+    a, b = "SSE.510050", "SSE.512100"
+    host = funded_engine(100, fill_timing="next_close")
+    session = host._session_counter._session
+    original_bind = session.bind_fill_economics
+    original_reports = session.reports
+    native_review = getattr(session, "supports_purchase_review", lambda: False)() is True
+    current = {}
+    seen = []
+
+    def bind(resolver):
+        current["resolver"] = resolver
+        return original_bind(resolver)
+
+    def reports():
+        for report in original_reports():
+            if report.kind is ExecutionReportKind.FILL:
+                owner = host.order_owner
+                seen.append((owner._day.ledger.balance(), dict(owner._cash_holds)))
+                if not native_review:
+                    assert (
+                        current["resolver"].review_purchase(
+                            order_id=report.order_id,
+                            at=report.venue_clock,
+                            price=report.price,
+                            quantity=report.quantity,
+                            fee=report.fee,
+                        )
+                        is None
+                    )
+                # Deliberately inject a duplicate fill report.
+                yield report
+            yield report
+
+    monkeypatch.setattr(session, "bind_fill_economics", bind)
+    monkeypatch.setattr(session, "supports_purchase_review", lambda: True, raising=False)
+    monkeypatch.setattr(session, "reports", reports)
+
+    def run(day, price, targets):
+        prices = {a: price, b: price}
+        bars = {symbol: engine_bar(day, "15:00", symbol, price) for symbol in prices}
+        return host.replay_batch_day(
+            trading_date=date(2025, 1, day),
+            settlement_timestamp=datetime(2025, 1, day, 15),
+            settlement_price=prices,
+            margin_rates=dict.fromkeys(prices, 0),
+            opportunities=[
+                (symbol, weight, {symbol}, {symbol: bars[symbol]}) for symbol, weight in targets
+            ],
+            contract_bars=[bars],
+            next_open=False,
+            next_close=True,
+            funded=True,
+            sizer=WholeLots(),
+            lot_size=1,
+        )
+
+    run(2, 10, [(a, 0.4), (b, 0.4)])
+    result = run(3, 12.5, [])
+    assert [cash for cash, _ in seen] == [100, 50]
+    assert [list(holds.values()) for _, holds in seen] == [[40, 40], [40]]
+    assert len(result.fills) == 2
+    assert result.cash == 0
+    assert not host.order_owner._cash_holds

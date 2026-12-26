@@ -222,6 +222,10 @@ class _CountingSession:
         bind = getattr(self._session, "bind_fill_economics", None)
         return bool(bind and bind(resolver))
 
+    def supports_purchase_review(self) -> bool:
+        check = getattr(self._session, "supports_purchase_review", None)
+        return bool(callable(check) and check() is True)
+
     def estimate_execution_price(self, *, side: str, price: float) -> float:
         estimator = getattr(self._session, "estimate_execution_price", None)
         return price if estimator is None else float(estimator(side=side, price=price))
@@ -1467,6 +1471,18 @@ def replay_day(
     try:
         if bind_economics is not None:
             bound = bool(bind_economics(allocation))
+        supports_review = getattr(_gateway, "supports_purchase_review", None)
+        reviewer = getattr(owner, "review_purchase", None)
+        enabled = bool(
+            _funded
+            and bound
+            and callable(supports_review)
+            and supports_review() is True
+            and callable(reviewer)
+        )
+        context.purchase_review_enabled = enabled
+        if enabled:
+            allocation.purchase_reviewer = reviewer
         if begin_day is not None:
             begin_day(context)
         if bind_batch_account is not None:
