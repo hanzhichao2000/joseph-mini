@@ -209,8 +209,8 @@ class BatchInstanceResult:
     klass: str
     days: tuple[tuple[date, DayResult], ...]
     provenance: list[dict[str, Any]]
-    decision_timing: str
-    look_ahead_sensitive: bool
+    decision_timing: str | None
+    look_ahead_sensitive: bool | None
     planning: list[dict[str, Any]] = field(default_factory=list)
     sessions: tuple[date, ...] = ()
     warmup_dates: tuple[date, ...] = ()
@@ -258,8 +258,8 @@ class _ManifestInstance(BaseModel):
     instance_id: str
     klass: str = Field(min_length=1)
     provenance: list[dict[str, Any]]
-    decision_timing: Literal["next_open", "same_close", "next_close"]
-    look_ahead_sensitive: bool
+    decision_timing: Literal["next_open", "same_close", "next_close"] | None
+    look_ahead_sensitive: bool | None
     files: dict[str, str]
     decisions_recorded: bool | None = None
 
@@ -1462,7 +1462,16 @@ def read_results(path: Path) -> PublishedBatch:
             raise ValueError("invalid batch instance ID or result paths")
         if (path / instance_id).is_symlink():
             raise ValueError(f"invalid batch instance directory: {instance_id}")
-        if instance.look_ahead_sensitive != (instance.decision_timing == "same_close"):
+        if instance.decision_timing is None and (
+            manifest.format_version != "v3"
+            or not isinstance(run, dict)
+            or not isinstance(run.get("configuration"), dict)
+            or run["configuration"].get("decision_path") != "composed"
+        ):
+            raise ValueError(f"missing decision timing for {instance_id}")
+        if instance.look_ahead_sensitive != (
+            None if instance.decision_timing is None else instance.decision_timing == "same_close"
+        ):
             raise ValueError(f"inconsistent decision timing for {instance_id}")
         if trace != (instance.decisions_recorded is not None):
             raise ValueError(f"inconsistent trace marker for {instance_id}")

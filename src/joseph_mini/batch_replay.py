@@ -54,7 +54,7 @@ class ReplayDay:
 
 @dataclass(frozen=True)
 class _DecisionSettings:
-    timing: str
+    timing: str | None
     callback: TargetCallback | None
 
 

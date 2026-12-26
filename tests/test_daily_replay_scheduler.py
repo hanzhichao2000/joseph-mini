@@ -378,7 +378,7 @@ def test_all_daily_routes_use_the_same_scheduler_entry(
     runner(target, monkeypatch)
     assert seen, route
     if mode == "security":
-        assert all(day.funded and day.next_close for day in seen)
+        assert all(day.funded and not day.next_open and not day.next_close for day in seen)
     elif mode == "weight":
         assert all(not day.funded and day.decision_views is not None for day in seen)
     else:

@@ -358,7 +358,6 @@ class ComposedDecision:
 
     target_kind = "weights"
     clock = SPOT_BAR
-    decision_timing = "next_close"
     planning = "calendar"
     session_admission = False
 

@@ -329,7 +329,7 @@ class WeightReplayPlanner:
         weight_capital: float,
         *,
         account: AccountConfig,
-        decision_timing: str,
+        decision_timing: str | None,
         execution: joseph_exec.Execution,
         uses_selector: bool,
         expiry_schedule: Mapping[date, tuple[bool, datetime | None]],
@@ -372,8 +372,11 @@ class WeightReplayPlanner:
             raise BatchError(
                 "weight timer subscriptions do not support security markets or selection evidence"
             )
-        if (self.daily_open or self.daily_close) and account.fractional_diagnostic:
-            raise BatchError(f"daily {decision_timing} requires whole lots")
+        if account.fractional_diagnostic:
+            if self.security is not None:
+                raise BatchError("daily security requires whole lots")
+            if self.daily_open or self.daily_close:
+                raise BatchError(f"daily {decision_timing} requires whole lots")
         self.policy = EpisodeSizing(weight_capital)
         self.policy.share(1)
         identity = ",".join(
@@ -398,14 +401,14 @@ class WeightReplayPlanner:
         )
         self.replay.load({CONTRACT_DAY: inputs.contract_day}, self.calendar)
         self.current_snapshots: dict[date, tuple[DailySnapshot, ...]] = {}
-        self.security_reviews: dict[date, tuple[dict[str, float] | None, dict[str, Any]]] = {}
-        self.execution_reviews: dict[date, date] = {}
+        self.security_reviews: frozenset[date] = frozenset()
+        self.initial_security_review: date | None = None
         self.history_view: list[Any] | None = None
         self.history_records: dict[date, list[Any]] = {}
         self.ordered: Any = None
 
     def prepare(self) -> None:
-        self.security_reviews, self.execution_reviews = prepare_security_reviews(
+        self.security_reviews, self.initial_security_review = prepare_security_reviews(
             self.strategy, self.security, self.days, self.calendar
         )
         if self.security is None:
@@ -1067,7 +1070,7 @@ def _replay_weights(
     weight_capital: float,
     *,
     account: AccountConfig,
-    decision_timing: str,
+    decision_timing: str | None,
     execution: joseph_exec.Execution,
     uses_selector: bool,
     expiry_schedule: Mapping[date, tuple[bool, datetime | None]],
@@ -1132,13 +1135,14 @@ def _replay_weights(
                 )
                 assert isinstance(allocation, tuple)
                 _, transfer = allocation
-                initial_review = planner.execution_reviews.get(day)
+                initial_review = planner.initial_security_review
                 if day == planner.days[0] and initial_review is not None and initial_review < day:
                     initial_request, initial_records = plan_security_engine_day(
                         planner.security,
                         initial_review,
                         initial_review,
-                        planner.security_reviews,
+                        planner.strategy,
+                        planner.calendar,
                         positions,
                         planner.replay,
                         finalize=False,
@@ -1154,7 +1158,8 @@ def _replay_weights(
                     planner.security,
                     day,
                     day if day in planner.security_reviews else None,
-                    planner.security_reviews,
+                    planner.strategy,
+                    planner.calendar,
                     positions,
                     planner.replay,
                     finalize=day == planner.days[-1],

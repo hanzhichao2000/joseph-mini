@@ -753,11 +753,8 @@ def test_clock_demands_and_warmup_follow_the_declared_roles(roles):
     # The decision at the last warm-up session needs that close plus lookback ones.
     assert built.lookback_sessions == 2 and built.warmup_sessions == 3
     assert built.lot_size == 100 and built.primary_instrument == SYMBOLS[0]
-    assert (built.clock, built.target_kind, built.decision_timing) == (
-        "spot-bar",
-        "weights",
-        "next_close",
-    )
+    assert (built.clock, built.target_kind) == ("spot-bar", "weights")
+    assert not hasattr(built, "decision_timing")
     # Reviews start at the last warm-up session; the final session only values.
     assert built.review_days == SESSIONS[2:8]
     assert [day for day in SESSIONS if built.needs_review(day)] == list(SESSIONS[2:8])
@@ -1798,14 +1795,12 @@ def test_cli_refuses_a_tampered_portfolio_before_any_order(
     out = tmp_path / "out"
     code = main(["batch", "--path-config", str(path), "--dir-output", str(out)])
     fills = _fills(read_results(out)) if code == 0 else []
-    # Nothing reached mapping, the sizer, the gateway or the ledger after the tampered
-    # review: the batch stops before any order exists.
-    assert code == 1 and not sized and not submitted and not fills, (
-        code,
-        sized,
-        submitted,
-        fills,
-    )
+    # A valid warmup review may size exactly one all-zero basket; the tampered
+    # review never reaches sizing, the gateway or a published result.
+    expected_sizes = [[(symbol, 0.0) for symbol in SYMBOLS]] if reviews else []
+    assert sized == expected_sizes
+    assert code == 1 and not submitted and not fills
+    assert not (out / "manifest.json").exists()
     # The refusal came before any state: only the reviews before the tampered one
     # remain, and an unbound gross declares another budget from its first review.
     (built,) = seen
@@ -2395,3 +2390,36 @@ def test_explicit_adjusted_inputs_drive_the_same_factor_values(roles):
     rows = [{**bar(i, symbol), "close": 9999.0} for i in range(1, 4) for symbol in SYMBOLS]
     built.decide(stamp(3), window_view(rows, 3))
     assert built.trace[-1]["factors"]["trend"]["values"][SYMBOLS[1]] == pytest.approx(0.2)
+
+
+def test_weight_owner_capability_is_checked_without_decision_timing(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch_config
+
+    class DirectOwner:
+        features = ("bar",)
+        batch_features = ("direct-quantity",)
+        admitted_gateways = ("NaiveBarGateway",)
+
+        def __init__(self, *, session, planner=None):
+            pass
+
+        def bind_batch_account(self, view):
+            pass
+
+        def unbind_batch_account(self):
+            pass
+
+    original = batch_config.discover_order_owners
+    monkeypatch.setattr(
+        batch_config, "discover_order_owners", lambda: {**original(), "direct": DirectOwner}
+    )
+    config = SimpleNamespace(
+        order_owner="direct",
+        execution="immediate",
+        gateway="NaiveBarGateway",
+        required_execution_features=(),
+    )
+    with pytest.raises(ConfigError, match="requires weight-target batch support"):
+        batch_config.validate_execution_config(config, decision_timing=None, weights=True)

@@ -613,7 +613,8 @@ def replay_day(
         if _funded:
             if (
                 not _integer_lots
-                or not _next_close
+                or _next_open
+                or _submissions is not None
                 or _economic_updates
                 or any(margin_rate_values(rate))
                 or any(margin_rate_values(fill_rates[symbol]))
@@ -1337,7 +1338,7 @@ def replay_day(
                 if _submissions is not None:
                     hold = _submissions[opportunity_index][0]
                     hold = hold if hold > decision_at else None
-                if _next_open or _next_close:
+                if _next_open or _next_close or _funded:
                     plan = plan_target_legs(
                         symbol=symbol,
                         target_quantity=quantity,
@@ -1447,7 +1448,7 @@ def replay_day(
             def sequence(
                 items: list[tuple[int, str, float, set[str], Mapping[str, Bar]]],
             ) -> Iterable[tuple[int, str, float, set[str], Mapping[str, Bar]]]:
-                return sorted(items) if _next_open or _next_close else items
+                return sorted(items) if _next_open or _next_close or _funded else items
 
             for item in sequence(admitted):
                 yield from submit(*item)
@@ -1461,7 +1462,7 @@ def replay_day(
                 symbol: bar for symbol, bar in latest.items() if bar.timestamp == final_timestamp
             }
             for position in positions.get_all_positions():
-                if not _next_close and position.symbol not in last_bars:
+                if not (_next_close or _funded) and position.symbol not in last_bars:
                     raise ValueError(f"missing final bar for {position.symbol}")
                 if _feed._liquidation_bar_visible is not None and not (
                     _feed._liquidation_bar_visible(position.symbol, final_timestamp)
