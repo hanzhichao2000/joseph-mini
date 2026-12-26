@@ -1204,9 +1204,10 @@ receipt or actual payment times. Splits in traded symbols stop this run.
 
 ### Versioned futures inputs in Batch
 
-The candidate dependency lock selects DAL's versioned registry. Pin the original
-environment and configuration together for historical replay. The candidate
-rejects legacy futures observations and cost rows before acquisition.
+The locked dependency set selects DAL's versioned registry (joseph-dal on
+`main` at `090ee0dc69d6dd922bdbe6b66b17d9f9bd0f71eb`; `futures_v2` is removed).
+Pin the original environment and configuration together for historical replay.
+The candidate rejects legacy futures observations and cost rows before acquisition.
 A local replay bundle uses an independently supplied SHA-256 of the file bytes.
 
 ```yaml
