@@ -1,4 +1,4 @@
-"""Selector prepare-only completes observation admission without strategy or order hooks."""
+"""Selector prepare-only completes daily input admission without strategy or order hooks."""
 
 import json
 import sys
@@ -6,25 +6,17 @@ from pathlib import Path
 from types import ModuleType
 
 import yaml
-from canonical_fixture import (
-    BASIC_CAPABILITIES,
-    CALLS_ENV,
-    CATALOG_CAPABILITY,
-    DAY1,
-    DAY2,
-    OBSERVATION_CAPABILITY,
-    PRODUCT,
-    SOURCE,
-    install_env,
-    make_data,
-    read_calls,
-)
+from test_batch_weights import default_sources, env_builder, rows
 from weight_stub import WeightStub
 
 from joseph_mini import batch
 from joseph_mini.batch import run_batch
 from joseph_mini.batch_cli import main
 from joseph_mini.batch_config import load_config
+
+DAY1 = "2025-01-02"
+DAY2 = "2025-01-03"
+PRODUCT = "CFFEX.IF"
 
 
 def _assert_single_json(text: str) -> dict:
@@ -36,7 +28,6 @@ def _assert_single_json(text: str) -> dict:
 
 
 def _selector_deferred_config(tmp_path: Path, monkeypatch) -> tuple[Path, list[str]]:
-    install_env(tmp_path, monkeypatch, make_data())
     hooks: list[str] = []
 
     class RecordingSelectorStrategy(WeightStub):
@@ -68,40 +59,26 @@ def _selector_deferred_config(tmp_path: Path, monkeypatch) -> tuple[Path, list[s
     module.STRATEGIES = {"RecordingSelectorStrategy": RecordingSelectorStrategy}
     monkeypatch.setitem(sys.modules, plugin_name, module)
 
-    sources = {
-        name: [SOURCE] for name in (*BASIC_CAPABILITIES, CATALOG_CAPABILITY, OBSERVATION_CAPABILITY)
-    }
-    config = {
-        "plugins": [plugin_name, "canonical_fixture"],
-        "start": DAY1.isoformat(),
-        "end": DAY2.isoformat(),
-        "universe": {
-            "symbols": [{"symbol": f"{PRODUCT}%1"}],
-            "filters": {"futures": {"min_volume": 0}},
-        },
-        "portfolios": [{"id": "equal", "klass": "ActiveEqualNotional"}],
-        "accounts": [{"id": "main", "initial_capital": 3_000_000, "fractional_diagnostic": True}],
-        "strategies": [
-            {
-                "id": "strategy-1",
-                "portfolio": "equal",
-                "accounts": ["main"],
-                "klass": "RecordingSelectorStrategy",
-                "params": {"weight": 0.6},
-            }
-        ],
-        "trading_gateway": {"params": {"fill_timing": "same_close"}},
-        "dal": {"cache_dir": "cache", "sources": sources},
-    }
-    path = tmp_path / "selector-deferred.yaml"
+    data = rows()
+    for row in data["future-contract-catalog"]:
+        row["field_known_at"].setdefault("symbol", row["known_at"])
+    build = env_builder(tmp_path, monkeypatch)
+    path = build(data, sources=default_sources(), universe=None)
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    config["plugins"] = [plugin_name, *config["plugins"]]
+    config["strategies"][0].update(
+        klass="RecordingSelectorStrategy",
+        params={"weight": 0.6, "primary_instrument": f"{PRODUCT}%1"},
+    )
+    config["universe"] = {"plugins": ["futures"], "filters": {}}
+    config["start"] = DAY1
+    config["end"] = DAY2
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
     return path, hooks
 
 
 def test_selector_prepare_only_completes_observations_without_hooks(tmp_path, monkeypatch, capsys):
     path, hooks = _selector_deferred_config(tmp_path, monkeypatch)
-    calls_file = tmp_path / "prepare.calls"
-    monkeypatch.setenv(CALLS_ENV, str(calls_file))
 
     published: list[str] = []
     reserved: list[str] = []
@@ -125,7 +102,7 @@ def test_selector_prepare_only_completes_observations_without_hooks(tmp_path, mo
 
     assert code == 0, captured.err
     assert report["status"] == "prepared"
-    assert report["window"] == {"start": DAY1.isoformat(), "end": DAY2.isoformat()}
+    assert report["window"] == {"start": DAY1, "end": DAY2}
     assert report["deferred"] == []
 
     stages = {stage["name"]: stage["status"] for stage in report["stages"]}
@@ -133,19 +110,11 @@ def test_selector_prepare_only_completes_observations_without_hooks(tmp_path, mo
     assert all(
         status == "completed" for name, status in stages.items() if name != "observation-admission"
     )
-    assert report["capabilities"][OBSERVATION_CAPABILITY]["status"] == "completed"
-    assert report["capabilities"][CATALOG_CAPABILITY]["cells"] >= 2
+    assert "contract-observation" not in report["capabilities"]
+    assert report["capabilities"]["future-bar"]["status"] == "completed"
+    assert report["capabilities"]["future-bar"]["cells"] > 0
+    assert report["capabilities"]["future-contract-catalog"]["cells"] >= 2
     assert report["capabilities"]["future-bar-minute"]["cells"] == 2
-
-    fetched = read_calls(calls_file)
-    assert fetched
-    fetched_caps = {entry["capability"] for entry in fetched}
-    assert CATALOG_CAPABILITY in fetched_caps
-    assert "future-bar-minute" in fetched_caps
-    assert OBSERVATION_CAPABILITY in fetched_caps
-    for capability in (CATALOG_CAPABILITY, "future-bar-minute"):
-        related = [entry for entry in fetched if entry["capability"] == capability]
-        assert all(entry["subjects"] == [PRODUCT] for entry in related)
 
     assert hooks == []
     assert published == [] and reserved == []

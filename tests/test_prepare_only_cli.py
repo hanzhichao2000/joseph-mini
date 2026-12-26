@@ -8,14 +8,8 @@ from pathlib import Path
 
 import pytest
 import yaml
-from test_batch_universe_wiring import (
-    _activate_selector_fixture,
-    _selector_config,
-    _selector_data_with_null_on,
-)
-from test_batch_weights import env_builder, rows
+from test_batch_weights import default_sources, env_builder, rows
 from test_daily_securities import batch as _daily_batch_fixture
-from test_fixed_composite import configure_fixed_only
 
 from joseph_mini.batch import BatchError, run_batch
 from joseph_mini.batch_cli import main
@@ -234,39 +228,22 @@ def test_prepare_report_read_policy_none_when_policies_mixed():
     assert empty_report["read_policy"] is None
 
 
-def _selector_obs_config(tmp_path, monkeypatch, *, with_source: bool) -> Path:
+def _v2_selector_config(tmp_path, monkeypatch) -> Path:
     build = env_builder(tmp_path, monkeypatch)
-    _activate_selector_fixture(monkeypatch)
-    path = _selector_config(build, _selector_data_with_null_on(None))
+    data = rows()
+    for row in data["future-contract-catalog"]:
+        row["field_known_at"].setdefault("symbol", row["known_at"])
+    path = build(data, sources=default_sources(), universe=None)
     raw = yaml.safe_load(path.read_text())
     raw["start"], raw["end"] = "2025-01-02", "2025-01-03"
-    if not with_source:
-        del raw["dal"]["sources"]["contract-observation"]
+    raw["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF%1"
+    raw["universe"] = {"plugins": ["futures"], "filters": {}}
     path.write_text(yaml.safe_dump(raw), encoding="utf-8")
     return path
 
 
-def test_selector_without_observation_source_is_unresolved_and_nonzero(
-    tmp_path, monkeypatch, capsys
-):
-    path = _selector_obs_config(tmp_path, monkeypatch, with_source=False)
-    code = main(["batch", "--path-config", str(path), "--prepare-only"])
-    captured = capsys.readouterr()
-    report = _assert_single_json(captured.out)
-    assert code != 0
-    assert report["status"] != "prepared"
-    assert report["deferred"] == []
-    assert any(
-        "observation" in stage["name"] and stage["status"] == "unresolved"
-        for stage in report["stages"]
-    )
-
-    with pytest.raises(BatchError, match="configure a source for contract-observation"):
-        run_batch(load_config(path), base_dir=tmp_path, output=tmp_path / "normal-out")
-
-
-def test_selector_with_observation_source_resolves_and_exits_zero(tmp_path, monkeypatch, capsys):
-    path = _selector_obs_config(tmp_path, monkeypatch, with_source=True)
+def test_selector_with_daily_source_resolves_and_exits_zero(tmp_path, monkeypatch, capsys):
+    path = _v2_selector_config(tmp_path, monkeypatch)
     code = main(["batch", "--path-config", str(path), "--prepare-only"])
     captured = capsys.readouterr()
     report = _assert_single_json(captured.out)
@@ -275,20 +252,44 @@ def test_selector_with_observation_source_resolves_and_exits_zero(tmp_path, monk
     assert report["deferred"] == []
     stages = {stage["name"]: stage["status"] for stage in report["stages"]}
     assert stages["observation-admission"] == "completed"
-    assert report["capabilities"]["contract-observation"]["status"] == "completed"
+    assert "contract-observation" not in report["capabilities"]
+    assert report["capabilities"]["future-bar"]["status"] == "completed"
 
 
 def test_fixed_contract_without_observation_source_still_prepared(tmp_path, monkeypatch, capsys):
     path = _config(tmp_path, monkeypatch)
-    raw = yaml.safe_load(path.read_text())
-    raw["dal"]["sources"].pop("contract-observation", None)
-    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
     code = main(["batch", "--path-config", str(path), "--prepare-only"])
     captured = capsys.readouterr()
     report = _assert_single_json(captured.out)
     assert code == 0, captured.err
     assert report["status"] == "prepared"
     assert report["deferred"] == []
+    assert "observation-admission" not in {stage["name"] for stage in report["stages"]}
+
+
+def test_pure_fixed_contract_has_no_observation_stage_or_deferred(tmp_path, monkeypatch, capsys):
+    path = _config(tmp_path, monkeypatch)
+
+    prepare_calls = tmp_path / "prepare-fixed.calls"
+    monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_CALLS", str(prepare_calls))
+    code = main(["batch", "--path-config", str(path), "--prepare-only"])
+    captured = capsys.readouterr()
+    report = _assert_single_json(captured.out)
+    assert code == 0, captured.err
+    assert report["status"] == "prepared"
+    assert report["deferred"] == []
+    assert all("observation" not in stage["name"] for stage in report["stages"])
+
+    normal_calls = tmp_path / "normal-fixed.calls"
+    monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_CALLS", str(normal_calls))
+    normal_out = tmp_path / "normal-fixed"
+    normal_code = main(["batch", "--path-config", str(path), "--dir-output", str(normal_out)])
+    normal_capture = capsys.readouterr()
+    assert normal_code == 0, normal_capture.err
+    assert not normal_calls.exists()
+    result = read_results(normal_out)
+    fills = result.instances["strategy-1"].tables["fills"].to_pylist()
+    assert {row["symbol"] for row in fills} == {"CFFEX.IF2502"}
 
 
 @pytest.fixture
@@ -311,39 +312,6 @@ def test_no_cost_demand_reports_cost_stage_skipped(tmp_path, security_batch, cap
     assert report["status"] == "prepared"
     stages = {stage["name"]: stage["status"] for stage in report["stages"]}
     assert stages["execution-cost-admission"] == "skipped"
-
-
-@pytest.mark.parametrize("with_observation_source", [False, True])
-def test_pure_fixed_composite_has_no_observation_stage_or_deferred(
-    tmp_path, monkeypatch, capsys, with_observation_source
-):
-    path = configure_fixed_only(tmp_path, monkeypatch)
-    raw = yaml.safe_load(path.read_text())
-    raw["start"], raw["end"] = "2025-01-02", "2025-01-03"
-    if not with_observation_source:
-        del raw["dal"]["sources"]["contract-observation"]
-    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
-
-    prepare_calls = tmp_path / "prepare-fixed-composite.calls"
-    monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_CALLS", str(prepare_calls))
-    code = main(["batch", "--path-config", str(path), "--prepare-only"])
-    captured = capsys.readouterr()
-    report = _assert_single_json(captured.out)
-    assert code == 0, captured.err
-    assert report["status"] == "prepared"
-    assert report["deferred"] == []
-    assert all("observation" not in stage["name"] for stage in report["stages"])
-
-    normal_calls = tmp_path / "normal-fixed-composite.calls"
-    monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_CALLS", str(normal_calls))
-    normal_out = tmp_path / f"normal-fixed-composite-{with_observation_source}"
-    normal_code = main(["batch", "--path-config", str(path), "--dir-output", str(normal_out)])
-    normal_capture = capsys.readouterr()
-    assert normal_code == 0, normal_capture.err
-    assert not normal_calls.exists()
-    result = read_results(normal_out)
-    fills = result.instances["strategy-1"].tables["fills"].to_pylist()
-    assert {row["symbol"] for row in fills} == {"CFFEX.IF2502", "CFFEX.IF2503"}
 
 
 def test_uncached_providers_refused_with_batch_error(tmp_path, monkeypatch, capsys):
