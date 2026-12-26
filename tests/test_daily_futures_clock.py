@@ -2223,6 +2223,14 @@ def _vocabulary_violations(source, module):
         alias: re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(alias)}(?![A-Za-z0-9_-])")
         for alias in retired
     }
+    # joseph_dal.futures_universe reads "daily_bars" as an admitted_inputs key without exporting
+    # a constant; exempt only that subscript key in batch_weight_replay.py (aliases still flagged).
+    slices = {n.slice for n in ast.walk(tree) if isinstance(n, ast.Subscript)}
+    allowed_keys = (
+        {id(k) for k in slices if isinstance(k, ast.Constant) and k.value == "daily_bars"}
+        if module == "batch_weight_replay.py"
+        else set()
+    )
 
     def check_text(value, line):
         if value in retired:
@@ -2235,7 +2243,8 @@ def _vocabulary_violations(source, module):
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            check_text(node.value, node.lineno)
+            if id(node) not in allowed_keys:
+                check_text(node.value, node.lineno)
         elif isinstance(node, ast.JoinedStr):
             for part in node.values:
                 if isinstance(part, ast.Constant) and isinstance(part.value, str):

@@ -149,27 +149,29 @@ def _admit_selector_inputs(
         by_capability: dict[str, set[CoverageCell]] = {}
         for cell in demand.items:
             by_capability.setdefault(cell.capability_id, set()).add(cell)
-        for capability, items in sorted(by_capability.items()):
+        for input_capability, items in sorted(by_capability.items()):
             context = admission_cache.context_for(
                 calendar, cutoff=cutoff, instrument_kind="futures"
             )
             provider, bars_result = admission_cache.admit_cached(
-                capability,
+                input_capability,
                 items,
-                work_dir=work_dir / day.isoformat() / capability,
+                work_dir=work_dir / day.isoformat() / input_capability,
                 cache_dir=cache,
                 allow_manifest_subset=True,
                 context=context,
             )
             provenance.append(
-                batch_module._read_provenance(capability, provider, bars_result, admission_cache)
+                batch_module._read_provenance(
+                    input_capability, provider, bars_result, admission_cache
+                )
             )
             scoped_result = (
-                _selector_manifest_scope(capability, provider, bars_result, items)
-                if capability in manifests
+                _selector_manifest_scope(input_capability, provider, bars_result, items)
+                if input_capability in manifests
                 else bars_result
             )
-            if capability == FUTURE_BAR:
+            if input_capability == FUTURE_BAR:
                 cat_cell = CoverageCell(
                     FUTURE_CONTRACT_CATALOG, previous_day, parse_selector(selector)[0]
                 )

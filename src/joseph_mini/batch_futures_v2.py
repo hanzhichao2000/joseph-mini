@@ -369,16 +369,17 @@ def admit_terms(
         by_product[product] = (*by_product.get(product, ()), symbol)
     is_host = isinstance(strategy, FuturesHost)
     groups = [{day} for day in sorted(days)] if is_host else [days]
-    rows: dict[str, list[Any]] = {FUTURE_CONTRACT_CATALOG: [], EXECUTION_TERMS: []}
+    rows: dict[str, list[Any]] = {FUTURE_CONTRACT_CATALOG: []}
+    rows[EXECUTION_TERMS] = []
     for group in groups:
         demands = {
             FUTURE_CONTRACT_CATALOG: {
                 CoverageCell(FUTURE_CONTRACT_CATALOG, day, product)
                 for product in by_product
                 for day in group
-            },
-            EXECUTION_TERMS: {CoverageCell(EXECUTION_TERMS, day, None) for day in group},
+            }
         }
+        demands[EXECUTION_TERMS] = {CoverageCell(EXECUTION_TERMS, day, None) for day in group}
         context_options: dict[str, Any] = {
             "instrument_kind": "futures",
             "catalog_products": frozenset(by_product),
