@@ -19,6 +19,8 @@ from joseph_dal import CapabilityDeclaration, CoverageCell, Window, publish_revi
 from joseph_dal.counters import report_live_client_construction, report_transport_attempt
 from joseph_dal.coverage import Coverage
 from joseph_dal.preflight import GapError, PreflightResult
+from joseph_dal.row_provider import RowFetchResult, RowProviderSpec
+from joseph_dal.schemas import default_registry
 
 from joseph_mini.batch import (
     _build_prepare_report,
@@ -39,7 +41,11 @@ INSTRUMENTED_ENV = "COUNTER_FIXTURE_INSTRUMENTED"
 SILENT_CAPABILITY_ENV = "COUNTER_FIXTURE_SILENT_CAPABILITY"
 FEE_TIMEOUT_ENV = "COUNTER_FEE_TIMEOUT"
 CREDENTIAL_ENV = f"JOSEPH_{SOURCE.upper()}_MARKER"
-CAPABILITIES = ("trading-calendar", "example-bars", "execution-costs")
+CAPABILITIES = ("trading-calendar", "example-bars")
+TERMS_PROVIDER = "counter-terms"
+CAT_PROVIDER = "counter-catalog"
+SYMBOL = "CFFEX.IF2501"
+PRODUCT = "CFFEX.IF"
 CONVENTION_A = "historical-viewpoint-bar-end-not-real-time-arrival"
 CONVENTION_B = "database-post-eod-not-real-time-arrival"
 
@@ -59,7 +65,7 @@ class _Rows:
         self.digest = hashlib.sha256(self.data).hexdigest()
 
     def export(self, capability: str, window: Window, out_dir: Path) -> RevisionRecord:
-        data_file = "execution-costs.json" if self.coverage_data is not None else "rows.json"
+        data_file = "rows.json"
         (out_dir / data_file).write_bytes(self.data)
         files = [RevisionFile(path=data_file, size=len(self.data), digest=self.digest)]
         if self.coverage_data is not None:
@@ -110,15 +116,13 @@ class _CounterProvider:
     @staticmethod
     def coverage(revision: Any) -> Coverage:
         capability = revision.record.capability_id
-        name = "coverage.json" if capability == "execution-costs" else "rows.json"
-        with revision.open_verified(name) as stream:
+        with revision.open_verified("rows.json") as stream:
             rows = json.load(stream)
         return Coverage(SOURCE, "1", frozenset(_cell(capability, row) for row in rows), True)
 
     @staticmethod
     def iter_events(revision: Any, capability: str) -> Any:
-        name = "coverage.json" if capability == "execution-costs" else "rows.json"
-        with revision.open_verified(name) as stream:
+        with revision.open_verified("rows.json") as stream:
             rows = json.load(stream)
         for row in rows:
             yield (
@@ -129,47 +133,13 @@ class _CounterProvider:
 
     def acquire(self, cells: set[CoverageCell], *, target_dir: Path) -> tuple[Path, ...]:
         capability = next(iter(cells)).capability_id
-        if log_path := os.environ.get(CALLS_ENV):
-            with Path(log_path).open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps({"kind": "source", "capability": capability}) + "\n")
-        fee_mode = os.environ.get(FEE_TIMEOUT_ENV)
-        if capability == "execution-costs" and fee_mode in {"timeout", "silent-timeout"}:
-            if fee_mode == "timeout":
-                report_live_client_construction()
-                report_transport_attempt("fees", "failed", "initial", len(cells))
-            raise TimeoutError("fee timeout")
-        if os.environ.get(INSTRUMENTED_ENV, "1") == "1" and capability != os.environ.get(
-            SILENT_CAPABILITY_ENV
-        ):
-            report_live_client_construction()
-            report_transport_attempt("quotes", "ok", "initial", 4)
-            report_transport_attempt("quotes", "failed", "retry", 4)
-            report_transport_attempt("quotes", "ok", "retry", 4)
-            report_transport_attempt("quotes", "ok", "page", 2)
-            report_transport_attempt("quotes", "ok", "page", 2)
+        _log_source(capability)
+        _report_instrumented(capability)
         data = json.loads(Path(os.environ[DATA_ENV]).read_text(encoding="utf-8"))
         rows = [row for row in data.get(capability, []) if _cell(capability, row) in cells]
         if not rows:
             return ()
         rows.sort(key=lambda row: (row["timestamp"], row.get("symbol") or ""))
-        if capability == "execution-costs":
-            destinations = []
-            for day in sorted({row["day"] for row in rows}):
-                batch = _Rows(
-                    [row for row in rows if row["day"] == day],
-                    ("day", "subject", "timestamp"),
-                )
-                destination = target_dir / f"{capability}-{day}-{batch.digest}"
-                stamp = date.fromisoformat(day)
-                publish_revision(
-                    batch,
-                    capability,
-                    Window(start=stamp, end=stamp),
-                    destination,
-                    receipt_name="receipt.json",
-                )
-                destinations.append(destination)
-            return tuple(destinations)
         days = [_cell(capability, row).day for row in rows]
         batch = _Rows(rows)
         destination = target_dir / f"{capability}-{batch.digest}"
@@ -183,6 +153,121 @@ class _CounterProvider:
         return (destination,)
 
 
+def _report_instrumented(capability: str) -> None:
+    if os.environ.get(INSTRUMENTED_ENV, "1") == "1" and capability != os.environ.get(
+        SILENT_CAPABILITY_ENV
+    ):
+        report_live_client_construction()
+        report_transport_attempt("quotes", "ok", "initial", 4)
+        report_transport_attempt("quotes", "failed", "retry", 4)
+        report_transport_attempt("quotes", "ok", "retry", 4)
+        report_transport_attempt("quotes", "ok", "page", 2)
+        report_transport_attempt("quotes", "ok", "page", 2)
+
+
+def _log_source(capability: str) -> None:
+    if log_path := os.environ.get(CALLS_ENV):
+        with Path(log_path).open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"kind": "source", "capability": capability}) + "\n")
+
+
+def _dt(value: Any) -> Any:
+    return datetime.fromisoformat(value) if isinstance(value, str) else value
+
+
+def _d(value: Any) -> Any:
+    return date.fromisoformat(str(value)[:10]) if value is not None else None
+
+
+def _row_spec(provider_id: str, capability: str, cell_key, fetch) -> RowProviderSpec:
+    schema = default_registry().for_capability(capability)
+    return RowProviderSpec(
+        provider_id=provider_id,
+        capability_id=capability,
+        fields=schema.fields,
+        pit_fields=schema.pit_fields,
+        cell_key=cell_key,
+        fetch=fetch,
+        transports=("live",),
+    )
+
+
+def _terms_cell(row: dict[str, Any]) -> CoverageCell:
+    return CoverageCell("execution-terms", _d(row["day"]), row.get("subject"))
+
+
+def _terms_fetch(cells: set[CoverageCell]):
+    capability = "execution-terms"
+    _log_source(capability)
+    fee_mode = os.environ.get(FEE_TIMEOUT_ENV)
+    if fee_mode in {"timeout", "silent-timeout"}:
+        if fee_mode == "timeout":
+            report_live_client_construction()
+            report_transport_attempt("fees", "failed", "initial", len(cells))
+        raise TimeoutError("fee timeout")
+    _report_instrumented(capability)
+    dataset = json.loads(Path(os.environ[DATA_ENV]).read_text(encoding="utf-8")).get(capability, [])
+    out = []
+    for cell in sorted(cells, key=lambda item: (item.day, str(item.symbol))):
+        for source in dataset:
+            if _d(source["day"]) != cell.day:
+                continue
+            row = dict(source)
+            row.update(day=cell.day, subject=cell.symbol)
+            for key in ("effective_from", "effective_to"):
+                if key in row:
+                    row[key] = _d(row[key])
+            for key in ("timestamp", "known_at"):
+                if key in row:
+                    row[key] = _dt(row[key])
+            row["field_known_at"] = {
+                k: _dt(v) for k, v in (row.get("field_known_at") or {}).items()
+            }
+            out.append(row)
+    return out
+
+
+def _cat_cell(row: dict[str, Any]) -> CoverageCell:
+    return CoverageCell("future-contract-catalog", _d(row["day"]), row["product"])
+
+
+def _cat_fetch(cells: set[CoverageCell]):
+    capability = "future-contract-catalog"
+    _log_source(capability)
+    _report_instrumented(capability)
+    dataset = json.loads(Path(os.environ[DATA_ENV]).read_text(encoding="utf-8")).get(capability, [])
+    out = []
+    clocks = {}
+    for cell in sorted(cells, key=lambda item: (item.day, str(item.symbol))):
+        latest = None
+        for source in dataset:
+            if _d(source["day"]) != cell.day or source.get("product") != cell.symbol:
+                continue
+            row = dict(source)
+            row["day"] = cell.day
+            for key in ("listing_date", "maturity_date"):
+                if key in row:
+                    row[key] = _d(row[key])
+            for key in ("timestamp", "known_at"):
+                if key in row:
+                    row[key] = _dt(row[key])
+            fka = {k: _dt(v) for k, v in (row.get("field_known_at") or {}).items()}
+            fka.setdefault("symbol", row["known_at"])
+            row["field_known_at"] = fka
+            out.append(row)
+            stamp = row["known_at"]
+            latest = stamp if latest is None or stamp > latest else latest
+        if latest is None:
+            stamp = datetime.combine(cell.day, datetime.min.time(), tzinfo=UTC)
+            latest = stamp
+        clocks[cell] = latest
+    return RowFetchResult(out, completeness=clocks)
+
+
+_TERMS_SPEC = _row_spec(TERMS_PROVIDER, "execution-terms", _terms_cell, _terms_fetch)
+_CAT_SPEC = _row_spec(CAT_PROVIDER, "future-contract-catalog", _cat_cell, _cat_fetch)
+
+
 @pytest.fixture
 def counter_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.syspath_prepend(str(ROOT / "examples" / "batch-fixture"))
@@ -190,8 +275,10 @@ def counter_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, An
     monkeypatch.syspath_prepend(str(tmp_path))
     (tmp_path / f"{PLUGIN}.py").write_text(
         "from batch_fixture import FixtureStrategy\n"
-        "from test_prepare_only_report_counters import _CounterProvider\n"
-        f"DAL_PROVIDERS = {{{SOURCE!r}: _CounterProvider}}\n"
+        "from test_prepare_only_report_counters import (\n"
+        "    _CAT_SPEC, _CounterProvider, _TERMS_SPEC, CAT_PROVIDER, TERMS_PROVIDER\n"
+        ")\n"
+        f"DAL_PROVIDERS = {{{SOURCE!r}: _CounterProvider, TERMS_PROVIDER: _TERMS_SPEC, CAT_PROVIDER: _CAT_SPEC}}\n"
         'STRATEGIES = {"FixtureStrategy": FixtureStrategy}\n',
         encoding="utf-8",
     )
@@ -226,7 +313,11 @@ def counter_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, An
         "trading_gateway": {"klass": "NaiveBarGateway", "params": {"fill_timing": "same_close"}},
         "dal": {
             "cache_dir": "cache",
-            "sources": {name: [SOURCE] for name in CAPABILITIES},
+            "sources": {
+                **{name: [SOURCE] for name in CAPABILITIES},
+                "execution-terms": [TERMS_PROVIDER],
+                "future-contract-catalog": [CAT_PROVIDER],
+            },
         },
     }
     config_path = tmp_path / "config.yaml"
@@ -522,10 +613,10 @@ def test_failed_silent_admission_keeps_aggregate_unmeasured(
     assert top["dispatches"] > top["observed_dispatches"]
 
 
-def test_failed_execution_costs_report_counts_each_partial_run(
+def test_failed_execution_terms_report_counts_each_partial_run(
     counter_env: dict[str, Any],
 ):
-    counter_env["data"]["execution-costs"] = []
+    counter_env["data"]["execution-terms"] = []
     counter_env["write_data"]()
     config_path = counter_env["config_path"]
 
