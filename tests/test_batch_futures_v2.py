@@ -119,7 +119,7 @@ def configure(
     path = env_builder(tmp_path, monkeypatch)(data)
     doc = yaml.safe_load(path.read_text())
     doc["accounts"][0]["margin_class"] = margin_class
-    doc["dal"]["sources"].pop("execution-costs")
+    doc["dal"]["sources"].pop("execution-costs", None)
     calls = []
 
     def registration(cap):
@@ -220,8 +220,8 @@ def test_unsupported_paths_before_acquisition(tmp_path, monkeypatch, mode):
     path.write_text(yaml.safe_dump(doc))
     match = {
         "unpinned_selector": "selector requires an activated Universe plugin",
-        "retired_field": "Extra inputs are not permitted",
-        "retired_field_empty": "Extra inputs are not permitted",
+        "retired_field": "dal.manifest",
+        "retired_field_empty": "dal.manifest",
         "legacy_cost": "fixed physical|execution-terms",
     }[mode]
     with pytest.raises((BatchError, ValueError), match=match):
@@ -786,11 +786,6 @@ def test_manifest_request_keeps_all_role_sources_and_strict_local(tmp_path):
     assert request.read_policy == "strict_local"
     assert set(request.sources) == {BAR, CAT, TERMS}
     assert not request.lake_snapshots
-
-    doc["dal"]["lake_snapshots"] = {CAT: {"root": "x", "digest": "0" * 64}}
-    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
-    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
-        load_config(path, start="2025-01-02", end="2025-01-03")
 
 
 @pytest.mark.parametrize("encode", [yaml.safe_dump, json.dumps])

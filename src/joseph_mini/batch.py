@@ -61,6 +61,7 @@ from joseph_mini.batch_admission import (
     scope_rows as _scope_rows,  # noqa: F401
 )
 from joseph_mini.batch_config import (
+    FUTURES_COSTS_MIGRATION_ERROR,
     AccountConfig,
     BatchConfig,
     ConfigError,
@@ -537,7 +538,7 @@ def _execution_cost_inputs(
         )
     if not security:
         if EXECUTION_COSTS in config.dal.sources or planned and planned.declaration is not None:
-            raise BatchError("futures costs require execution-terms")
+            raise BatchError(FUTURES_COSTS_MIGRATION_ERROR)
         return _NoExecutionInputs()
     context = admission_cache.context_for(
         {cell.day for cell in cost_cells if cell.day is not None},
@@ -1182,7 +1183,7 @@ def _run_batch(
             and EXECUTION_COSTS in config.dal.sources
             and EXECUTION_TERMS not in config.dal.sources
         ):
-            raise BatchError("futures costs require execution-terms")
+            raise BatchError(FUTURES_COSTS_MIGRATION_ERROR)
         if security is None and declaration is not None and EXECUTION_TERMS in config.dal.sources:
             from joseph_mini.batch_futures_v2 import validate_strategy
 

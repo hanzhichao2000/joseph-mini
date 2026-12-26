@@ -39,6 +39,9 @@ from pydantic import (
 
 from joseph_mini.capabilities import (
     EXECUTION_COSTS,
+    EXECUTION_TERMS,
+    FUTURE_BAR,
+    FUTURE_CONTRACT_CATALOG,
     SPOT_BAR,
     TRADING_CALENDAR,
     plugin_declarations,
@@ -124,6 +127,16 @@ ModuleName = Annotated[
     str,
     StringConstraints(pattern=r"^[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)*$", strict=True),
 ]
+
+
+FUTURES_COSTS_MIGRATION_ERROR = (
+    "futures costs require execution-terms; migrate futures rate and directional margin to "
+    "execution-terms (legacy replay: original lock SHA + original YAML)"
+)
+CONTRACT_OBSERVATION_MIGRATION_ERROR = (
+    "contract-observation is retired in V2; use future-bar daily rows for Universe selection "
+    "(legacy replay: original lock SHA + original YAML)"
+)
 
 
 class ConfigError(ValueError):
@@ -687,6 +700,17 @@ class DalConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_sources(self) -> Self:
+        if "contract-observation" in self.sources:
+            raise ConfigError(CONTRACT_OBSERVATION_MIGRATION_ERROR)
+        if (
+            EXECUTION_COSTS in self.sources
+            and EXECUTION_TERMS not in self.sources
+            and (
+                FUTURE_CONTRACT_CATALOG in self.sources
+                or (FUTURE_BAR in self.sources and SPOT_BAR not in self.sources)
+            )
+        ):
+            raise ConfigError(FUTURES_COSTS_MIGRATION_ERROR)
         if self.manifest is not None and self.corporate_actions is not None:
             raise ConfigError("dal.manifest cannot be combined with legacy corporate actions")
         if self.manifest is not None and any(
@@ -1209,6 +1233,13 @@ def validate_batch_config(data: Any) -> BatchConfig:
         return BatchConfig.model_validate(data)
     except ValidationError as exc:
         for error in exc.errors():
+            loc = error.get("loc", ())
+            if error.get("type") == "extra_forbidden" and loc[:1] == ("dal",):
+                config_error = ConfigError(
+                    f"unsupported dal option {loc[-1]!r}; removed futures inputs are replaced "
+                    "by dal.manifest (path and sha256); legacy replay: original lock SHA + original YAML"
+                )
+                break
             if error.get("loc", ())[:2] == ("dal", "manifest"):
                 config_error = ConfigError("invalid dal.manifest path or sha256")
                 break

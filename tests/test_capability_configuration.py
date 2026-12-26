@@ -240,3 +240,71 @@ def test_example_batch_fixture_configuration_still_loads(monkeypatch):
     config = load_config(example / "config.yaml", start="2025-01-02", end="2025-01-03")
     assert config.dal.sources["example-bars"] == ["fixture"]
     assert SPOT_BAR not in config.dal.sources
+
+
+def _load_yaml_config(tmp_path, **dal):
+    import yaml
+
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(_data(**dal)), encoding="utf-8")
+    return load_config(path)
+
+
+def test_futures_execution_costs_config_names_execution_terms_fix(tmp_path):
+    for sources in (
+        {"future-bar": ["fixture"], "execution-costs": ["fixture"]},
+        {
+            "future-contract-catalog": ["fixture"],
+            "execution-costs": ["fixture"],
+        },
+    ):
+        with pytest.raises(ConfigError) as caught:
+            _load_yaml_config(tmp_path, sources=sources)
+        assert str(caught.value) == (
+            "futures costs require execution-terms; migrate futures rate and directional "
+            "margin to execution-terms (legacy replay: original lock SHA + original YAML)"
+        )
+    securities = validate_batch_config(
+        _data(
+            sources={
+                SPOT_BAR: ["fixture"],
+                TRADING_CALENDAR: ["fixture"],
+                "execution-costs": ["fixture"],
+            }
+        )
+    )
+    assert "execution-costs" in securities.dal.sources
+
+
+def test_contract_observation_source_config_names_future_bar_fix(tmp_path):
+    with pytest.raises(ConfigError) as caught:
+        _load_yaml_config(
+            tmp_path,
+            sources={"contract-observation": ["fixture"], "future-bar": ["fixture"]},
+        )
+    assert str(caught.value) == (
+        "contract-observation is retired in V2; use future-bar daily rows for Universe "
+        "selection (legacy replay: original lock SHA + original YAML)"
+    )
+
+
+def test_lake_snapshots_config_points_to_dal_manifest(tmp_path):
+    with pytest.raises(ConfigError) as caught:
+        _load_yaml_config(
+            tmp_path,
+            sources={"future-bar": ["fixture"]},
+            lake_snapshots={"future-bar": {"root": "snap", "digest": "0" * 64}},
+        )
+    assert "dal.manifest" in str(caught.value)
+    assert "lake_snapshots" in str(caught.value)
+
+
+def test_futures_v2_config_points_to_dal_manifest(tmp_path):
+    with pytest.raises(ConfigError) as caught:
+        _load_yaml_config(
+            tmp_path,
+            sources={"future-bar": ["fixture"]},
+            futures_v2=True,
+        )
+    assert "dal.manifest" in str(caught.value)
+    assert "futures_v2" in str(caught.value)

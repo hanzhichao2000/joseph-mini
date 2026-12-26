@@ -9,7 +9,12 @@ from typing import Any
 from joseph_dal import CoverageCell, is_selector, parse_selector
 
 from joseph_mini.batch_admission import AdmissionState
-from joseph_mini.batch_config import BatchConfig, canonical_physical_product
+from joseph_mini.batch_config import (
+    CONTRACT_OBSERVATION_MIGRATION_ERROR,
+    FUTURES_COSTS_MIGRATION_ERROR,
+    BatchConfig,
+    canonical_physical_product,
+)
 from joseph_mini.batch_providers import BatchError
 from joseph_mini.batch_universe import instruments
 from joseph_mini.capabilities import (
@@ -45,9 +50,14 @@ def validate_strategy(config: BatchConfig, strategy: Any, declaration: Any, timi
     if declaration.clock == FUTURE_BAR:
         raise BatchError("futures execution requires an intraday decision clock")
     if CONTRACT_OBSERVATION in config.dal.sources:
-        raise BatchError("futures execution uses future-bar instead of contract-observation")
+        raise BatchError(
+            "futures execution uses future-bar instead of contract-observation; "
+            f"{CONTRACT_OBSERVATION_MIGRATION_ERROR}"
+        )
     if EXECUTION_TERMS not in config.dal.sources:
-        raise BatchError(f"futures execution requires a source for {EXECUTION_TERMS}")
+        raise BatchError(
+            f"futures execution requires a source for {EXECUTION_TERMS}; {FUTURES_COSTS_MIGRATION_ERROR}"
+        )
 
 
 def _host_opening_cutoffs(
