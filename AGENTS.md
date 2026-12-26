@@ -39,20 +39,17 @@ python3 -m venv "$wheel_dir/venv"
 
 ## Dependencies and releases
 
-During development, Joseph dependencies may reference upstream `main`; explicitly select newer
-DAL code with `uv lock --refresh --upgrade-package joseph-dal`, rather than editing a SHA. Check
-that the locked commit matches the intended upstream `main` before `uv sync --locked`. Refresh
-packages from the same upstream together and confirm their locked commits match. A locked install
-uses the recorded commits and does not automatically follow new upstream commits. A wheel
-built from `main` carries that moving reference; pip does not read `uv.lock`. Reproducible
-replay needs the verified matching lock and a lock-aware installer, or a separately frozen
-and verified complete dependency combination for the chosen installer. The resolved
-commit must have green upstream main CI; record its full SHA and originating upstream PR in the
-downstream PR. Keep Mini's `joseph-api` source identical to that declared by its selected DAL
-revision, and verify the resulting combination. No version bump, tag or Release is produced in the
-dev phase. Outside development, pin Joseph dependencies to a released tag's full commit SHA,
-except the policy's confirmed no-tags fallback. The dependency policy is the
-`jeco-dependency-versioning` skill in `joseph-dev`.
+Joseph dependencies are declared by release tag string `pkg @ git+<url>@vX.Y.Z`, the same
+string per upstream within a train's verified combination, resolved full commit SHA in `uv.lock`;
+`@main` only after confirming against the upstream's remote that it has no tags; before the owner
+confirms the formal review the weekly train runs and every release is a patch, and a patch carrying
+a breaking change is marked BREAKING in its release pull request and Release notes; a repository
+not yet released under this rule may keep its existing declaration until its next release or re-pin.
+Refresh packages from the same upstream together and confirm their locked commits match. A locked
+install uses the recorded commits and does not automatically follow new upstream commits. Keep
+Mini's `joseph-api` source identical to that declared by its selected DAL revision, and verify the
+resulting combination. The dependency policy is the `jeco-dependency-versioning` skill in
+`joseph-dev`.
 Declare third-party dependencies with `>=` lower bounds; exact versions live in `uv.lock`.
 Regenerate the lock in the same change as a dependency edit; CI fails when the lock is stale.
 
@@ -65,7 +62,8 @@ any re-pin. After it merges and the `main` CI is green on the merge commit, plac
 `vX.Y.Z` tag on that commit and create the GitHub Release with the changes since the previous
 tag, the resolved dependency SHAs and the CI run. Bump the patch level when nothing of the API
 changed, the minor level for backward-compatible API additions, and the major level for a
-breaking change or a large rewrite. Never push a version bump to `main` directly.
+breaking change or a large rewrite. Before the formal review every release bumps the patch level
+regardless of content. Never push a version bump to `main` directly.
 
 ## Public changes and evidence
 
