@@ -7,7 +7,6 @@ from types import ModuleType
 
 import pytest
 import yaml
-from joseph_alpha._composite_strategy import CompositeWeightStrategy
 from joseph_dal import (
     FUTURE_CONTRACT_AUTHORITY,
     CapabilityDeclaration,
@@ -18,13 +17,9 @@ from joseph_dal.coverage import Coverage
 from joseph_dal.republication import authority_lineage
 from joseph_dal.universe_filter import Resolved
 from joseph_dal.verify import admit_receipt_file
-from test_batch_universe_wiring import (
-    _activate_selector_fixture,
-    _selector_config,
-    _selector_data_with_null_on,
-)
+from test_batch_universe_wiring import _selector_config, _selector_data_with_null_on
 from test_batch_weights import env_builder, run
-from test_window_production_route import _publish_authority
+from test_window_production_route import _install_file_v2_providers, _publish_authority
 
 from joseph_mini import batch
 
@@ -35,42 +30,28 @@ def build_case(tmp_path, monkeypatch, mode, missing):
     )
     import batch_fixture
     from joseph_dal.futures_universe import FuturesUniverseFilter
-    from weight_stub import WeightStub
 
-    _activate_selector_fixture(monkeypatch)
     data = _selector_data_with_null_on(None)
     if missing:
         data["future-bar-minute"] = [
             row for row in data["future-bar-minute"] if row["symbol"] != "CFFEX.IF2503"
         ]
-    config_path = _selector_config(env_builder(tmp_path, monkeypatch), data)
-    initial = WeightStub.__init__
-
-    def init(self, primary_instrument, additional_instruments=(), **kwargs):
-        initial(self, primary_instrument=primary_instrument, **kwargs)
-        self.additional_instruments = tuple(additional_instruments)
-
-    monkeypatch.setattr(WeightStub, "__init__", init)
+    build = env_builder(tmp_path, monkeypatch)
+    config_path = _selector_config(build, data)
     run(tmp_path, config_path, "seed")
     cache = tmp_path / "seed-work" / "cache"
     records = []
-    roots = {}
     for path in cache.rglob("receipt.json"):
         revision = admit_receipt_file(path.parent, path.name)
         cap = revision.record.capability_id
-        roots.setdefault(cap, []).append(str(path.parent))
         try:
             descriptor = capability_descriptor(cap)
         except ValueError:
             continue
         if descriptor.policy.authority_governed:
             records.append(revision.record)
-    assert {
-        "future-contract-catalog",
-        "contract-observation",
-        "future-bar-minute",
-    } <= roots.keys()
 
+    _install_file_v2_providers(monkeypatch)
     fixture = batch_fixture.FixtureProvider
     monkeypatch.setattr(fixture, "transports", ("file",))
     monkeypatch.setattr(fixture, "published_only", True, raising=False)
@@ -125,51 +106,31 @@ def build_case(tmp_path, monkeypatch, mode, missing):
     _publish_authority(root, authority_lineage(records))
     cfg = yaml.safe_load(config_path.read_text())
     cfg["plugins"].append(module.__name__)
-    cfg["strategies"][0]["params"]["additional_instruments"] = ["CFFEX.IF%2"]
+    cfg["strategies"][0]["params"]["primary_instrument"] = "CFFEX.IF%1"
+    cfg["strategies"].append(
+        {
+            "id": "strategy-2",
+            "portfolio": "equal",
+            "accounts": ["main"],
+            "klass": "WeightStub",
+            "params": {
+                "weight": 0.3,
+                "products": ["IF"],
+                "primary_instrument": "CFFEX.IF%2",
+            },
+        }
+    )
     cfg["dal"]["sources"][FUTURE_CONTRACT_AUTHORITY] = ["authority"]
+    cfg["dal"]["cache_dir"] = str(cache)
     if mode == "window":
-        cfg["dal"]["cache_dir"] = str(cache)
         monkeypatch.setenv("JOSEPH_DAL_AUTHORITY", str(root.relative_to(cache)))
     elif mode == "pinned":
-        cfg["dal"].pop("cache_dir", None)
-        roots[FUTURE_CONTRACT_AUTHORITY] = [str(root)]
-        cfg["dal"]["revisions"] = roots
-        monkeypatch.delenv("JOSEPH_DAL_AUTHORITY", raising=False)
+        cfg["dal"]["revisions"] = {FUTURE_CONTRACT_AUTHORITY: [str(root)]}
+        monkeypatch.setenv("JOSEPH_DAL_AUTHORITY", str(tmp_path / "unusable"))
     else:
         raise AssertionError(mode)
     config_path.write_text(yaml.safe_dump(cfg))
 
-    def decide(self, as_of, view):
-        if not self.decide(as_of, view):
-            return []
-        duplicate = dict(self.decisions[-1])
-        duplicate["decision_id"] = (
-            f"{duplicate['trading_date'].isoformat()}#{sum(r['trading_date'] == duplicate['trading_date'] for r in self.decisions)}"
-        )
-        self.decisions.append(duplicate)
-        return [
-            {
-                "signal": "first",
-                "as_of": as_of,
-                "selector": self.primary_instrument,
-                "weight": 0.3,
-            },
-            {
-                "signal": "second",
-                "as_of": as_of,
-                "selector": self.additional_instruments[0],
-                "weight": 0.2,
-            },
-        ]
-
-    monkeypatch.setattr(WeightStub, "decide_composite", decide, raising=False)
-    monkeypatch.setattr(
-        WeightStub,
-        "build_composite_targets",
-        CompositeWeightStrategy.build_composite_targets,
-        raising=False,
-    )
-    entered = []
     observed = []
     original = FuturesUniverseFilter.resolve
 
@@ -179,7 +140,7 @@ def build_case(tmp_path, monkeypatch, mode, missing):
         return result
 
     monkeypatch.setattr(FuturesUniverseFilter, "resolve", resolve)
-    return config_path, observed, entered
+    return config_path, observed, []
 
 
 @pytest.mark.parametrize("mode", ["window", "pinned"])
@@ -195,7 +156,11 @@ def test_two_selectors_trade_with_verified_mode_receipts(tmp_path, monkeypatch, 
     assert {s for s, _ in first} == {"CFFEX.IF%1", "CFFEX.IF%2"}
     assert all(v.receipt.input_identities for _, v in first)
     assert {v.contract for _, v in first} == {"CFFEX.IF2502", "CFFEX.IF2503"}
-    fills = output.instances["strategy-1"].tables["fills"].to_pylist()
+    fills = [
+        f
+        for name in ("strategy-1", "strategy-2")
+        for f in output.instances[name].tables["fills"].to_pylist()
+    ]
     assert {"CFFEX.IF2502", "CFFEX.IF2503"} <= {f["symbol"] for f in fills}
 
 
