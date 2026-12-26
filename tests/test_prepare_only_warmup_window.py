@@ -9,12 +9,11 @@ from pathlib import Path
 
 import yaml
 from canonical_fixture import (
-    BASIC_CAPABILITIES,
     CALLS_ENV,
     DAY1,
     PRODUCT,
-    SOURCE,
     WarmupWeightStrategy,
+    canonical_sources,
     install_env,
     is_session,
     make_data,
@@ -62,7 +61,7 @@ def test_prepare_only_warms_252_session_history_for_zero_source_warm_run(
         "trading_gateway": {"params": {"fill_timing": "same_close"}},
         "dal": {
             "cache_dir": "cache",
-            "sources": {name: [SOURCE] for name in BASIC_CAPABILITIES},
+            "sources": canonical_sources(),
         },
     }
     config_path = work / "config.yaml"
