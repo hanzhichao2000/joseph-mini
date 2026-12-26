@@ -410,10 +410,11 @@ def test_minute_expected_record_failure_stops_batch_before_decisions(
 
     import weight_stub
     import yaml
-    from test_batch_universe_wiring import _activate_selector_fixture
-    from test_batch_weights import env_builder, shanghai
-    from test_pinned_window_admission import SESSIONS, _config, _rows
+    from test_batch_weights import default_sources, env_builder, rows, shanghai
     from weight_stub import WeightStub
+
+    from joseph_mini.batch_config import load_config
+    from joseph_mini.batch_results import read_results
 
     called = []
     demand_interval = [5]
@@ -435,8 +436,7 @@ def test_minute_expected_record_failure_stops_batch_before_decisions(
     monkeypatch.syspath_prepend(
         str(Path(__file__).resolve().parents[1] / "examples" / "batch-fixture")
     )
-    _activate_selector_fixture(monkeypatch)
-    data = _rows()
+    data = rows()
     data["spot-bar-minute"] = [
         {
             "day": day,
@@ -445,24 +445,49 @@ def test_minute_expected_record_failure_stops_batch_before_decisions(
             "timestamp": shanghai(day, "09:35"),
             "close": 3000.0,
         }
-        for day in SESSIONS
+        for day in ("2025-01-02", "2025-01-03")
     ]
+    for row in data["future-contract-catalog"]:
+        row["field_known_at"].setdefault("symbol", row["known_at"])
     build = env_builder(tmp_path, monkeypatch)
 
-    strategies = (("CFFEX.IF2502", 0.6, "MinuteOpen"),)
-    automatic = _config(build, data, "automatic", strategies=strategies, selectors=False)
-    from test_pinned_window_admission import _run
+    def config_for(name, revisions=None):
+        sources = {**default_sources(), SPOT_BAR_MINUTE: ["fixture"]}
+        path = build(data, sources=sources, universe=None)
+        config = yaml.safe_load(path.read_text())
+        config["strategies"] = [
+            {
+                "id": "strategy-1",
+                "portfolio": "equal",
+                "accounts": ["main"],
+                "klass": "MinuteOpen",
+                "params": {"weight": 0.6, "primary_instrument": "CFFEX.IF2502"},
+            }
+        ]
+        if revisions is not None:
+            config["dal"].pop("cache_dir", None)
+            config["dal"]["sources"] = {c: s for c, s in sources.items() if c in revisions}
+            config["dal"]["revisions"] = revisions
+        path = path.with_name(f"{name}.yaml")
+        path.write_text(yaml.safe_dump(config))
+        return path
 
-    _run(tmp_path, automatic, "automatic")
+    def run_to(root, path, output):
+        batch.run_batch(
+            load_config(path, start="2025-01-02", end="2025-01-03"),
+            base_dir=root / f"{output}-work",
+            output=root / output,
+            date_source="cli",
+        )
+        return read_results(root / output)
+
+    automatic = config_for("automatic")
+    run_to(tmp_path, automatic, "automatic")
     cache = tmp_path / "automatic-work" / "cache"
     revisions = {}
     for receipt in sorted(cache.rglob("receipt.json")):
         capability = json.loads(receipt.read_text())["capability_id"]
-        if capability in data and capability not in {
-            "future-contract-catalog",
-            "contract-observation",
-        }:
-            revisions.setdefault(capability, []).append(str(receipt.parent))
+        revisions.setdefault(capability, []).append(str(receipt.parent))
     assert len(revisions[SPOT_BAR_MINUTE]) == 1
     revision_root = Path(revisions[SPOT_BAR_MINUTE][0])
     record = RevisionRecord.model_validate_json((revision_root / "receipt.json").read_text())
@@ -491,23 +516,17 @@ def test_minute_expected_record_failure_stops_batch_before_decisions(
     if kind == "interval":
         demand_interval[0] = 3
     called.clear()
-    config_path = _config(
-        build, data, "minute-pinned", revisions=revisions, strategies=strategies, selectors=False
-    )
+    config_path = config_for("minute-pinned", revisions)
     config = yaml.safe_load(config_path.read_text())
-    config["dal"]["sources"].pop("example-bars", None)
     config["dal"]["expected_records"] = {SPOT_BAR_MINUTE: str(pin)}
     config_path.write_text(yaml.safe_dump(config))
 
-    from joseph_mini.batch_config import load_config as _load
-    from joseph_mini.batch_providers import BatchError
-
-    loaded = _load(config_path, start="2025-01-02", end="2025-01-08")
+    loaded = load_config(config_path, start="2025-01-02", end="2025-01-03")
     assert loaded.dal.expected_records[SPOT_BAR_MINUTE] == pin
     output = tmp_path / "minute-fail"
-    with pytest.raises(BatchError, match=SPOT_BAR_MINUTE) as caught:
+    with pytest.raises(batch.BatchError, match=SPOT_BAR_MINUTE) as caught:
         batch.run_batch(
-            _load(config_path, start="2025-01-02", end="2025-01-08"),
+            load_config(config_path, start="2025-01-02", end="2025-01-03"),
             base_dir=tmp_path / "minute-fail-work",
             output=output,
             date_source="cli",
