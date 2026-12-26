@@ -880,6 +880,8 @@ trading targets. An explicitly identified `INDEX` can be declared as a read-only
 signal; it cannot be traded, and contradictory tradability or asset identity is rejected.
 Missing asset identity is rejected rather than inferred from a symbol.
 
+Complete raw daily OHLC values are passed through to the execution bar; close-only inputs retain their point-bar compatibility representation. Partial or inconsistent OHLC is rejected. A daily close timestamp does not establish an opening time, so the point timestamp remains unchanged.
+
 Each daily bar and its fields must arrive by the close. Missing sessions fail validation. ETF
 weight reviews set targets at the decision close; the unified funded execution path sizes the
 basket from marked equity and visible prices at that same close. Daily ETF and composed

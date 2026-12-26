@@ -162,6 +162,32 @@ def batch(tmp_path, monkeypatch):
     return run
 
 
+def test_daily_raw_ohlc_reaches_funded_replay(batch, tmp_path, monkeypatch):
+    from joseph_mini.weights import WeightReplay
+
+    observed = []
+    original = WeightReplay.plan_security_day
+
+    def capture(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        observed.append(result)
+        return result
+
+    monkeypatch.setattr(WeightReplay, "plan_security_day", capture)
+    assert batch(change={"open": 9, "high": 11, "low": 8}) == 0
+    bars = [bar for result in observed for group in result.bars for bar in group.values()]
+    raw = next(bar for bar in bars if str(bar.trading_date) == DAYS[1])
+    assert (raw.open, raw.high, raw.low, raw.close) == (9, 11, 8, 10)
+    assert raw.open_time == raw.timestamp
+    fills = read_results(tmp_path / "out").instances["strategy-1"].tables["fills"].to_pylist()
+    assert fills[0]["fill_price"] == 10
+
+
+@pytest.mark.parametrize("change", [{"open": 9}, {"open": 9, "high": 8, "low": 7}])
+def test_daily_partial_or_inconsistent_ohlc_is_rejected(batch, change):
+    assert batch(change=change) != 0
+
+
 @pytest.mark.parametrize(("weight", "target"), [(1.0, 100), (0.99, 99)])
 def test_daily_funded_targets(batch, tmp_path, monkeypatch, weight, target):
     from joseph_mini.daily_securities import DailySecurity
