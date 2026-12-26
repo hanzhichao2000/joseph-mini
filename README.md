@@ -924,7 +924,9 @@ daily variation payment. Remaining shares stay in the account at window end and 
 the instance summary's `window_end_open_positions` warning.
 For raw bars a strategy can declare dated `security_events` keyed by (date, symbol).
 An explicit suspension carries the prior mark with zero execution volume.
-Distributions enter equity on the ex-date and become spendable on payment.
+Distributions enter equity on the ex-date and become spendable at the replay's
+settlement timestamp on the payment date. This timestamp does not establish
+the actual payment time.
 Conversions adjust shares before trading and invalidate pending order quantities.
 The ranking series uses the close times the split ratio divided by the prior
 close less any distribution as its daily growth factor. A switch uses only cash already received when orders
