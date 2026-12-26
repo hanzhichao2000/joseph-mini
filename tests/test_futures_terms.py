@@ -1,5 +1,5 @@
 import sys
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from importlib.util import find_spec
 
 import pytest
@@ -170,3 +170,97 @@ def test_record_keeps_latest_required_clock():
     term["availability"] = {"close_rate": latest.isoformat()}
     book = FuturesTerms([cat], [term], "speculative")
     assert book.cost(SYMBOL, D, latest + timedelta(minutes=1)).known_at == latest
+
+
+@pytest.mark.parametrize("timing", ["same_close", "next_open"])
+def test_fill_margin_uses_fill_cutoff_before_later_revision(timing):
+    from types import SimpleNamespace
+    from zoneinfo import ZoneInfo
+
+    from joseph_mini.weights import CONTRACT_BARS, CONTRACT_DAY, WeightDecision
+
+    day = date(2025, 1, 2)
+    zone = ZoneInfo("Asia/Shanghai")
+
+    def stamp(hour, minute):
+        return datetime.combine(day, time(hour, minute), tzinfo=zone).isoformat()
+
+    class RevisionTerms:
+        margin_class = "speculative"
+
+        def validate(self, day, symbol, cutoff):
+            visible = [
+                row for row in self.rows if datetime.fromisoformat(row["known_at"]) <= cutoff
+            ]
+            if not visible:
+                raise ValueError(f"no visible terms for {symbol}")
+            return max(visible, key=lambda row: datetime.fromisoformat(row["known_at"]))
+
+        rows = (
+            {
+                "margin_rate_long": 0.1,
+                "margin_rate_short": 0.12,
+                "multiplier": 10,
+                "known_at": stamp(9, 0),
+            },
+            {
+                "margin_rate_long": 0.3,
+                "margin_rate_short": 0.32,
+                "multiplier": 10,
+                "known_at": stamp(11, 0),
+            },
+        )
+
+    builder = SimpleNamespace(decision_timing=timing)
+    replay = WeightReplay(
+        ("CFFEX.IF",), "Asia/Shanghai", None, 1, "sample", builder, futures_terms=RevisionTerms()
+    )
+    bar_rows = []
+    for hour, minute in ((9, 35), (15, 0)):
+        ts = stamp(hour, minute)
+        bar_rows.append(
+            {
+                "day": day.isoformat(),
+                "symbol": SYMBOL,
+                "subject": "IF",
+                "timestamp": ts,
+                "bar_timestamp": ts,
+                "interval": replay.bar_interval,
+                "open": 3000.0,
+                "high": 3001.0,
+                "low": 2999.0,
+                "close": 3000.0,
+                "volume": 10.0,
+            }
+        )
+    daily_rows = [
+        {
+            "day": day.isoformat(),
+            "symbol": SYMBOL,
+            "settle": 3000.0,
+            "timestamp": stamp(15, 0),
+            "known_at": stamp(14, 0),
+        }
+    ]
+    bar_inputs = replay.load({CONTRACT_BARS: bar_rows, CONTRACT_DAY: daily_rows}, [day])
+    replay.retain_bar_window(day, 0, [day], bar_inputs)
+    replay.prepare_snapshot(
+        day,
+        date(2024, 12, 31),
+        datetime(2025, 1, 2, 0, 55, tzinfo=UTC),
+        SYMBOL,
+        None,
+        {},
+        {},
+    )
+    decisions = (
+        [WeightDecision(datetime(2025, 1, 2, 1, 35, tzinfo=UTC), ())]
+        if timing == "same_close"
+        else []
+    )
+    positions = (SimpleNamespace(symbol=SYMBOL, quantity=1),)
+    plan = replay.plan(day, decisions, positions)
+    assert plan.fill_margin_rates[SYMBOL].long == pytest.approx(0.1)
+    assert plan.fill_margin_rates[SYMBOL].short == pytest.approx(0.12)
+    assert plan.margin_rates[SYMBOL].long == pytest.approx(0.3)
+    assert plan.margin_rates[SYMBOL].short == pytest.approx(0.32)

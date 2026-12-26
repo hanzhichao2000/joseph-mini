@@ -792,9 +792,7 @@ class WeightReplay:
             snapshot is None or snapshot.contract is not None or positions or unfinished_contracts
         ):
             raise WeightStrategyError(f"missing future-bar rows for {day}")
-        if snapshot is None and any(
-            decision.weights or decision.composite for decision in decisions
-        ):
+        if snapshot is None and decisions:
             raise WeightStrategyError("missing daily snapshot")
         held = {position.symbol for position in positions if position.quantity}
         # Overnight orders can fill before today's first target is executed.
@@ -857,8 +855,10 @@ class WeightReplay:
                         for bar in self.bars_by_day.get(day, {}).get(symbol, ())
                         if bar.timestamp >= earliest
                     ),
-                    default=earliest,
+                    default=None,
                 )
+                if stamp is None:
+                    continue
                 opportunities.append(
                     (symbol, 0.0, {symbol}, self._opportunity(day, stamp, {symbol}))
                 )
@@ -1127,6 +1127,7 @@ class WeightReplay:
             settlement_timestamp = self._local(snapshot.cutoff)
         settlement_cutoff = self._aware(settlement_timestamp)
         settlement_prices = self._settlement_prices(day_rows, required, day, settlement_cutoff)
+        default_fill_cutoff = self._aware(min(stamps, default=settlement_timestamp))
         fill_cutoffs: dict[str, datetime] = {}
         if (
             self.futures_terms is not None
@@ -1135,6 +1136,17 @@ class WeightReplay:
             fill_cutoffs = _opening_cutoffs(
                 day, opportunities, unfinished_contracts, self.bars_by_day.get(day, {}), self._aware
             )
+            opening_fallback = min(fill_cutoffs.values(), default=default_fill_cutoff)
+            for name in required:
+                if name not in fill_cutoffs:
+                    bars = self.bars_by_day.get(day, {}).get(name)
+                    fill_cutoffs[name] = (
+                        self._aware(min(bar.open_time for bar in bars))
+                        if bars
+                        else opening_fallback
+                    )
+        else:
+            fill_cutoffs = dict.fromkeys(required, default_fill_cutoff)
         post_rates: dict[str, MarginRates] = {}
         if post_close and opportunity_times:
             index = self.calendar.index(day)
@@ -1152,18 +1164,14 @@ class WeightReplay:
             )
             for name in required
         }
-        initial_rates = (
-            {
-                name: (
-                    self._margin_rates(day, name, fill_cutoffs[name])
-                    if name in fill_cutoffs
-                    else rates[name]
-                )
-                for name in required
-            }
-            if post_close
-            else rates
-        )
+        initial_rates = {
+            name: (
+                self._margin_rates(day, name, fill_cutoffs[name])
+                if name in carried
+                else rates[name]
+            )
+            for name in required
+        }
         replay = ReplayDay(
             opportunities=opportunities,
             settlement_price=settlement_prices,
@@ -1178,12 +1186,7 @@ class WeightReplay:
             fill_margin_rates=(
                 initial_rates
                 if post_close
-                else {
-                    name: self._margin_rates(day, name, fill_cutoffs[name])
-                    if name in fill_cutoffs
-                    else rates[name]
-                    for name in required
-                }
+                else {name: self._margin_rates(day, name, fill_cutoffs[name]) for name in required}
             ),
             decision_times=opportunity_times if post_close else (),
             post_settlement_margin_rates=post_rates,
