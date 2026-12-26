@@ -753,6 +753,152 @@ STRATEGIES = {
 THIS_PLUGIN = Path(__file__).stem
 
 
+def test_session_only_history_clock_fails_with_and_without_prepare_only(
+    tmp_path, monkeypatch, capsys
+):
+    data = make_data()
+    install_env(tmp_path, monkeypatch, data)
+    config = {
+        "plugins": [THIS_PLUGIN, "canonical_fixture"],
+        "start": DAY1.isoformat(),
+        "end": DAY3.isoformat(),
+        "universe": {
+            "symbols": [{"symbol": f"{PRODUCT}%1"}],
+            "filters": {"futures": {"min_volume": 0}},
+        },
+        "portfolios": [{"id": "equal", "klass": "ActiveEqualNotional"}],
+        "accounts": [{"id": "main", "initial_capital": 3_000_000, "fractional_diagnostic": False}],
+        "strategies": [
+            {
+                "id": "strategy-1",
+                "portfolio": "equal",
+                "accounts": ["main"],
+                "klass": "DailySessionOnlyClockHistorySelector",
+                "params": {"weight": 0.6},
+            }
+        ],
+        "trading_gateway": {"params": {"participation": 1.0, "fill_timing": "next_open"}},
+        "dal": {
+            "cache_dir": "cache",
+            "sources": canonical_sources(DAILY_SIGNAL_CAPABILITY, FUTURES_OPEN_CAPABILITY),
+        },
+    }
+    path = tmp_path / "session-only-clock.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    message = "futures execution requires an intraday clock for next_open"
+
+    with pytest.raises(BatchError, match=message):
+        run_batch(load_config(path), base_dir=tmp_path, output=tmp_path / "out")
+    code, report = _run_cli_prepare(path, capsys)
+    assert code != 0
+    assert report["status"] != "prepared"
+    assert message in json.dumps(report)
+
+
+def test_midnight_cutoff_falls_back_to_execution_bars_like_replay(
+    tmp_path, monkeypatch, capsys, binding_probe
+):
+    from joseph_mini.batch_weight_replay import (
+        _prepare_clock_cutoffs,
+        resolve_with_cutoff_fallback,
+    )
+
+    # Direct unit contract of the shared cutoff/fallback helper.
+    events = []
+    prov = ["keep"]
+
+    def midnight_only_fail(stamp):
+        events.append(stamp)
+        if stamp.hour == 0 and stamp.minute == 0:
+            prov.append("transient")
+            raise BatchError("midnight catalog unavailable")
+        return "resolved-at-bar"
+
+    out = resolve_with_cutoff_fallback(
+        DAY1,
+        ZONE,
+        None,
+        uses_selector=True,
+        resolve_at=midnight_only_fail,
+        load_day_stamps=lambda: [
+            datetime.combine(DAY1, time(15, 0), tzinfo=ZONE),
+            datetime.combine(DAY1, time(9, 35), tzinfo=ZONE),
+        ],
+        provenance=prov,
+    )
+    assert out == "resolved-at-bar" and prov == ["keep"]
+    assert [s.time().isoformat() for s in events] == ["00:00:00", "09:35:00"]
+    called = []
+    assert (
+        resolve_with_cutoff_fallback(
+            DAY1,
+            ZONE,
+            datetime.combine(DAY1, time(10, 15), tzinfo=ZONE),
+            uses_selector=True,
+            resolve_at=lambda s: called.append(s) or "direct",
+            load_day_stamps=lambda: pytest.fail("bars must not load for non-None cutoff"),
+            provenance=[],
+        )
+        == "direct"
+    )
+    assert len(called) == 1
+
+    # Integration: first formal selection day gets a None clock cutoff and must retry at bar cutoff.
+    data = make_data(date(2024, 12, 10), date(2025, 1, 24))
+    for row in data["trading-calendar"]:
+        row["known_at"] = shanghai(DAY1, "08:00")
+    path = _write_config(
+        tmp_path,
+        monkeypatch,
+        data,
+        start=DAY1,
+        end=DAY2,
+        filter_options={"min_volume": 0, "min_sessions_before_expiry": 1},
+    )
+    import joseph_mini.batch as _batch_mod
+
+    def none_cutoffs(instances, admission_cache, **kwargs):
+        return {
+            index: {day: None for day in mapping}
+            for index, mapping in _prepare_clock_cutoffs(
+                instances, admission_cache, **kwargs
+            ).items()
+        }
+
+    monkeypatch.setattr(_batch_mod, "_prepare_clock_cutoffs", none_cutoffs, raising=True)
+    import joseph_mini.batch_weight_replay as _bwr
+
+    real_admit_sel = _bwr._admit_selector_inputs
+    attempts: list = []
+
+    def spy_admit_sel(selector, **kwargs):
+        attempts.append((kwargs["day"], kwargs["cutoff"]))
+        return real_admit_sel(selector, **kwargs)
+
+    monkeypatch.setattr(_bwr, "_admit_selector_inputs", spy_admit_sel)
+    code, report = _run_cli_prepare(path, capsys)
+    assert code == 0, report.get("error")
+    assert _stage_map(report)["observation-admission"] == "completed"
+    midnight = datetime.combine(DAY1, time.min, tzinfo=ZONE)
+    bar_cutoff = datetime.fromisoformat(shanghai(DAY1, "09:35"))
+    day1_attempts = [cut for day, cut in attempts if day == DAY1]
+    assert day1_attempts == [midnight, bar_cutoff], day1_attempts
+    day1_calls = [r for r in binding_probe["resolved"] if r["day"] == DAY1]
+    assert day1_calls and all(r["kind"] == "Resolved" for r in day1_calls)
+    assert all(r["cutoff"] == bar_cutoff for r in day1_calls)
+
+    # Normal replay with the same inputs also succeeds and selects the same contract.
+    out_normal = tmp_path / "normal-midnight"
+    run_batch(load_config(path), base_dir=tmp_path, output=out_normal)
+    result = read_results(out_normal)
+    contracts = {
+        e["contract"]
+        for e in result.run["strategies"][0]["universe"]
+        if e["day"] == DAY1.isoformat() and e["contract"]
+    }
+    assert contracts == {PRIMARY}
+
+
 def test_co_bound_instances_use_minimum_clock_cutoff(tmp_path, monkeypatch, capsys, binding_probe):
     data = make_data()
     install_env(tmp_path, monkeypatch, data)
