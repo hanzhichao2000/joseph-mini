@@ -45,11 +45,19 @@ class SelectorEvidenceError(ValueError):
 
 
 class _Subject:
-    def __init__(self, view: Any, products: tuple[str, ...], clock_subjects: frozenset[str]):
+    def __init__(
+        self,
+        view: Any,
+        products: tuple[str, ...],
+        clock_subjects: frozenset[str],
+        session_day: date | None = None,
+    ):
         self.view = view
         self.products = frozenset(products) | clock_subjects
         self.verified_clock = view.verified_clock
-        self.session_day = view.session_day
+        self.session_day = (
+            session_day if session_day is not None else getattr(view, "session_day", None)
+        )
 
     def rows(self, clock: str) -> tuple[Any, ...]:
         return tuple(
@@ -284,8 +292,12 @@ class FuturesHost:
         if _instant(as_of) is None:
             raise ValueError("shared portfolio requires timezone-aware decision time")
         local = as_of.astimezone(ZoneInfo(self.timezone)).replace(tzinfo=None)
-        day = getattr(view, "session_day", None)
-        if type(day) is not date or day not in self.sessions:
+        sessions = getattr(self, "sessions", ())
+        session_day = getattr(view, "session_day", None)
+        if session_day is None and sessions:
+            raise ValueError("shared portfolio requires a verified session day")
+        day = local.date() if session_day is None else session_day
+        if type(day) is not date or (sessions and day not in sessions):
             raise ValueError("shared portfolio requires a verified session day")
         if any(self._budget_from.values()) and self._bound_day != day:
             raise ValueError("missing current listing evidence")
@@ -338,6 +350,16 @@ class FuturesHost:
             return supplied
 
         def publications() -> Any:
+            if not callable(getattr(view, "rows", None)):
+                for key, child in self.children.items():
+                    fallback_subject = _Subject(view, child.products, frozenset(), day)
+                    yield (
+                        key,
+                        child,
+                        fallback_subject,
+                        child.publish(as_of, fallback_subject, strategy_id=key),
+                    )
+                return
             try:
                 clock_rows = view.rows(self.clock)
             except (KeyError, ValueError) as exc:
@@ -373,7 +395,7 @@ class FuturesHost:
                 subjects = frozenset(symbol for symbol in symbols if isinstance(symbol, str))
                 if not subjects.intersection(visible):
                     continue
-                subject = _Subject(view, child.products, subjects)
+                subject = _Subject(view, child.products, subjects, day)
                 yield key, child, subject, child.publish(as_of, subject, strategy_id=key)
 
         entries = list(publications())
@@ -427,7 +449,7 @@ class FuturesHost:
                     )
             self.selector_evidence = evidence
             return []
-        current = (self.latest if self._day == day else {}) | updates
+        current = (self.latest if getattr(self, "_day", None) == day else {}) | updates
         result = self.portfolio.compose(current, as_of=as_of, universe=self._budget)
         targets = {item.asset: item for item in result.targets}
         if (
