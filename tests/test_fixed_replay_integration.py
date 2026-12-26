@@ -33,14 +33,22 @@ def test_fixed_catalog_replay_requires_unmodified_manifest_bundle(tmp_path, monk
     if damage == "wrong-source":
         role["root"] = bdoc["roles"][BAR]["root"]
     elif damage == "bad-record":
-        target = next(p for p in Path(role["root"]).rglob("*.parquet"))
+        root = Path(role["root"])
+        snapshot = json.loads((root / f"{role['pin']}.json").read_text())
+        referenced_roots = sorted(
+            {
+                rev["root"]
+                for batch in snapshot["batches"]
+                for chunk in batch["manifest"]["chunks"]
+                for rev in chunk["revisions"]
+            }
+        )
+        target = next(
+            parquet
+            for rev_root in referenced_roots
+            for parquet in sorted((root / rev_root).glob("partitions/*.parquet"))
+        )
         target.write_bytes(target.read_bytes() + b"tamper")
-        config_path = tmp_path / "tampered-config.yaml"
-        config_path.write_text(yaml.safe_dump(config))
-        with pytest.raises(BatchError, match="future-contract-catalog"):
-            run(tmp_path, config_path, "invalid-bundle")
-        assert not (tmp_path / "invalid-bundle" / "manifest.json").exists()
-        return
     else:
         role["scope"] = [cell for cell in role["scope"] if cell["day"] != "2025-01-02"]
     _new_ref, new_pin = _write_bundle(tmp_path / f"{damage}-bundle.json", bdoc["roles"])
