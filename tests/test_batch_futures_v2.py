@@ -1273,3 +1273,102 @@ def test_host_member_terms_are_scoped_and_checked_at_open(
     else:
         with pytest.raises(BatchError, match="physical execution terms admission failed"):
             inputs.admit_day(day, symbols, decision)
+
+
+def test_prepare_selector_maturity_only_needs_no_daily_bar_source(tmp_path):
+    from types import SimpleNamespace
+
+    from joseph_dal.row_registration import register_row_provider
+    from joseph_dal.universe_filter import activate_filters
+    from weight_stub import WeightStub
+
+    from joseph_mini.batch_admission import AdmissionState
+    from joseph_mini.batch_config import BatchConfig
+    from joseph_mini.batch_weight_replay import prepare_selector_coverage
+
+    days = (date(2024, 12, 30), date(2024, 12, 31), date(2025, 1, 2), date(2025, 1, 3))
+    formal_days = days[2:]
+    product = "CFFEX.IF"
+    syms = ("CFFEX.IF2502", "CFFEX.IF2503")
+
+    def cat_key(row):
+        return CoverageCell(CAT, date.fromisoformat(str(row["day"])), row["product"])
+
+    def cat_fetch(cells):
+        output, evidence = [], {}
+        for cell in cells:
+            stamp = datetime.fromisoformat(shanghai(cell.day.isoformat(), "09:00"))
+            for symbol in syms:
+                row, _ = sample_row(CAT, cell.day, symbol)
+                output.append(stamped(row, cell.day, symbol, cell.symbol, stamp))
+            evidence[cell] = stamp
+        return RowFetchResult(output, completeness=evidence)
+
+    cat_spec = sample_spec("maturity-cat", CAT, cat_key, cat_fetch)
+    providers = {cat_spec.provider_id: register_row_provider(cat_spec, registry=default_registry())}
+    plugins = activate_filters(["futures"])
+
+    def run_prepare(selector):
+        cfg = BatchConfig.model_validate(
+            {
+                "plugins": ["weight_stub"],
+                "start": formal_days[0].isoformat(),
+                "end": formal_days[-1].isoformat(),
+                "universe": {
+                    "symbols": [{"symbol": selector}],
+                    "filters": {"futures": {}},
+                    "plugins": ["futures"],
+                },
+                "portfolios": [{"id": "equal", "klass": "ActiveEqualNotional"}],
+                "accounts": [
+                    {"id": "main", "initial_capital": 100000, "fractional_diagnostic": True}
+                ],
+                "strategies": [
+                    {
+                        "id": "s1",
+                        "portfolio": "equal",
+                        "accounts": ["main"],
+                        "klass": "WeightStub",
+                        "params": {},
+                    }
+                ],
+                "trading_gateway": {"params": {"fill_timing": "same_close"}},
+                "dal": {"sources": {CAT: [cat_spec.provider_id]}},
+            }
+        )
+        assert BAR not in cfg.dal.sources
+        state = AdmissionState(
+            config=cfg, providers=providers, base_dir=tmp_path, cache_dir=None, manifests={}
+        )
+        strategy = WeightStub(primary_instrument=selector)
+        strategy.plan(list(formal_days), [days[0], days[1]])
+        strategy.primary_instrument = selector
+        strategy.products = (product,)
+        instance = SimpleNamespace(
+            strategy=strategy,
+            declaration=SimpleNamespace(clock=strategy.clock, lookback_sessions=0),
+            security=None,
+            settings=SimpleNamespace(timing="same_close"),
+            daily_clock=False,
+            minute_interval=5,
+            strategy_cells={},
+            expiry_schedule={},
+        )
+        cutoffs = {
+            day: datetime.fromisoformat(shanghai(day.isoformat(), "09:35")) for day in formal_days
+        }
+        prepare_selector_coverage(
+            cfg,
+            instance,
+            instance_id="s1",
+            work_dir=tmp_path / selector.replace("%", "_").replace("@", "_"),
+            admission_cache=state,
+            universe_plugins=plugins,
+            cache=None,
+            day_cutoffs=cutoffs,
+        )
+        return {capability for capability, _, _ in state.admitted_results}
+
+    assert run_prepare("CFFEX.IF@1") == {CAT}
+    with pytest.raises(BatchError, match="configure a source for future-bar"):
+        run_prepare("CFFEX.IF%1")

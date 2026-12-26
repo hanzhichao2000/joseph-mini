@@ -829,15 +829,6 @@ def prepare_selector_coverage(
     selectors = tuple(item for item in _instruments(strategy) if _is_selector(item))
     if not selectors:
         return
-    daily_inputs_available = (
-        FUTURE_BAR in config.dal.sources
-        or FUTURE_BAR in admission_cache.pinned
-        or FUTURE_BAR in admission_cache.windows
-    )
-    if not daily_inputs_available:
-        raise SelectorPrepareError(
-            f"configure a source for {FUTURE_BAR}", stage_status="unresolved"
-        )
     products = tuple(getattr(strategy, "products", ()) or ())
     do_t_catalog_check = bool(products) and all(
         is_canonical_product_symbol(product) for product in products
