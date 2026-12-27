@@ -927,6 +927,8 @@ def _build_prepare_report(
         "deferred": deferred,
         "read_policy": next(iter(policies)) if len(policies) == 1 else None,
     }
+    if (research := getattr(config.dal, "research_inputs", None)) is not None:
+        report_dict["warnings"] = [research.warning()]
     if all_source_counters:
         report_dict["source_counters"] = _merge_source_counters(all_source_counters)
     if cache_provenance is not None:
@@ -1040,6 +1042,8 @@ def _run_batch(
 ) -> PublishedBatch | dict[str, Any] | None:
     """Return uncached results in process or publish a cached batch to the required output."""
     report(progress, "validation")
+    if config.dal.research_inputs is not None:
+        print("joseph batch: WARNING: research_inputs_low_quality", file=sys.stderr)
     modules, registrations = _load_plugins(
         config.plugins, composed=config.decision_path is not None
     )
@@ -2031,6 +2035,8 @@ def _run_batch(
                 raise
             except Exception as exc:
                 raise BatchError(f"replay failed for {instance_id}") from exc
+            if config.dal.research_inputs is not None:
+                instance.warnings.append(config.dal.research_inputs.warning())
             published.append(
                 BatchInstanceResult(
                     instance_id,

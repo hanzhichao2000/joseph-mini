@@ -222,6 +222,7 @@ tests/test_product_binding_sessions.py
 tests/test_reference_owner.py
 tests/test_replay_frozen_20d.py
 tests/test_replay_manifest_multiselector.py
+tests/test_research_inputs.py
 tests/test_reported_fill_fee.py
 tests/test_retained_view_cleanup.py
 tests/test_runtime_context.py

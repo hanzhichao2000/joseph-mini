@@ -925,8 +925,9 @@ the instance summary's `window_end_open_positions` warning.
 For raw bars a strategy can declare dated `security_events` keyed by (date, symbol).
 An explicit suspension carries the prior mark with zero execution volume.
 Distributions enter equity on the ex-date and become spendable at the replay's
-settlement timestamp on the payment date. This timestamp does not establish
-the actual payment time.
+settlement timestamp on the payment date. If payment falls between replay
+sessions, the cash becomes spendable at the first event of the next session.
+These timestamps do not establish the actual payment time.
 Conversions adjust shares before trading and invalidate pending order quantities.
 The ranking series uses the close times the split ratio divided by the prior
 close less any distribution as its daily growth factor. A switch uses only cash already received when orders
@@ -1237,6 +1238,15 @@ dal:
 Use a verified digest in place of the example. The reference excludes
 `revisions`, `expected_records` and `replay_manifests`; combining it with any
 of those fields fails configuration validation before data access.
+
+For a research input bundle, optionally declare `dal.research_inputs` with nonempty
+`source`, `reason`, and `scope`, plus `manifest_sha256` equal to the configured
+`dal.manifest.sha256`. This declaration marks the run as low quality: preparation
+reports and each execution summary include a `research_inputs_low_quality` warning
+with the declaration and bundle digest. The digest binds the warning to that input
+bundle; changing bundles requires a matching declaration. This declaration does not
+change DAL admission or relax input validation and does not establish historical
+availability. Omit it for ordinary fixed inputs.
 
 Keep the existing calendar, strategy clock and minute
 sources. Configure these entries under `dal.sources` for a futures weight
