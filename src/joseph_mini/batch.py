@@ -927,6 +927,8 @@ def _build_prepare_report(
         "deferred": deferred,
         "read_policy": next(iter(policies)) if len(policies) == 1 else None,
     }
+    if config.dal.research_inputs is not None:
+        report_dict["warnings"] = [config.dal.research_inputs.warning()]
     if all_source_counters:
         report_dict["source_counters"] = _merge_source_counters(all_source_counters)
     if cache_provenance is not None:
@@ -1040,6 +1042,8 @@ def _run_batch(
 ) -> PublishedBatch | dict[str, Any] | None:
     """Return uncached results in process or publish a cached batch to the required output."""
     report(progress, "validation")
+    if config.dal.research_inputs is not None:
+        print("joseph batch: WARNING: research_inputs_low_quality", file=sys.stderr)
     modules, registrations = _load_plugins(
         config.plugins, composed=config.decision_path is not None
     )
@@ -2051,7 +2055,12 @@ def _run_batch(
                     },
                     split_trace=instance.execution is not None
                     and "split" in instance.execution.features,
-                    warnings=instance.warnings,
+                    warnings=instance.warnings
+                    + (
+                        [config.dal.research_inputs.warning()]
+                        if config.dal.research_inputs is not None
+                        else []
+                    ),
                     timers=_timer_record(instance.timers),
                     **extra,
                 )

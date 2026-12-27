@@ -1238,6 +1238,15 @@ Use a verified digest in place of the example. The reference excludes
 `revisions`, `expected_records` and `replay_manifests`; combining it with any
 of those fields fails configuration validation before data access.
 
+For a research input bundle, optionally declare `dal.research_inputs` with nonempty
+`source`, `reason`, and `scope`, plus `manifest_sha256` equal to the configured
+`dal.manifest.sha256`. This declaration marks the run as low quality: preparation
+reports and each execution summary include a `research_inputs_low_quality` warning
+with the declaration and bundle digest. The digest binds the warning to that input
+bundle; changing bundles requires a matching declaration. This declaration does not
+change DAL admission or relax input validation and does not establish historical
+availability. Omit it for ordinary fixed inputs.
+
 Keep the existing calendar, strategy clock and minute
 sources. Configure these entries under `dal.sources` for a futures weight
 strategy with one fixed physical contract such as `CFFEX.IF2502` per instance.

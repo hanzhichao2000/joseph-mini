@@ -2435,3 +2435,33 @@ def test_daily_opening_point_uses_raw_open_and_skips_halt():
         plan()
     market.opening_sessions = None
     assert plan().contract_bars is None
+
+
+def test_research_manifest_warning_prepare_and_replay(tmp_path, monkeypatch, capsys):
+    cfg_path, ref, _ = _build_controlled_manifest(tmp_path, monkeypatch)
+    cfg = yaml.safe_load(cfg_path.read_text())
+    cfg["dal"]["research_inputs"] = {
+        "source": "synthetic",
+        "reason": "illustrative simulated timing; fixture includes publication clocks",
+        "scope": "corporate actions",
+        "manifest_sha256": ref.sha256,
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg))
+    assert main(["batch", "--path-config", str(cfg_path), "--prepare-only"]) == 0
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert captured.err.count("WARNING: research_inputs_low_quality") == 1
+    assert report["warnings"][0]["quality"] == "low"
+    out = tmp_path / "research-out"
+    assert main(["batch", "--path-config", str(cfg_path), "--dir-output", str(out)]) == 0
+    assert capsys.readouterr().err.count("WARNING: research_inputs_low_quality") == 1
+    result = read_results(out)
+    instance = result.instances["strategy-1"]
+    warning = next(
+        w for w in instance.summary["warnings"] if w["code"] == "research_inputs_low_quality"
+    )
+    assert warning["manifest_sha256"] == ref.sha256
+    assert any(w["code"] == "window_end_open_positions" for w in instance.summary["warnings"])
+    dividends = [r for r in instance.tables["ledger"].to_pylist() if r["entry_type"] == "DIVIDEND"]
+    assert len(dividends) == 1
+    assert dividends[0]["amount"] == 5000.0
