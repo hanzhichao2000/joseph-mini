@@ -682,10 +682,26 @@ class ManifestConfig(BaseModel):
         return data
 
 
+class ResearchInputsConfig(BaseModel):
+    """Caller declaration bound to one fixed input bundle."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    source: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    scope: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    manifest_sha256: Annotated[str, StringConstraints(pattern=r"^[0-9a-fA-F]{64}$", strict=True)]
+
+    def warning(self) -> dict[str, Any]:
+        return {"code": "research_inputs_low_quality", "quality": "low", **self.model_dump()}
+
+
 class DalConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     manifest: ManifestConfig | None = Field(default=None, exclude_if=lambda v: v is None)
+    research_inputs: ResearchInputsConfig | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     sources: dict[Name, Annotated[list[Name], Field(min_length=1)]] = Field(min_length=1)
     cache_dir: Path | None = None
     corporate_actions: CorporateActionsConfig | None = Field(
@@ -705,6 +721,11 @@ class DalConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_sources(self) -> Self:
+        if self.research_inputs is not None and (
+            self.manifest is None
+            or self.research_inputs.manifest_sha256.lower() != self.manifest.sha256.lower()
+        ):
+            raise ConfigError("dal.research_inputs requires matching dal.manifest sha256")
         if "contract-observation" in self.sources:
             raise ConfigError(CONTRACT_OBSERVATION_MIGRATION_ERROR)
         if (

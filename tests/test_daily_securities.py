@@ -1673,6 +1673,8 @@ def _build_controlled_manifest(
     omit_status_symbol: str | None = None,
     omit_status_role: bool = False,
     status_error: str | None = None,
+    open_offset: float = 0.0,
+    daily_volume: float = 1_000_000.0,
 ):
     """Persist four controlled fixture roles through real DAL receipts and a pinned bundle.
 
@@ -1709,12 +1711,12 @@ def _build_controlled_manifest(
                 "day": day,
                 "symbol": symbol,
                 "subject": symbol,
-                "open": close,
+                "open": close + open_offset,
                 "high": close + 0.1,
                 "low": close - 0.1,
                 "close": close,
-                "volume": 1_000_000.0,
-                "amount": close * 1_000_000.0,
+                "volume": daily_volume,
+                "amount": close * daily_volume,
                 "asset_type": "ETF",
                 "tradable": True,
                 "timestamp": ts,
@@ -2267,7 +2269,7 @@ def test_security_reviews_are_not_published_during_preparation(monkeypatch):
     assert initial == warmup
 
 
-@pytest.mark.parametrize("fill_timing", ["same_close", "next_close"])
+@pytest.mark.parametrize("fill_timing", ["same_close", "next_close", "next_open"])
 def test_composed_daily_decisions_follow_gateway_submission(tmp_path, monkeypatch, fill_timing):
     import sys
 
@@ -2276,7 +2278,12 @@ def test_composed_daily_decisions_follow_gateway_submission(tmp_path, monkeypatc
 
     from joseph_mini.decision_host import ComposedDecision
 
-    path, _, _ = _build_controlled_manifest(tmp_path, monkeypatch)
+    path, _, _ = _build_controlled_manifest(
+        tmp_path,
+        monkeypatch,
+        open_offset=-0.05,
+        daily_volume=1.0 if fill_timing == "next_open" else 1_000_000.0,
+    )
     cfg = yaml.safe_load(path.read_text())
     (tmp_path / "composed_roles.py").write_text(ROLES_MODULE)
     monkeypatch.syspath_prepend(str(tmp_path))
@@ -2296,7 +2303,25 @@ def test_composed_daily_decisions_follow_gateway_submission(tmp_path, monkeypatc
     cfg["trading_gateway"]["params"].update(
         fill_timing=fill_timing, bar_class="daily", participation=1.0
     )
+    supports_opening = False
+    if fill_timing == "next_open":
+        cfg["trading_gateway"]["params"].pop("participation")
+        cfg["trading_sessions"] = {
+            "timezone": "America/New_York",
+            "windows": [{"start": "09:30", "end": "16:00"}],
+        }
+        try:
+            effective = BarGateway.validate_params(cfg["trading_gateway"]["params"])
+        except ValueError:
+            effective = {}
+        supports_opening = effective.get("accepts_opening_points") is True
     path.write_text(yaml.safe_dump(cfg))
+    if fill_timing == "next_open" and not supports_opening:
+        assert (
+            main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) != 0
+        )
+        assert not (tmp_path / "out").exists()
+        return
     events = []
     commands = []
     decide, submit = ComposedDecision.decide, BarGateway.submit
@@ -2337,3 +2362,106 @@ def test_composed_daily_decisions_follow_gateway_submission(tmp_path, monkeypatc
     else:
         trading_days = [date.fromisoformat(day) for day in MS_DAYS]
         assert fill_day == trading_days[trading_days.index(command.as_of.date()) + 1]
+    if fill_timing == "next_open":
+        assert fill["fill_price"] == pytest.approx(9.95)
+        assert fill["timestamp"] == "2025-01-07T14:30:00"
+        assert fill["fill_quantity"] == order["quantity"] == 5000.0
+        assert order["status"] == "FILLED"
+
+
+def test_daily_opening_point_uses_raw_open_and_skips_halt():
+    from datetime import datetime, time
+    from types import SimpleNamespace
+    from zoneinfo import ZoneInfo
+
+    from joseph_mini.daily_securities import SecurityMarket, plan_security_engine_day
+
+    day = date(2025, 1, 2)
+    zone = ZoneInfo("America/New_York")
+    row = {
+        "open": 9.95,
+        "high": 10.1,
+        "low": 9.9,
+        "close": 10.0,
+        "volume": 1000,
+        "timestamp": datetime(2025, 1, 2, 16, tzinfo=zone),
+    }
+    market = SecurityMarket(
+        ("NYSE.A", "NYSE.B"),
+        {},
+        {},
+        False,
+        frozenset(),
+        None,
+        1,
+        rows={day: {"NYSE.A": row, "NYSE.B": {**row, "tradable": False}}},
+        opening_sessions=SimpleNamespace(
+            timezone="America/New_York",
+            windows=[
+                SimpleNamespace(start=time(13), previous_evening=False),
+                SimpleNamespace(start=time(9, 30), previous_evening=False),
+            ],
+        ),
+    )
+    from joseph_mini.trading.models import Bar
+
+    bar = Bar(symbol="NYSE.A", trading_date=day, open_time=row["timestamp"], **row)
+    halted = Bar(symbol="NYSE.B", trading_date=day, open_time=row["timestamp"], **row)
+    replay = SimpleNamespace(
+        plan_security_day=lambda *args, **kwargs: SimpleNamespace(
+            bars=[{"NYSE.A": bar, "NYSE.B": halted}]
+        ),
+        _local=lambda x: x,
+    )
+
+    def plan():
+        return plan_security_engine_day(
+            market, day, None, None, (day,), (), replay, finalize=False, transfer=0
+        )[0]
+
+    point = plan().contract_bars[0]["NYSE.A"]
+    assert set(plan().contract_bars[0]) == {"NYSE.A"}
+    assert point.timestamp == point.open_time == datetime(2025, 1, 2, 9, 30, tzinfo=zone)
+    assert point.is_opening_point is True
+    assert (point.open, point.high, point.low, point.close, point.volume) == (
+        9.95,
+        9.95,
+        9.95,
+        9.95,
+        0,
+    )
+    row.pop("high")
+    with pytest.raises(ValueError, match="raw OHLC"):
+        plan()
+    market.opening_sessions = None
+    assert plan().contract_bars is None
+
+
+def test_research_manifest_warning_prepare_and_replay(tmp_path, monkeypatch, capsys):
+    cfg_path, ref, _ = _build_controlled_manifest(tmp_path, monkeypatch)
+    cfg = yaml.safe_load(cfg_path.read_text())
+    cfg["dal"]["research_inputs"] = {
+        "source": "synthetic",
+        "reason": "illustrative simulated timing; fixture includes publication clocks",
+        "scope": "corporate actions",
+        "manifest_sha256": ref.sha256,
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg))
+    assert main(["batch", "--path-config", str(cfg_path), "--prepare-only"]) == 0
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert captured.err.count("WARNING: research_inputs_low_quality") == 1
+    assert report["warnings"][0]["quality"] == "low"
+    out = tmp_path / "research-out"
+    assert main(["batch", "--path-config", str(cfg_path), "--dir-output", str(out)]) == 0
+    assert capsys.readouterr().err.count("WARNING: research_inputs_low_quality") == 1
+    result = read_results(out)
+    instance = result.instances["strategy-1"]
+    warning = next(
+        w for w in instance.summary["warnings"] if w["code"] == "research_inputs_low_quality"
+    )
+    assert warning["manifest_sha256"] == ref.sha256
+    assert any(w["code"] == "window_end_open_positions" for w in instance.summary["warnings"])
+    dividends = [r for r in instance.tables["ledger"].to_pylist() if r["entry_type"] == "DIVIDEND"]
+    assert len(dividends) == 1
+    assert dividends[0]["amount"] == 5000.0

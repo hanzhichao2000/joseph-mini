@@ -515,6 +515,7 @@ def replay_day(
     _next_close: bool = False,
     _funded: bool = False,
     _due_distributions: Sequence[tuple[str, float]] = (),
+    _overdue_distributions: Sequence[tuple[str, float]] = (),
     _decision_bars_to_feed: bool = True,
     _decision_times: Sequence[datetime] | None = None,
     _submissions: Sequence[tuple[datetime, datetime]] | None = None,
@@ -990,8 +991,11 @@ def replay_day(
             timeline = timeline | {settlement_timestamp}
         if _submissions is not None:
             timeline = timeline | {release for release, _ in _submissions}
-        dividend_only_stamp = bool(_due_distributions and settlement_timestamp not in timeline)
-        if _due_distributions:
+        dividend_only_stamp = bool(
+            (_due_distributions or (_overdue_distributions and not timeline))
+            and settlement_timestamp not in timeline
+        )
+        if dividend_only_stamp:
             timeline = timeline | {settlement_timestamp}
         pending_wakeups = getattr(owner, "pending_wakeups", None) if _owner_wakeups else None
         horizon = max((settlement_timestamp, *(_decision_times or ())))
@@ -999,6 +1003,7 @@ def replay_day(
         if pending_wakeups is not None and queue:
             context.wake_from = queue[0]
         previous_stamp: datetime | None = None
+        overdue = _overdue_distributions
         while True:
             ahead: set[datetime] = set()
             if pending_wakeups is not None:
@@ -1017,6 +1022,10 @@ def replay_day(
             if not queue:
                 break
             batch_stamp = previous_stamp = queue.pop(0)
+            if overdue:
+                for code, amount in overdue:
+                    ledger.append(EntryType.DIVIDEND, amount, symbol=code, timestamp=batch_stamp)
+                overdue = ()
             if batch_stamp == settlement_timestamp:
                 for code, amount in _due_distributions:
                     ledger.append(EntryType.DIVIDEND, amount, symbol=code, timestamp=batch_stamp)
@@ -1491,6 +1500,16 @@ def replay_day(
             and supports_review() is True
             and callable(reviewer)
         )
+        if (
+            _funded
+            and not enabled
+            and any(
+                getattr(bar, "is_opening_point", False) is True
+                for group in _bars or ()
+                for bar in group.values()
+            )
+        ):
+            raise ValueError("opening points require bound purchase review capability")
         context.purchase_review_enabled = enabled
         if enabled:
             allocation.purchase_reviewer = reviewer
@@ -2120,10 +2139,13 @@ class TradingDayEngine:
                         "new_units": adjusted,
                     }
                 )
-        due_distributions = []
+        due_distributions: list[tuple[str, float]] = []
+        overdue_distributions: list[tuple[str, float]] = []
         for due, code, amount in distributions:
             if due <= trading_date:
-                due_distributions.append((code, amount))
+                (overdue_distributions if due < trading_date else due_distributions).append(
+                    (code, amount)
+                )
                 actions_applied.append(
                     {
                         "action": "dividend_paid",
@@ -2179,6 +2201,7 @@ class TradingDayEngine:
                 _next_close=next_close,
                 _funded=funded,
                 _due_distributions=due_distributions,
+                _overdue_distributions=overdue_distributions,
                 _decision_bars_to_feed=decision_bars_to_feed,
                 _decision_times=post_settlement_decision_times,
                 _submissions=submissions,
