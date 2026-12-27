@@ -144,7 +144,17 @@ def _validate_terms_mappings(
             or type(key[0]) is not date
             or not isinstance(key[1], str)
             or not isinstance(action, Mapping)
-            or set(action) - {"tradable", "split", "dividend", "round_up", "payment"}
+            or set(action)
+            - {
+                "tradable",
+                "split",
+                "dividend",
+                "round_up",
+                "payment",
+                "fractional_cash_price",
+                "fractional_cash_payment",
+                "fractional_cash_basis",
+            }
         ):
             raise ValueError("invalid security event")
         day = key[0]
@@ -168,6 +178,23 @@ def _validate_terms_mappings(
             raise ValueError("invalid security event")
         if action.get("dividend") and "payment" not in action:
             raise ValueError("invalid security event")
+        cash_fields = {"fractional_cash_price", "fractional_cash_payment", "fractional_cash_basis"}
+        if cash_fields & action.keys():
+            price = action.get("fractional_cash_price")
+            payment = action.get("fractional_cash_payment")
+            if (
+                not cash_fields <= action.keys()
+                or isinstance(price, bool)
+                or not isinstance(price, (int, float))
+                or not isfinite(price)
+                or price < 0
+                or not 0 < action.get("split", 1) < 1
+                or action.get("round_up") is not False
+                or action.get("fractional_cash_basis") not in ("actual", "scenario")
+                or not isinstance(payment, str)
+                or date.fromisoformat(payment) < day
+            ):
+                raise ValueError("invalid fractional cash terms")
     return dict(listings), {key: dict(action) for key, action in events.items()}
 
 
@@ -600,6 +627,7 @@ def admit_security_market(
                 dict(getattr(strategy, "security_events", {}) or {}),
             )
         )
+    listings, actions = _validate_terms_mappings(listings, actions)
     return SecurityMarket(
         tuple(item.symbol for item in config.universe),
         listings,
@@ -800,7 +828,16 @@ def normalize_daily_rows(
             if day < listings.get(symbol, date.min):
                 continue
             action = terms.get((day, symbol), {})
-            if set(action) - {"tradable", "split", "dividend", "round_up", "payment"}:
+            if set(action) - {
+                "tradable",
+                "split",
+                "dividend",
+                "round_up",
+                "payment",
+                "fractional_cash_price",
+                "fractional_cash_payment",
+                "fractional_cash_basis",
+            }:
                 raise ValueError("invalid security event")
             row = raw.pop((day, symbol), None)
             if raw_price_only and row is not None and row.get("adj_close") is not None:
@@ -827,7 +864,13 @@ def normalize_daily_rows(
                     split=1.0,
                     payment=None,
                 )
-                row.pop("round_up", None)
+                for field in (
+                    "round_up",
+                    "fractional_cash_price",
+                    "fractional_cash_payment",
+                    "fractional_cash_basis",
+                ):
+                    row.pop(field, None)
             if row is None:
                 raise ValueError("missing raw daily observation")
             asset_type = row.get("asset_type")
@@ -871,6 +914,9 @@ def normalize_daily_rows(
                     ("split", 1.0),
                     ("payment", None),
                     ("round_up", False),
+                    ("fractional_cash_price", None),
+                    ("fractional_cash_payment", None),
+                    ("fractional_cash_basis", None),
                 ):
                     value = bar.pop(field, neutral)
                     if (field in ("dividend", "split") and isinstance(value, bool)) or (
@@ -996,6 +1042,19 @@ def daily_identity(strategy: Any, action_window: Any, events: Mapping[Any, Any])
         "primary_instrument": strategy.primary_instrument,
         "timezone": strategy.timezone,
     }
+    cash_terms = [
+        {
+            "date": day.isoformat(),
+            "symbol": symbol,
+            "price": action["fractional_cash_price"],
+            "payment": action["fractional_cash_payment"],
+            "basis": action["fractional_cash_basis"],
+        }
+        for (day, symbol), action in sorted(events.items())
+        if "fractional_cash_price" in action
+    ]
+    if cash_terms:
+        identity["fractional_cash_terms"] = cash_terms
     if action_window:
         actions = events.values()
         identity["source_actions"] = {

@@ -721,6 +721,11 @@ def basket(tmp_path, monkeypatch):
                     "timestamp": local(day, "21:00"),
                     "known_at": local(day, "21:00"),
                     "close": prices.get((day, symbol), 10),
+                    **(
+                        {key: prices.get((day, symbol), 10) for key in ("open", "high", "low")}
+                        if fill_timing == "next_open"
+                        else {}
+                    ),
                     "volume": 1_000_000,
                     "tradable": True,
                     "split": 1,
@@ -767,6 +772,12 @@ def basket(tmp_path, monkeypatch):
                 },
             },
         )
+        if fill_timing == "next_open":
+            config["trading_gateway"]["params"].pop("participation")
+            config["trading_sessions"] = {
+                "timezone": "America/New_York",
+                "windows": [{"start": "09:30", "end": "16:00"}],
+            }
         config["strategies"][0].update(
             klass="Scripted",
             params={
@@ -2465,3 +2476,405 @@ def test_research_manifest_warning_prepare_and_replay(tmp_path, monkeypatch, cap
     dividends = [r for r in instance.tables["ledger"].to_pylist() if r["entry_type"] == "DIVIDEND"]
     assert len(dividends) == 1
     assert dividends[0]["amount"] == 5000.0
+
+
+def test_fractional_split_cash_batch(basket):
+    decisions = {day: None for day in DAYS}
+    decisions[DAYS[0]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
+    event = {
+        "split": 0.5,
+        "round_up": False,
+        "fractional_cash_price": 20,
+        "fractional_cash_payment": DAYS[2],
+        "fractional_cash_basis": "scenario",
+    }
+    prices = {(day, BASKET[0]): 10 if day == DAYS[0] else 20 for day in DAYS}
+    rc, result, captured = basket(
+        decisions,
+        prices,
+        capital=1010,
+        bp=0,
+        events={(DAYS[1], BASKET[0]): event},
+        fill_timing="same_close",
+    )
+    assert rc == 0
+    tables = result.instances["strategy-1"].tables
+    assert all(
+        tables[name].num_rows
+        for name in ("decisions", "orders", "fills", "positions", "ledger", "daily")
+    )
+    assert [
+        (row["symbol"], row["fill_quantity"], row["fill_price"])
+        for row in tables["fills"].to_pylist()
+    ] == [(BASKET[0], 101, 10)]
+    positions = tables["positions"].to_pylist()
+    assert [(row["quantity"], row["avg_price"]) for row in positions] == [
+        (101, 10),
+        (50, 20),
+        (50, 20),
+        (50, 20),
+    ]
+    daily = tables["daily"].to_pylist()
+    assert [
+        (row["positions_value"], row["receivable"], row["cash"], row["equity"]) for row in daily[1:]
+    ] == [(1000, 10, 0, 1010), (1000, 0, 10, 1010), (1000, 0, 10, 1010)]
+    assert json.loads(daily[1]["corporate_actions"])[0]["basis"] == "scenario"
+    before, after, later = (captured[i][1] for i in (1, 2, 3))
+    assert (before.positions[0].quantity, before.positions[0].avg_price) == (50, 20)
+    assert (before.market_value, before.receivables, before.cash, before.capital) == (
+        1000,
+        10,
+        0,
+        1010,
+    )
+    assert (after.receivables, after.cash, after.capital) == (0, 10, 1010)
+    assert (later.receivables, later.cash, later.capital) == (0, 10, 1010)
+    entries = tables["ledger"].to_pylist()
+    assert [
+        (entry["entry_type"], entry["amount"])
+        for entry in entries
+        if entry["entry_type"] == "SPLIT_CASH"
+    ] == [("SPLIT_CASH", 10)]
+    assert (
+        result.run["strategies"][0]["identity"]["fractional_cash_terms"][0]["basis"] == "scenario"
+    )
+    assert any(
+        action["action"] == "split_cash_accrued" and action["basis"] == "scenario"
+        for action in before.corporate_actions
+    )
+    assert any(
+        action["action"] == "split_cash_paid" and action["basis"] == "scenario"
+        for action in after.corporate_actions
+    )
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"split": 0.5, "round_up": False, "fractional_cash_price": 20},
+        {
+            "split": 0.5,
+            "round_up": False,
+            "fractional_cash_price": 20,
+            "fractional_cash_payment": DAYS[2],
+            "fractional_cash_basis": "unknown",
+        },
+        {
+            "split": 2,
+            "round_up": False,
+            "fractional_cash_price": 20,
+            "fractional_cash_payment": DAYS[2],
+            "fractional_cash_basis": "scenario",
+        },
+        {
+            "split": 0.5,
+            "round_up": True,
+            "fractional_cash_price": 20,
+            "fractional_cash_payment": DAYS[2],
+            "fractional_cash_basis": "scenario",
+        },
+    ],
+)
+def test_fractional_cash_rejects_invalid_terms(basket, event):
+    rc, _, _ = basket(EQUAL, {}, events={(DAYS[1], BASKET[0]): event})
+    assert rc == 1
+
+
+@pytest.mark.parametrize(
+    ("capital", "split", "round_up", "specified", "quantity"),
+    [
+        (1000, 0.5, False, True, 50),
+        (1010, 0.5, False, False, 50),
+        (1010, 0.5, True, False, 51),
+        (1010, 2, False, False, 202),
+    ],
+)
+def test_conversion_without_fractional_entitlement(
+    basket, capital, split, round_up, specified, quantity
+):
+    decisions = {day: None for day in DAYS}
+    decisions[DAYS[0]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
+    event = {"split": split, "round_up": round_up}
+    if specified:
+        event.update(
+            fractional_cash_price=20,
+            fractional_cash_payment=DAYS[2],
+            fractional_cash_basis="actual",
+        )
+    rc, result, captured = basket(
+        decisions,
+        {},
+        capital=capital,
+        bp=0,
+        events={(DAYS[1], BASKET[0]): event},
+        fill_timing="same_close",
+    )
+    assert rc == 0
+    assert captured[1][1].positions[0].quantity == quantity
+    assert all(day.receivables == 0 for _, day in captured)
+    assert not any(
+        row["entry_type"] == "SPLIT_CASH"
+        for row in result.instances["strategy-1"].tables["ledger"].to_pylist()
+    )
+
+
+def test_fractional_cash_not_in_sizing_budget(basket):
+    decisions = {day: None for day in DAYS}
+    decisions[DAYS[0]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
+    decisions[DAYS[1]] = [[BASKET[0], 0.0], [BASKET[1], 1.0]]
+    event = {
+        "split": 0.5,
+        "round_up": False,
+        "fractional_cash_price": 20,
+        "fractional_cash_payment": DAYS[2],
+        "fractional_cash_basis": "scenario",
+    }
+    prices = {(day, BASKET[0]): 10 if day == DAYS[0] else 20 for day in DAYS}
+    rc, _, captured = basket(
+        decisions,
+        prices,
+        capital=1010,
+        bp=0,
+        events={(DAYS[1], BASKET[0]): event},
+        fill_timing="same_close",
+    )
+    assert rc == 0
+    assert captured[1][1].receivables == 10
+    assert captured[1][1].sizing[0].budget == 1000
+
+
+@pytest.mark.parametrize("payment, expected_hour", [(date(2025, 1, 2), 15), (date(2025, 1, 1), 10)])
+def test_split_cash_settlement_timing(payment, expected_hour):
+    from test_gateway_pricing import ETF, WholeLots, engine_bar, funded_engine
+
+    host = funded_engine(0)
+    morning = engine_bar(2, "10:00", ETF, 10)
+    close = engine_bar(2, "15:00", ETF, 10)
+    host._split_cash = [(payment, ETF, 10.0, "scenario")]
+    result = host.replay_batch_day(
+        trading_date=morning.trading_date,
+        settlement_timestamp=close.timestamp,
+        settlement_price={ETF: 10},
+        margin_rates={ETF: 0},
+        opportunities=[(ETF, 1, {ETF}, {ETF: morning}), (ETF, 1, {ETF}, {ETF: close})],
+        contract_bars=[{ETF: morning}, {ETF: close}],
+        next_open=False,
+        funded=True,
+        sizer=WholeLots(),
+        lot_size=1,
+    )
+    entries = [entry for entry in result.entries if entry.entry_type == "SPLIT_CASH"]
+    assert len(entries) == 1 and entries[0].timestamp.hour == expected_hour
+    assert result.fills[0].timestamp.hour == expected_hour
+    assert not host._split_cash
+
+
+@pytest.mark.parametrize("payment", [date(2025, 1, 1), date(2025, 1, 2)])
+def test_split_cash_without_market_events(payment):
+    from test_gateway_pricing import ETF, WholeLots, engine_bar, funded_engine
+
+    host = funded_engine(0)
+    close = engine_bar(2, "15:00", ETF, 10)
+    host._split_cash = [(payment, ETF, 10.0, "actual")]
+    result = host.replay_batch_day(
+        trading_date=close.trading_date,
+        settlement_timestamp=close.timestamp,
+        settlement_price={},
+        margin_rates={},
+        opportunities=[],
+        contract_bars=[],
+        next_open=False,
+        funded=True,
+        sizer=WholeLots(),
+        lot_size=1,
+    )
+    assert result.cash == 10
+    assert [
+        (entry.timestamp, entry.amount)
+        for entry in result.entries
+        if entry.entry_type == "SPLIT_CASH"
+    ] == [(close.timestamp, 10)]
+
+
+def test_fractional_split_before_next_open_and_stale_order(basket):
+    decisions = {day: None for day in DAYS}
+    decisions[DAYS[0]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
+    decisions[DAYS[1]] = [[BASKET[0], 0.0], [BASKET[1], 1.0]]
+    event = {
+        "split": 0.5,
+        "round_up": False,
+        "fractional_cash_price": 20,
+        "fractional_cash_payment": DAYS[3],
+        "fractional_cash_basis": "scenario",
+    }
+    prices = {(day, BASKET[0]): 10 if day in DAYS[:2] else 20 for day in DAYS}
+    rc, result, captured = basket(
+        decisions,
+        prices,
+        capital=1010,
+        bp=0,
+        events={(DAYS[2], BASKET[0]): event},
+        fill_timing="next_open",
+    )
+    assert rc == 0
+    assert captured[2][1].receivables == 10
+    assert captured[2][1].corporate_actions[0]["units"] == 0.5
+    orders = result.instances["strategy-1"].tables["orders"].to_pylist()
+    assert [(row["symbol"], row["quantity"], row["status"]) for row in orders] == [
+        (BASKET[0], 101, "FILLED"),
+        (BASKET[0], 101, "CANCELLED"),
+    ]
+    assert orders[1]["reason"] == "share split invalidated outstanding quantity"
+    assert captured[2][1].positions[0].quantity == 50
+    fills = result.instances["strategy-1"].tables["fills"].to_pylist()
+    assert len(fills) == 1 and fills[0]["fill_quantity"] == 101
+
+
+def test_split_rounding_to_zero_and_dividend_are_distinct(basket):
+    decisions = {day: None for day in DAYS}
+    decisions[DAYS[0]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
+    event = {
+        "split": 0.5,
+        "round_up": False,
+        "dividend": 1,
+        "payment": DAYS[2],
+        "fractional_cash_price": 20,
+        "fractional_cash_payment": DAYS[2],
+        "fractional_cash_basis": "actual",
+    }
+    rc, result, captured = basket(
+        decisions,
+        {},
+        capital=10,
+        bp=0,
+        events={(DAYS[1], BASKET[0]): event},
+        fill_timing="same_close",
+    )
+    assert rc == 0
+    assert not captured[1][1].positions
+    assert captured[1][1].receivables == 11
+    entries = result.instances["strategy-1"].tables["ledger"].to_pylist()
+    assert sorted(
+        (e["entry_type"], e["amount"])
+        for e in entries
+        if e["entry_type"] in ("SPLIT_CASH", "DIVIDEND")
+    ) == [("DIVIDEND", 1), ("SPLIT_CASH", 10)]
+
+
+def test_split_precedes_other_symbol_opening_fill_and_cancels_stale_order(basket, monkeypatch):
+    from joseph_mini.trading.position import PositionManager
+
+    observed = []
+    original = PositionManager.update
+
+    def capture(position_manager, fill, *args, **kwargs):
+        if fill.symbol == BASKET[1]:
+            holding = position_manager.get_position(BASKET[0])
+            observed.append((fill.timestamp.isoformat(), holding.quantity, holding.avg_price))
+        return original(position_manager, fill, *args, **kwargs)
+
+    monkeypatch.setattr(PositionManager, "update", capture)
+    decisions = {day: None for day in DAYS}
+    decisions[DAYS[0]] = [[BASKET[0], 0.5], [BASKET[1], 0.0]]
+    decisions[DAYS[1]] = [[BASKET[0], 0.0], [BASKET[1], 1.0]]
+    event = {
+        "split": 0.5,
+        "round_up": False,
+        "fractional_cash_price": 20,
+        "fractional_cash_payment": DAYS[3],
+        "fractional_cash_basis": "scenario",
+    }
+    prices = {(day, BASKET[0]): 10 if day in DAYS[:2] else 20 for day in DAYS}
+    rc, result, _ = basket(
+        decisions,
+        prices,
+        capital=2020,
+        bp=0,
+        events={(DAYS[2], BASKET[0]): event},
+        fill_timing="next_open",
+    )
+    assert rc == 0
+    tables = result.instances["strategy-1"].tables
+    orders = tables["orders"].to_pylist()
+    assert [(row["symbol"], row["side"], row["quantity"], row["status"]) for row in orders] == [
+        (BASKET[0], "BUY", 101, "FILLED"),
+        (BASKET[0], "SELL", 101, "CANCELLED"),
+        (BASKET[1], "BUY", 101, "FILLED"),
+    ]
+    assert orders[1]["reason"] == "share split invalidated outstanding quantity"
+    fills = tables["fills"].to_pylist()
+    assert [
+        (row["symbol"], row["fill_quantity"], row["fill_price"], row["timestamp"]) for row in fills
+    ] == [
+        (BASKET[0], 101, 10, "2024-12-31T09:30:00"),
+        (BASKET[1], 101, 10, "2025-01-02T09:30:00"),
+    ]
+    assert observed == [("2025-01-02T09:30:00", 50, 20)]
+    positions = [
+        row for row in tables["positions"].to_pylist() if str(row["trading_date"]) == DAYS[2]
+    ]
+    assert [(row["symbol"], row["quantity"], row["avg_price"]) for row in positions] == [
+        (BASKET[0], 50, 20),
+        (BASKET[1], 101, 10),
+    ]
+    ledger = tables["ledger"].to_pylist()
+    purchase = next(
+        row
+        for row in ledger
+        if row["source_id"] == fills[1]["fill_id"] and row["entry_type"] == "TRADE_VALUE"
+    )
+    assert (purchase["timestamp"], purchase["amount"], purchase["balance_after"]) == (
+        fills[1]["timestamp"],
+        -1010,
+        0,
+    )
+    assert [
+        (row["symbol"], row["amount"]) for row in ledger if row["entry_type"] == "SPLIT_CASH"
+    ] == [(BASKET[0], 10)]
+    daily = tables["daily"].to_pylist()
+    assert (
+        daily[2]["positions_value"],
+        daily[2]["receivable"],
+        daily[2]["cash"],
+        daily[2]["equity"],
+    ) == (2010, 10, 0, 2020)
+    actions = json.loads(daily[2]["corporate_actions"])
+    assert [(a["action"], a["units"], a.get("amount"), a.get("new_units")) for a in actions] == [
+        ("split_cash_accrued", 0.5, 10, None),
+        ("conversion", 101, None, 50),
+    ]
+    assert (daily[3]["receivable"], daily[3]["cash"], daily[3]["equity"]) == (0, 10, 2020)
+
+
+def test_split_same_symbol_purchase_does_not_share_entitlement(basket):
+    decisions = {day: None for day in DAYS}
+    decisions[DAYS[0]] = [[BASKET[0], 0.5], [BASKET[1], 0.0]]
+    decisions[DAYS[1]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
+    event = {
+        "split": 0.5,
+        "round_up": False,
+        "fractional_cash_price": 20,
+        "fractional_cash_payment": DAYS[2],
+        "fractional_cash_basis": "scenario",
+    }
+    prices = {(day, BASKET[0]): 10 if day == DAYS[0] else 20 for day in DAYS}
+    rc, result, captured = basket(
+        decisions,
+        prices,
+        capital=2020,
+        bp=0,
+        events={(DAYS[1], BASKET[0]): event},
+        fill_timing="same_close",
+    )
+    assert rc == 0
+    fills = result.instances["strategy-1"].tables["fills"].to_pylist()
+    assert [(row["fill_quantity"], row["fill_price"], row["timestamp"]) for row in fills] == [
+        (101, 10, "2024-12-30T16:00:00"),
+        (50, 20, "2024-12-31T16:00:00"),
+    ]
+    day = captured[1][1]
+    assert (day.positions[0].quantity, day.receivables) == (100, 10)
+    assert [(a["action"], a["units"]) for a in day.corporate_actions] == [
+        ("split_cash_accrued", 0.5),
+        ("conversion", 101),
+    ]

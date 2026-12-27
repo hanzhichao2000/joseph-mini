@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 class EntryType(StrEnum):
     DIVIDEND = "DIVIDEND"
+    SPLIT_CASH = "SPLIT_CASH"
     INIT = "INIT"
     TRADE_VALUE = "TRADE_VALUE"
     FILL_PNL = "FILL_PNL"
