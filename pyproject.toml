@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "joseph-mini"
-version = "0.6.5"
+version = "0.6.6"
 description = "Minimal Joseph runtime host"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,8 +16,8 @@ dependencies = [
     "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@v0.4.6",
     "joseph-exec @ git+https://github.com/hanzhichao2000/joseph-exec.git@v0.1.0",
     "joseph-exec-immediate @ git+https://github.com/hanzhichao2000/joseph-exec.git@v0.1.0#subdirectory=plugins/immediate",
-    "joseph-trading-gw @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@v0.1.4",
-    "joseph-trading-gw-bar @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@v0.1.4#subdirectory=plugins/bar",
+    "joseph-trading-gw @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@v0.1.5",
+    "joseph-trading-gw-bar @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@v0.1.5#subdirectory=plugins/bar",
     "PyYAML>=6",
     "pyarrow>=14",
     "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@v0.2.2",
