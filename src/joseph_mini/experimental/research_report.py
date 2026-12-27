@@ -5,7 +5,7 @@ import json
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from math import isfinite
 from pathlib import Path
 from statistics import fmean
@@ -45,7 +45,8 @@ def _compare(
     losses, base = [], []
     for d in days:
         a, b = model[d], reference[d]
-        if (a.actual, a.contract, a.cutoff) != (b.actual, b.contract, b.cutoff):
+        same_instant = a.cutoff.astimezone(UTC) == b.cutoff.astimezone(UTC)
+        if not same_instant or (a.actual, a.contract) != (b.actual, b.contract):
             raise ValueError("inconsistent label, contract or decision cutoff")
         assert a.score is not None and b.score is not None and a.actual is not None
         losses.append(abs(a.score - a.actual))
@@ -105,7 +106,8 @@ def evaluate_outputs(
             raise ValueError("directional returns require ratio labels")
         for row in item.samples:
             if (
-                row.day not in grid
+                isinstance(row.day, datetime)
+                or row.day not in grid
                 or row.cutoff.utcoffset() is None
                 or type(row.horizon) is not int
                 or row.horizon < 1
@@ -134,6 +136,7 @@ def evaluate_outputs(
         valid[key] = pairs
         business = engineering = 0
         losses = []
+        factor_instants: set[datetime] = set()
         for day, row in sorted(table.items()):
             if row.availability_assumption is not None:
                 engineering += 1
@@ -164,10 +167,15 @@ def evaluate_outputs(
             if spec.prediction:
                 losses.append(abs(row.score - row.actual))
             if spec.returns:
+                # A different session label must not disguise a duplicate observation.
+                instant = row.cutoff.astimezone(UTC)
+                if instant in factor_instants:
+                    raise ValueError("duplicate observation")
+                factor_instants.add(instant)
                 group = (target, h, model, asset if mode == "time_series" else None)
                 factors[group].append(
                     {
-                        "timestamp": row.cutoff,
+                        "timestamp": row.day if mode == "time_series" else instant,
                         "symbol": asset,
                         "score": row.score,
                         "forward_return": row.actual,

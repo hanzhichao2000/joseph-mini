@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from math import isfinite
 from pathlib import Path
 from typing import Any
@@ -51,6 +51,15 @@ def _aware(value: datetime) -> bool:
     return value.tzinfo is not None and value.utcoffset() is not None
 
 
+def _validate_decision_clock(cutoff: datetime, entry_at: datetime) -> None:
+    if (
+        not _aware(cutoff)
+        or not _aware(entry_at)
+        or cutoff.astimezone(UTC) >= entry_at.astimezone(UTC)
+    ):
+        raise ValueError("cutoff and entry must be aware and cutoff must precede entry")
+
+
 def observe(
     rows: Sequence[DailyClose],
     day: date,
@@ -70,8 +79,7 @@ def observe(
     """
     from joseph_alpha.components import Carry, ExternalForecast, Momentum  # type: ignore[import-untyped]
 
-    if not _aware(cutoff) or not _aware(entry_at) or cutoff > entry_at:
-        raise ValueError("cutoff and entry must be aware and cutoff must precede entry")
+    _validate_decision_clock(cutoff, entry_at)
     if requested is not None and not requested <= candidates.keys():
         raise ValueError("requested assets must belong to candidates")
     if len({r.id for r in requests}) != len(requests):
@@ -119,6 +127,7 @@ def observe(
             raise TypeError("unsupported factor component")
         components[request.id] = (kind, component, identity)
 
+    decision_utc = cutoff.astimezone(UTC)
     history: dict[str, dict[date, float]] = {}
     seen: set[tuple[str, date]] = set()
     for row in rows:
@@ -133,7 +142,7 @@ def observe(
         if row_key in seen:
             raise ValueError("duplicate daily close")
         seen.add(row_key)
-        if row.day <= day and row.available_at <= cutoff:
+        if row.day <= day and row.available_at.astimezone(UTC) <= decision_utc:
             history.setdefault(row.contract, {})[row.day] = row.close
 
     cache: dict[tuple[Any, ...], tuple[float | None, str | None, bool, str | None]] = {}

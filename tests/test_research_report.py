@@ -1,6 +1,6 @@
 import json
 from dataclasses import asdict, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
@@ -89,3 +89,97 @@ def test_refuse_mixed_or_duplicate():
         evaluate_outputs([output(), ref], sessions=DAYS, baseline="ref", lag=2)
     with pytest.raises(ValueError, match="duplicate"):
         evaluate_outputs([output(), output()], sessions=DAYS)
+
+
+def test_local_months_and_cross_market_instants():
+    from calendar import monthrange
+    from math import isnan
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    days = [date(y, m, monthrange(y, m)[1]) for y in range(2009, 2025) for m in range(1, 13)]
+    days = [d - timedelta(days=max(0, d.weekday() - 4)) for d in days]
+    samples = [
+        Sample(
+            d,
+            datetime(d.year, d.month, d.day, 16, tzinfo=ny),
+            "US",
+            "US",
+            "model",
+            1,
+            float(i),
+            float(i),
+            None,
+        )
+        for i, d in enumerate(days)
+    ]
+    factor = evaluate_outputs(
+        [Output("price", "ratio", "v1", samples, returns=True)], sessions=days
+    )["factors"][0]
+    assert [p["period"] for p in factor["periods"]] == [d.strftime("%Y-%m") for d in days]
+    assert len(factor["periods"]) == 192
+    assert factor["valid_periods"] == 0
+    assert all(p["events"] == 1 and isnan(p["rank_ic"]) for p in factor["periods"])
+
+    us_day, cn_day = date(2020, 1, 31), date(2020, 2, 1)
+    instant = datetime(2020, 2, 1, 1, tzinfo=UTC)
+    rows = [
+        Sample(us_day, instant.astimezone(ny), "US", "US", "model", 1, 1.0, 1.0, None),
+        Sample(
+            cn_day,
+            instant.astimezone(ZoneInfo("Asia/Shanghai")),
+            "CN",
+            "CN",
+            "model",
+            1,
+            2.0,
+            2.0,
+            None,
+        ),
+        Sample(
+            us_day,
+            datetime(2020, 1, 31, 1, tzinfo=UTC),
+            "OTHER",
+            "OTHER",
+            "model",
+            1,
+            3.0,
+            3.0,
+            None,
+        ),
+    ]
+    item = Output("price", "ratio", "v1", rows, returns=True)
+    sessions = [us_day, cn_day]
+    factors = evaluate_outputs([item], sessions=sessions)["factors"]
+    periods = {f["asset"]: f["periods"][0]["period"] for f in factors}
+    assert periods == {"US": "2020-01", "CN": "2020-02", "OTHER": "2020-01"}
+    cross = evaluate_outputs([item], sessions=sessions, mode="cross_sectional")["factors"][0]
+    assert [p["events"] for p in cross["periods"]] == [1, 2]
+    assert cross["valid_periods"] == 1
+
+
+def test_cutoff_identity_across_days_and_dst_fold():
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    days = [date(2020, 11, 1), date(2020, 11, 2)]
+    first = datetime(2020, 11, 1, 1, 30, tzinfo=ny, fold=0)
+    second = first.replace(fold=1)
+    row = Sample(days[0], first, "US", "US", "model", 1, 1.0, 1.0, None)
+    duplicate = replace(row, day=days[1])
+    with pytest.raises(ValueError, match="duplicate"):
+        evaluate_outputs(
+            [Output("price", "ratio", "v1", [row, duplicate], returns=True)], sessions=days
+        )
+    candidate = Output("price", "ratio", "v1", [row], returns=True)
+    baseline = Output(
+        "price",
+        "ratio",
+        "v1",
+        [replace(row, factor_id="ref", cutoff=first.astimezone(UTC))],
+        returns=True,
+    )
+    evaluate_outputs([candidate, baseline], sessions=days, baseline="ref", lag=0)
+    baseline.samples[0] = replace(baseline.samples[0], cutoff=second)
+    with pytest.raises(ValueError, match="cutoff"):
+        evaluate_outputs([candidate, baseline], sessions=days, baseline="ref", lag=0)
