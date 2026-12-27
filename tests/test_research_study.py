@@ -1,4 +1,5 @@
 from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from joseph_alpha.components import Momentum
@@ -120,3 +121,74 @@ def test_virtual_review_and_frozen_outputs(tmp_path):
     assert report["metrics"][1]["mae"] == pytest.approx(0.03)
     assert report["metrics"][0]["model_id"] == report["metrics"][1]["model_id"] == "model"
     assert {f["target"] for f in report["factors"]} == {"price"}
+
+
+@pytest.mark.parametrize(
+    ("cutoff", "entry", "valid"),
+    [
+        (datetime(2025, 1, 3, 9, tzinfo=UTC), datetime(2025, 1, 3, 10, tzinfo=UTC), True),
+        (
+            datetime.fromisoformat("2025-01-03T09:00:00+00:00"),
+            datetime.fromisoformat("2025-01-03T10:00:00+01:00"),
+            False,
+        ),
+        (datetime(2025, 1, 3, 11, tzinfo=UTC), datetime(2025, 1, 3, 10, tzinfo=UTC), False),
+        (datetime(2025, 1, 3, 9), datetime(2025, 1, 3, 10, tzinfo=UTC), False),
+        (datetime(2025, 1, 3, 9, tzinfo=UTC), datetime(2025, 1, 3, 10), False),
+        (
+            datetime(2025, 11, 2, 1, 30, tzinfo=ZoneInfo("America/New_York"), fold=0),
+            datetime(2025, 11, 2, 1, 30, tzinfo=ZoneInfo("America/New_York"), fold=1),
+            True,
+        ),
+        (
+            datetime(2025, 11, 2, 1, 30, tzinfo=ZoneInfo("America/New_York"), fold=1),
+            datetime(2025, 11, 2, 1, 30, tzinfo=ZoneInfo("America/New_York"), fold=0),
+            False,
+        ),
+    ],
+)
+def test_observe_and_prepare_share_strict_instant_boundary(tmp_path, cutoff, entry, valid):
+    from joseph_mini.experimental.research import observe
+
+    study = FactorStudy(admitted(tmp_path), sessions=DAYS, expiry={A: DAYS[-1]})
+    review = Review(DAYS[1], cutoff, entry, {})
+
+    def direct():
+        return observe([], DAYS[1], cutoff, entry, {}, [])
+
+    def prepared():
+        return study.prepare([review], [], horizons=[1], labels={})
+
+    if valid:
+        assert direct() == []
+        assert prepared() == []
+    else:
+        with pytest.raises(ValueError, match="cutoff and entry"):
+            direct()
+        with pytest.raises(ValueError, match="cutoff and entry"):
+            prepared()
+
+
+def test_fall_back_does_not_make_later_inputs_visible():
+    from joseph_dal.universe_filter import Receipt, Resolved
+
+    from joseph_mini.experimental.research import DailyClose, observe
+
+    cutoff = datetime(2025, 11, 2, 1, 30, tzinfo=ZoneInfo("America/New_York"))
+    later = cutoff.replace(fold=1)
+    day = cutoff.date()
+    previous = day - timedelta(days=1)
+    receipt = Receipt("futures", "%1", "CFFEX.IF%1", "s", (), ("pin",), day, previous, later, "1")
+    with pytest.raises(ValueError, match="visible"):
+        Review.from_resolutions(day, cutoff, later, {"asset": Resolved(A, receipt)})
+    rows = [DailyClose(A, previous, cutoff, 100), DailyClose(A, day, later, 101)]
+    points = observe(
+        rows,
+        day,
+        cutoff,
+        later,
+        {"asset": (A, None)},
+        [FactorRequest("mom", Momentum(1))],
+        sessions=[previous, day],
+    )
+    assert points[0].reason == "missing_close"

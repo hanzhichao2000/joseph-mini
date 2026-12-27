@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from math import isfinite
 from typing import Any
 
@@ -11,7 +11,7 @@ from joseph_dal.universe_filter import Resolved
 
 from joseph_mini.capabilities import capability_descriptor
 
-from .research import DailyClose, FactorRequest, observe
+from .research import DailyClose, FactorRequest, _validate_decision_clock, observe
 
 
 @dataclass(frozen=True)
@@ -37,7 +37,9 @@ class Review:
             if (
                 not isinstance(resolved, Resolved)
                 or resolved.receipt.day != day
-                or resolved.receipt.cutoff > cutoff
+                or cutoff.utcoffset() is None
+                or resolved.receipt.cutoff.utcoffset() is None
+                or resolved.receipt.cutoff.astimezone(UTC) > cutoff.astimezone(UTC)
                 or resolved.receipt.previous_day >= day
             ):
                 raise ValueError("expected a visible same-session resolution")
@@ -80,7 +82,7 @@ def _clock(row: Mapping[str, Any], field: str) -> datetime:
         or field_stamp.utcoffset() is None
     ):
         raise ValueError("expected aware availability clocks")
-    return max(stamp, field_stamp)
+    return max(stamp.astimezone(UTC), field_stamp.astimezone(UTC))
 
 
 def _price(value: Any) -> bool:
@@ -199,12 +201,7 @@ class FactorStudy:
         spans = {f.id: getattr(f.kind, "horizon", f.horizon) for f in bound}
         for review in reviews:
             i = self._index[review.day]
-            if (
-                review.entry_at.utcoffset() is None
-                or review.cutoff.utcoffset() is None
-                or review.cutoff >= review.entry_at
-            ):
-                raise ValueError("expected decision before entry")
+            _validate_decision_clock(review.cutoff, review.entry_at)
             history = self.sessions[max(0, i + 1 - width) : i + 1]
             contracts = {leg for pair in review.candidates.values() for leg in pair if leg}
             points = observe(

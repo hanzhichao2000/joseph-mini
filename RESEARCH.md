@@ -54,6 +54,26 @@ When comparing with an incremental stream, supply the same historical informatio
 that the stream received: a late historical row may be visible at a later cutoff even
 though a stream previously observed a gap.
 
+## Decision clocks and trading days
+
+Both `observe` and `FactorStudy.prepare` require timezone-aware clocks.
+The decision cutoff must strictly precede entry in absolute time, even across
+a daylight-saving transition. Equal instants with different offsets are rejected.
+
+Use each asset's declared trading date for `Sample.day`. In a multi-market
+strategy, build samples on the appropriate session calendar for each market.
+The report's `time_series` mode groups each asset by the month of that date.
+For example, a New York close on December 31 at 16:00 EST belongs to December
+even when the decision timestamp is written as January 1 at 05:00 in Shanghai.
+The report does not infer trading dates from offsets or exchange names.
+
+For `cross_sectional`, use a common decision instant. Different offsets for
+the same instant group together. Separate closes on the same date stay
+separate. Period timestamps retain the evaluator's Shanghai display convention.
+Only use data available by the shared cutoff. The report does not forward-fill
+across markets. For paired HAC comparisons, use a sampling grid appropriate
+to each series. Run separate comparisons when market calendars differ.
+
 ## From admitted prices to reports
 
 Use the same physical daily bars for the study and the later replay. The host
