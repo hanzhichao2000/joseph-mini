@@ -869,10 +869,11 @@ def test_due_dividend_is_available_only_at_settlement():
     assert result.cash == 0
 
 
-def test_due_dividend_is_booked_without_market_events():
+@pytest.mark.parametrize("payment", [date(2025, 1, 1), date(2025, 1, 2)])
+def test_due_dividend_is_booked_without_market_events(payment):
     host = funded_engine(0)
     close = engine_bar(2, "15:00", ETF, 10)
-    host._distributions = [(close.trading_date, ETF, 10.0)]
+    host._distributions = [(payment, ETF, 10.0)]
     result = host.replay_batch_day(
         trading_date=close.trading_date,
         settlement_timestamp=close.timestamp,

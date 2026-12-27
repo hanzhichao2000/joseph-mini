@@ -991,8 +991,11 @@ def replay_day(
             timeline = timeline | {settlement_timestamp}
         if _submissions is not None:
             timeline = timeline | {release for release, _ in _submissions}
-        dividend_only_stamp = bool(_due_distributions and settlement_timestamp not in timeline)
-        if _due_distributions or _overdue_distributions:
+        dividend_only_stamp = bool(
+            (_due_distributions or (_overdue_distributions and not timeline))
+            and settlement_timestamp not in timeline
+        )
+        if dividend_only_stamp:
             timeline = timeline | {settlement_timestamp}
         pending_wakeups = getattr(owner, "pending_wakeups", None) if _owner_wakeups else None
         horizon = max((settlement_timestamp, *(_decision_times or ())))
