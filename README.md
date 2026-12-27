@@ -929,6 +929,18 @@ settlement timestamp on the payment date. If payment falls between replay
 sessions, the cash becomes spendable at the first event of the next session.
 These timestamps do not establish the actual payment time.
 Conversions adjust shares before trading and invalidate pending order quantities.
+For the legacy non-manifest path where a strategy supplies these events directly,
+a reverse conversion with `round_up: false` may also specify all three fields:
+`fractional_cash_price`, `fractional_cash_payment` (ISO date on or after the
+conversion), and `fractional_cash_basis` (`actual` or `scenario`). The price is
+cash in the account currency per post-conversion fractional unit; no currency
+conversion is performed. The caller supplies these facts. `actual` is a caller
+assertion, not independent verification. Missing terms do not establish that no
+compensation is owed. The fractional amount is a separate receivable and
+`SPLIT_CASH` ledger credit, following the distribution settlement timing above;
+it cannot fund orders before payment. The declared terms are recorded in run
+identity and the basis accompanies the account action records. Manifest and DAL
+corporate-action inputs do not supply these fields.
 The ranking series uses the close times the split ratio divided by the prior
 close less any distribution as its daily growth factor. A switch uses only cash already received when orders
 are admitted: proceeds from a sale can fund a purchase only after a later decision.

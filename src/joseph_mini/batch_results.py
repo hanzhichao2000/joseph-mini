@@ -428,6 +428,8 @@ def _json_default(value: Any) -> Any:
 _CORPORATE_ACTION_FIELDS = {
     "dividend_accrued": ("units", "cash_per_unit", "amount", "payment_date"),
     "dividend_paid": ("amount", "payment_date"),
+    "split_cash_accrued": ("units", "cash_per_unit", "amount", "payment_date", "basis"),
+    "split_cash_paid": ("amount", "payment_date", "basis"),
     "conversion": ("units", "ratio", "new_units"),
 }
 _ACTION_AMOUNTS = frozenset({"units", "cash_per_unit", "amount", "ratio", "new_units"})

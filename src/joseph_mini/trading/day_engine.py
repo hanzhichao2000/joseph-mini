@@ -516,6 +516,8 @@ def replay_day(
     _funded: bool = False,
     _due_distributions: Sequence[tuple[str, float]] = (),
     _overdue_distributions: Sequence[tuple[str, float]] = (),
+    _due_split_cash: Sequence[tuple[str, float]] = (),
+    _overdue_split_cash: Sequence[tuple[str, float]] = (),
     _decision_bars_to_feed: bool = True,
     _decision_times: Sequence[datetime] | None = None,
     _submissions: Sequence[tuple[datetime, datetime]] | None = None,
@@ -992,7 +994,11 @@ def replay_day(
         if _submissions is not None:
             timeline = timeline | {release for release, _ in _submissions}
         dividend_only_stamp = bool(
-            (_due_distributions or (_overdue_distributions and not timeline))
+            (
+                _due_distributions
+                or _due_split_cash
+                or ((_overdue_distributions or _overdue_split_cash) and not timeline)
+            )
             and settlement_timestamp not in timeline
         )
         if dividend_only_stamp:
@@ -1004,6 +1010,7 @@ def replay_day(
             context.wake_from = queue[0]
         previous_stamp: datetime | None = None
         overdue = _overdue_distributions
+        overdue_split = _overdue_split_cash
         while True:
             ahead: set[datetime] = set()
             if pending_wakeups is not None:
@@ -1026,7 +1033,13 @@ def replay_day(
                 for code, amount in overdue:
                     ledger.append(EntryType.DIVIDEND, amount, symbol=code, timestamp=batch_stamp)
                 overdue = ()
+            if overdue_split:
+                for code, amount in overdue_split:
+                    ledger.append(EntryType.SPLIT_CASH, amount, symbol=code, timestamp=batch_stamp)
+                overdue_split = ()
             if batch_stamp == settlement_timestamp:
+                for code, amount in _due_split_cash:
+                    ledger.append(EntryType.SPLIT_CASH, amount, symbol=code, timestamp=batch_stamp)
                 for code, amount in _due_distributions:
                     ledger.append(EntryType.DIVIDEND, amount, symbol=code, timestamp=batch_stamp)
                 if dividend_only_stamp and batch_stamp not in ahead:
@@ -1830,6 +1843,7 @@ class TradingDayEngine:
         self._ledger: LedgerStore | None = None
         self._positions = PositionManager()
         self._distributions: list[tuple[date, str, float]] = []
+        self._split_cash: list[tuple[date, str, float, str]] = []
         self._funded = False
         self._funded_snapshot: dict[str, float] | None = None
         self._date: date | None = None
@@ -2095,6 +2109,7 @@ class TradingDayEngine:
                     EntryType.PORTFOLIO_TRANSFER, portfolio_transfer, timestamp=funding_at
                 )
         distributions = list(self._distributions)
+        split_cash = list(self._split_cash)
         actions_applied: list[dict[str, Any]] = []
         if security_actions and not funded:
             raise ValueError("security actions require funded holdings")
@@ -2125,6 +2140,25 @@ class TradingDayEngine:
                         rounding=ROUND_CEILING if action["round_up"] else ROUND_FLOOR
                     )
                 )
+                price = action.get("fractional_cash_price")
+                fraction = units - Decimal(str(adjusted))
+                if price is not None and fraction > 0:
+                    amount = float(fraction * Decimal(str(price)))
+                    if amount > 0:
+                        payment = date.fromisoformat(action["fractional_cash_payment"])
+                        basis = action["fractional_cash_basis"]
+                        split_cash.append((payment, code, amount, basis))
+                        actions_applied.append(
+                            {
+                                "action": "split_cash_accrued",
+                                "symbol": code,
+                                "units": float(fraction),
+                                "cash_per_unit": price,
+                                "amount": amount,
+                                "payment_date": payment,
+                                "basis": basis,
+                            }
+                        )
                 # The record carries the holding before the conversion, the declared
                 # ratio and the rounded quantity that replaces it.
                 before = holding.quantity
@@ -2155,6 +2189,23 @@ class TradingDayEngine:
                     }
                 )
         distributions = [x for x in distributions if x[0] > trading_date]
+        due_split_cash: list[tuple[str, float]] = []
+        overdue_split_cash: list[tuple[str, float]] = []
+        for due, code, amount, basis in split_cash:
+            if due <= trading_date:
+                (overdue_split_cash if due < trading_date else due_split_cash).append(
+                    (code, amount)
+                )
+                actions_applied.append(
+                    {
+                        "action": "split_cash_paid",
+                        "symbol": code,
+                        "amount": amount,
+                        "payment_date": due,
+                        "basis": basis,
+                    }
+                )
+        split_cash = [item for item in split_cash if item[0] > trading_date]
         day_symbols = {
             key
             for _, _, managed, opportunity in opportunities
@@ -2202,6 +2253,8 @@ class TradingDayEngine:
                 _funded=funded,
                 _due_distributions=due_distributions,
                 _overdue_distributions=overdue_distributions,
+                _due_split_cash=due_split_cash,
+                _overdue_split_cash=overdue_split_cash,
                 _decision_bars_to_feed=decision_bars_to_feed,
                 _decision_times=post_settlement_decision_times,
                 _submissions=submissions,
@@ -2238,11 +2291,14 @@ class TradingDayEngine:
             self._failed = self._failed or reached_gateway
             raise
         self._distributions = distributions
+        self._split_cash = split_cash
         if funded:
             result = replace(
                 result,
-                capital=result.capital + sum(x[2] for x in distributions),
-                receivables=float(sum(Decimal(str(x[2])) for x in distributions)),
+                capital=result.capital
+                + sum(x[2] for x in distributions)
+                + sum(x[2] for x in split_cash),
+                receivables=float(sum(Decimal(str(x[2])) for x in distributions + split_cash)),
                 corporate_actions=tuple(actions_applied),
             )
         self._funded = funded

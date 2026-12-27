@@ -459,6 +459,9 @@ class WeightReplay:
                     "payment": payment,
                     "split": split,
                     "round_up": row.get("round_up", False),
+                    "fractional_cash_price": row.get("fractional_cash_price"),
+                    "fractional_cash_payment": row.get("fractional_cash_payment"),
+                    "fractional_cash_basis": row.get("fractional_cash_basis"),
                 }
         if len(stamps) != 1 or not bars:
             raise WeightStrategyError(f"security session {day} needs aligned price observations")
