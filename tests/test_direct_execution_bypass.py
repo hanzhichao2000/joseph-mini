@@ -52,6 +52,15 @@ def test_direct_batch_never_constructs_algorithm_and_matches_immediate(tmp_path,
             date_source="cli",
         )
         outputs.append(output)
+    from joseph_mini.batch_results import read_results
+
+    for output in outputs:
+        result = read_results(output)
+        for instance in result.instances.values():
+            assert any(
+                warning["code"] == "execution_source_continuity_unverified"
+                for warning in instance.summary["warnings"]
+            )
     assert not opened and not called
     files = [{p.relative_to(out) for p in out.rglob("*.parquet")} for out in outputs]
     assert files[0] and files[0] == files[1]

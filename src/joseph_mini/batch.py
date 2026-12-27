@@ -301,9 +301,20 @@ def _timer_record(timers: EffectiveTimers | None) -> list[dict[str, Any]]:
 def _merged_events(
     capability: str, result: PreflightResult, cells: set[CoverageCell] | None = None
 ) -> Generator[tuple[datetime, Any], None, None]:
+    def validate_event(event: tuple[datetime, Any]) -> tuple[datetime, Any]:
+        _, row = event
+        if (
+            capability == FUTURE_BAR_MINUTE
+            and isinstance(row, Mapping)
+            and row.get("_point_observation")
+        ):
+            raise BatchError("invalid execution bar source")
+        return event
+
     if result.manifest.get("mode") == "memory":
         # Rows stay in this process; the source's ordered events replace revision streams.
-        yield from cast(Any, result).events()
+        for event in cast(Any, result).events():
+            yield validate_event(event)
         return
     with ExitStack() as stack:
         streams = []
@@ -318,7 +329,8 @@ def _merged_events(
                 _stamped_events(stack.enter_context(closing(stream)), revision.scope, capability)
             )
         # The stable merge uses revision ID order to break ties, like the former stable sort.
-        yield from merge(*streams, key=lambda item: item[0])
+        for event in merge(*streams, key=lambda item: item[0]):
+            yield validate_event(event)
 
 
 def _window_provenance(
@@ -1692,6 +1704,8 @@ def _run_batch(
                     if not prepare_only or instance.security.manifest_mode:
                         with closing(stream := _merged_events(capability, admitted)):
                             events[capability] = daily_at_close_rows(stream)
+                        if not prepare_only:
+                            admitted_inputs[capability] = admitted
                         if prepare_only:
                             instance.security.load(strategy, events, capability)
                 elif declaration is None:
@@ -2007,6 +2021,7 @@ def _run_batch(
                         uses_selector=instance.uses_selector,
                         expiry_schedule=instance.expiry_schedule,
                         timers=weight_timers,
+                        warnings=instance.warnings,
                     )
                     if weight_timers is not None:
                         timer_hosts[len(published)] = weight_timers
@@ -2040,6 +2055,7 @@ def _run_batch(
                                 if cell.symbol is not None
                             },
                         )
+                    instance.warnings.append({"code": "execution_source_continuity_unverified"})
                     days = _replay(
                         config,
                         cast(_DirectStrategy, strategy),

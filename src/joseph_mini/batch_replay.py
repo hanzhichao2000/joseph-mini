@@ -127,6 +127,22 @@ class EngineDay:
     liquidation_bar_visible: Callable[[str, datetime], bool] | None = None
 
 
+def gateway_execution_params(config: BatchConfig, bar_class: str | None) -> dict[str, Any]:
+    """Validate independently observed execution class without exposing plugin errors."""
+    from joseph_mini.batch_providers import BatchError
+
+    validate = getattr(joseph_trading_gw, "validate_gateway_execution", None)
+    if not callable(validate):
+        raise BatchError("trading gateway execution validation unavailable")
+    try:
+        return cast(
+            dict[str, Any],
+            validate(config.gateway, dict(config.trading_gateway.params), bar_class=bar_class),
+        )
+    except Exception:  # noqa: BLE001 - untrusted plugin boundary
+        raise BatchError("invalid trading gateway execution") from None
+
+
 def create_replay_engine(
     *,
     initial_capital: float,
@@ -136,12 +152,13 @@ def create_replay_engine(
     session_admission: bool,
     execution: Any | None = None,
     route: bool = True,
+    execution_bar_class: str | None = None,
 ) -> tuple[TradingDayEngine, dict[str, float], dict[str, MarginRate]]:
     """Create the engine and the economics maps its scheduler updates per day."""
     multiplier: dict[str, float] = {}
     margin_rates: dict[str, MarginRate] = {}
     feed = GatewayFeed()
-    params = dict(config.trading_gateway.params)
+    params = gateway_execution_params(config, execution_bar_class)
     engine = TradingDayEngine(
         initial_capital=initial_capital,
         multiplier=multiplier,
@@ -162,6 +179,27 @@ def create_replay_engine(
         route=route,
     )
     return engine, multiplier, margin_rates
+
+
+class ExecutionInputGuard:
+    """Keep a session attached to the execution inputs validated at construction."""
+
+    def __init__(
+        self,
+        binding: tuple[Any, ...],
+        *,
+        validate_class: Callable[[str], None] | None = None,
+    ) -> None:
+        self._binding = binding
+        self._validate_class = validate_class
+
+    def check(self, binding: tuple[Any, ...]) -> None:
+        if self._binding[0] is None and binding[0] is not None and self._validate_class:
+            self._validate_class(binding[0])
+        if self._binding[0] is not None and binding != self._binding:
+            from joseph_mini.batch_providers import BatchError
+
+            raise BatchError("execution input binding changed")
 
 
 class ReplayScheduler:

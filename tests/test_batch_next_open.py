@@ -891,3 +891,102 @@ def test_weight_preparation_cannot_relabel_execution(tmp_path, env, monkeypatch)
     result = run(tmp_path, env(rows()), output="timing")
     assert result.manifest["instances"][0]["decision_timing"] == "next_open"
     assert _decision_rows(result, "2025-01-02#0")[3][0]["timestamp"].endswith("15:00:00")
+
+
+@pytest.mark.parametrize("declared", [None, "daily"])
+@pytest.mark.parametrize("no_signal", [False, True])
+def test_minute_execution_next_close_fails_without_summary(
+    tmp_path, env, next_open, monkeypatch, declared, no_signal
+):
+    if no_signal:
+        monkeypatch.setattr(NextOpenStub, "decide", lambda self, as_of, view: [])
+    path = env(rows())
+    config = yaml.safe_load(path.read_text())
+    params = config["trading_gateway"]["params"]
+    params["fill_timing"] = "next_close"
+    if declared is not None:
+        params["bar_class"] = declared
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(BatchError, match="invalid trading gateway execution"):
+        run(tmp_path, path)
+    assert not (tmp_path / "out" / "run.json").exists()
+
+
+def test_changed_execution_binding_aborts_without_summary(tmp_path, env, next_open, monkeypatch):
+    from joseph_mini.batch_weight_replay import WeightReplayPlanner
+
+    original = WeightReplayPlanner.prepare_futures_day
+
+    def changed(self, *args, **kwargs):
+        request = original(self, *args, **kwargs)
+        self.inputs.minute_interval += 1
+        return request
+
+    monkeypatch.setattr(WeightReplayPlanner, "prepare_futures_day", changed)
+    path = env(rows())
+    config = yaml.safe_load(path.read_text())
+    config["trading_gateway"]["params"]["fill_timing"] = "next_open"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(BatchError, match="execution input binding changed"):
+        run(tmp_path, path)
+    assert not (tmp_path / "out" / "run.json").exists()
+
+
+@pytest.mark.parametrize("decision_timing", ["same_close", "next_open"])
+@pytest.mark.parametrize("no_signal", [False, True])
+def test_execution_minute_rows_cannot_claim_opening_point(
+    tmp_path, env, monkeypatch, decision_timing, no_signal
+):
+    import weight_stub
+
+    strategy = weight_stub.WeightStub if decision_timing == "same_close" else NextOpenStub
+    monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", strategy)
+    if no_signal:
+        monkeypatch.setattr(strategy, "decide", lambda self, as_of, view: [])
+    data = rows()
+    for row in data["future-bar-minute"]:
+        row["_point_observation"] = True
+    path = env(data)
+    config = yaml.safe_load(path.read_text())
+    config["trading_gateway"]["params"]["fill_timing"] = "next_open"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(BatchError, match="invalid execution bar source"):
+        run(tmp_path, path)
+    assert not (tmp_path / "out" / "run.json").exists()
+
+
+def test_false_opening_point_field_preserves_minute_replay(tmp_path, env, monkeypatch):
+    import weight_stub
+
+    monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", weight_stub.WeightStub)
+    data = rows()
+    for row in data["future-bar-minute"]:
+        row["_point_observation"] = False
+    path = env(data)
+    config = yaml.safe_load(path.read_text())
+    config["trading_gateway"]["params"]["fill_timing"] = "next_open"
+    path.write_text(yaml.safe_dump(config))
+    result = run(tmp_path, path)
+    assert result.instances["strategy-1"].tables["fills"].num_rows > 0
+
+
+def test_unknown_execution_next_open_without_signal_is_disclosed(
+    tmp_path, env, next_open, monkeypatch
+):
+    import joseph_mini.batch_weight_replay as weight_replay
+
+    binding = weight_replay._execution_input_binding
+
+    def unknown(planner):
+        return (None, *binding(planner)[1:])
+
+    monkeypatch.setattr(weight_replay, "_execution_input_binding", unknown)
+    monkeypatch.setattr(NextOpenStub, "decide", lambda self, as_of, view: [])
+    path = env(rows())
+    config = yaml.safe_load(path.read_text())
+    config["trading_gateway"]["params"]["fill_timing"] = "next_open"
+    path.write_text(yaml.safe_dump(config))
+    instance = run(tmp_path, path).instances["strategy-1"]
+    assert instance.tables["orders"].num_rows == 0
+    codes = {warning["code"] for warning in instance.summary["warnings"]}
+    assert {"execution_class_unverified", "execution_source_continuity_unverified"} <= codes
