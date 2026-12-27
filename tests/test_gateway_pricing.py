@@ -891,3 +891,25 @@ def test_due_dividend_is_booked_without_market_events():
         for entry in result.entries
         if entry.entry_type == "DIVIDEND"
     ] == [(close.timestamp, 10)]
+
+
+def test_holiday_dividend_is_available_at_next_session_open():
+    host = funded_engine(0)
+    morning = engine_bar(6, "10:00", ETF, 10)
+    close = engine_bar(6, "15:00", ETF, 10)
+    host._distributions = [(date(2025, 1, 4), ETF, 10.0)]
+    result = host.replay_batch_day(
+        trading_date=morning.trading_date,
+        settlement_timestamp=close.timestamp,
+        settlement_price={ETF: 10},
+        margin_rates={ETF: 0},
+        opportunities=[(ETF, 1, {ETF}, {ETF: morning})],
+        contract_bars=[{ETF: morning}, {ETF: close}],
+        next_open=False,
+        funded=True,
+        sizer=WholeLots(),
+        lot_size=1,
+    )
+    assert [(f.timestamp, f.fill_quantity) for f in result.fills] == [(morning.timestamp, 1)]
+    assert len([entry for entry in result.entries if entry.entry_type == "DIVIDEND"]) == 1
+    assert not host._distributions
