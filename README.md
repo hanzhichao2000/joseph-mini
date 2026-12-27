@@ -1366,3 +1366,7 @@ the session close. A suspended security uses the prior mark and cannot trade.
 Use raw prices. Events are located by publication day, applied on the effective
 date and paid once on the payment date. Conversions require an explicit
 boolean `round_up` value.
+
+See [independent daily factor research and comparison](RESEARCH.md) for
+admitted input windows, frozen predictions and paired loss reports, and
+[spot inputs for futures timers](TIMERS.md) for intraday visibility.

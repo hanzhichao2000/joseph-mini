@@ -651,3 +651,116 @@ def test_decision_schedules_a_later_timer_through_run_batch(tmp_path, monkeypatc
     ]
     payloads = [json.loads(r["payload"]) for r in instance.tables["decisions"].to_pylist()]
     assert [p["subscription_id"] for p in payloads] == ["open", "flatten"]
+
+
+def test_spot_timer_rows_preserve_period_end_and_visibility():
+    from joseph_mini.batch_timers import _bar_inputs
+
+    row = {
+        "symbol": "000300.SH",
+        "interval": 1,
+        "bar_timestamp": local("13:01"),
+        "timestamp": local("13:02"),
+        "known_at": local("13:02"),
+        "open": 1.0,
+        "close": 2.0,
+    }
+    (bar,) = _bar_inputs([row], {1})
+    assert bar.timestamp.isoformat() == local("13:01")
+    assert bar.visible_at.isoformat() == local("13:02")
+
+
+@pytest.mark.parametrize(
+    "late,policy,expected",
+    [
+        (False, "fail", "fired"),
+        (True, "skip", "skipped"),
+        (True, "fail", "failed"),
+        (False, "fail", "spot_target"),
+    ],
+)
+def test_batch_spot_timer_pit_and_futures_fill(tmp_path, monkeypatch, late, policy, expected):
+    from datetime import datetime, timedelta
+
+    from joseph_dal import CoverageCell
+
+    from joseph_mini.oms import InputRequirement, TimerSubscription
+
+    monkeypatch.syspath_prepend(
+        str(
+            __import__("pathlib").Path(__file__).resolve().parents[1] / "examples" / "batch-fixture"
+        )
+    )
+    import timer_stub
+
+    original_init = timer_stub.TimerStub.__init__
+    original_demands = timer_stub.TimerStub.demands
+
+    def init(self, **kwargs):
+        original_init(self, **kwargs)
+        self.timer_subscriptions = (
+            TimerSubscription(
+                "spot",
+                "once",
+                at=datetime.fromisoformat(local("13:01")),
+                requires=(InputRequirement("000300.SH", timedelta(minutes=1)),),
+                on_missing_input=policy,
+            ),
+        )
+
+    def demands(self, start, end):
+        return original_demands(self, start, end) + [
+            CoverageCell("spot-bar-minute", timer_stub.DAY, "000300.SH", 1)
+        ]
+
+    monkeypatch.setattr(timer_stub.TimerStub, "__init__", init)
+    monkeypatch.setattr(timer_stub.TimerStub, "demands", demands)
+    monkeypatch.setattr(
+        timer_stub.TimerStub,
+        "decide_timer",
+        lambda self, invocation, view: {
+            ("000300.SH" if expected == "spot_target" else CONTRACTS[0]): 1.0
+        },
+    )
+    path = build(tmp_path, monkeypatch, clocks=("13:00", "13:01", "13:02"))
+    config = yaml.safe_load(path.read_text())
+    config["dal"]["sources"]["spot-bar-minute"] = ["fixture"]
+    path.write_text(yaml.safe_dump(config))
+    data_path = tmp_path / "rows.json"
+    data = json.loads(data_path.read_text())
+    data["spot-bar-minute"] = [
+        {
+            "day": DAY,
+            "symbol": "000300.SH",
+            "subject": "000300.SH",
+            "instrument": "000300.SH",
+            "timestamp": local("13:01"),
+            "known_at": local("13:02" if late else "13:01"),
+            "interval": 1,
+            "open": 1.0,
+            "high": 1.0,
+            "low": 1.0,
+            "close": 1.0,
+            "volume": 1.0,
+            "asset_type": "INDEX",
+            "tradable": False,
+        }
+    ]
+    data_path.write_text(json.dumps(data))
+    if expected == "spot_target":
+        with pytest.raises(BatchError, match="spot timer input cannot be an order target"):
+            run(tmp_path, path)
+        return
+    if expected == "failed":
+        with pytest.raises(BatchError, match="required input"):
+            run(tmp_path, path)
+        return
+    instance = run(tmp_path, path)
+    fills = instance.tables["fills"].to_pylist()
+    if expected == "skipped":
+        assert not fills
+        assert timer_warning(instance)[0]["status"] == "skipped"
+    else:
+        assert len(fills) == 1
+        assert fills[0]["symbol"] == CONTRACTS[0]
+        assert fills[0]["filled_at"] == local("13:02")

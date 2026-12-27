@@ -18,7 +18,7 @@ from joseph_mini.batch_config import (
     bind_universe_symbols,
 )
 from joseph_mini.capabilities import FUTURE_CONTRACT_CATALOG
-from joseph_mini.decision_host import decision_registries, registered_factory
+from joseph_mini.decision_host import PARITY_CAPTURE, decision_registries, registered_factory
 
 
 def _read_selection_evidence(strategy: Any, stamp: datetime, view: Any) -> Any:
@@ -244,6 +244,15 @@ class FuturesHost:
                     budget.append(snap.selector)
             except (KeyError, TypeError, ValueError) as exc:
                 raise BatchError("missing composite instrument resolution") from exc
+        capture = PARITY_CAPTURE.get()
+        if capture is not None:
+            capture.append(
+                {
+                    "kind": "futures_selection",
+                    "day": resolved[0].day,
+                    "selection": {snap.selector: snap.contract for snap in resolved},
+                }
+            )
         self._bound_day = resolved[0].day
         self._tradable = tradable
         self._budget = tuple(budget)

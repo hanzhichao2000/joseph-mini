@@ -190,3 +190,78 @@ def test_a_weight_timer_schedules_a_later_day_exit_on_the_clock_grid(tmp_path, t
     request = ["exit", "2025-01-03T14:55:30+08:00", 0.0]
     with pytest.raises(BatchError, match=r"exit@.*14:55:30.* not the end of a 1-minute clock"):
         run(tmp_path / "off", timer_config(timers=timers, request=request))
+
+
+@pytest.mark.parametrize(
+    "late,policy", [(False, "fail"), (True, "fail"), (True, "skip"), (False, "target")]
+)
+def test_weight_timer_spot_pit_and_next_futures_fill(
+    tmp_path, timer_config, monkeypatch, late, policy
+):
+    from datetime import date
+
+    from joseph_dal import CoverageCell
+
+    stub = importlib.import_module("minute_interval_stub").WeightTimerStub
+    original = stub.demands
+    original_decide = stub.decide_timer
+    seen_spot = []
+
+    def decide(self, invocation, view):
+        seen_spot.append((invocation.boundary, list(view.rows("spot-bar-minute"))))
+        if policy == "target":
+            return {"000300.SH": 0.3}
+        return original_decide(self, invocation, view)
+
+    monkeypatch.setattr(stub, "decide_timer", decide)
+
+    def demands(self, start, end):
+        return original(self, start, end) + [
+            CoverageCell("spot-bar-minute", date.fromisoformat(day), "000300.SH", 1) for day in DAYS
+        ]
+
+    monkeypatch.setattr(stub, "demands", demands)
+    path = timer_config(requires=["000300.SH"], on_missing="fail" if policy == "target" else policy)
+    config = yaml.safe_load(path.read_text())
+    config["dal"]["sources"]["spot-bar-minute"] = ["fixture"]
+    path.write_text(yaml.safe_dump(config))
+    data_path = tmp_path / "rows.json"
+    data = json.loads(data_path.read_text())
+    data["spot-bar-minute"] = [
+        {
+            "day": day,
+            "subject": "000300.SH",
+            "symbol": "000300.SH",
+            "instrument": "000300.SH",
+            "timestamp": shanghai(day, clock),
+            "known_at": shanghai(day, "13:02" if late and clock == "13:01" else clock),
+            "interval": 1,
+            "open": 1.0,
+            "high": 1.0,
+            "low": 1.0,
+            "close": 1.0,
+            "volume": 1.0,
+            "asset_type": "INDEX",
+            "tradable": False,
+        }
+        for day in DAYS
+        for clock in ("13:01", "13:02", "14:55")
+    ]
+    data_path.write_text(json.dumps(data))
+    if policy == "target":
+        with pytest.raises(BatchError, match="spot timer input cannot be an order target"):
+            run(tmp_path, path)
+        return
+    if late and policy == "fail":
+        with pytest.raises(BatchError, match="required input 000300.SH"):
+            run(tmp_path, path)
+        return
+    result = run(tmp_path, path)
+    if late:
+        records = warnings(result)["timer_boundaries_not_executed"]["records"]
+        assert sum(record["status"] == "skipped" for record in records) == 2
+        assert fills(result) == []
+    else:
+        assert fills(result)[0][:2] == ("CFFEX.IF2502", "2025-01-02 13:02")
+        assert any(rows for at, rows in seen_spot if at.hour == 13 and at.minute == 1)
+        assert all(symbol.startswith("CFFEX.") for symbol, _, _ in fills(result))

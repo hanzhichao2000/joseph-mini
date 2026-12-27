@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from datetime import date, datetime
 from importlib import import_module
 from inspect import Parameter, signature
@@ -25,6 +26,9 @@ from joseph_mini.batch_signals import register
 from joseph_mini.capabilities import SPOT_BAR
 
 _LOG = logging.getLogger(__name__)
+
+# Opt-in, context-local capture for experimental parity diagnostics.
+PARITY_CAPTURE: ContextVar[list[dict[str, Any]] | None] = ContextVar("parity_capture", default=None)
 
 ROLES = ("FACTORS", "SIGNAL_GENERATORS", "STRATEGIES", "PORTFOLIOS")
 METHODS = {
@@ -672,6 +676,29 @@ class ComposedDecision:
                 or (eligible and all(asset in gaps for asset in eligible))
             ):
                 self.missing_reviews.append({"as_of": as_of, "missing": dict(gaps)})
+                capture = PARITY_CAPTURE.get()
+                if capture is not None:
+                    capture.append(
+                        {
+                            "strategy_id": self.strategy_id,
+                            "inputs": tuple(view.rows(self.clock)),
+                            "selection": eligible,
+                            "trace": {
+                                "boundary": boundary,
+                                "as_of": as_of,
+                                "factors": {
+                                    factor_id: {
+                                        "values": values[factor_id],
+                                        "missing": missing[factor_id],
+                                    }
+                                    for factor_id in self._factors
+                                },
+                                "signal": None,
+                                "snapshots": {},
+                                "missing_review": dict(gaps),
+                            },
+                        }
+                    )
                 return None
             signal = self._generator.generate(
                 values[self._signal_source], as_of=as_of, source=self._signal_source
@@ -785,6 +812,16 @@ class ComposedDecision:
                 "targets": targets,
             }
         )
+        capture = PARITY_CAPTURE.get()
+        if capture is not None:
+            capture.append(
+                {
+                    "strategy_id": self.strategy_id,
+                    "inputs": tuple(view.rows(self.clock)),
+                    "selection": eligible,
+                    "trace": dict(self.trace[-1]),
+                }
+            )
         _LOG.info(
             "Composed review %d of %s at %s produced %s",
             len(self.trace),

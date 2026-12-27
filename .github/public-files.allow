@@ -263,3 +263,14 @@ tests/test_batch_futures_v2.py
 tests/test_futures_terms.py
 tests/test_futures_host_v2_terms.py
 tests/test_position_session_contract.py
+PARITY.md
+RESEARCH.md
+TIMERS.md
+src/joseph_mini/experimental/research.py
+src/joseph_mini/experimental/research_parity.py
+src/joseph_mini/experimental/research_report.py
+src/joseph_mini/experimental/research_study.py
+tests/test_experimental_research.py
+tests/test_research_parity.py
+tests/test_research_report.py
+tests/test_research_study.py
