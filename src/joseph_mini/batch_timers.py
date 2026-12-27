@@ -166,10 +166,12 @@ def _bar_inputs(rows: Sequence[Any], intervals: set[int]) -> list[BarInput]:
         interval = row.get("interval")
         if interval is None and len(intervals) == 1:
             interval = next(iter(intervals))
-        stamp = _instant(row.get("timestamp"))
+        stamp = _instant(row.get("bar_timestamp", row.get("timestamp")))
         if type(interval) is not int or interval <= 0 or stamp is None:
             raise BatchError(f"{TIMER_BARS} rows need a positive interval and an aware timestamp")
         known = row.get("known_at")
+        if known is None and row.get("bar_timestamp") is not None:
+            known = row.get("timestamp")
         known_at = _instant(known) if known is not None else None
         if known is not None and known_at is None:
             raise BatchError(f"{TIMER_BARS} known_at must be timezone-aware")
@@ -207,6 +209,9 @@ class TimerHost:
     decisions: list[dict[str, Any]] = field(default_factory=list)
     not_executed: list[dict[str, Any]] = field(default_factory=list)
 
+    spot_rows: Sequence[Any] = ()
+    spot_intervals: set[int] = field(default_factory=set)
+    spot_symbols: set[str] = field(default_factory=set)
     requested: tuple[TimerSubscription, ...] = ()
 
     @property
@@ -222,7 +227,9 @@ class TimerHost:
     def wrap(self, plans: DayPlans, start: date, end: date) -> dict[date, Any]:
         submitted: list[tuple[datetime, tuple[tuple[TimerInvocation, Mapping[str, float]], ...]]]
         submitted = []
-        inputs = _bar_inputs(self.rows, self.intervals)
+        inputs = _bar_inputs(self.rows, self.intervals) + _bar_inputs(
+            self.spot_rows, self.spot_intervals
+        )
         replay = TimerReplay(
             self.subscriptions,
             sessions=self.sessions,
@@ -246,6 +253,10 @@ class TimerHost:
         pending: dict[date, list[_Pending]] = {}
         for at, batch in submitted:
             for invocation, targets in batch:
+                if forbidden := self.spot_symbols.intersection(targets):
+                    raise BatchError(
+                        f"spot timer input cannot be an order target: {sorted(forbidden)}"
+                    )
                 day = invocation.trading_day
                 if day is None:
                     raise BatchError(f"timer {invocation.identity} has no trading day")
@@ -442,6 +453,9 @@ class WeightTimers:
     sessions: TradingSessions
     calendar: Mapping[date, tuple[bool, datetime | None]]
     interval: int
+    spot_rows: Sequence[Any] = ()
+    spot_intervals: set[int] = field(default_factory=set)
+    spot_symbols: set[str] = field(default_factory=set)
     resolve: Resolve | None = None
     ledger: dict[str, Mapping[str, Any]] = field(default_factory=dict)
     decisions: list[dict[str, Any]] = field(default_factory=list)
@@ -467,9 +481,15 @@ class WeightTimers:
             at = invocation.boundary
             if at not in views:
                 views[at] = view(at)
-            return _weight_targets(self.strategy.decide_timer(invocation, views[at]))
+            decision = _weight_targets(self.strategy.decide_timer(invocation, views[at]))
+            if forbidden := self.spot_symbols.intersection(decision.targets):
+                raise BatchError(f"spot timer input cannot be an order target: {sorted(forbidden)}")
+            return decision
 
-        bars = _bar_inputs(rows, {self.interval})
+        bars = _bar_inputs(rows, {self.interval}) + _bar_inputs(
+            [row for row in self.spot_rows if str(row.get("day"))[:10] == day.isoformat()],
+            self.spot_intervals,
+        )
 
         def replay_with(ledger: Mapping[str, Mapping[str, Any]]) -> TimerReplay:
             return TimerReplay(

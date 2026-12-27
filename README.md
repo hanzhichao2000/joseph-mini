@@ -1400,3 +1400,7 @@ trading_sessions:
     - start: '09:30'
       end: '16:00'
 ```
+
+See [independent daily factor research and comparison](RESEARCH.md) for
+admitted input windows, frozen predictions and paired loss reports, and
+[spot inputs for futures timers](TIMERS.md) for intraday visibility.

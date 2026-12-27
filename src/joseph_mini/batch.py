@@ -157,6 +157,7 @@ from joseph_mini.capabilities import (
     FUTURE_BAR_MINUTE_INTERVAL,
     FUTURE_CONTRACT_AUTHORITY,
     FUTURE_CONTRACT_CATALOG,
+    SPOT_BAR_MINUTE,
     TRADING_CALENDAR,
 )
 from joseph_mini.daily_futures import (
@@ -1964,12 +1965,24 @@ def _run_batch(
                     if instance.timers is not None:
                         assert config.trading_sessions is not None
                         assert instance.timer_calendar is not None
+                        spot_cells = instance.strategy_cells.get(SPOT_BAR_MINUTE, set())
+                        spot_rows: list[Any] = []
+                        if spot_cells:
+                            with closing(
+                                spot_stream := _weight_events(
+                                    weight_inputs, SPOT_BAR_MINUTE, spot_cells
+                                )
+                            ):
+                                spot_rows = [row for _, row in spot_stream]
                         weight_timers = WeightTimers(
                             strategy,
                             instance.timers.subscriptions,
                             config.trading_sessions.template(),
                             instance.timer_calendar,
                             instance.minute_interval or 1,
+                            spot_rows=spot_rows,
+                            spot_intervals={cell.interval for cell in spot_cells if cell.interval},
+                            spot_symbols={cell.symbol for cell in spot_cells if cell.symbol},
                         )
                     worker = _replay_weights(
                         config,
@@ -2014,6 +2027,17 @@ def _run_batch(
                                 cell.interval
                                 for cell in instance.strategy_cells.get(TIMER_BARS, ())
                                 if cell.interval is not None
+                            },
+                            spot_rows=events.get(SPOT_BAR_MINUTE, ()),
+                            spot_intervals={
+                                cell.interval
+                                for cell in instance.strategy_cells.get(SPOT_BAR_MINUTE, ())
+                                if cell.interval is not None
+                            },
+                            spot_symbols={
+                                cell.symbol
+                                for cell in instance.strategy_cells.get(SPOT_BAR_MINUTE, ())
+                                if cell.symbol is not None
                             },
                         )
                     days = _replay(
