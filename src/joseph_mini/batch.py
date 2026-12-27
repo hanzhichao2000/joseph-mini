@@ -927,8 +927,8 @@ def _build_prepare_report(
         "deferred": deferred,
         "read_policy": next(iter(policies)) if len(policies) == 1 else None,
     }
-    if config.dal.research_inputs is not None:
-        report_dict["warnings"] = [config.dal.research_inputs.warning()]
+    if (research := getattr(config.dal, "research_inputs", None)) is not None:
+        report_dict["warnings"] = [research.warning()]
     if all_source_counters:
         report_dict["source_counters"] = _merge_source_counters(all_source_counters)
     if cache_provenance is not None:
@@ -2035,6 +2035,8 @@ def _run_batch(
                 raise
             except Exception as exc:
                 raise BatchError(f"replay failed for {instance_id}") from exc
+            if config.dal.research_inputs is not None:
+                instance.warnings.append(config.dal.research_inputs.warning())
             published.append(
                 BatchInstanceResult(
                     instance_id,
@@ -2055,12 +2057,7 @@ def _run_batch(
                     },
                     split_trace=instance.execution is not None
                     and "split" in instance.execution.features,
-                    warnings=instance.warnings
-                    + (
-                        [config.dal.research_inputs.warning()]
-                        if config.dal.research_inputs is not None
-                        else []
-                    ),
+                    warnings=instance.warnings,
                     timers=_timer_record(instance.timers),
                     **extra,
                 )
