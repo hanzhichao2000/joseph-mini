@@ -287,7 +287,7 @@ LAKE_DAYS = {
 }
 
 
-def publish_lake(root, cap, contracts, days):
+def publish_lake(root, cap, contracts, days, minute_spec=None):
     """Export sample rows through DAL and publish one immutable snapshot."""
     from joseph_dal.contract_binding import ContractBinding
     from joseph_dal.export import export_window
@@ -295,7 +295,12 @@ def publish_lake(root, cap, contracts, days):
     from joseph_dal.row_registration import register_row_provider
 
     registry = default_registry()
-    subject = {BAR: "CFFEX.IF2502", CAT: "CFFEX.IF", TERMS: None}[cap]
+    subject = {
+        BAR: "CFFEX.IF2502",
+        CAT: "CFFEX.IF",
+        TERMS: None,
+        "future-bar-minute": "CFFEX.IF2502",
+    }[cap]
 
     def fetch(cells):
         output, evidence = [], {}
@@ -329,7 +334,7 @@ def publish_lake(root, cap, contracts, days):
         cell_key=lambda row: CoverageCell("trading-calendar", date.fromisoformat(row["day"]), None),
         fetch=sessions,
     )
-    source = sample_spec("vendor-" + cap, cap, key, fetch)
+    source = minute_spec or sample_spec("vendor-" + cap, cap, key, fetch)
     providers = {
         spec.provider_id: register_row_provider(spec, registry=registry)
         for spec in (calendar, source)
@@ -342,6 +347,7 @@ def publish_lake(root, cap, contracts, days):
         end=days[-1],
         providers=providers,
         symbols=[subject] if subject else None,
+        interval=5 if minute_spec else None,
         sources={"trading-calendar": [calendar.provider_id]},
         lake_dir=root / "batch",
         contract_binding=(
@@ -354,9 +360,21 @@ def publish_lake(root, cap, contracts, days):
     times = {r["record"]["revision_id"]: fetched for c in doc["chunks"] for r in c["revisions"]}
     return publish_snapshot(
         root,
-        [LakeExport(doc, times, "UTC", "units", "v1", "identity")],
-        [CoverageCell(cap, day, subject) for day in days],
-        cutover=Cutover("CFFEX", cap, None, days[-1], source.provider_id, "unused"),
+        [
+            LakeExport(
+                doc,
+                times,
+                "Asia/Shanghai" if minute_spec else "UTC",
+                "units",
+                "v1",
+                "identity",
+                session_open="09:30" if minute_spec else None,
+            )
+        ],
+        [CoverageCell(cap, day, subject, 5 if minute_spec else None) for day in days],
+        cutover=Cutover(
+            "CFFEX", cap, 5 if minute_spec else None, days[-1], source.provider_id, "unused"
+        ),
         parent=None,
     )
 
@@ -449,9 +467,10 @@ def configure_bundle(
     contracts=None,
     days=None,
     label="bundle",
+    minute_snapshot=False,
     **kwargs,
 ):
-    """Pin BAR/CAT/TERMS to snapshot roles and other capabilities to local receipt roles."""
+    """Pin fixed-contract data to snapshot roles and other capabilities to local receipts."""
     root_dir = tmp_path / f"work-{label}"
     root_dir.mkdir(parents=True, exist_ok=True)
     base_path, _ = configure(root_dir, monkeypatch, **kwargs)
@@ -536,43 +555,55 @@ def configure_bundle(
     weight_stub.DAL_PROVIDERS[minute_spec.provider_id] = minute_spec
     doc["dal"]["sources"][fbm] = [minute_spec.provider_id]
 
-    from importlib import import_module
+    if not minute_snapshot:
+        from importlib import import_module
 
-    from joseph_mini.batch import batch_sources
-    from joseph_mini.batch_admission import AdmissionState
+        from joseph_mini.batch import batch_sources
+        from joseph_mini.batch_admission import AdmissionState
 
-    direct_doc = dict(doc)
-    direct_doc["dal"] = {k: v for k, v in doc["dal"].items() if k != "manifest"}
-    direct_doc["dal"]["cache_dir"] = str(tmp_path / f"minute-cache-{label}")
-    direct_yaml = tmp_path / f"direct-minute-{label}.yaml"
-    direct_yaml.write_text(yaml.safe_dump(direct_doc), encoding="utf-8")
-    direct_cfg = load_config(direct_yaml, start="2025-01-02", end="2025-01-03")
-    modules = [import_module(name) for name in direct_cfg.plugins]
-    direct_providers, _ = batch_sources(direct_cfg, modules, None)
-    minute_state = AdmissionState(
-        config=direct_cfg,
-        providers=direct_providers,
-        base_dir=tmp_path,
-        cache_dir=direct_cfg.dal.cache_dir,
-        manifests={},
-    )
-    physical_minute_days = (date(2024, 12, 31), date(2025, 1, 2), date(2025, 1, 3))
-    physical_minute_cells = {
-        CoverageCell(fbm, day, "CFFEX.IF2502", 5) for day in physical_minute_days
-    }
-    _, minute_preflight = minute_state.admit_single(
-        fbm, physical_minute_cells, tmp_path / f"minute-seed-{label}"
-    )
-    roles[fbm] = _merge_receipt_roles([minute_preflight.manifest])
+        direct_doc = dict(doc)
+        direct_doc["dal"] = {k: v for k, v in doc["dal"].items() if k != "manifest"}
+        direct_doc["dal"]["cache_dir"] = str(tmp_path / f"minute-cache-{label}")
+        direct_yaml = tmp_path / f"direct-minute-{label}.yaml"
+        direct_yaml.write_text(yaml.safe_dump(direct_doc), encoding="utf-8")
+        direct_cfg = load_config(direct_yaml, start="2025-01-02", end="2025-01-03")
+        modules = [import_module(name) for name in direct_cfg.plugins]
+        direct_providers, _ = batch_sources(direct_cfg, modules, None)
+        minute_state = AdmissionState(
+            config=direct_cfg,
+            providers=direct_providers,
+            base_dir=tmp_path,
+            cache_dir=direct_cfg.dal.cache_dir,
+            manifests={},
+        )
+        physical_minute_days = (date(2024, 12, 31), date(2025, 1, 2), date(2025, 1, 3))
+        physical_minute_cells = {
+            CoverageCell(fbm, day, "CFFEX.IF2502", 5) for day in physical_minute_days
+        }
+        _, minute_preflight = minute_state.admit_single(
+            fbm, physical_minute_cells, tmp_path / f"minute-seed-{label}"
+        )
+        roles[fbm] = _merge_receipt_roles([minute_preflight.manifest])
 
     pins = {}
     doc["dal"]["providers"] = dict(doc["dal"].get("providers", {}))
     doc["dal"]["sources"][fbm] = [minute_spec.provider_id]
-    for cap in (BAR, CAT, TERMS):
-        cap_days = (days or {}).get(cap, LAKE_DAYS[cap])
-        subject = {BAR: "CFFEX.IF2502", CAT: "CFFEX.IF", TERMS: None}[cap]
+    for cap in (BAR, CAT, TERMS, *((fbm,) if minute_snapshot else ())):
+        cap_days = (days or {}).get(cap, LAKE_DAYS[BAR] if cap == fbm else LAKE_DAYS[cap])
+        subject = {
+            BAR: "CFFEX.IF2502",
+            CAT: "CFFEX.IF",
+            TERMS: None,
+            "future-bar-minute": "CFFEX.IF2502",
+        }[cap]
         snap_root = tmp_path / f"snapshot-{label}-{cap}"
-        pin = publish_lake(snap_root, cap, selected_contracts[cap], cap_days)
+        pin = publish_lake(
+            snap_root,
+            cap,
+            selected_contracts.get(cap, ()),
+            cap_days,
+            minute_spec if cap == fbm else None,
+        )
         reader = snap_reader(cap)
         weight_stub.DAL_PROVIDERS[reader.provider_id] = reader
         roles[cap] = {
@@ -583,6 +614,7 @@ def configure_bundle(
                     "capability_id": cap,
                     "day": day.isoformat(),
                     "symbol": subject,
+                    **({"interval": 5} if cap == fbm else {}),
                 }
                 for day in cap_days
             ],
@@ -623,7 +655,8 @@ def test_src_has_no_legacy_snapshot_special_cases():
     assert "lake_snapshots" not in DalConfig.model_fields
 
 
-def test_manifest_snapshot_fixed_contract_replays_offline(tmp_path, monkeypatch):
+@pytest.mark.parametrize("minute_snapshot", [False, True], ids=["receipt", "snapshot"])
+def test_manifest_snapshot_fixed_contract_replays_offline(tmp_path, monkeypatch, minute_snapshot):
     import joseph_dal
 
     monkeypatch.setattr(weight_stub.WeightStub, "decision_timing", "next_open")
@@ -631,7 +664,7 @@ def test_manifest_snapshot_fixed_contract_replays_offline(tmp_path, monkeypatch)
     plain.mkdir()
     baseline = ledger(run(plain, configure(plain, monkeypatch)[0]))
 
-    path, ref, pins = configure_bundle(tmp_path, monkeypatch)
+    path, ref, pins = configure_bundle(tmp_path, monkeypatch, minute_snapshot=minute_snapshot)
     digest_before = Path(ref.path).read_bytes()
 
     requests = []
@@ -641,7 +674,7 @@ def test_manifest_snapshot_fixed_contract_replays_offline(tmp_path, monkeypatch)
     def spy(request):
         result = original(request)
         requests.append(request)
-        for cap in (BAR, CAT, TERMS):
+        for cap in (BAR, CAT, TERMS, "future-bar-minute"):
             if cap in result.windows:
                 snapshot = result.provenance[cap].get("lake_snapshot")
                 if snapshot is not None:
@@ -670,16 +703,22 @@ def test_manifest_snapshot_fixed_contract_replays_offline(tmp_path, monkeypatch)
         assert request.authority is None
         assert not request.lake_snapshots
         assert not request.revisions and not request.replay_manifests
-    assert served == {cap: {pins[cap]} for cap in (BAR, CAT, TERMS)}
+    assert served == {cap: {pin} for cap, pin in pins.items()}
 
     prepared_demands = {
         cap: frozenset(cell for request in bundle_requests for cell in request.demands.get(cap, ()))
         for cap in (BAR, CAT, TERMS)
     }
     requests.clear()
+    served.clear()
     replayed = ledger(run(tmp_path, path, "manifest-run"))
     runtime_requests = [request for request in requests if request.manifest is not None]
     assert runtime_requests
+    if minute_snapshot:
+        minute_requests = [r for r in runtime_requests if "future-bar-minute" in r.demands]
+        assert minute_requests
+        assert all(r.demands["future-bar-minute"] for r in minute_requests)
+        assert served["future-bar-minute"] == {pins["future-bar-minute"]}
     runtime_demands = {
         cap: frozenset(
             cell for request in runtime_requests for cell in request.demands.get(cap, ())
