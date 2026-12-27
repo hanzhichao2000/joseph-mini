@@ -2759,3 +2759,122 @@ def test_split_rounding_to_zero_and_dividend_are_distinct(basket):
         for e in entries
         if e["entry_type"] in ("SPLIT_CASH", "DIVIDEND")
     ) == [("DIVIDEND", 1), ("SPLIT_CASH", 10)]
+
+
+def test_split_precedes_other_symbol_opening_fill_and_cancels_stale_order(basket, monkeypatch):
+    from joseph_mini.trading.position import PositionManager
+
+    observed = []
+    original = PositionManager.update
+
+    def capture(position_manager, fill, *args, **kwargs):
+        if fill.symbol == BASKET[1]:
+            holding = position_manager.get_position(BASKET[0])
+            observed.append((fill.timestamp.isoformat(), holding.quantity, holding.avg_price))
+        return original(position_manager, fill, *args, **kwargs)
+
+    monkeypatch.setattr(PositionManager, "update", capture)
+    decisions = {day: None for day in DAYS}
+    decisions[DAYS[0]] = [[BASKET[0], 0.5], [BASKET[1], 0.0]]
+    decisions[DAYS[1]] = [[BASKET[0], 0.0], [BASKET[1], 1.0]]
+    event = {
+        "split": 0.5,
+        "round_up": False,
+        "fractional_cash_price": 20,
+        "fractional_cash_payment": DAYS[3],
+        "fractional_cash_basis": "scenario",
+    }
+    prices = {(day, BASKET[0]): 10 if day in DAYS[:2] else 20 for day in DAYS}
+    rc, result, _ = basket(
+        decisions,
+        prices,
+        capital=2020,
+        bp=0,
+        events={(DAYS[2], BASKET[0]): event},
+        fill_timing="next_open",
+    )
+    assert rc == 0
+    tables = result.instances["strategy-1"].tables
+    orders = tables["orders"].to_pylist()
+    assert [(row["symbol"], row["side"], row["quantity"], row["status"]) for row in orders] == [
+        (BASKET[0], "BUY", 101, "FILLED"),
+        (BASKET[0], "SELL", 101, "CANCELLED"),
+        (BASKET[1], "BUY", 101, "FILLED"),
+    ]
+    assert orders[1]["reason"] == "share split invalidated outstanding quantity"
+    fills = tables["fills"].to_pylist()
+    assert [
+        (row["symbol"], row["fill_quantity"], row["fill_price"], row["timestamp"]) for row in fills
+    ] == [
+        (BASKET[0], 101, 10, "2024-12-31T09:30:00"),
+        (BASKET[1], 101, 10, "2025-01-02T09:30:00"),
+    ]
+    assert observed == [("2025-01-02T09:30:00", 50, 20)]
+    positions = [
+        row for row in tables["positions"].to_pylist() if str(row["trading_date"]) == DAYS[2]
+    ]
+    assert [(row["symbol"], row["quantity"], row["avg_price"]) for row in positions] == [
+        (BASKET[0], 50, 20),
+        (BASKET[1], 101, 10),
+    ]
+    ledger = tables["ledger"].to_pylist()
+    purchase = next(
+        row
+        for row in ledger
+        if row["source_id"] == fills[1]["fill_id"] and row["entry_type"] == "TRADE_VALUE"
+    )
+    assert (purchase["timestamp"], purchase["amount"], purchase["balance_after"]) == (
+        fills[1]["timestamp"],
+        -1010,
+        0,
+    )
+    assert [
+        (row["symbol"], row["amount"]) for row in ledger if row["entry_type"] == "SPLIT_CASH"
+    ] == [(BASKET[0], 10)]
+    daily = tables["daily"].to_pylist()
+    assert (
+        daily[2]["positions_value"],
+        daily[2]["receivable"],
+        daily[2]["cash"],
+        daily[2]["equity"],
+    ) == (2010, 10, 0, 2020)
+    actions = json.loads(daily[2]["corporate_actions"])
+    assert [(a["action"], a["units"], a.get("amount"), a.get("new_units")) for a in actions] == [
+        ("split_cash_accrued", 0.5, 10, None),
+        ("conversion", 101, None, 50),
+    ]
+    assert (daily[3]["receivable"], daily[3]["cash"], daily[3]["equity"]) == (0, 10, 2020)
+
+
+def test_split_same_symbol_purchase_does_not_share_entitlement(basket):
+    decisions = {day: None for day in DAYS}
+    decisions[DAYS[0]] = [[BASKET[0], 0.5], [BASKET[1], 0.0]]
+    decisions[DAYS[1]] = [[BASKET[0], 1.0], [BASKET[1], 0.0]]
+    event = {
+        "split": 0.5,
+        "round_up": False,
+        "fractional_cash_price": 20,
+        "fractional_cash_payment": DAYS[2],
+        "fractional_cash_basis": "scenario",
+    }
+    prices = {(day, BASKET[0]): 10 if day == DAYS[0] else 20 for day in DAYS}
+    rc, result, captured = basket(
+        decisions,
+        prices,
+        capital=2020,
+        bp=0,
+        events={(DAYS[1], BASKET[0]): event},
+        fill_timing="same_close",
+    )
+    assert rc == 0
+    fills = result.instances["strategy-1"].tables["fills"].to_pylist()
+    assert [(row["fill_quantity"], row["fill_price"], row["timestamp"]) for row in fills] == [
+        (101, 10, "2024-12-30T16:00:00"),
+        (50, 20, "2024-12-31T16:00:00"),
+    ]
+    day = captured[1][1]
+    assert (day.positions[0].quantity, day.receivables) == (100, 10)
+    assert [(a["action"], a["units"]) for a in day.corporate_actions] == [
+        ("split_cash_accrued", 0.5),
+        ("conversion", 101),
+    ]
