@@ -93,6 +93,7 @@ def test_contract_day_projection_scopes_physical_cells(monkeypatch):
         "close": 12,
         "volume": 100,
         "open_interest": 250,
+        "timestamp": "2025-01-03T07:00:00+00:00",
         "known_at": "2025-01-03T01:00:00+00:00",
     }
     opened = []
@@ -1360,7 +1361,7 @@ def test_49_selector_native_contract_rows_preflight_and_read(tmp_path, monkeypat
             "subject": cell.symbol,
             "symbol": cell.symbol,
             "timestamp": shanghai(str(cell.day), "15:00"),
-            "known_at": shanghai(str(cell.day), "17:00"),
+            "known_at": shanghai(str(cell.day), "15:00"),
             "open": 10.0,
             "high": 100.0,
             "low": 9.0,

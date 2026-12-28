@@ -241,6 +241,23 @@ of `joseph-trading-gw`. An id that is not installed fails before any data is rea
 record names the gateway that was attached. Mini imports the gateway host only: the bar plugin is
 a dependency so that the default is installed, and a test fails on any import of a plugin.
 
+For daily futures weight execution at `next_close`, a `future-bar` decision clock and a daily
+bar gateway must be declared. Provide an explicit timezone-aware `decision_cutoffs` entry for
+each session whose clock demand is a product; the value is an admission upper bound, while the
+actual decision follows the admitted event time. Execution uses the next session's physical
+contract close only when its row is available by the close. Missing or late data fails the run.
+This daily timing does not enable minute `next_close` execution.
+
+By default, the existing `dal.sources` priority list retains its ordinary single-source behavior.
+When decisions and executions need distinct daily-bar sources, explicitly set
+`dal.future_bar_roles: {decision: <provider>, execution: <provider>}` and list exactly those two
+distinct providers under `dal.sources.future-bar`. The decision and execution admissions use
+separate source bindings and caches; order in the source list does not choose a role. The dual
+source mode currently supports futures host strategies at daily `next_close` only. It rejects
+fixed input pins and manifests until each role can bind its own authenticated input version;
+ordinary single-source pinned and manifest inputs retain their existing behavior.
+
+
 How orders travel:
 
 - The engine admits an order once, at its decision, and submits it to the gateway; it never

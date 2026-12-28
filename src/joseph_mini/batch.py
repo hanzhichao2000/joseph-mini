@@ -1156,8 +1156,12 @@ def _run_batch(
                 manifests[capability] = manifest
             except (OSError, TypeError, ValueError) as exc:
                 raise BatchError(f"invalid DAL replay manifest for {capability}") from exc
+        decision_config = config
+        if config.dal.future_bar_roles is not None:
+            decision_config = config.model_copy(deep=True)
+            decision_config.dal.sources[FUTURE_BAR] = [config.dal.future_bar_roles["decision"]]
         admission_cache = AdmissionState(
-            config=config,
+            config=decision_config,
             providers=providers,
             base_dir=base_dir,
             cache_dir=cache,
@@ -1266,6 +1270,10 @@ def _run_batch(
                 if timing is None:
                     raise BatchError("futures require explicit decision timing")
                 validate_strategy(config, strategy, declaration, timing)
+            if config.dal.future_bar_roles is not None and (
+                not isinstance(strategy, FuturesHost) or timing != "next_close"
+            ):
+                raise BatchError("dual-source future-bar requires a futures host at next_close")
             validated.append(
                 (entry.klass, strategy, declaration, _DecisionSettings(timing, callback))
             )

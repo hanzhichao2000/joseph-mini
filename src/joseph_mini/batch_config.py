@@ -705,6 +705,7 @@ class DalConfig(BaseModel):
     )
     research_futures_catalog: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     sources: dict[Name, Annotated[list[Name], Field(min_length=1)]] = Field(min_length=1)
+    future_bar_roles: dict[str, Name] | None = Field(default=None, exclude_if=lambda v: v is None)
     cache_dir: Path | None = None
     corporate_actions: CorporateActionsConfig | None = Field(
         default=None, exclude_if=lambda v: v is None
@@ -723,6 +724,22 @@ class DalConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_sources(self) -> Self:
+        if self.future_bar_roles is not None:
+            roles = self.future_bar_roles
+            if set(roles) != {"decision", "execution"} or roles["decision"] == roles["execution"]:
+                raise ConfigError(
+                    "future-bar roles require distinct decision and execution sources"
+                )
+            configured = self.sources.get(FUTURE_BAR, [])
+            if len(configured) != 2 or set(configured) != set(roles.values()):
+                raise ConfigError("future-bar roles must uniquely match configured sources")
+            if (
+                self.manifest is not None
+                or self.revisions
+                or self.replay_manifests
+                or self.expected_records
+            ):
+                raise ConfigError("dual-source future-bar pins require role-bound manifests")
         if self.research_futures_catalog and (
             self.manifest is None or self.research_inputs is None
         ):
@@ -839,6 +856,7 @@ class BatchConfig(BaseModel):
     execution_params: dict[str, Any] = Field(default_factory=dict)
     order_owner: str = "mini-reference"
     required_execution_features: tuple[str, ...] = ()
+    decision_cutoffs: dict[date, datetime] | None = Field(default=None, exclude_if=_unset)
     settlement_cutoffs: dict[date, datetime] | None = None
     session_close: dict[date, datetime] | None = None
     trading_sessions: TradingSessionsConfig | None = Field(default=None, exclude_if=_unset)
@@ -881,13 +899,15 @@ class BatchConfig(BaseModel):
         finally:
             _DECLARED_CAPABILITIES.reset(token)
 
-    @field_validator("settlement_cutoffs", "session_close")
+    @field_validator("decision_cutoffs", "settlement_cutoffs", "session_close")
     @classmethod
     def check_settlement_cutoffs(
         cls, value: dict[date, datetime] | None
     ) -> dict[date, datetime] | None:
         if value is not None and any(stamp.utcoffset() is None for stamp in value.values()):
-            raise ValueError("settlement cutoffs and session closes must be timezone-aware")
+            raise ValueError(
+                "decision and settlement cutoffs and session closes must be timezone-aware"
+            )
         return value
 
     @field_validator("start", "end", mode="before")
