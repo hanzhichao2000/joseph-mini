@@ -1048,6 +1048,15 @@ def run_batch(
         )
 
 
+def _research_roster_cutoff(
+    clocks: Mapping[date, datetime], day: date, enabled: bool
+) -> datetime | None:
+    cutoff = clocks.get(day)
+    if enabled and cutoff is None:
+        raise BatchError(f"missing decision clock for research catalog on {day}")
+    return cutoff
+
+
 def _run_batch(
     config: BatchConfig,
     *,
@@ -1484,6 +1493,41 @@ def _run_batch(
                         )
                     minute_interval = framework_minute_interval(declaration.clock, strategy_cells)
                     framework_minutes: list[CoverageCell] = []
+                    research_clocks: dict[date, datetime] = {}
+                    if (
+                        uses_selector
+                        and config.dal.research_futures_catalog
+                        and config.dal.manifest is not None
+                    ):
+                        clock_cells = strategy_cells[declaration.clock]
+                        _, clock_result = admission_cache.admit_cached(
+                            declaration.clock,
+                            clock_cells,
+                            work_dir=Path(temp) / "research-clock" / str(len(instances)),
+                            cache_dir=cache,
+                            context=admission_cache.bar_context(clock_cells, history),
+                        )
+                        with closing(
+                            _merged_events(declaration.clock, clock_result, clock_cells)
+                        ) as stream:
+                            for stamp, row in stream:
+                                if isinstance(row, Mapping):
+                                    day = _record_date(row.get("day"))
+                                    if day in sessions and stamp.utcoffset() is not None:
+                                        research_clocks[day] = min(
+                                            research_clocks.get(day, stamp), stamp
+                                        )
+                        for session in sessions:
+                            if session not in research_clocks:
+                                raise BatchError(
+                                    f"missing decision clock for research catalog on {session}"
+                                )
+                        # Only declared warmup dates may use the first decision's clock.
+                        if sessions:
+                            first_session = sessions[0]
+                            for warmup_day in getattr(strategy, "warmup_dates", ()):
+                                if warmup_day < first_session:
+                                    research_clocks[warmup_day] = research_clocks[first_session]
                     framework_history = history
                     fixed_minute = (
                         not uses_selector
@@ -1549,6 +1593,11 @@ def _run_batch(
                                     (product,),
                                     work_dir=Path(temp) / "plan-catalog" / cell.day.isoformat(),
                                     cache_dir=cache,
+                                    cutoff=_research_roster_cutoff(
+                                        research_clocks,
+                                        cell.day,
+                                        config.dal.research_futures_catalog,
+                                    ),
                                 ).get(product, set())
                                 for symbol in sorted(roster):
                                     demands.setdefault(CONTRACT_DAY, set()).add(
@@ -1832,7 +1881,7 @@ def _run_batch(
                 catalog_cells = _selector_catalog_cells(
                     strategy, config, universe_plugins, previous
                 )
-                if catalog_cells:
+                if catalog_cells and not config.dal.research_futures_catalog:
                     admission_cache.admit_cached(
                         FUTURE_CONTRACT_CATALOG,
                         catalog_cells,
@@ -1914,6 +1963,7 @@ def _run_batch(
                         futures_terms=(
                             prepare_costs.get(index)
                             if isinstance(instance.strategy, FuturesHost)
+                            or callable(getattr(prepare_costs.get(index), "admit_day", None))
                             else None
                         ),
                     )

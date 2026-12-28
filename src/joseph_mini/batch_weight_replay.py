@@ -251,6 +251,23 @@ def resolve_with_cutoff_fallback(
         return resolve_at(session_cutoff)
 
 
+def _research_selector_cutoff(
+    day: date,
+    sessions: Sequence[date],
+    warmup_dates: Iterable[date],
+    day_cutoffs: Mapping[date, datetime | None] | None,
+) -> datetime:
+    cutoff = day_cutoffs.get(day) if day_cutoffs is not None else None
+    if day in warmup_dates and day < sessions[0]:
+        cutoff = day_cutoffs.get(sessions[0]) if day_cutoffs is not None else None
+    if cutoff is None or cutoff.utcoffset() is None:
+        raise SelectorPrepareError(
+            f"missing decision clock for research catalog on {day}",
+            stage_status="unresolved",
+        )
+    return cutoff
+
+
 def _prepare_clock_cutoffs(
     instances: Sequence[Any],
     admission_cache: AdmissionState,
@@ -291,7 +308,11 @@ def _prepare_clock_cutoffs(
                                 if _trading_day(row.get("day"), clock) == day:
                                     cutoff = stamp
                                     break
-                            elif cutoff is None:
+                            elif cutoff is None and not getattr(
+                                getattr(getattr(admission_cache, "config", None), "dal", None),
+                                "research_futures_catalog",
+                                False,
+                            ):
                                 cutoff = stamp
                 except BatchError as exc:
                     raise SelectorPrepareError(str(exc), stage_status="unresolved") from exc
@@ -299,7 +320,15 @@ def _prepare_clock_cutoffs(
                     raise SelectorPrepareError(
                         f"clock stream decoding failed on {day}", stage_status="unresolved"
                     ) from exc
-            if (daily_open or daily_close) and cutoff is None:
+            if (
+                daily_open
+                or daily_close
+                or getattr(
+                    getattr(getattr(admission_cache, "config", None), "dal", None),
+                    "research_futures_catalog",
+                    False,
+                )
+            ) and (cutoff is None or cutoff.utcoffset() is None):
                 raise SelectorPrepareError(
                     f"missing daily decision clock on {day}", stage_status="unresolved"
                 )
@@ -888,6 +917,10 @@ def prepare_selector_coverage(
             raise SelectorPrepareError("a weight strategy requires a previous trading session")
         previous_day = calendar[index - 1]
         initial_cutoff = day_cutoffs.get(day) if day_cutoffs is not None else None
+        if getattr(config.dal, "research_futures_catalog", False):
+            initial_cutoff = _research_selector_cutoff(
+                day, days, getattr(strategy, "warmup_dates", ()), day_cutoffs
+            )
 
         def resolve_at(
             stamp: datetime, day: date = day, previous_day: date = previous_day
@@ -963,12 +996,23 @@ def prepare_selector_coverage(
         roster: dict[str, set[str]] = {}
         member_terms = callable(getattr(futures_terms, "admit_day", None))
         if (do_t_catalog_check or is_physical_path) and not member_terms:
+            roster_cutoff = None
+            if getattr(config.dal, "research_futures_catalog", False):
+                roster_cutoff = min(
+                    (
+                        snapshot.cutoff
+                        for (snapshot_day, _), snapshot in local_replay._selector_snapshots.items()
+                        if snapshot_day == day
+                    ),
+                    default=None,
+                )
             try:
                 roster = admission_cache.catalog_roster(
                     day,
                     roster_products,
                     work_dir=work_root / day.isoformat() / "t-catalog",
                     cache_dir=cache,
+                    cutoff=roster_cutoff,
                 )
             except BatchError as exc:
                 raise SelectorPrepareError(str(exc), stage_status="unresolved") from exc
@@ -988,6 +1032,7 @@ def prepare_selector_coverage(
                             "T-dated catalog binding"
                         )
 
+        research_member_contracts: set[str] = set()
         if futures_terms is not None:
             listed_today = set().union(*roster.values()) if roster else set()
             previously_selected = {
@@ -1008,7 +1053,25 @@ def prepare_selector_coverage(
             if member_terms and needed and cutoffs:
                 futures_terms.admit_day(day, needed, min(cutoffs))
             _validate_host_prepare_terms(futures_terms, day, needed, cutoffs)
+            if member_terms and getattr(config.dal, "research_futures_catalog", False):
+                research_member_contracts = needed
 
+        if research_member_contracts and not is_physical_path:
+            cells = {
+                CoverageCell(CONTRACT_BARS, day, contract, instance.minute_interval)
+                for contract in research_member_contracts
+            }
+            try:
+                admission_cache.admit_cached(
+                    CONTRACT_BARS,
+                    cells,
+                    work_dir=work_root / day.isoformat() / "physical",
+                    cache_dir=cache,
+                    allow_manifest_subset=True,
+                    context=admission_cache.bar_context(cells, calendar),
+                )
+            except BatchError as exc:
+                raise SelectorPrepareError(str(exc), stage_status="unresolved") from exc
         if is_physical_path:
             listed_today = set().union(*roster.values()) if roster else set()
             previously_selected = {
@@ -1018,7 +1081,10 @@ def prepare_selector_coverage(
                 for contract in contracts
             }
             physical_contracts = sorted(
-                selected_today | (previously_selected & listed_today) | set(prepare_coverage)
+                selected_today
+                | (previously_selected & listed_today)
+                | set(prepare_coverage)
+                | research_member_contracts
             )
             physical_cells = {
                 (capability, day, contract)

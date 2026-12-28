@@ -13,7 +13,8 @@ import re
 from collections.abc import Iterable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field, replace
-from datetime import date
+from datetime import date, datetime
+from inspect import signature
 from pathlib import Path
 from typing import Any, Literal
 
@@ -361,6 +362,7 @@ class AdmissionState:
         *,
         work_dir: Path,
         cache_dir: Any = _UNSET,
+        cutoff: datetime | None = None,
     ) -> dict[str, set[str]]:
         """Physical contracts listed by the T-dated catalog, by product."""
         from joseph_mini.batch import _merged_events
@@ -373,6 +375,11 @@ class AdmissionState:
             work_dir=work_dir,
             cache_dir=cache_dir,
             allow_manifest_subset=True,
+            context=(
+                self.context_for({day}, instrument_kind="futures", cutoff=cutoff)
+                if cutoff is not None
+                else None
+            ),
         )
         roster: dict[str, set[str]] = {product: set() for product in products}
         try:
@@ -556,6 +563,27 @@ class AdmissionState:
         member_options: dict[str, Any] = (
             {"physical_member_demands": physical_member_demands} if physical_member_demands else {}
         )
+        if getattr(self.config.dal, "research_futures_catalog", False) and (
+            FUTURE_CONTRACT_CATALOG in demands or physical_member_demands
+        ):
+            if bundle is None or read_policy != "strict_local":
+                raise AdmissionError("research futures catalog requires a fixed manifest")
+            if context is None or context.instrument_kind != "futures":
+                raise AdmissionError("research futures catalog requires a futures decision context")
+            cutoff = (
+                min(member.cutoff for member in physical_member_demands)
+                if physical_member_demands
+                else context.cutoff
+            )
+            if cutoff is None or cutoff.utcoffset() is None:
+                raise AdmissionError(
+                    "research futures catalog requires a timezone-aware decision clock"
+                )
+            if "research_catalog_cutoff" not in signature(AdmissionRequest).parameters:
+                raise AdmissionError(
+                    "installed DAL does not support research futures catalog admission"
+                )
+            member_options["research_catalog_cutoff"] = cutoff
         return AdmissionRequest(
             manifest=bundle.reference() if bundle is not None else None,
             demands=demands,

@@ -1458,3 +1458,325 @@ def test_fixed_minute_bundle_distinguishes_signal_and_execution_history(
     else:
         assert "fixed scope mismatch" in str(report["error"])
         assert (minute if missing == "signal" else BAR) in str(report["error"])
+
+
+def test_research_fixed_terms_use_member_admission_at_day_clock(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch_futures_v2
+
+    day = date(2025, 1, 2)
+    cutoff = datetime.fromisoformat(shanghai(day.isoformat(), "10:00"))
+    opening = datetime.fromisoformat(shanghai(day.isoformat(), "09:30"))
+    symbol = "CFFEX.IF9901"
+    planned = SimpleNamespace(
+        strategy=SimpleNamespace(primary_instrument=symbol, additional_instruments=()),
+        declaration=object(),
+        settings=SimpleNamespace(timing="next_open"),
+    )
+    state = SimpleNamespace(
+        config=SimpleNamespace(
+            dal=SimpleNamespace(research_futures_catalog=True, manifest=object())
+        )
+    )
+    observed = []
+
+    class Terms:
+        def __init__(self, *args):
+            pass
+
+        def admit_day(self, target_day, symbols, clock):
+            observed.append((target_day, symbols, clock))
+
+    monkeypatch.setattr(batch_futures_v2, "_overnight_opens", lambda *args: {day: opening})
+    monkeypatch.setattr(batch_futures_v2, "_HostMemberTerms", Terms)
+    batch_futures_v2.admit_terms(
+        planned,
+        "speculative",
+        state,
+        tmp_path,
+        None,
+        [],
+        {day: cutoff},
+        {CoverageCell(TERMS, day, None)},
+    )
+    assert observed == [(day, {symbol}, cutoff)]
+    with pytest.raises(BatchError, match="missing decision clock"):
+        batch_futures_v2.admit_terms(
+            planned,
+            "speculative",
+            state,
+            tmp_path,
+            None,
+            [],
+            {day: None},
+            {CoverageCell(TERMS, day, None)},
+        )
+
+
+def test_research_selector_defers_terms_until_members_are_selected(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch_futures_v2
+
+    selector = "CFFEX.IF@1"
+    planned = SimpleNamespace(
+        strategy=SimpleNamespace(primary_instrument=selector, additional_instruments=()),
+    )
+    state = SimpleNamespace(
+        config=SimpleNamespace(
+            dal=SimpleNamespace(research_futures_catalog=True, manifest=object())
+        )
+    )
+    sentinel = object()
+    monkeypatch.setattr(batch_futures_v2, "_HostMemberTerms", lambda *args: sentinel)
+    day = date(2025, 1, 2)
+    assert (
+        batch_futures_v2.admit_terms(
+            planned,
+            "speculative",
+            state,
+            tmp_path,
+            None,
+            [],
+            {day: None},
+            {CoverageCell(TERMS, day, None)},
+        )
+        is sentinel
+    )
+
+
+def _research_three_session_bundle(tmp_path, monkeypatch, *, selector):
+    """Build an isolated bundle with three formal sessions and one warm-up session."""
+    import sys
+
+    from test_batch_weights import rows as original_rows
+
+    from joseph_mini.batch import run_batch
+
+    monkeypatch.setattr(weight_stub.WeightStub, "decision_timing", "next_open")
+
+    def three_session_rows():
+        data = original_rows()
+        for capability in ("example-bars", "future-bar-minute"):
+            data[capability] += [
+                json.loads(json.dumps(row).replace("2025-01-03", "2025-01-06"))
+                for row in data[capability]
+                if row["day"] == "2025-01-03"
+            ]
+        template = data["trading-calendar"][-1]
+        for day in ("2025-01-04", "2025-01-05", "2025-01-06"):
+            row = json.loads(json.dumps(template).replace("2025-01-03", day))
+            row["is_trading"] = day == "2025-01-06"
+            data["trading-calendar"].append(row)
+        return data
+
+    def batch(root, path, prepare_only=False):
+        return run_batch(
+            load_config(path, start="2025-01-02", end="2025-01-06"),
+            base_dir=root / "clock-work",
+            output=None if prepare_only else root / "clock-out",
+            date_source="cli",
+            prepare_only=prepare_only,
+        )
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "rows", three_session_rows)
+    monkeypatch.setattr(module, "_prepare", lambda root, path: batch(root, path, True))
+    monkeypatch.setattr(module, "run", batch)
+    days = (date(2024, 12, 31), date(2025, 1, 2), date(2025, 1, 3), date(2025, 1, 6))
+    path, _, _ = configure_bundle(
+        tmp_path,
+        monkeypatch,
+        minute_snapshot=True,
+        days={capability: days for capability in (BAR, CAT, TERMS, "future-bar-minute")},
+    )
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    doc["dal"]["research_inputs"] = {
+        "source": "synthetic",
+        "reason": "synthetic",
+        "scope": "catalog",
+        "manifest_sha256": doc["dal"]["manifest"]["sha256"],
+    }
+    doc["dal"]["research_futures_catalog"] = True
+    if selector:
+        doc["strategies"][0]["params"].pop("primary_instrument")
+        doc["strategies"][0]["params"].pop("products")
+        doc["universe"] = {
+            "symbols": [{"symbol": "CFFEX.IF@1"}],
+            "filters": {"futures": {"min_volume": 0}},
+        }
+        monkeypatch.setattr(
+            weight_stub.WeightStub,
+            "demands",
+            lambda self, start, end: [
+                CoverageCell("example-bars", day, "IF") for day in self.sessions
+            ],
+        )
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    return path, batch
+
+
+@pytest.mark.parametrize("selector", [False, True], ids=["fixed", "selector"])
+@pytest.mark.parametrize("missing", ["2025-01-02", "2025-01-03", "2025-01-06"])
+def test_research_batch_rejects_missing_session_clock_without_results(
+    tmp_path, monkeypatch, selector, missing
+):
+    from contextlib import closing
+
+    import joseph_mini.batch as batch_module
+
+    path, batch = _research_three_session_bundle(tmp_path, monkeypatch, selector=selector)
+    original = batch_module._merged_events
+    removed = []
+
+    def clock_without_day(capability, *args):
+        with closing(original(capability, *args)) as stream:
+            for stamp, row in stream:
+                if capability == "example-bars" and str(row.get("day")) == missing:
+                    removed.append(stamp)
+                    continue
+                yield stamp, row
+
+    monkeypatch.setattr(batch_module, "_merged_events", clock_without_day)
+    with pytest.raises(BatchError, match=f"missing .*decision clock.*{missing}"):
+        batch(tmp_path, path)
+    assert removed
+    output = tmp_path / "clock-out"
+    assert not (output / "run.json").exists()
+    assert not (output / "manifest.json").exists()
+    assert not [p for p in output.rglob("*") if p.is_file() and p.name != ".batch-incomplete"]
+
+
+def test_research_selector_batch_binds_declared_warmup_to_first_decision(tmp_path, monkeypatch):
+    from joseph_mini.batch_admission import AdmissionState
+
+    path, batch = _research_three_session_bundle(tmp_path, monkeypatch, selector=True)
+    seen = []
+
+    def capture_roster(self, day, products, *, work_dir, cache_dir, cutoff):
+        seen.append((day, cutoff))
+        raise BatchError("synthetic roster cutoff captured")
+
+    monkeypatch.setattr(AdmissionState, "catalog_roster", capture_roster)
+    with pytest.raises(BatchError, match="synthetic roster cutoff captured"):
+        batch(tmp_path, path)
+    assert seen == [(date(2024, 12, 31), datetime.fromisoformat(shanghai("2025-01-02", "09:35")))]
+
+
+@pytest.mark.parametrize("research", [False, True], ids=["default", "research"])
+@pytest.mark.parametrize(
+    ("timing", "missing_capability"),
+    [
+        ("same_close", None),
+        ("same_close", "future-bar-minute"),
+        ("next_open", None),
+        ("next_open", "daily-signal"),
+        ("next_open", "futures_open"),
+        ("next_close", None),
+        ("next_close", "future-bar"),
+    ],
+)
+def test_research_prepare_roll_admits_held_contract_market_inputs(
+    tmp_path, monkeypatch, research, timing, missing_capability
+):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch_weight_replay as replay
+    from joseph_mini.batch_futures_v2 import _HostMemberTerms
+    from joseph_mini.daily_futures import OPEN_CAPABILITY
+
+    previous, first, roll = date(2024, 12, 31), date(2025, 1, 2), date(2025, 1, 3)
+    old, new = "CFFEX.IF2502", "CFFEX.IF2503"
+    strategy = SimpleNamespace(
+        sessions=[first, roll],
+        warmup_dates=[previous],
+        primary_instrument="CFFEX.IF@1",
+        products=("CFFEX.IF",),
+        timezone="Asia/Shanghai",
+    )
+    instance = SimpleNamespace(
+        strategy=strategy,
+        declaration=SimpleNamespace(clock="daily-signal", lookback_sessions=0),
+        security=None,
+        settings=SimpleNamespace(timing=timing),
+        daily_clock=timing != "same_close",
+        minute_interval=5,
+        strategy_cells={},
+        expiry_schedule={},
+    )
+    config = SimpleNamespace(
+        dal=SimpleNamespace(research_futures_catalog=research),
+        settlement_cutoffs=None,
+        session_close=None,
+    )
+    market_cells = []
+    member_days = []
+
+    class State:
+        def __init__(self):
+            self.manifests = {}
+
+        def bar_context(self, cells, calendar):
+            assert all(cell.interval == instance.minute_interval for cell in cells)
+
+        def admit_cached(self, capability, cells, **kwargs):
+            for cell in cells:
+                market_cells.append((capability, cell.day, cell.symbol))
+                if capability == missing_capability and cell.day == roll and cell.symbol == old:
+                    raise BatchError(f"synthetic missing {capability} for {old} on {roll}")
+            return "synthetic", None
+
+    class MemberTerms(_HostMemberTerms):
+        def __init__(self):
+            self._prepared_maturities = {}
+
+        def admit_day(self, day, symbols, cutoff):
+            member_days.append((day, set(symbols)))
+            for symbol in symbols:
+                first_day = self._prepared_maturities.get(symbol, (day, day))[0]
+                self._prepared_maturities[symbol] = (first_day, date(2025, 2, 21))
+
+        def validate(self, day, symbol, cutoff):
+            return {}
+
+    def resolve(replay_instance, day, previous_day, cutoff, selector, *args):
+        snapshot = SimpleNamespace(contract=old if day == first else new, cutoff=cutoff)
+        replay_instance._selector_snapshots[(day, selector)] = snapshot
+        return snapshot
+
+    monkeypatch.setattr(
+        replay, "_admit_selector_inputs", lambda *args, **kwargs: (None, {}, {}, ())
+    )
+    monkeypatch.setattr(replay, "_resolve_snapshot", resolve)
+    cutoffs = {
+        day: datetime.fromisoformat(shanghai(day.isoformat(), "10:00")) for day in (first, roll)
+    }
+
+    def prepare():
+        replay.prepare_selector_coverage(
+            config,
+            instance,
+            instance_id="strategy",
+            day_cutoffs=cutoffs,
+            work_dir=tmp_path,
+            admission_cache=State(),
+            universe_plugins={},
+            cache=None,
+            futures_terms=MemberTerms(),
+        )
+
+    if research and missing_capability:
+        with pytest.raises(replay.SelectorPrepareError, match="synthetic missing"):
+            prepare()
+    else:
+        prepare()
+    assert member_days == [(first, {old}), (roll, {old, new})]
+    if timing == "same_close":
+        assert (("future-bar-minute", roll, old) in market_cells) is research
+    elif timing == "next_close":
+        assert ((BAR, roll, old) in market_cells) is research
+    else:
+        assert (("daily-signal", roll, old) in market_cells) is research
+        if missing_capability != "daily-signal" or not research:
+            assert ((OPEN_CAPABILITY, roll, old) in market_cells) is research

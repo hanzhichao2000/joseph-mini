@@ -264,3 +264,48 @@ def test_fill_margin_uses_fill_cutoff_before_later_revision(timing):
     assert plan.fill_margin_rates[SYMBOL].short == pytest.approx(0.12)
     assert plan.margin_rates[SYMBOL].long == pytest.approx(0.3)
     assert plan.margin_rates[SYMBOL].short == pytest.approx(0.32)
+
+
+@candidate
+def test_research_proof_is_forwarded_for_validation_and_cost():
+    catalog, terms = rows()
+    catalog["listing_date"] = None
+    book = FuturesTerms([catalog], [terms], "speculative", opening_cutoffs={(D, SYMBOL): STAMP})
+    proof = object()
+    book._member_proofs[(D, SYMBOL)] = proof
+    seen = []
+
+    def lookup(catalog_rows, term_rows, *, symbol, day, cutoff, account, member_proof):
+        seen.append((catalog_rows, term_rows, symbol, day, cutoff, account, member_proof))
+        return terms | {"multiplier": 10, "tick_size": 0.2}
+
+    book._lookup = lookup
+    book.validate(D, SYMBOL, STAMP + timedelta(minutes=1))
+    book.cost(SYMBOL, D, STAMP + timedelta(minutes=2))
+    assert len(seen) == 2
+    assert all(item[0] == () and item[4] == STAMP and item[6] is proof for item in seen)
+    book._lookup = lambda catalog, terms, **kwargs: {}
+    with pytest.raises(ValueError, match="does not support research member proof"):
+        book.validate(D, SYMBOL, STAMP)
+
+
+@candidate
+def test_research_proof_is_retained_when_matching_terms_revision():
+    catalog, terms = rows()
+    catalog["listing_date"] = None
+    late = dict(terms, known_at=(STAMP + timedelta(minutes=1)).isoformat())
+    book = FuturesTerms([catalog], [late, terms], "speculative")
+    proof = object()
+    book._member_proofs[(D, SYMBOL)] = proof
+    calls = []
+
+    def lookup(catalog_rows, term_rows, *, symbol, day, cutoff, account, member_proof):
+        calls.append((catalog_rows, member_proof, len(term_rows)))
+        visible = [row for row in term_rows if datetime.fromisoformat(row["known_at"]) <= cutoff]
+        if len(visible) != 1:
+            raise ValueError("expected one visible term")
+        return visible[0] | {"multiplier": 10, "tick_size": 0.2}
+
+    book._lookup = lookup
+    assert book.cost(SYMBOL, D, STAMP).known_at == STAMP
+    assert calls == [((), proof, 2), ((), proof, 1), ((), proof, 1)]

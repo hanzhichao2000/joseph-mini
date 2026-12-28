@@ -703,6 +703,7 @@ class DalConfig(BaseModel):
     research_inputs: ResearchInputsConfig | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    research_futures_catalog: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     sources: dict[Name, Annotated[list[Name], Field(min_length=1)]] = Field(min_length=1)
     cache_dir: Path | None = None
     corporate_actions: CorporateActionsConfig | None = Field(
@@ -722,6 +723,12 @@ class DalConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_sources(self) -> Self:
+        if self.research_futures_catalog and (
+            self.manifest is None or self.research_inputs is None
+        ):
+            raise ConfigError(
+                "dal.research_futures_catalog requires a bound research input manifest"
+            )
         if self.research_inputs is not None and (
             self.manifest is None
             or self.research_inputs.manifest_sha256.lower() != self.manifest.sha256.lower()

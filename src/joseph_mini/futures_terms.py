@@ -4,6 +4,7 @@ from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from datetime import date, datetime
 from importlib import import_module
+from inspect import signature
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -88,6 +89,7 @@ class FuturesTerms:
         self._opening_cutoffs = dict(opening_cutoffs or {})
         self._catalog = _index(catalog_rows)
         self._terms = _index(terms_rows)
+        self._member_proofs: dict[tuple[date, str], Any] = {}
 
     def _resolve(self, day: date, symbol: str, cutoff: datetime) -> tuple[dict[str, Any], datetime]:
         # Session terms must already be known at the first possible overnight fill,
@@ -98,14 +100,23 @@ class FuturesTerms:
         catalogs = self._catalog.get((day, symbol), [])
         terms = self._terms.get((day, symbol), [])
         kwargs = {"symbol": symbol, "day": day, "cutoff": cutoff, "account": self._account}
-        fields: dict[str, Any] = self._lookup(catalogs, terms, **kwargs)
+        proof = self._member_proofs.get((day, symbol))
+        if proof is not None:
+            if "member_proof" not in signature(self._lookup).parameters:
+                raise ValueError("installed DAL does not support research member proof validation")
+            fields: dict[str, Any] = self._lookup((), terms, member_proof=proof, **kwargs)
+        else:
+            fields = self._lookup(catalogs, terms, **kwargs)
         # DAL returns the values only. Identify the same unique pair for its original
         # availability clocks when later revisions are present.
         for catalog in catalogs:
             for term in terms:
                 if len(catalogs) > 1 or len(terms) > 1:
                     try:
-                        self._lookup([catalog], [term], **kwargs)
+                        if proof is not None:
+                            self._lookup((), [term], member_proof=proof, **kwargs)
+                        else:
+                            self._lookup([catalog], [term], **kwargs)
                     except ValueError:
                         continue
                 return fields, _known_at((catalog, term), fields)
