@@ -11,10 +11,12 @@ import hashlib
 import json
 import tempfile
 from datetime import date
+from functools import partial
 from pathlib import Path
 
 import weight_stub
 import yaml
+from joseph_dal import row_registration
 from test_batch_next_open import NextOpenStub, engine_bar, engine_day, make_engine, sparse
 from test_batch_universe_wiring import (
     _activate_selector_fixture,
@@ -31,7 +33,18 @@ ROOT = Path(__file__).resolve().parents[1]
 OLD, NEW, OTHER = "CFFEX.IF2502", "CFFEX.IH2502", "CFFEX.IC2502"
 
 
+def _pin_receipt_week(monkeypatch):
+    # DAL includes the closed-week boundary in revision IDs. Keep the fixture's
+    # original UTC Monday so replay hashes do not drift with the test runner's date.
+    monkeypatch.setattr(
+        row_registration,
+        "register_row_provider",
+        partial(row_registration.register_row_provider, week=lambda: date(2026, 12, 21)),
+    )
+
+
 def example_same_close(tmp_path, monkeypatch):
+    _pin_receipt_week(monkeypatch)
     example = ROOT / "examples" / "batch-fixture"
     monkeypatch.syspath_prepend(str(example))
     monkeypatch.setenv("JOSEPH_BATCH_FIXTURE_DATA", str(example / "rows.json"))
@@ -366,6 +379,8 @@ def capture(tmp_path, monkeypatch):
         path = tmp_path / name
         path.mkdir()
         with monkeypatch.context() as isolated:
+            if scenario is not example_same_close:
+                _pin_receipt_week(isolated)
             value = scenario(path, isolated)
             result[name] = digest(value) if isinstance(value, Path) else value
     return result
