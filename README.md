@@ -113,7 +113,11 @@ Only unsupported demands or insufficient coverage allow fallback. Operational
 and data errors fail the run.
 
 Calendar planning accepts a shorter leading history when the available calendar
-is contiguous and supplies every requested warm-up session.
+is contiguous and supplies every requested warm-up session. For fixed bundles,
+the calendar scope can limit the estimated lookback. Gaps inside the requested
+range still fail admission. For fixed minute futures with execution terms in a
+bundle, framework daily bars cover the prior session (when planned) and replay
+sessions. Explicit strategy demands retain their full warm-up history.
 
 ### Prepare the cache without replay
 
