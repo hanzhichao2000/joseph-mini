@@ -18,7 +18,8 @@ from test_batch_weights import (
 )
 from weight_stub import WeightStub
 
-from joseph_mini.batch import BatchError
+from joseph_mini.batch import BatchError, run_batch
+from joseph_mini.batch_config import load_config
 
 
 class NextOpenStub(WeightStub):
@@ -907,6 +908,12 @@ def test_minute_execution_next_close_fails_without_summary(
     if declared is not None:
         params["bar_class"] = declared
     path.write_text(yaml.safe_dump(config))
+    with pytest.raises(BatchError, match="invalid trading gateway execution"):
+        run_batch(
+            load_config(path, start="2025-01-02", end="2025-01-03"),
+            base_dir=tmp_path / "prepare",
+            prepare_only=True,
+        )
     with pytest.raises(BatchError, match="invalid trading gateway execution"):
         run(tmp_path, path)
     assert not (tmp_path / "out" / "run.json").exists()

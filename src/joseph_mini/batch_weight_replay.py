@@ -1065,11 +1065,18 @@ def _execution_input_binding(planner: Any) -> tuple[Any, ...]:
     else:
         capability, bar_class = CONTRACT_BARS, "minute"
 
-    requested = set(getattr(planner.inputs, "cells", {}).get(capability, ()))
+    return admitted_execution_binding(planner.inputs, capability, bar_class)
+
+
+def admitted_execution_binding(
+    inputs: _WeightInputs, capability: str, bar_class: str
+) -> tuple[str | None, int | None]:
+    """Confirm the execution class against the same coverage in preparation and replay."""
+    requested = set(getattr(inputs, "cells", {}).get(capability, ()))
     if not requested:
         return None, None
-    admitted = planner.inputs.admitted.get(capability)
-    window = planner.inputs.windows.get(capability)
+    admitted = inputs.admitted.get(capability)
+    window = inputs.windows.get(capability)
     if window is not None:
         try:
             _, admitted = window.select(requested)
@@ -1088,14 +1095,14 @@ def _execution_input_binding(planner: Any) -> tuple[Any, ...]:
         for cell in scope:
             if (
                 cell.capability_id != capability
-                or (bar_class == "minute" and cell.interval != planner.inputs.minute_interval)
+                or (bar_class == "minute" and cell.interval != inputs.minute_interval)
                 or (bar_class == "daily" and cell.interval is not None)
             ):
                 return None, None
             covered.add(cell)
     if not requested <= covered:
         return None, None
-    return bar_class, planner.inputs.minute_interval if bar_class == "minute" else None
+    return bar_class, inputs.minute_interval if bar_class == "minute" else None
 
 
 def _replay_weights(

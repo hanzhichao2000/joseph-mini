@@ -261,7 +261,9 @@ How orders travel:
   strategies also report `execution_source_continuity_unverified`: their inputs do not establish
   a trusted trading-source binding, so an underlying source switch may go undetected. Gateway
   execution validation uses the trading input class, independently of the strategy signal clock;
-  an unsupported or unconfirmed `next_close` fails without a normal result summary. A replay
+  an unsupported or unconfirmed `next_close` fails without a normal result summary. For minute
+  futures weight execution, `--prepare-only` also validates gateway settings against admitted
+  execution inputs before reporting success, even when `bar_class` is omitted. A replay
   that proceeds with unknown execution class records `execution_class_unverified` in its warnings.
 - A weight strategy whose clock is `future-bar-minute` gets framework execution bars at the
   clock's declared interval, and each replay bar starts one row interval before its end. Cells of

@@ -89,6 +89,7 @@ from joseph_mini.batch_replay import (
     _DecisionSettings,
     _record_date,
     create_replay_engine,
+    gateway_execution_params,
     run_direct_days,
 )
 from joseph_mini.batch_results import (
@@ -147,6 +148,7 @@ from joseph_mini.batch_weight_replay import (
     SelectorPrepareError,
     _prepare_clock_cutoffs,
     _replay_weights,
+    admitted_execution_binding,
     prepare_selector_coverage,
 )
 from joseph_mini.capabilities import (
@@ -1662,6 +1664,7 @@ def _run_batch(
         pending_weights: list[tuple[int, Any, Any]] = []
         timer_hosts: dict[int, WeightTimers] = {}
         # Each instance is budgeted within its own account.
+        prepare_minutes: list[_WeightInputs] = []
         prepared = []
         for index, instance in enumerate(instances, start=1):
             strategy = instance.strategy
@@ -1717,9 +1720,25 @@ def _run_batch(
                             events[capability] = list(decoded)
                 else:
                     source = _read_provenance(capability, provider, admitted, admission_cache)
-                    if not prepare_only:
-                        admitted_inputs[capability] = admitted
+                    admitted_inputs[capability] = admitted
                 provenance.append(source)
+            if (
+                prepare_only
+                and declaration is not None
+                and instance.security is None
+                and not instance.daily_clock
+                and instance.settings.timing != "next_close"
+            ):
+                prepare_minutes.append(
+                    _WeightInputs(
+                        admitted_inputs,
+                        instance.strategy_cells,
+                        instance.demands,
+                        (),
+                        admission_cache.windows,
+                        minute_interval=instance.minute_interval,
+                    )
+                )
             if not prepare_only:
                 cost_inputs = _execution_cost_inputs(
                     config,
@@ -1902,6 +1921,9 @@ def _run_batch(
                 stage_statuses["execution-cost-admission"] = "completed"
             if _tracker is not None:
                 _tracker["in_admission"] = False
+            for inputs in prepare_minutes:
+                bar_class, _ = admitted_execution_binding(inputs, FUTURE_BAR_MINUTE, "minute")
+                gateway_execution_params(config, bar_class)
             return _build_prepare_report(
                 config=config,
                 start=start,
