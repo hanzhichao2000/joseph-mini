@@ -1056,6 +1056,22 @@ def prepare_selector_coverage(
             if member_terms and getattr(config.dal, "research_futures_catalog", False):
                 research_member_contracts = needed
 
+        if research_member_contracts and not is_physical_path:
+            cells = {
+                CoverageCell(CONTRACT_BARS, day, contract, instance.minute_interval)
+                for contract in research_member_contracts
+            }
+            try:
+                admission_cache.admit_cached(
+                    CONTRACT_BARS,
+                    cells,
+                    work_dir=work_root / day.isoformat() / "physical",
+                    cache_dir=cache,
+                    allow_manifest_subset=True,
+                    context=admission_cache.bar_context(cells, calendar),
+                )
+            except BatchError as exc:
+                raise SelectorPrepareError(str(exc), stage_status="unresolved") from exc
         if is_physical_path:
             listed_today = set().union(*roster.values()) if roster else set()
             previously_selected = {

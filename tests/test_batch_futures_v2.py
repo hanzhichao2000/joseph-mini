@@ -1668,6 +1668,8 @@ def test_research_selector_batch_binds_declared_warmup_to_first_decision(tmp_pat
 @pytest.mark.parametrize(
     ("timing", "missing_capability"),
     [
+        ("same_close", None),
+        ("same_close", "future-bar-minute"),
         ("next_open", None),
         ("next_open", "daily-signal"),
         ("next_open", "futures_open"),
@@ -1698,7 +1700,7 @@ def test_research_prepare_roll_admits_held_contract_market_inputs(
         declaration=SimpleNamespace(clock="daily-signal", lookback_sessions=0),
         security=None,
         settings=SimpleNamespace(timing=timing),
-        daily_clock=True,
+        daily_clock=timing != "same_close",
         minute_interval=5,
         strategy_cells={},
         expiry_schedule={},
@@ -1715,11 +1717,14 @@ def test_research_prepare_roll_admits_held_contract_market_inputs(
         def __init__(self):
             self.manifests = {}
 
+        def bar_context(self, cells, calendar):
+            assert all(cell.interval == instance.minute_interval for cell in cells)
+
         def admit_cached(self, capability, cells, **kwargs):
-            cell = next(iter(cells))
-            market_cells.append((capability, cell.day, cell.symbol))
-            if capability == missing_capability and cell.day == roll and cell.symbol == old:
-                raise BatchError(f"synthetic missing {capability} for {old} on {roll}")
+            for cell in cells:
+                market_cells.append((capability, cell.day, cell.symbol))
+                if capability == missing_capability and cell.day == roll and cell.symbol == old:
+                    raise BatchError(f"synthetic missing {capability} for {old} on {roll}")
             return "synthetic", None
 
     class MemberTerms(_HostMemberTerms):
@@ -1767,7 +1772,9 @@ def test_research_prepare_roll_admits_held_contract_market_inputs(
     else:
         prepare()
     assert member_days == [(first, {old}), (roll, {old, new})]
-    if timing == "next_close":
+    if timing == "same_close":
+        assert (("future-bar-minute", roll, old) in market_cells) is research
+    elif timing == "next_close":
         assert ((BAR, roll, old) in market_cells) is research
     else:
         assert (("daily-signal", roll, old) in market_cells) is research
