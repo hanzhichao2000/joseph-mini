@@ -383,3 +383,200 @@ def test_all_daily_routes_use_the_same_scheduler_entry(
         assert all(not day.funded and day.decision_views is not None for day in seen)
     else:
         assert all(not day.funded and day.decision_views is None for day in seen)
+
+
+def test_execution_input_binding_changes_fail_before_replay():
+    from joseph_mini.batch_providers import BatchError
+    from joseph_mini.batch_replay import ExecutionInputGuard
+
+    guard = ExecutionInputGuard(("minute", "source-a", 5))
+    guard.check(("minute", "source-a", 5))
+    with pytest.raises(BatchError, match="execution input binding changed"):
+        guard.check(("minute", "source-b", 5))
+    with pytest.raises(BatchError, match="execution input binding changed"):
+        guard.check(("daily", "source-a", 5))
+
+
+def test_missing_daily_execution_admission_is_unknown():
+    from types import SimpleNamespace
+
+    from joseph_mini.batch_weight_replay import _execution_input_binding
+    from joseph_mini.capabilities import FUTURE_BAR
+
+    planner = SimpleNamespace(
+        security=None,
+        daily_close=True,
+        daily_open=False,
+        declaration=SimpleNamespace(clock="signal"),
+        config=SimpleNamespace(dal=SimpleNamespace(sources={FUTURE_BAR: ["fixture"]})),
+        inputs=SimpleNamespace(minute_interval=5, admitted={}, windows={}),
+    )
+    assert _execution_input_binding(planner)[0] is None
+
+
+def test_replacing_an_admission_object_is_not_itself_a_binding_change():
+    from types import SimpleNamespace
+
+    from joseph_mini.batch_replay import ExecutionInputGuard
+    from joseph_mini.batch_weight_replay import _execution_input_binding
+    from joseph_mini.capabilities import FUTURE_BAR
+
+    planner = SimpleNamespace(
+        security=None,
+        daily_close=True,
+        daily_open=False,
+        declaration=SimpleNamespace(clock="signal"),
+        config=SimpleNamespace(dal=SimpleNamespace(sources={FUTURE_BAR: ["fixture"]})),
+        inputs=SimpleNamespace(minute_interval=5, admitted={FUTURE_BAR: object()}, windows={}),
+    )
+    guard = ExecutionInputGuard(_execution_input_binding(planner))
+    planner.inputs.admitted[FUTURE_BAR] = object()
+    guard.check(_execution_input_binding(planner))
+
+
+def test_mixed_memory_execution_scope_is_unknown():
+    from datetime import UTC, date, datetime
+    from types import SimpleNamespace
+
+    from joseph_dal import CapabilityDeclaration, CoverageCell, admit_memory
+
+    from joseph_mini.batch_weight_replay import _execution_input_binding
+    from joseph_mini.capabilities import FUTURE_BAR_MINUTE
+
+    day = date(2025, 1, 2)
+    cells = {
+        CoverageCell(FUTURE_BAR_MINUTE, day, "IF", 1),
+        CoverageCell(FUTURE_BAR_MINUTE, day, "IF", 5),
+    }
+
+    class Memory:
+        provider_id = "memory"
+        availability = "assumed_session_close"
+        declaration = CapabilityDeclaration(
+            capability_id=FUTURE_BAR_MINUTE,
+            source="synthetic",
+            schema_version="1",
+            history_mode="by_date",
+        )
+
+        def rows(self, demand):
+            stamp = datetime(2025, 1, 2, 7, tzinfo=UTC)
+            for cell in cells:
+                yield cell, stamp, {"symbol": "IF", "interval": cell.interval}
+
+    admitted = admit_memory(cells, Memory())
+    planner = SimpleNamespace(
+        security=None,
+        daily_close=False,
+        daily_open=False,
+        declaration=SimpleNamespace(clock="signal"),
+        config=SimpleNamespace(dal=SimpleNamespace(sources={FUTURE_BAR_MINUTE: ["memory"]})),
+        inputs=SimpleNamespace(
+            minute_interval=1, admitted={FUTURE_BAR_MINUTE: admitted}, windows={}
+        ),
+    )
+    assert _execution_input_binding(planner)[0] is None
+
+
+def test_missing_minute_execution_admission_is_unknown():
+    from types import SimpleNamespace
+
+    from joseph_mini.batch_weight_replay import _execution_input_binding
+    from joseph_mini.capabilities import FUTURE_BAR_MINUTE
+
+    planner = SimpleNamespace(
+        security=None,
+        daily_close=False,
+        daily_open=False,
+        declaration=SimpleNamespace(clock="signal"),
+        config=SimpleNamespace(dal=SimpleNamespace(sources={FUTURE_BAR_MINUTE: ["fixture"]})),
+        inputs=SimpleNamespace(minute_interval=5, admitted={}, windows={}),
+    )
+    assert _execution_input_binding(planner)[0] is None
+
+
+def test_missing_security_execution_admission_is_unknown():
+    from types import SimpleNamespace
+
+    from joseph_mini.batch_weight_replay import _execution_input_binding
+
+    planner = SimpleNamespace(
+        security=object(),
+        daily_close=True,
+        daily_open=False,
+        declaration=SimpleNamespace(clock="spot-bar"),
+        config=SimpleNamespace(dal=SimpleNamespace(sources={"spot-bar": ["fixture"]})),
+        inputs=SimpleNamespace(minute_interval=5, admitted={}, windows={}, cells={}),
+    )
+    assert _execution_input_binding(planner)[0] is None
+
+
+def test_same_class_readmitted_memory_batch_keeps_compatible_binding():
+    from datetime import UTC, date, datetime
+    from types import SimpleNamespace
+
+    from joseph_dal import CapabilityDeclaration, CoverageCell, admit_memory
+
+    from joseph_mini.batch_replay import ExecutionInputGuard
+    from joseph_mini.batch_weight_replay import _execution_input_binding
+    from joseph_mini.capabilities import FUTURE_BAR_MINUTE
+
+    cell = CoverageCell(FUTURE_BAR_MINUTE, date(2025, 1, 2), "IF", 5)
+
+    class Memory:
+        provider_id = "memory"
+        availability = "assumed_session_close"
+        declaration = CapabilityDeclaration(
+            capability_id=FUTURE_BAR_MINUTE,
+            source="synthetic",
+            schema_version="1",
+            history_mode="by_date",
+        )
+
+        def __init__(self, price):
+            self.price = price
+
+        def rows(self, demand):
+            stamp = datetime(2025, 1, 2, 7, tzinfo=UTC)
+            yield cell, stamp, {"symbol": "IF", "interval": 5, "close": self.price}
+
+    first = admit_memory({cell}, Memory(10))
+    second = admit_memory({cell}, Memory(11))
+    planner = SimpleNamespace(
+        security=None,
+        daily_close=False,
+        daily_open=False,
+        uses_selector=False,
+        config=SimpleNamespace(dal=SimpleNamespace(sources={FUTURE_BAR_MINUTE: ["memory"]})),
+        inputs=SimpleNamespace(
+            minute_interval=5,
+            admitted={FUTURE_BAR_MINUTE: first},
+            windows={},
+            cells={FUTURE_BAR_MINUTE: {cell}},
+        ),
+    )
+    initial = _execution_input_binding(planner)
+    assert initial[0] == "minute"
+    guard = ExecutionInputGuard(initial)
+    planner.inputs.admitted[FUTURE_BAR_MINUTE] = second
+    guard.check(_execution_input_binding(planner))
+
+
+def test_unknown_open_session_does_not_fail_on_later_proven_class():
+    from joseph_mini.batch_replay import ExecutionInputGuard
+
+    guard = ExecutionInputGuard((None, 5))
+    guard.check(("minute", 5))
+
+
+def test_unknown_session_validates_a_later_observed_class():
+    from joseph_mini.batch_providers import BatchError
+    from joseph_mini.batch_replay import ExecutionInputGuard
+
+    def reject_minute(bar_class):
+        if bar_class == "minute":
+            raise BatchError("invalid trading gateway execution")
+
+    guard = ExecutionInputGuard((None, 5), validate_class=reject_minute)
+    with pytest.raises(BatchError, match="invalid trading gateway execution"):
+        guard.check(("minute", 5))

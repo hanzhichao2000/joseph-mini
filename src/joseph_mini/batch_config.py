@@ -599,7 +599,8 @@ class GatewayConfig(BaseModel):
             self._effective = joseph_trading_gw.validate_gateway_params(
                 _gateway_registration(self.klass), self.params
             )
-        except (joseph_trading_gw.GatewayError, ValueError, TypeError):
+        except Exception:  # noqa: BLE001 - untrusted plugin boundary
+            # Plugin exceptions can contain private configuration values.
             raise ConfigError("invalid trading_gateway.params") from None
 
     @model_validator(mode="before")

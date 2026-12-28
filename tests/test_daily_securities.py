@@ -105,6 +105,7 @@ def batch(tmp_path, monkeypatch):
         price=None,
         cost_time=None,
         clock_capability="spot-bar",
+        omit_bar_class=False,
         **overrides,
     ):
         if cost_time:
@@ -155,7 +156,8 @@ def batch(tmp_path, monkeypatch):
         if gateway.get("klass") == "NaiveBarGateway":
             params = gateway.setdefault("params", {})
             params.setdefault("fill_timing", "next_close")
-            params.setdefault("bar_class", "daily")
+            if not omit_bar_class:
+                params.setdefault("bar_class", "daily")
         path.write_text(yaml.safe_dump(config))
         return main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")])
 
@@ -2465,3 +2467,45 @@ def test_research_manifest_warning_prepare_and_replay(tmp_path, monkeypatch, cap
     dividends = [r for r in instance.tables["ledger"].to_pylist() if r["entry_type"] == "DIVIDEND"]
     assert len(dividends) == 1
     assert dividends[0]["amount"] == 5000.0
+
+
+def test_daily_next_close_without_declared_class_fills(batch, tmp_path):
+    assert batch(omit_bar_class=True) == 0
+    instance = read_results(tmp_path / "out").instances["strategy-1"]
+    assert instance.tables["fills"].num_rows > 0
+
+
+def test_pending_order_stays_in_one_session_when_binding_check_fails(batch, tmp_path, monkeypatch):
+    import joseph_trading_gw
+
+    import joseph_mini.batch_weight_replay as weight_replay
+    from joseph_mini.batch_replay import ReplayScheduler
+
+    opened = []
+    pending = []
+    open_session = joseph_trading_gw.open_session
+    run_day = ReplayScheduler.run_day
+    binding = weight_replay._execution_input_binding
+
+    def track_session(*args, **kwargs):
+        session = open_session(*args, **kwargs)
+        opened.append(session)
+        return session
+
+    def track_day(self, day):
+        result = run_day(self, day)
+        pending.append(bool(self.unfinished_contracts))
+        return result
+
+    def changed_binding(planner):
+        if pending and pending[-1]:
+            planner.inputs.admitted.pop(planner.declaration.clock, None)
+        return binding(planner)
+
+    monkeypatch.setattr(joseph_trading_gw, "open_session", track_session)
+    monkeypatch.setattr(ReplayScheduler, "run_day", track_day)
+    monkeypatch.setattr(weight_replay, "_execution_input_binding", changed_binding)
+    assert batch(omit_bar_class=True) != 0
+    assert len(opened) == 1
+    assert pending and pending[-1]
+    assert not (tmp_path / "out" / "run.json").exists()

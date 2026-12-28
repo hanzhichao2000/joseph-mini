@@ -30,10 +30,12 @@ from joseph_mini.batch_config import (
 from joseph_mini.batch_providers import BatchError
 from joseph_mini.batch_replay import (
     EngineDay,
+    ExecutionInputGuard,
     ReplayDay,
     ReplayScheduler,
     _record_date,
     create_replay_engine,
+    gateway_execution_params,
 )
 from joseph_mini.batch_universe import (
     fixed_catalog_products as _fixed_catalog_products,
@@ -1051,6 +1053,58 @@ def prepare_selector_coverage(
                     ) from exc
 
 
+def _execution_input_binding(planner: Any) -> tuple[Any, ...]:
+    """Resolve a class only from the admitted inputs used by this replay path."""
+    if planner.security is not None:
+        capability, bar_class = planner.declaration.clock, "daily"
+    elif planner.daily_close:
+        capability, bar_class = FUTURE_BAR, "daily"
+    elif planner.daily_open:
+        # Opening points can come from a different execution source.
+        return None, None
+    else:
+        capability, bar_class = CONTRACT_BARS, "minute"
+
+    return admitted_execution_binding(planner.inputs, capability, bar_class)
+
+
+def admitted_execution_binding(
+    inputs: _WeightInputs, capability: str, bar_class: str
+) -> tuple[str | None, int | None]:
+    """Confirm the execution class against the same coverage in preparation and replay."""
+    requested = set(getattr(inputs, "cells", {}).get(capability, ()))
+    if not requested:
+        return None, None
+    admitted = inputs.admitted.get(capability)
+    window = inputs.windows.get(capability)
+    if window is not None:
+        try:
+            _, admitted = window.select(requested)
+        except Exception:  # noqa: BLE001 - an unverified selection cannot establish a class
+            return None, None
+    if admitted is None or getattr(admitted, "gaps", None):
+        return None, None
+    revisions = getattr(admitted, "revisions", ())
+    covered = set()
+    for scoped in revisions:
+        revision = getattr(scoped, "revision", scoped)
+        record = getattr(revision, "record", None)
+        scope = getattr(scoped, "scope", ())
+        if getattr(record, "capability_id", None) != capability:
+            return None, None
+        for cell in scope:
+            if (
+                cell.capability_id != capability
+                or (bar_class == "minute" and cell.interval != inputs.minute_interval)
+                or (bar_class == "daily" and cell.interval is not None)
+            ):
+                return None, None
+            covered.add(cell)
+    if not requested <= covered:
+        return None, None
+    return bar_class, inputs.minute_interval if bar_class == "minute" else None
+
+
 def _replay_weights(
     config: BatchConfig,
     strategy: Any,
@@ -1075,6 +1129,7 @@ def _replay_weights(
     uses_selector: bool,
     expiry_schedule: Mapping[date, tuple[bool, datetime | None]],
     timers: Any = None,
+    warnings: list[dict[str, Any]] | None = None,
 ) -> Generator[
     date | datetime | SessionCapital | None,
     datetime | tuple[int, float] | None,
@@ -1109,6 +1164,19 @@ def _replay_weights(
         expiry_schedule=expiry_schedule,
         timers=timers,
     )
+    binding = _execution_input_binding(planner)
+    if binding[0] is None and warnings is not None:
+        warnings.extend(
+            [
+                {"code": "execution_class_unverified"},
+                {"code": "execution_source_continuity_unverified"},
+            ]
+        )
+
+    def validate_observed_class(bar_class: str) -> None:
+        gateway_execution_params(config, bar_class)
+
+    guard = ExecutionInputGuard(binding, validate_class=validate_observed_class)
     engine, multiplier, margin_rates = create_replay_engine(
         initial_capital=0.0,
         cost_inputs=cost_inputs,
@@ -1116,6 +1184,7 @@ def _replay_weights(
         account=account,
         session_admission=strategy.session_admission,
         execution=execution,
+        execution_bar_class=binding[0],
     )
     if timers is not None:
         engine._owner_wakeups = True
@@ -1149,6 +1218,7 @@ def _replay_weights(
                         transfer=transfer,
                     )
                     planner.replay.recorded_decisions.extend(initial_records)
+                    guard.check(_execution_input_binding(planner))
                     initial_result = scheduler.run_day(initial_request)
                     initial_results.append((initial_review, initial_result))
                     results.append((initial_review, initial_result))
@@ -1166,6 +1236,7 @@ def _replay_weights(
                     transfer=transfer,
                 )
                 planner.replay.recorded_decisions.extend(records)
+                guard.check(_execution_input_binding(planner))
                 result = scheduler.run_day(request)
                 results.append((day, result))
                 positions = result.positions
@@ -1379,6 +1450,7 @@ def _replay_weights(
                     views=views,
                     finalize=day == planner.days[-1],
                 )
+                guard.check(_execution_input_binding(planner))
                 result = scheduler.run_day(request)
             finally:
                 views.clear()

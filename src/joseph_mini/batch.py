@@ -89,6 +89,7 @@ from joseph_mini.batch_replay import (
     _DecisionSettings,
     _record_date,
     create_replay_engine,
+    gateway_execution_params,
     run_direct_days,
 )
 from joseph_mini.batch_results import (
@@ -147,6 +148,7 @@ from joseph_mini.batch_weight_replay import (
     SelectorPrepareError,
     _prepare_clock_cutoffs,
     _replay_weights,
+    admitted_execution_binding,
     prepare_selector_coverage,
 )
 from joseph_mini.capabilities import (
@@ -301,9 +303,20 @@ def _timer_record(timers: EffectiveTimers | None) -> list[dict[str, Any]]:
 def _merged_events(
     capability: str, result: PreflightResult, cells: set[CoverageCell] | None = None
 ) -> Generator[tuple[datetime, Any], None, None]:
+    def validate_event(event: tuple[datetime, Any]) -> tuple[datetime, Any]:
+        _, row = event
+        if (
+            capability == FUTURE_BAR_MINUTE
+            and isinstance(row, Mapping)
+            and row.get("_point_observation")
+        ):
+            raise BatchError("invalid execution bar source")
+        return event
+
     if result.manifest.get("mode") == "memory":
         # Rows stay in this process; the source's ordered events replace revision streams.
-        yield from cast(Any, result).events()
+        for event in cast(Any, result).events():
+            yield validate_event(event)
         return
     with ExitStack() as stack:
         streams = []
@@ -318,7 +331,8 @@ def _merged_events(
                 _stamped_events(stack.enter_context(closing(stream)), revision.scope, capability)
             )
         # The stable merge uses revision ID order to break ties, like the former stable sort.
-        yield from merge(*streams, key=lambda item: item[0])
+        for event in merge(*streams, key=lambda item: item[0]):
+            yield validate_event(event)
 
 
 def _window_provenance(
@@ -1650,6 +1664,7 @@ def _run_batch(
         pending_weights: list[tuple[int, Any, Any]] = []
         timer_hosts: dict[int, WeightTimers] = {}
         # Each instance is budgeted within its own account.
+        prepare_minutes: list[_WeightInputs] = []
         prepared = []
         for index, instance in enumerate(instances, start=1):
             strategy = instance.strategy
@@ -1692,6 +1707,8 @@ def _run_batch(
                     if not prepare_only or instance.security.manifest_mode:
                         with closing(stream := _merged_events(capability, admitted)):
                             events[capability] = daily_at_close_rows(stream)
+                        if not prepare_only:
+                            admitted_inputs[capability] = admitted
                         if prepare_only:
                             instance.security.load(strategy, events, capability)
                 elif declaration is None:
@@ -1703,9 +1720,25 @@ def _run_batch(
                             events[capability] = list(decoded)
                 else:
                     source = _read_provenance(capability, provider, admitted, admission_cache)
-                    if not prepare_only:
-                        admitted_inputs[capability] = admitted
+                    admitted_inputs[capability] = admitted
                 provenance.append(source)
+            if (
+                prepare_only
+                and declaration is not None
+                and instance.security is None
+                and not instance.daily_clock
+                and instance.settings.timing != "next_close"
+            ):
+                prepare_minutes.append(
+                    _WeightInputs(
+                        admitted_inputs,
+                        instance.strategy_cells,
+                        instance.demands,
+                        (),
+                        admission_cache.windows,
+                        minute_interval=instance.minute_interval,
+                    )
+                )
             if not prepare_only:
                 cost_inputs = _execution_cost_inputs(
                     config,
@@ -1888,6 +1921,9 @@ def _run_batch(
                 stage_statuses["execution-cost-admission"] = "completed"
             if _tracker is not None:
                 _tracker["in_admission"] = False
+            for inputs in prepare_minutes:
+                bar_class, _ = admitted_execution_binding(inputs, FUTURE_BAR_MINUTE, "minute")
+                gateway_execution_params(config, bar_class)
             return _build_prepare_report(
                 config=config,
                 start=start,
@@ -2007,6 +2043,7 @@ def _run_batch(
                         uses_selector=instance.uses_selector,
                         expiry_schedule=instance.expiry_schedule,
                         timers=weight_timers,
+                        warnings=instance.warnings,
                     )
                     if weight_timers is not None:
                         timer_hosts[len(published)] = weight_timers
@@ -2040,6 +2077,7 @@ def _run_batch(
                                 if cell.symbol is not None
                             },
                         )
+                    instance.warnings.append({"code": "execution_source_continuity_unverified"})
                     days = _replay(
                         config,
                         cast(_DirectStrategy, strategy),

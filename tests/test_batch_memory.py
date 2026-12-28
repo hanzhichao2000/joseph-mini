@@ -361,7 +361,7 @@ def test_composed_batch_runs_in_memory_without_any_file(plugin, tmp_path, monkey
     assert set(tmp_path.rglob("*")) == before, sorted(set(tmp_path.rglob("*")) - before)
     assert not (tmp_path / "xdg-cache").exists()
     for token in ("adj_close", "121", "120", "108"):
-        assert token not in caplog.text
+        assert all(token not in record.getMessage() for record in caplog.records)
 
 
 @requires_memory

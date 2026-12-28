@@ -257,13 +257,22 @@ How orders travel:
   Legacy daily ETF strategies retain their declared timing and look-ahead metadata.
   At every window end, unresolved orders cancel with `window end`; open positions are valued and
   retained without finalization orders, extra fills or fees. Each instance summary's deterministic
-  `warnings` list identifies retained positions with `window_end_open_positions`, or is empty.
+  `warnings` list identifies retained positions with `window_end_open_positions`. Legacy direct
+  strategies also report `execution_source_continuity_unverified`: their inputs do not establish
+  a trusted trading-source binding, so an underlying source switch may go undetected. Gateway
+  execution validation uses the trading input class, independently of the strategy signal clock;
+  an unsupported or unconfirmed `next_close` fails without a normal result summary. For minute
+  futures weight execution, `--prepare-only` also validates gateway settings against admitted
+  execution inputs before reporting success, even when `bar_class` is omitted. A replay
+  that proceeds with unknown execution class records `execution_class_unverified` in its warnings.
 - A weight strategy whose clock is `future-bar-minute` gets framework execution bars at the
   clock's declared interval, and each replay bar starts one row interval before its end. Cells of
   1-minute and 5-minute intervals of one product coexist in a batch as separate cells with separate
   revisions and provenance. Selector, window and pinned admission demand the same interval. One
   demand mixing intervals is refused at admission, before any session runs; rows of several
-  intervals inside one admitted cell fail as a data-integrity error naming the cell and intervals. When one instance's clock, framework bars
+  intervals inside one admitted cell fail as a data-integrity error naming the cell and intervals.
+  External minute rows cannot claim the internal opening-point marker; such input is rejected.
+  When one instance's clock, framework bars
   and strategy minute demands do not share one interval, the run completes and a
   `minute_interval_mismatch` entry naming each capability, interval and demanding component is
   added to that instance's `warnings` and printed to stderr; a single-interval instance has none.
