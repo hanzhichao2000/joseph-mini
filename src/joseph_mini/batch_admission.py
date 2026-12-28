@@ -30,6 +30,7 @@ from joseph_dal import (
     is_selector,
 )
 from joseph_dal.exceptions import DalHostError
+from joseph_dal.manifest_replay import load_bundle_plan
 from joseph_dal.preflight import GapError, PreflightResult
 from joseph_dal.streaming import ScopedRevision
 
@@ -576,6 +577,29 @@ class AdmissionState:
             persist_manifest=False,
             **member_options,
         )
+
+    def bundle_start(self, capability: str, work_dir: Path) -> date | None:
+        """Read the authenticated lower bound without assuming contiguous coverage."""
+        request = self._request(
+            {},
+            work_dir,
+            allow_partial=False,
+            required_demands=None,
+            context=None,
+            capability_contexts=None,
+            cache_dir=None,
+            expected_records={},
+        )
+        sources = {cap: tuple(ids) for cap, ids in self.config.dal.sources.items()}
+        try:
+            registry = joseph_dal.default_capability_registry(declared=self.declared)
+            plan = load_bundle_plan(request, registry, sources)
+        except Exception as exc:
+            raise BatchError(f"data access failed for {capability}: {_safe_message(exc)}") from exc
+        role = plan.roles.get(capability)
+        if role is None:
+            return None
+        return min((cell.day for cell in role.covered if cell.day is not None), default=None)
 
     def admit_group(
         self,

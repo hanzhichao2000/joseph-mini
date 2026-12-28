@@ -702,6 +702,10 @@ def _plan(
     count = _warmup_sessions(strategy)
     start, end = _window(config)
     first = _calendar_start(config, strategy, start, timer=timer_calendar is not None)
+    if first < start and config.dal.manifest is not None and timer_calendar is None:
+        lower = admission_cache.bundle_start(CALENDAR, work_dir)
+        if lower is not None:
+            first = max(first, min(lower, start))
     last = _calendar_end(config, strategy, end)
     cells = _calendar_cells(first, last)
 
@@ -1481,7 +1485,14 @@ def _run_batch(
                     minute_interval = framework_minute_interval(declaration.clock, strategy_cells)
                     framework_minutes: list[CoverageCell] = []
                     framework_history = history
-                    if (
+                    fixed_minute = (
+                        not uses_selector
+                        and security is None
+                        and config.dal.manifest is not None
+                        and EXECUTION_TERMS in config.dal.sources
+                        and declaration.clock == FUTURE_BAR_MINUTE
+                    )
+                    if fixed_minute or (
                         uses_selector
                         and isinstance(strategy, FuturesHost)
                         and declaration.clock != CONTRACT_DAY

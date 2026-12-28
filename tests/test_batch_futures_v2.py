@@ -1404,3 +1404,57 @@ def test_prepare_selector_maturity_only_needs_no_daily_bar_source(tmp_path):
     assert run_prepare("CFFEX.IF@1") == {CAT}
     with pytest.raises(BatchError, match="configure a source for future-bar"):
         run_prepare("CFFEX.IF%1")
+
+
+@pytest.mark.parametrize("omit", [None, "2024-12-31", "2025-01-01", "2025-01-03"])
+def test_bundle_calendar_only_trims_estimated_prefix(tmp_path, monkeypatch, omit):
+    monkeypatch.setattr(weight_stub.WeightStub, "decision_timing", "next_open")
+    path, ref, _ = configure_bundle(tmp_path, monkeypatch)
+    roles = json.loads(Path(ref.path).read_bytes())["roles"]
+    for revision in roles["trading-calendar"]["revisions"]:
+        revision["scope"] = [
+            cell
+            for cell in revision["scope"]
+            if cell["day"] >= "2024-12-31" and cell["day"] != omit
+        ]
+    doc = yaml.safe_load(path.read_text())
+    _, doc["dal"]["manifest"] = _write_bundle(tmp_path / "bounded.json", roles)
+    path.write_text(yaml.safe_dump(doc))
+    report = _prepare(tmp_path, path)
+    if omit is None:
+        assert report["status"] == "prepared", report.get("error")
+    elif omit == "2024-12-31":
+        assert "0 of 1 warm-up sessions" in str(report["error"])
+    else:
+        assert "fixed scope mismatch" in str(report["error"])
+
+
+@pytest.mark.parametrize("missing", [None, "signal", "prior"])
+def test_fixed_minute_bundle_distinguishes_signal_and_execution_history(
+    tmp_path, monkeypatch, missing
+):
+    monkeypatch.setattr(weight_stub.WeightStub, "decision_timing", "next_open")
+    minute = "future-bar-minute"
+    early = date(2024, 12, 30)
+    days = {
+        minute: LAKE_DAYS[BAR] if missing == "signal" else (early, *LAKE_DAYS[BAR]),
+        BAR: LAKE_DAYS[BAR][1:] if missing == "prior" else LAKE_DAYS[BAR],
+    }
+    path, _, _ = configure_bundle(tmp_path, monkeypatch, minute_snapshot=True, days=days)
+
+    def demands(self, start, end):
+        assert self.warmup_dates == [early, date(2024, 12, 31)]
+        return [
+            CoverageCell(minute, day, self.primary_instrument, 5)
+            for day in self.warmup_dates + self.sessions
+        ]
+
+    monkeypatch.setattr(weight_stub.WeightStub, "warmup_sessions", 2)
+    monkeypatch.setattr(weight_stub.WeightStub, "clock", minute)
+    monkeypatch.setattr(weight_stub.WeightStub, "demands", demands)
+    report = _prepare(tmp_path, path)
+    if missing is None:
+        assert report["status"] == "prepared", report.get("error")
+    else:
+        assert "fixed scope mismatch" in str(report["error"])
+        assert (minute if missing == "signal" else BAR) in str(report["error"])
