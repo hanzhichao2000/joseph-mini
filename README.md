@@ -48,6 +48,26 @@ and account commission fields are rejected. A strategy must explicitly provide
 `account: simulation` or omitted account binding with that list; both old forms
 are rejected.
 
+Accounts accept `funding_policy` alongside `lot_size`. For daily securities with
+`next_open`, omitting the field selects `sell_then_buy`; `sell_and_buy` selects
+the historical comparison policy. The linked policy currently fails before
+replay until gateway and order-owner support are both available; it never falls
+back. `cash_only` and other aliases are rejected. Same-close execution retains
+its existing two-phase behavior. Review the selected policy when migrating an
+existing daily next-open configuration. Under `sell_and_buy`, opening purchases
+share the cash available at their decision, excluding other outstanding reserves;
+a price gap that makes a purchase unaffordable cancels the entire order rather
+than funding it with that opening batch's sale proceeds. To retain the historical
+comparison:
+
+```yaml
+accounts:
+  - id: simulation
+    initial_capital: 100000
+    lot_size: 1
+    funding_policy: sell_and_buy
+```
+
 For synchronous futures, bind each strategy to the same portfolio ID and account.
 Use `joseph_alpha.exposure.FixedBudget` to reserve equal slices of gross for the
 declared selectors and scale each by its signed breakout strength. Flat legs

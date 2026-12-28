@@ -251,6 +251,9 @@ class MiniReferenceOrderOwner:
         self._cancel_reasons: dict[str, str] = {}
         self._reserved_margins: dict[str, OpeningMargin] = {}
         self._cash_holds: dict[str, float] = {}
+        self._cash_batches: dict[datetime, float] = {}
+        self._cash_batch_spent: dict[datetime, float] = {}
+        self._cash_order_batches: dict[str, datetime] = {}
         self._sized: dict[str, float] = {}
         self._funded_target_orders: set[str] = set()
         self._day: MiniDayContext | None = None
@@ -277,11 +280,33 @@ class MiniReferenceOrderOwner:
         if day is None or not day.funded:
             return None
         order = self._known_orders[order_id]
+        cash = day.ledger.balance() - fsum(
+            value for key, value in self._cash_holds.items() if key != order_id
+        )
+        opening = getattr(day, "next_open", False) or getattr(
+            getattr(day, "latest_bars", {}).get(order.symbol), "is_opening_point", False
+        )
+        batch = self._cash_order_batches.get(order_id)
+        if opening and batch is None:
+            # A carried opening buy without its original budget cannot consume sale cash.
+            cash = 0.0
+        elif opening and batch is not None:
+            other_batch_holds = fsum(
+                amount
+                for key, amount in self._cash_holds.items()
+                if key != order_id and self._cash_order_batches.get(key) == batch
+            )
+            cash = min(
+                cash,
+                max(
+                    0.0,
+                    self._cash_batches[batch] - self._cash_batch_spent[batch] - other_batch_holds,
+                ),
+            )
         review = self._hard_risk.review_execution(
             order.model_copy(deep=True),
             funded=True,
-            cash=day.ledger.balance()
-            - fsum(value for key, value in self._cash_holds.items() if key != order_id),
+            cash=cash,
             remaining=quantity,
             latest_price=price,
             economics=_ActualPurchaseEconomics(self, day, at, price, quantity, fee),
@@ -864,6 +889,21 @@ class MiniReferenceOrderOwner:
                     multiplier=day.multipliers[fill.symbol],
                     margin_rate=day.fill_rates[fill.symbol],
                 )
+                opening_fill = getattr(day, "next_open", False) or getattr(
+                    getattr(day, "latest_bars", {}).get(fill.symbol), "is_opening_point", False
+                )
+                if opening_fill and fill.side == "BUY" and fill.offset == "OPEN":
+                    spent = Decimal(str(fill.fill_price)) * Decimal(
+                        str(fill.fill_quantity)
+                    ) + Decimal(str(fill.fee))
+                    batch = self._cash_order_batches.get(fill.order_id)
+                    if batch is not None:
+                        self._cash_batch_spent[batch] = float(
+                            Decimal(str(self._cash_batch_spent[batch])) + spent
+                        )
+                    if fill.order_id in self._cash_holds:
+                        remaining = Decimal(str(self._cash_holds[fill.order_id])) - spent
+                        self._cash_holds[fill.order_id] = float(max(Decimal(0), remaining))
                 day.fills.append(fill)
                 day.reports.append(report)
                 landed = True
@@ -882,6 +922,10 @@ class MiniReferenceOrderOwner:
                 ended.append(report.order_id)
                 self._cash_holds.pop(report.order_id, None)
         for order_id in dict.fromkeys(ended):
+            batch = self._cash_order_batches.pop(order_id, None)
+            if batch is not None and batch not in self._cash_order_batches.values():
+                self._cash_batches.pop(batch, None)
+                self._cash_batch_spent.pop(batch, None)
             self._held_orders.pop(order_id, None)
             self._reserved_margins.pop(order_id, None)
             self._cancel_reasons.pop(order_id, None)
@@ -1161,6 +1205,12 @@ class MiniReferenceOrderOwner:
         self._oms.submit(mini)
         self._oms.accept(order.order_id)
         self._known_orders[order.order_id] = mini
+        if day.funded and purchase is not None:
+            batch = order.as_of
+            if batch not in self._cash_batches:
+                self._cash_batches[batch] = max(0.0, day.ledger.balance() - self.reserved_cash())
+                self._cash_batch_spent[batch] = 0.0
+            self._cash_order_batches[order.order_id] = batch
         if day.funded and day.has_target:
             self._funded_target_orders.add(order.order_id)
         self.session.submit(order.as_command())
@@ -1770,6 +1820,9 @@ class MiniReferenceOrderOwner:
             self._cancel_reasons.copy(),
             self._reserved_margins.copy(),
             self._cash_holds.copy(),
+            self._cash_batches.copy(),
+            self._cash_batch_spent.copy(),
+            self._cash_order_batches.copy(),
             self._last_positions,
             self._day_counter,
             self._day_logical.copy(),
@@ -1795,6 +1848,9 @@ class MiniReferenceOrderOwner:
             reasons,
             margins,
             cash_holds,
+            cash_batches,
+            cash_batch_spent,
+            cash_order_batches,
             last_positions,
             counter,
             day_logical,
@@ -1818,6 +1874,9 @@ class MiniReferenceOrderOwner:
                 dict[str, str],
                 dict[str, OpeningMargin],
                 dict[str, float],
+                dict[datetime, float],
+                dict[datetime, float],
+                dict[str, datetime],
                 PositionManager | None,
                 int,
                 dict[str, LogicalOrder],
@@ -1842,6 +1901,9 @@ class MiniReferenceOrderOwner:
         self._cancel_reasons = reasons.copy()
         self._reserved_margins = margins.copy()
         self._cash_holds = cash_holds.copy()
+        self._cash_batches = cash_batches.copy()
+        self._cash_batch_spent = cash_batch_spent.copy()
+        self._cash_order_batches = cash_order_batches.copy()
         self._last_positions = last_positions
         self._day_counter = counter
         self._day_logical = day_logical.copy()

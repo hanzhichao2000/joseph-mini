@@ -1251,6 +1251,7 @@ def _replay_weights(
         session_admission=strategy.session_admission,
         execution=execution,
         execution_bar_class=binding[0],
+        funded_security=planner.security is not None,
     )
     if timers is not None:
         engine._owner_wakeups = True

@@ -2307,6 +2307,8 @@ def test_composed_daily_decisions_follow_gateway_submission(tmp_path, monkeypatc
     )
     supports_opening = False
     if fill_timing == "next_open":
+        # This test preserves the historical independent-cash execution comparison.
+        cfg["accounts"][0]["funding_policy"] = "sell_and_buy"
         cfg["trading_gateway"]["params"].pop("participation")
         cfg["trading_sessions"] = {
             "timezone": "America/New_York",

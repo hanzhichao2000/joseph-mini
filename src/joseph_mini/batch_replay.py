@@ -153,12 +153,44 @@ def create_replay_engine(
     execution: Any | None = None,
     route: bool = True,
     execution_bar_class: str | None = None,
+    funded_security: bool = False,
 ) -> tuple[TradingDayEngine, dict[str, float], dict[str, MarginRate]]:
     """Create the engine and the economics maps its scheduler updates per day."""
     multiplier: dict[str, float] = {}
     margin_rates: dict[str, MarginRate] = {}
     feed = GatewayFeed()
     params = gateway_execution_params(config, execution_bar_class)
+    policy = getattr(account, "funding_policy", None)
+    cash_next_open = funded_security and params.get("fill_timing") == "next_open"
+    if cash_next_open and execution_bar_class != "daily" and policy != "sell_and_buy":
+        from joseph_mini.batch_providers import BatchError
+
+        raise BatchError("sell_then_buy requires a verified daily execution class")
+    is_daily_open = cash_next_open and execution_bar_class == "daily"
+    if policy == "sell_then_buy" and not is_daily_open:
+        from joseph_mini.batch_providers import BatchError
+
+        raise BatchError("sell_then_buy requires daily next_open cash execution")
+    linked_open = is_daily_open and policy != "sell_and_buy"
+    session = joseph_trading_gw.open_session(
+        config.gateway,
+        feed=feed,
+        cost_inputs=cost_inputs,
+        **params,
+    )
+    if linked_open:
+        from joseph_mini.batch_providers import BatchError
+
+        supports = getattr(session, "supports_linked_open", None)
+        submit = getattr(session, "submit_linked_open", None)
+        try:
+            supported = callable(supports) and callable(submit) and supports() is True
+        except Exception:  # noqa: BLE001 - untrusted plugin boundary
+            raise BatchError("sell_then_buy gateway capability check failed") from None
+        if not supported:
+            raise BatchError("sell_then_buy requires linked-open gateway support")
+        # Fail closed until the order owner can atomically admit and submit both legs.
+        raise BatchError("sell_then_buy order-owner integration is not available")
     engine = TradingDayEngine(
         initial_capital=initial_capital,
         multiplier=multiplier,
@@ -168,12 +200,7 @@ def create_replay_engine(
         order_owner=config.order_owner,
         integer_lots=not account.fractional_diagnostic,
         leverage_limit=account.leverage_limit,
-        gateway=joseph_trading_gw.open_session(
-            config.gateway,
-            feed=feed,
-            cost_inputs=cost_inputs,
-            **params,
-        ),
+        gateway=session,
         feed=feed,
         execution=execution,
         route=route,
