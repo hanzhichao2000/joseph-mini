@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -222,15 +222,17 @@ def _funded_balances(
 ) -> list[float]:
     """Reconcile cash movements separately from the marked value of a funded account."""
     trades = {}
+    changes: dict[date, list[tuple[str, float]]] = defaultdict(list)
+    holdings: dict[str, float] = defaultdict(float)
     for fill in fills:
         if fill.get("side") not in ("BUY", "SELL") or fill.get("fill_price") is None:
             raise ValueError("Invalid funded fill")
         sign = -1 if fill["side"] == "BUY" else 1
         key = (_day(fill["trading_date"]), fill["symbol"], fill["fill_id"])
+        changes[key[0]].append((key[1], -sign * float(fill["fill_quantity"])))
         trades[key] = sign * float(fill["fill_quantity"]) * float(fill["fill_price"])
     payments: Counter[tuple[date, str, float]] = Counter()
     pending: Counter[tuple[date, str, float]] = Counter()
-    paid: set[tuple[date, str, float]] = set()
     balances = []
     for row in daily:
         if any(row.get(k) is None for k in ("cash", "positions_value", "receivable")):
@@ -243,6 +245,14 @@ def _funded_balances(
         day = _day(row["trading_date"])
         accrued = set()
         for action in json.loads(row.get("corporate_actions") or "[]"):
+            if action["action"] == "conversion":
+                symbol = action["symbol"]
+                if holdings[symbol] <= 0 or not _close(
+                    holdings[symbol], float(action["units"]), 1e-6
+                ):
+                    raise ValueError("Conversion disagrees with opening holdings")
+                holdings[symbol] = float(action["new_units"])
+                continue
             if action["action"] not in ("dividend_accrued", "dividend_paid"):
                 continue
             due = date.fromisoformat(action["payment_date"])
@@ -251,6 +261,8 @@ def _funded_balances(
             if action["action"] == "dividend_accrued":
                 if (
                     symbol in accrued
+                    or holdings[symbol] <= 0
+                    or not _close(holdings[symbol], float(action["units"]), 1e-6)
                     or due < day
                     or not _close(
                         amount, float(action["units"]) * float(action["cash_per_unit"]), 1e-6
@@ -260,12 +272,13 @@ def _funded_balances(
                 accrued.add(symbol)
                 pending[entitlement] += 1
             else:
-                if due > day or (not pending[entitlement] and entitlement in paid):
-                    raise ValueError("Early or duplicate dividend payment")
-                if pending[entitlement]:
-                    pending[entitlement] -= 1
-                paid.add(entitlement)
+                if due > day or not pending[entitlement]:
+                    raise ValueError("Early or unmatched dividend payment")
+                pending[entitlement] -= 1
                 payments[(day, symbol, amount)] += 1
+        # Corporate actions precede fills on the same trading day.
+        for symbol, delta in changes[day]:
+            holdings[symbol] += delta
         outstanding = math.fsum(key[2] * count for key, count in pending.items())
         if not _close(outstanding, float(row["receivable"]), 1e-6):
             raise ValueError("Dividend accruals disagree with receivable")

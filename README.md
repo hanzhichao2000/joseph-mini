@@ -811,7 +811,8 @@ to cash without adding a second return. For example, buying 100 of assets
 with 1 in fees from 1,000 leaves cash of 899 and equity of 999.
 
 The evaluator checks trade values and commissions against fills and matches
-dividend payments to recorded actions. The result tables lack a unique
+each dividend payment to an outstanding accrual. Eligible units follow
+opening holdings from prior fills and conversions, before same-day fills. The result tables lack a unique
 dividend event ID, so identical payments can only be distinguished when
 separate accruals are recorded. Position values use the published marks.
 Futures results without funded balances retain their settlement checks.

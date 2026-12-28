@@ -25,6 +25,20 @@ def test_funded_ledger_and_dividend(basket, tmp_path):  # noqa: F811
         ]
         assert curve == pytest.approx([1, 0.999, 1, 1])
         assert all(m["fees_booked"] == 1 for m in report.metrics)
+    last = tables["daily"][-1]
+    duplicate = dict(last, cash=901, equity=1001)
+    for count in (1, 2):
+        duplicate["corporate_actions"] = json.dumps(json.loads(last["corporate_actions"]) * count)
+        repeated = SimpleNamespace(
+            tables={
+                **tables,
+                "daily": [*tables["daily"][:-1], duplicate],
+                "ledger": [*tables["ledger"], dict(tables["ledger"][-1], balance_after=901)],
+            },
+            summary={**instance.summary, "terminal_equity": 1001},
+        )
+        with pytest.raises(ValueError, match="dividend"):
+            evaluate_batch(SimpleNamespace(run=batch.run, instances={"strategy-1": repeated}))
     shifted = [dict(r) for r in tables["daily"]]
     shifted[2].update(positions_value=99, receivable=2)
     altered = SimpleNamespace(tables={**tables, "daily": shifted}, summary=instance.summary)
@@ -45,7 +59,7 @@ def test_funded_ledger_and_dividend(basket, tmp_path):  # noqa: F811
             evaluate_batch(SimpleNamespace(run=batch.run, instances={"strategy-1": altered}))
 
 
-def test_paid_dividend_is_not_added_to_equity_twice():
+def test_dividend_requires_holdings_and_matching_accrual():
     day = date(2025, 1, 2)
     paid = '[{"action":"dividend_paid","symbol":"A","amount":1,"payment_date":"2025-01-02"}]'
     daily = {
@@ -75,12 +89,20 @@ def test_paid_dividend_is_not_added_to_equity_twice():
     batch = SimpleNamespace(
         run={"configuration": {"accounts": [{"initial_capital": 1000}]}}, instances={"s": instance}
     )
-    assert evaluate_batch(batch).curves[0]["nav"] == pytest.approx(1.001)
-    ledger.append(dict(ledger[-1], balance_after=1002))
-    daily.update(cash=1002, equity=1002)
-    instance.summary["terminal_equity"] = 1002
     with pytest.raises(ValueError, match="dividend"):
         evaluate_batch(batch)
-    daily["corporate_actions"] = json.dumps(json.loads(paid) * 2)
+    daily["corporate_actions"] = json.dumps(
+        [
+            {
+                "action": "dividend_accrued",
+                "symbol": "A",
+                "amount": 1,
+                "payment_date": "2025-01-02",
+                "units": 1,
+                "cash_per_unit": 1,
+            },
+            *json.loads(paid),
+        ]
+    )
     with pytest.raises(ValueError, match="dividend"):
         evaluate_batch(batch)
