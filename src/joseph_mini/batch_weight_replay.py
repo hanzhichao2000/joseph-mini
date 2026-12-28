@@ -1277,6 +1277,7 @@ def _replay_weights(
         execution=execution,
         execution_bar_class=binding[0],
         funded_security=planner.security is not None,
+        schedule=expiry_schedule,
     )
     if timers is not None:
         engine._owner_wakeups = True
@@ -1349,6 +1350,13 @@ def _replay_weights(
                     )
                 ):
                     stamped = list(stream)
+            windows = None
+            if planner.daily_close and planner.config.trading_sessions is not None:
+                from joseph_mini.trading.session_clock import physical_sessions
+
+                windows = physical_sessions(
+                    planner.config.trading_sessions.template(), planner.expiry_schedule, day, day
+                )
             if (planner.daily_open or planner.daily_close) and not planner.uses_selector:
                 from joseph_mini.daily_futures import fixed_instrument_points
 
@@ -1358,6 +1366,7 @@ def _replay_weights(
                     _instruments(planner.strategy),
                     planner.daily_close,
                     planner.declaration.clock,
+                    windows,
                 )
             unfinished = scheduler.unfinished_contracts
             carried = {position.symbol for position in positions if position.quantity > 0} | set(
@@ -1452,6 +1461,7 @@ def _replay_weights(
                                 planner.provenance,
                                 daily_close=planner.daily_close,
                                 contract_day=planner.daily_close,
+                                windows=windows,
                                 clock=planner.declaration.clock,
                             )
                         )
