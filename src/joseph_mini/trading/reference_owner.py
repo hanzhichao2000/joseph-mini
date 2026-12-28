@@ -251,6 +251,13 @@ class MiniReferenceOrderOwner:
         self._cancel_reasons: dict[str, str] = {}
         self._reserved_margins: dict[str, OpeningMargin] = {}
         self._cash_holds: dict[str, float] = {}
+        self._linked_account: str | None = None
+        self._pair: tuple[str, str] | None = None
+        self._staged_sell: PhysicalOrder | None = None
+        self._linked_ids: tuple[str, str] | None = None
+        self._cash_batches: dict[datetime, float] = {}
+        self._cash_batch_spent: dict[datetime, float] = {}
+        self._cash_order_batches: dict[str, datetime] = {}
         self._sized: dict[str, float] = {}
         self._funded_target_orders: set[str] = set()
         self._day: MiniDayContext | None = None
@@ -277,11 +284,36 @@ class MiniReferenceOrderOwner:
         if day is None or not day.funded:
             return None
         order = self._known_orders[order_id]
+        cash = day.ledger.balance() - fsum(
+            value for key, value in self._cash_holds.items() if key != order_id
+        )
+        opening = getattr(day, "next_open", False) or getattr(
+            getattr(day, "latest_bars", {}).get(order.symbol), "is_opening_point", False
+        )
+        batch = self._cash_order_batches.get(order_id)
+        if self._linked_ids and order_id == self._linked_ids[1]:
+            if self._oms.snapshot(self._linked_ids[0]).status != "FILLED":
+                return "dependency unfilled"
+        elif opening and batch is None:
+            # A carried opening buy without its original budget cannot consume sale cash.
+            cash = 0.0
+        elif opening and batch is not None:
+            other_batch_holds = fsum(
+                amount
+                for key, amount in self._cash_holds.items()
+                if key != order_id and self._cash_order_batches.get(key) == batch
+            )
+            cash = min(
+                cash,
+                max(
+                    0.0,
+                    self._cash_batches[batch] - self._cash_batch_spent[batch] - other_batch_holds,
+                ),
+            )
         review = self._hard_risk.review_execution(
             order.model_copy(deep=True),
             funded=True,
-            cash=day.ledger.balance()
-            - fsum(value for key, value in self._cash_holds.items() if key != order_id),
+            cash=cash,
             remaining=quantity,
             latest_price=price,
             economics=_ActualPurchaseEconomics(self, day, at, price, quantity, fee),
@@ -535,6 +567,33 @@ class MiniReferenceOrderOwner:
                 raise OrderOwnerError("hard-risk admission exceeds the requested target")
         return admitted
 
+    def enable_linked_open(self, account_id: str) -> None:
+        self._linked_account = account_id
+
+    def prepare_linked_open(self, requests: list[WeightTarget], held: Mapping[str, float]) -> None:
+        if self._linked_account is None:
+            return
+        sells = [r.symbol for r in requests if r.quantity < held.get(r.symbol, 0)]
+        buys = [r.symbol for r in requests if r.quantity > held.get(r.symbol, 0)]
+        if not sells or not buys:
+            return
+        if len(sells) != 1 or len(buys) != 1 or sells == buys or self.open_symbols():
+            raise OrderOwnerError("linked opening requires one available sale and one purchase")
+        self._pair = (sells[0], buys[0])
+
+    def check_linked_submission(self) -> None:
+        if self._pair is not None:
+            raise OrderOwnerError("incomplete linked submission")
+
+    def finish_open(self, at: datetime) -> bool:
+        if (
+            self._linked_ids is None
+            or self._known_orders[self._linked_ids[0]].timestamp.date() >= at.date()
+        ):
+            return False
+        self.cancel_order(self._linked_ids[0], reason="opening pair unavailable", at=at)
+        return True
+
     def _funded_targets(
         self,
         day: MiniDayContext,
@@ -543,12 +602,14 @@ class MiniReferenceOrderOwner:
         at: datetime,
     ) -> tuple[WeightAdmission, ...]:
         waiting = self.open_symbols()
+        conditions: dict[str, Any] = {"conditional_buy": self._pair[1]} if self._pair else {}
         admitted = self._validated_admissions(
             targets,
             self._hard_risk.admit_targets(
                 targets,
                 funded=True,
                 cash=day.ledger.balance() - self.reserved_cash(),
+                **conditions,
                 positions=tuple(
                     position.model_copy(deep=True) for position in self.held_positions()
                 ),
@@ -864,6 +925,21 @@ class MiniReferenceOrderOwner:
                     multiplier=day.multipliers[fill.symbol],
                     margin_rate=day.fill_rates[fill.symbol],
                 )
+                opening_fill = getattr(day, "next_open", False) or getattr(
+                    getattr(day, "latest_bars", {}).get(fill.symbol), "is_opening_point", False
+                )
+                if opening_fill and fill.side == "BUY" and fill.offset == "OPEN":
+                    spent = Decimal(str(fill.fill_price)) * Decimal(
+                        str(fill.fill_quantity)
+                    ) + Decimal(str(fill.fee))
+                    batch = self._cash_order_batches.get(fill.order_id)
+                    if batch is not None:
+                        self._cash_batch_spent[batch] = float(
+                            Decimal(str(self._cash_batch_spent[batch])) + spent
+                        )
+                    if fill.order_id in self._cash_holds:
+                        remaining = Decimal(str(self._cash_holds[fill.order_id])) - spent
+                        self._cash_holds[fill.order_id] = float(max(Decimal(0), remaining))
                 day.fills.append(fill)
                 day.reports.append(report)
                 landed = True
@@ -882,6 +958,10 @@ class MiniReferenceOrderOwner:
                 ended.append(report.order_id)
                 self._cash_holds.pop(report.order_id, None)
         for order_id in dict.fromkeys(ended):
+            batch = self._cash_order_batches.pop(order_id, None)
+            if batch is not None and batch not in self._cash_order_batches.values():
+                self._cash_batches.pop(batch, None)
+                self._cash_batch_spent.pop(batch, None)
             self._held_orders.pop(order_id, None)
             self._reserved_margins.pop(order_id, None)
             self._cancel_reasons.pop(order_id, None)
@@ -889,6 +969,9 @@ class MiniReferenceOrderOwner:
                 day.published.add(order_id)
                 day.snapshots.append(self._oms.snapshot(order_id))
         self._funded_target_orders.difference_update(ended)
+        if self._linked_ids and all(key in ended for key in self._linked_ids):
+            filled_targets.difference_update(self._linked_ids)
+            self._linked_ids = None
         for order_id in sorted(filled_targets):
             state = self._oms.snapshot(order_id)
             if 0 < state.filled_quantity < self._known_orders[order_id].quantity:
@@ -1133,13 +1216,16 @@ class MiniReferenceOrderOwner:
         reason = None
         record = None
         purchase = None
+        linked = self._pair is not None and order.symbol in self._pair
         if (day.integer_lots or day.funded) and not float(quantity).is_integer():
             reason = "whole lots required"
         elif day.funded and (order.side, order.offset) not in (("BUY", "OPEN"), ("SELL", "CLOSE")):
             reason = "funded orders must buy to open or sell to close"
         elif day.funded and order.offset == "OPEN":
             purchase = self._purchase_cost(day, order.symbol, mark, quantity, order.as_of)
-            if purchase > day.ledger.balance() - self.reserved_cash():
+            if linked:
+                purchase = max(0.0, day.ledger.balance() - self.reserved_cash())
+            elif purchase > day.ledger.balance() - self.reserved_cash():
                 reason = "insufficient cash"
         elif order.offset == "OPEN":
             reason, record = self.admit_opening(mini, bar.close, bar.close)
@@ -1161,9 +1247,36 @@ class MiniReferenceOrderOwner:
         self._oms.submit(mini)
         self._oms.accept(order.order_id)
         self._known_orders[order.order_id] = mini
+        if day.funded and purchase is not None and not linked:
+            batch = order.as_of
+            if batch not in self._cash_batches:
+                self._cash_batches[batch] = max(0.0, day.ledger.balance() - self.reserved_cash())
+                self._cash_batch_spent[batch] = 0.0
+            self._cash_order_batches[order.order_id] = batch
         if day.funded and day.has_target:
             self._funded_target_orders.add(order.order_id)
-        self.session.submit(order.as_command())
+        if linked:
+            if order.side == "SELL":
+                self._staged_sell = order
+            else:
+                sell = self._staged_sell
+                if not sell or purchase is None or sell.as_of != order.as_of:
+                    raise OrderOwnerError("missing matching sale")
+                self._linked_ids = (sell.order_id, order.order_id)
+                submit_pair = getattr(self.session, "submit_linked_open", None)
+                if not callable(submit_pair):
+                    raise OrderOwnerError("missing linked session")
+                submit_pair(
+                    sell.as_command(),
+                    order.as_command(),
+                    account_id=self._linked_account,
+                    available_cash=Decimal(str(purchase)),
+                    lot_size=day.lot_size,
+                )
+                self._pair = None
+                self._staged_sell = None
+        else:
+            self.session.submit(order.as_command())
         if self.drain() and self.recheck(order.as_of):
             self.drain()
         state = self._oms.snapshot(order.order_id)
@@ -1770,6 +1883,12 @@ class MiniReferenceOrderOwner:
             self._cancel_reasons.copy(),
             self._reserved_margins.copy(),
             self._cash_holds.copy(),
+            self._cash_batches.copy(),
+            self._cash_batch_spent.copy(),
+            self._cash_order_batches.copy(),
+            self._pair,
+            self._staged_sell,
+            self._linked_ids,
             self._last_positions,
             self._day_counter,
             self._day_logical.copy(),
@@ -1795,6 +1914,12 @@ class MiniReferenceOrderOwner:
             reasons,
             margins,
             cash_holds,
+            cash_batches,
+            cash_batch_spent,
+            cash_order_batches,
+            self._pair,
+            self._staged_sell,
+            self._linked_ids,
             last_positions,
             counter,
             day_logical,
@@ -1818,6 +1943,12 @@ class MiniReferenceOrderOwner:
                 dict[str, str],
                 dict[str, OpeningMargin],
                 dict[str, float],
+                dict[datetime, float],
+                dict[datetime, float],
+                dict[str, datetime],
+                tuple[str, str] | None,
+                PhysicalOrder | None,
+                tuple[str, str] | None,
                 PositionManager | None,
                 int,
                 dict[str, LogicalOrder],
@@ -1842,6 +1973,9 @@ class MiniReferenceOrderOwner:
         self._cancel_reasons = reasons.copy()
         self._reserved_margins = margins.copy()
         self._cash_holds = cash_holds.copy()
+        self._cash_batches = cash_batches.copy()
+        self._cash_batch_spent = cash_batch_spent.copy()
+        self._cash_order_batches = cash_order_batches.copy()
         self._last_positions = last_positions
         self._day_counter = counter
         self._day_logical = day_logical.copy()

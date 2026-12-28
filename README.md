@@ -48,6 +48,30 @@ and account commission fields are rejected. A strategy must explicitly provide
 `account: simulation` or omitted account binding with that list; both old forms
 are rejected.
 
+Daily cash accounts using `next_open` default to `sell_then_buy`. A rotation
+requires exactly one sale and one purchase submitted together before the open.
+A rotation with multiple sales or purchases is rejected. Only a full sale
+allows the purchase to use the same account’s free cash plus confirmed net
+proceeds. This same-open reuse is a research assumption. The run records
+`funding_policy` and `same_open_net_sale_reuse_assumed` in strategy identity.
+A missing or partial sale cancels the purchase. A gap can reduce the purchase
+to affordable whole lots including fees, or cancel it. Linked execution
+requires gateway and order-owner support before replay. Other timings keep
+their existing behavior, including two-phase `same_close`.
+
+```yaml
+accounts:
+  - id: simulation
+    initial_capital: 100000
+    lot_size: 1
+    funding_policy: sell_then_buy
+```
+
+To migrate an older daily next-open configuration and retain independent
+admission, set `funding_policy: sell_and_buy`. Purchases share the original
+available cash after reservations. An unaffordable opening purchase cancels
+in full even if a sale has just filled. Only these two values are valid.
+
 For synchronous futures, bind each strategy to the same portfolio ID and account.
 Use `joseph_alpha.exposure.FixedBudget` to reserve equal slices of gross for the
 declared selectors and scale each by its signed breakout strength. Flat legs

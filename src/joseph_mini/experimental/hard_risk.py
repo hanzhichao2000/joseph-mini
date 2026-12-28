@@ -246,6 +246,7 @@ class DefaultHardRiskPolicy:
         headroom: float | None = None,
         long_margin: float | None = None,
         short_margin: float | None = None,
+        conditional_buy: str | None = None,
     ) -> tuple[WeightAdmission, ...]:
         if funded:
             if isinstance(lot_size, bool) or type(lot_size) is not int or lot_size <= 0:
@@ -264,6 +265,13 @@ class DefaultHardRiskPolicy:
                 held = fsum(p.quantity for p in positions if p.symbol == symbol)
                 requested: float = floor(target.quantity / lot_size) * lot_size
                 wanted = max(0, floor((requested - held) / lot_size))
+                if symbol == conditional_buy:
+                    # Conditional quantity is a ceiling. The opening review must
+                    # authorize actual cost against settled, unreserved cash.
+                    admitted.append(
+                        WeightAdmission(index, float(requested), "conditional on full sale")
+                    )
+                    continue
                 units, affordable = 0, wanted
                 debit = 0.0
                 while units < affordable:

@@ -2160,6 +2160,16 @@ def _run_batch(
                 raise BatchError(f"replay failed for {instance_id}") from exc
             if config.dal.research_inputs is not None:
                 instance.warnings.append(config.dal.research_inputs.warning())
+            fields = result_fields(strategy, instance.security)
+            if (
+                instance.security is not None
+                and config.trading_gateway.params.get("fill_timing") == "next_open"
+            ):
+                fields["identity"] = {
+                    **fields["identity"],
+                    "funding_policy": account.funding_policy or "sell_then_buy",
+                    "same_open_net_sale_reuse_assumed": account.funding_policy != "sell_and_buy",
+                }
             published.append(
                 BatchInstanceResult(
                     instance_id,
@@ -2172,7 +2182,7 @@ def _run_batch(
                     else instance.settings.timing == "same_close",
                     planning=instance.planning,
                     **{
-                        **result_fields(strategy, instance.security),
+                        **fields,
                         "decisions": list(strategy.decisions)
                         if hasattr(strategy, "decisions")
                         else [],

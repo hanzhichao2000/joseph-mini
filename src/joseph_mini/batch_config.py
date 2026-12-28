@@ -571,11 +571,20 @@ class AccountConfig(BaseModel):
     )
     leverage_limit: float | None = Field(default=None, gt=0, strict=True)
     lot_size: int | None = Field(default=None, gt=0, strict=True, exclude_if=_unset)
+    funding_policy: Literal["sell_and_buy", "sell_then_buy"] | None = Field(
+        default=None, exclude_if=_unset
+    )
     kind: Literal["virtual", "physical"] = "virtual"
 
     @model_validator(mode="before")
     @classmethod
     def reject_commission(cls, value: Any) -> Any:
+        if (
+            isinstance(value, dict)
+            and "funding_policy" in value
+            and value["funding_policy"] is None
+        ):
+            raise ConfigError("account funding_policy must be sell_and_buy or sell_then_buy")
         if isinstance(value, dict) and "commission" in value:
             raise ConfigError(
                 "account commission is no longer supported; use trading_gateway.params or DAL execution-costs"

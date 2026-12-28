@@ -196,6 +196,15 @@ class _CountingSession:
             return
         self._session.submit(command)
 
+    def submit_linked_open(self, sell: OrderCommand, buy: OrderCommand, **kwargs: Any) -> None:
+        if self.hold_until is not None:
+            raise ValueError("a linked pair cannot be deferred")
+        self.calls += 2
+        submit_pair = getattr(self._session, "submit_linked_open", None)
+        if not callable(submit_pair):
+            raise TypeError("missing linked gateway")
+        submit_pair(sell, buy, **kwargs)
+
     def cancel(self, order_id: str) -> None:
         self.calls += 1
         for item in [item for item in self._held if item[1].order_id == order_id]:
@@ -1069,6 +1078,13 @@ def replay_day(
                 getattr(owner, "observe_bar", lambda bar: latest.update({bar.symbol: bar}))(step)
                 last_pushed = step.timestamp
             yield "drain"
+            if _funded and (
+                batch_stamp == settlement_timestamp
+                or any(getattr(step, "is_opening_point", False) for step in steps)
+            ):
+                finish_open = getattr(owner, "finish_open", None)
+                if finish_open is not None and finish_open(batch_stamp):
+                    yield "drain"
             if _decision_times is not None and batch_stamp == settlement_timestamp:
                 yield "settle"
             batch = decisions.get(batch_stamp)
@@ -1266,6 +1282,9 @@ def replay_day(
                     held_at_close = {
                         row.symbol: float(row.current_long) for row in owner.snapshot().positions
                     }
+                    prepare = getattr(owner, "prepare_linked_open", None)
+                    if prepare is not None:
+                        prepare(requests, held_at_close)
                     admitted = admit(
                         [r for r in requests if r.quantity < held_at_close.get(r.symbol, 0.0)]
                     )
@@ -1475,6 +1494,10 @@ def replay_day(
                 # Confirmed reductions have credited the ledger by now.
                 for item in sequence(admit(increases)):
                     yield from submit(*item)
+            if _funded:
+                check = getattr(owner, "check_linked_submission", None)
+                if check is not None:
+                    check()
         if _finalize:
             final_timestamp = _liquidation_timestamp or settlement_timestamp
             last_bars = {
