@@ -189,8 +189,11 @@ def create_replay_engine(
             raise BatchError("sell_then_buy gateway capability check failed") from None
         if not supported:
             raise BatchError("sell_then_buy requires linked-open gateway support")
-        # Fail closed until the order owner can atomically admit and submit both legs.
-        raise BatchError("sell_then_buy order-owner integration is not available")
+        if (
+            config.order_owner != "mini-reference"
+            or not getattr(session, "supports_purchase_review", lambda: False)()
+        ):
+            raise BatchError("sell_then_buy requires order-owner integration and purchase review")
     engine = TradingDayEngine(
         initial_capital=initial_capital,
         multiplier=multiplier,
@@ -205,6 +208,11 @@ def create_replay_engine(
         execution=execution,
         route=route,
     )
+    if linked_open:
+        configure = getattr(engine.order_owner, "enable_linked_open", None)
+        if not callable(configure):
+            raise BatchError("sell_then_buy requires a linked order owner")
+        configure(account.id)
     return engine, multiplier, margin_rates
 
 

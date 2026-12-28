@@ -48,7 +48,7 @@ def test_account_funding_policy_rejects_aliases(value):
         ),
     ],
 )
-def test_linked_open_fails_before_replay_until_owner_is_ready(monkeypatch, session, supports):
+def test_linked_open_requires_gateway_and_order_owner(monkeypatch, session, supports):
     from types import SimpleNamespace
 
     import joseph_mini.batch_replay as replay
@@ -223,3 +223,86 @@ def test_same_close_and_explicit_historical_do_not_require_linked_capability(mon
             funded_security=True,
         )
         assert engine["gateway"] is not None
+
+
+@pytest.mark.parametrize("policy", [None, "sell_then_buy", "sell_and_buy"])
+@pytest.mark.parametrize("gross", [0.97, 1.0])
+@pytest.mark.parametrize("last_price", [10.0, 15.0])
+def test_open_rotation(tmp_path, monkeypatch, policy, gross, last_price):
+    import sys
+
+    import yaml
+    from joseph_trading_gw_bar import BarGateway
+    from test_composed_decision import ROLES_MODULE, document, strategy
+    from test_daily_securities import MS_SYMS, _build_controlled_manifest
+
+    from joseph_mini.batch_cli import main
+    from joseph_mini.batch_results import read_results
+
+    path, _, _ = _build_controlled_manifest(
+        tmp_path, monkeypatch, open_offset=-0.05, last_price=last_price
+    )
+    config = yaml.safe_load(path.read_text())
+    module = (
+        ROLES_MODULE
+        + """
+class Rotate(TestSelectAll):
+    def publish(self, signal, *, universe, strategy_id, granularity=None, as_of=None):
+        selected = universe[0 if as_of.day < 8 else 1]
+        return super().publish(signal, universe=[selected], strategy_id=strategy_id, as_of=as_of)
+STRATEGIES["Rotate"] = Rotate
+"""
+    )
+    (tmp_path / "rotation_roles.py").write_text(module)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delattr(sys.modules["controlled_sec_manifest_plugin"], "FACTORS")
+    config["plugins"].append("rotation_roles")
+    doc = document()
+    config.update({key: doc[key] for key in ("decision_path", "mode", "timezone")})
+    config["accounts"][0]["lot_size"] = 1
+    if policy is not None:
+        config["accounts"][0]["funding_policy"] = policy
+    config.update(
+        portfolios=[{"id": "p", "klass": "Equal", "params": {"gross": gross}}],
+        strategies=[strategy(klass="Rotate", params={}, signals=[], instruments=list(MS_SYMS))],
+        factors=[],
+        signal_generators=[],
+        trading_sessions={
+            "timezone": "America/New_York",
+            "windows": [{"start": "09:30", "end": "16:00"}],
+        },
+    )
+    config["trading_gateway"]["params"] = {
+        "fill_timing": "next_open",
+        "bar_class": "daily",
+        "commission_bp": 10,
+        "round_fees": False,
+    }
+    path.write_text(yaml.safe_dump(config))
+    out = tmp_path / "out"
+    rc = main(["batch", "--path-config", str(path), "--dir-output", str(out)])
+    linked = policy != "sell_and_buy"
+    if linked and not hasattr(BarGateway, "submit_linked_open"):
+        assert rc != 0 and not (out / "run.json").exists()
+        return
+    assert rc == 0
+    result = read_results(out)
+    identity = result.run["strategies"][0]["identity"]
+    assert identity["funding_policy"] == (policy or "sell_then_buy")
+    assert identity["same_open_net_sale_reuse_assumed"] is linked
+    tables = result.instances["decision"].tables
+    first, sale, buy = tables["orders"].to_pylist()
+    assert sale["filled_quantity"] == first["filled_quantity"] > 0
+    assert sale["submitted_at"] == buy["submitted_at"] < sale["filled_at"]
+    if linked:
+        assert sale["filled_at"] == buy["filled_at"]
+        assert buy["filled_quantity"] > 6000
+        if last_price == 15:
+            assert buy["filled_quantity"] < buy["quantity"] and buy["status"] == "CANCELLED"
+    elif last_price == 15:
+        assert buy["filled_quantity"] == 0 and buy["reason"] == "insufficient cash at execution"
+    else:
+        assert buy["filled_quantity"] == (338 if gross == 0.97 else 49)
+    for fill in tables["fills"].to_pylist():
+        assert fill["fee"] == pytest.approx(fill["fill_price"] * fill["fill_quantity"] * 0.001)
+    assert min(row["balance_after"] for row in tables["ledger"].to_pylist()) >= 0

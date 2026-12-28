@@ -1671,6 +1671,7 @@ def _build_controlled_manifest(
     tmp_path,
     monkeypatch,
     *,
+    last_price: float = 10.0,
     pre_adjusted: bool = False,
     omit_status_symbol: str | None = None,
     omit_status_role: bool = False,
@@ -1693,7 +1694,7 @@ def _build_controlled_manifest(
 
     d0, d1, d2, d3 = (date.fromisoformat(d) for d in MS_DAYS)
     prices_a = {d0: 10.0, d1: 10.0, d2: 9.8, d3: 9.8}
-    prices_b = {d0: 10.0, d2: 10.0, d3: 10.0}  # no B bar on halt day D1
+    prices_b = {d0: 10.0, d2: 10.0, d3: last_price}  # no B bar on halt day D1
 
     bar_fields = (
         "open",

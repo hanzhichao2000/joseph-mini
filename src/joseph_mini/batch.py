@@ -2168,7 +2168,7 @@ def _run_batch(
                 fields["identity"] = {
                     **fields["identity"],
                     "funding_policy": account.funding_policy or "sell_then_buy",
-                    "funding_policy_basis": "research_assumption",
+                    "same_open_net_sale_reuse_assumed": account.funding_policy != "sell_and_buy",
                 }
             published.append(
                 BatchInstanceResult(
