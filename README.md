@@ -1268,8 +1268,10 @@ catalog cutoffs and member proofs. The default is `false` and retains strict cat
 admission. Each execution session needs its own timezone-aware decision clock; a
 missing clock fails preparation instead of borrowing another session's clock. Only
 explicit warm-up dates before the first execution session may use the first decision
-clock. Research membership is validated through member proofs and does not establish
-historical availability; the low-quality warning remains attached to the run.
+clock. During selector preparation, market input coverage includes admitted prior
+contracts that may still be held after a roll. Research membership is validated through
+member proofs and does not establish historical availability; the low-quality warning
+remains attached to the run.
 
 Keep the existing calendar, strategy clock and minute
 sources. Configure these entries under `dal.sources` for a futures weight

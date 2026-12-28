@@ -1032,6 +1032,7 @@ def prepare_selector_coverage(
                             "T-dated catalog binding"
                         )
 
+        research_member_contracts: set[str] = set()
         if futures_terms is not None:
             listed_today = set().union(*roster.values()) if roster else set()
             previously_selected = {
@@ -1052,6 +1053,8 @@ def prepare_selector_coverage(
             if member_terms and needed and cutoffs:
                 futures_terms.admit_day(day, needed, min(cutoffs))
             _validate_host_prepare_terms(futures_terms, day, needed, cutoffs)
+            if member_terms and getattr(config.dal, "research_futures_catalog", False):
+                research_member_contracts = needed
 
         if is_physical_path:
             listed_today = set().union(*roster.values()) if roster else set()
@@ -1062,7 +1065,10 @@ def prepare_selector_coverage(
                 for contract in contracts
             }
             physical_contracts = sorted(
-                selected_today | (previously_selected & listed_today) | set(prepare_coverage)
+                selected_today
+                | (previously_selected & listed_today)
+                | set(prepare_coverage)
+                | research_member_contracts
             )
             physical_cells = {
                 (capability, day, contract)

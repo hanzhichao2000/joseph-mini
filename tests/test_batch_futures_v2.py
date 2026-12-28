@@ -1662,3 +1662,114 @@ def test_research_selector_batch_binds_declared_warmup_to_first_decision(tmp_pat
     with pytest.raises(BatchError, match="synthetic roster cutoff captured"):
         batch(tmp_path, path)
     assert seen == [(date(2024, 12, 31), datetime.fromisoformat(shanghai("2025-01-02", "09:35")))]
+
+
+@pytest.mark.parametrize("research", [False, True], ids=["default", "research"])
+@pytest.mark.parametrize(
+    ("timing", "missing_capability"),
+    [
+        ("next_open", None),
+        ("next_open", "daily-signal"),
+        ("next_open", "futures_open"),
+        ("next_close", None),
+        ("next_close", "future-bar"),
+    ],
+)
+def test_research_prepare_roll_admits_held_contract_market_inputs(
+    tmp_path, monkeypatch, research, timing, missing_capability
+):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch_weight_replay as replay
+    from joseph_mini.batch_futures_v2 import _HostMemberTerms
+    from joseph_mini.daily_futures import OPEN_CAPABILITY
+
+    previous, first, roll = date(2024, 12, 31), date(2025, 1, 2), date(2025, 1, 3)
+    old, new = "CFFEX.IF2502", "CFFEX.IF2503"
+    strategy = SimpleNamespace(
+        sessions=[first, roll],
+        warmup_dates=[previous],
+        primary_instrument="CFFEX.IF@1",
+        products=("CFFEX.IF",),
+        timezone="Asia/Shanghai",
+    )
+    instance = SimpleNamespace(
+        strategy=strategy,
+        declaration=SimpleNamespace(clock="daily-signal", lookback_sessions=0),
+        security=None,
+        settings=SimpleNamespace(timing=timing),
+        daily_clock=True,
+        minute_interval=5,
+        strategy_cells={},
+        expiry_schedule={},
+    )
+    config = SimpleNamespace(
+        dal=SimpleNamespace(research_futures_catalog=research),
+        settlement_cutoffs=None,
+        session_close=None,
+    )
+    market_cells = []
+    member_days = []
+
+    class State:
+        def __init__(self):
+            self.manifests = {}
+
+        def admit_cached(self, capability, cells, **kwargs):
+            cell = next(iter(cells))
+            market_cells.append((capability, cell.day, cell.symbol))
+            if capability == missing_capability and cell.day == roll and cell.symbol == old:
+                raise BatchError(f"synthetic missing {capability} for {old} on {roll}")
+            return "synthetic", None
+
+    class MemberTerms(_HostMemberTerms):
+        def __init__(self):
+            self._prepared_maturities = {}
+
+        def admit_day(self, day, symbols, cutoff):
+            member_days.append((day, set(symbols)))
+            for symbol in symbols:
+                first_day = self._prepared_maturities.get(symbol, (day, day))[0]
+                self._prepared_maturities[symbol] = (first_day, date(2025, 2, 21))
+
+        def validate(self, day, symbol, cutoff):
+            return {}
+
+    def resolve(replay_instance, day, previous_day, cutoff, selector, *args):
+        snapshot = SimpleNamespace(contract=old if day == first else new, cutoff=cutoff)
+        replay_instance._selector_snapshots[(day, selector)] = snapshot
+        return snapshot
+
+    monkeypatch.setattr(
+        replay, "_admit_selector_inputs", lambda *args, **kwargs: (None, {}, {}, ())
+    )
+    monkeypatch.setattr(replay, "_resolve_snapshot", resolve)
+    cutoffs = {
+        day: datetime.fromisoformat(shanghai(day.isoformat(), "10:00")) for day in (first, roll)
+    }
+
+    def prepare():
+        replay.prepare_selector_coverage(
+            config,
+            instance,
+            instance_id="strategy",
+            day_cutoffs=cutoffs,
+            work_dir=tmp_path,
+            admission_cache=State(),
+            universe_plugins={},
+            cache=None,
+            futures_terms=MemberTerms(),
+        )
+
+    if research and missing_capability:
+        with pytest.raises(replay.SelectorPrepareError, match="synthetic missing"):
+            prepare()
+    else:
+        prepare()
+    assert member_days == [(first, {old}), (roll, {old, new})]
+    if timing == "next_close":
+        assert ((BAR, roll, old) in market_cells) is research
+    else:
+        assert (("daily-signal", roll, old) in market_cells) is research
+        if missing_capability != "daily-signal" or not research:
+            assert ((OPEN_CAPABILITY, roll, old) in market_cells) is research
