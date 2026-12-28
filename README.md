@@ -49,7 +49,8 @@ and account commission fields are rejected. A strategy must explicitly provide
 are rejected.
 
 Daily cash accounts using `next_open` default to `sell_then_buy`. A rotation
-submits one sale and one purchase together before the open. Only a full sale
+requires exactly one sale and one purchase submitted together before the open.
+A rotation with multiple sales or purchases is rejected. Only a full sale
 allows the purchase to use the same account’s free cash plus confirmed net
 proceeds. This same-open reuse is a research assumption. The run records
 `funding_policy` and `same_open_net_sale_reuse_assumed` in strategy identity.

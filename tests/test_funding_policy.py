@@ -232,7 +232,6 @@ def test_open_rotation(tmp_path, monkeypatch, policy, gross, last_price):
     import sys
 
     import yaml
-    from joseph_trading_gw_bar import BarGateway
     from test_composed_decision import ROLES_MODULE, document, strategy
     from test_daily_securities import MS_SYMS, _build_controlled_manifest
 
@@ -282,9 +281,6 @@ STRATEGIES["Rotate"] = Rotate
     out = tmp_path / "out"
     rc = main(["batch", "--path-config", str(path), "--dir-output", str(out)])
     linked = policy != "sell_and_buy"
-    if linked and not hasattr(BarGateway, "submit_linked_open"):
-        assert rc != 0 and not (out / "run.json").exists()
-        return
     assert rc == 0
     result = read_results(out)
     identity = result.run["strategies"][0]["identity"]
@@ -296,8 +292,9 @@ STRATEGIES["Rotate"] = Rotate
     assert sale["submitted_at"] == buy["submitted_at"] < sale["filled_at"]
     if linked:
         assert sale["filled_at"] == buy["filled_at"]
-        assert buy["filled_quantity"] > 6000
-        if last_price == 15:
+        expected = (6539, 6535) if last_price == 15 else (9549, 9819)
+        assert buy["filled_quantity"] == expected[0 if gross == 0.97 else 1]
+        if last_price == 15 or gross == 1.0:
             assert buy["filled_quantity"] < buy["quantity"] and buy["status"] == "CANCELLED"
     elif last_price == 15:
         assert buy["filled_quantity"] == 0 and buy["reason"] == "insufficient cash at execution"
