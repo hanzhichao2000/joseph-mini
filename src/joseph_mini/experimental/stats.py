@@ -104,8 +104,7 @@ def monthly_scores(
 ) -> MonthlyScores:
     """Summarize ranks and median halves.
 
-    Rank and split reference: research/ih-m0/signal_eval.py and ih_benchmark.py
-    at da5d780a75f51a3c842285fb0b9f157f5aacda19. Hits and hit rate
+    Hits and hit rate
     include zero observations; zero_excluded counts them diagnostically.
     """
     if not (len(dates) == len(scores) == len(forward_returns)):
