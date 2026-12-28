@@ -1261,6 +1261,16 @@ bundle; changing bundles requires a matching declaration. This declaration does 
 change DAL admission or relax input validation and does not establish historical
 availability. Omit it for ordinary fixed inputs.
 
+For an explicitly bound research bundle only, `dal.research_futures_catalog: true`
+opts into research catalog membership admission. It requires `dal.manifest` and a
+matching `dal.research_inputs` declaration, plus a DAL version supporting research
+catalog cutoffs and member proofs. The default is `false` and retains strict catalog
+admission. Each execution session needs its own timezone-aware decision clock; a
+missing clock fails preparation instead of borrowing another session's clock. Only
+explicit warm-up dates before the first execution session may use the first decision
+clock. Research membership is validated through member proofs and does not establish
+historical availability; the low-quality warning remains attached to the run.
+
 Keep the existing calendar, strategy clock and minute
 sources. Configure these entries under `dal.sources` for a futures weight
 strategy with one fixed physical contract such as `CFFEX.IF2502` per instance.

@@ -251,6 +251,23 @@ def resolve_with_cutoff_fallback(
         return resolve_at(session_cutoff)
 
 
+def _research_selector_cutoff(
+    day: date,
+    sessions: Sequence[date],
+    warmup_dates: Iterable[date],
+    day_cutoffs: Mapping[date, datetime | None] | None,
+) -> datetime:
+    cutoff = day_cutoffs.get(day) if day_cutoffs is not None else None
+    if day in warmup_dates and day < sessions[0]:
+        cutoff = day_cutoffs.get(sessions[0]) if day_cutoffs is not None else None
+    if cutoff is None or cutoff.utcoffset() is None:
+        raise SelectorPrepareError(
+            f"missing decision clock for research catalog on {day}",
+            stage_status="unresolved",
+        )
+    return cutoff
+
+
 def _prepare_clock_cutoffs(
     instances: Sequence[Any],
     admission_cache: AdmissionState,
@@ -291,7 +308,11 @@ def _prepare_clock_cutoffs(
                                 if _trading_day(row.get("day"), clock) == day:
                                     cutoff = stamp
                                     break
-                            elif cutoff is None:
+                            elif cutoff is None and not getattr(
+                                getattr(getattr(admission_cache, "config", None), "dal", None),
+                                "research_futures_catalog",
+                                False,
+                            ):
                                 cutoff = stamp
                 except BatchError as exc:
                     raise SelectorPrepareError(str(exc), stage_status="unresolved") from exc
@@ -299,7 +320,15 @@ def _prepare_clock_cutoffs(
                     raise SelectorPrepareError(
                         f"clock stream decoding failed on {day}", stage_status="unresolved"
                     ) from exc
-            if (daily_open or daily_close) and cutoff is None:
+            if (
+                daily_open
+                or daily_close
+                or getattr(
+                    getattr(getattr(admission_cache, "config", None), "dal", None),
+                    "research_futures_catalog",
+                    False,
+                )
+            ) and (cutoff is None or cutoff.utcoffset() is None):
                 raise SelectorPrepareError(
                     f"missing daily decision clock on {day}", stage_status="unresolved"
                 )
@@ -888,6 +917,10 @@ def prepare_selector_coverage(
             raise SelectorPrepareError("a weight strategy requires a previous trading session")
         previous_day = calendar[index - 1]
         initial_cutoff = day_cutoffs.get(day) if day_cutoffs is not None else None
+        if getattr(config.dal, "research_futures_catalog", False):
+            initial_cutoff = _research_selector_cutoff(
+                day, days, getattr(strategy, "warmup_dates", ()), day_cutoffs
+            )
 
         def resolve_at(
             stamp: datetime, day: date = day, previous_day: date = previous_day
@@ -963,12 +996,23 @@ def prepare_selector_coverage(
         roster: dict[str, set[str]] = {}
         member_terms = callable(getattr(futures_terms, "admit_day", None))
         if (do_t_catalog_check or is_physical_path) and not member_terms:
+            roster_cutoff = None
+            if getattr(config.dal, "research_futures_catalog", False):
+                roster_cutoff = min(
+                    (
+                        snapshot.cutoff
+                        for (snapshot_day, _), snapshot in local_replay._selector_snapshots.items()
+                        if snapshot_day == day
+                    ),
+                    default=None,
+                )
             try:
                 roster = admission_cache.catalog_roster(
                     day,
                     roster_products,
                     work_dir=work_root / day.isoformat() / "t-catalog",
                     cache_dir=cache,
+                    cutoff=roster_cutoff,
                 )
             except BatchError as exc:
                 raise SelectorPrepareError(str(exc), stage_status="unresolved") from exc

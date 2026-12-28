@@ -1458,3 +1458,89 @@ def test_fixed_minute_bundle_distinguishes_signal_and_execution_history(
     else:
         assert "fixed scope mismatch" in str(report["error"])
         assert (minute if missing == "signal" else BAR) in str(report["error"])
+
+
+def test_research_fixed_terms_use_member_admission_at_day_clock(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch_futures_v2
+
+    day = date(2025, 1, 2)
+    cutoff = datetime.fromisoformat(shanghai(day.isoformat(), "10:00"))
+    opening = datetime.fromisoformat(shanghai(day.isoformat(), "09:30"))
+    symbol = "CFFEX.IF9901"
+    planned = SimpleNamespace(
+        strategy=SimpleNamespace(primary_instrument=symbol, additional_instruments=()),
+        declaration=object(),
+        settings=SimpleNamespace(timing="next_open"),
+    )
+    state = SimpleNamespace(
+        config=SimpleNamespace(
+            dal=SimpleNamespace(research_futures_catalog=True, manifest=object())
+        )
+    )
+    observed = []
+
+    class Terms:
+        def __init__(self, *args):
+            pass
+
+        def admit_day(self, target_day, symbols, clock):
+            observed.append((target_day, symbols, clock))
+
+    monkeypatch.setattr(batch_futures_v2, "_overnight_opens", lambda *args: {day: opening})
+    monkeypatch.setattr(batch_futures_v2, "_HostMemberTerms", Terms)
+    batch_futures_v2.admit_terms(
+        planned,
+        "speculative",
+        state,
+        tmp_path,
+        None,
+        [],
+        {day: cutoff},
+        {CoverageCell(TERMS, day, None)},
+    )
+    assert observed == [(day, {symbol}, cutoff)]
+    with pytest.raises(BatchError, match="missing decision clock"):
+        batch_futures_v2.admit_terms(
+            planned,
+            "speculative",
+            state,
+            tmp_path,
+            None,
+            [],
+            {day: None},
+            {CoverageCell(TERMS, day, None)},
+        )
+
+
+def test_research_selector_defers_terms_until_members_are_selected(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch_futures_v2
+
+    selector = "CFFEX.IF@1"
+    planned = SimpleNamespace(
+        strategy=SimpleNamespace(primary_instrument=selector, additional_instruments=()),
+    )
+    state = SimpleNamespace(
+        config=SimpleNamespace(
+            dal=SimpleNamespace(research_futures_catalog=True, manifest=object())
+        )
+    )
+    sentinel = object()
+    monkeypatch.setattr(batch_futures_v2, "_HostMemberTerms", lambda *args: sentinel)
+    day = date(2025, 1, 2)
+    assert (
+        batch_futures_v2.admit_terms(
+            planned,
+            "speculative",
+            state,
+            tmp_path,
+            None,
+            [],
+            {day: None},
+            {CoverageCell(TERMS, day, None)},
+        )
+        is sentinel
+    )

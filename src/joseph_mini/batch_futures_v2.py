@@ -285,6 +285,9 @@ class _HostMemberTerms(FuturesTerms):
                 proof = admitted.physical_member_proofs[
                     (day, member.product, member.symbol, member.cutoff)
                 ]
+                self._member_proofs.pop((day, member.symbol), None)
+                if getattr(proof, "research_membership", False):
+                    self._member_proofs[(day, member.symbol)] = proof
                 previous = self._prepared_maturities.get(member.symbol)
                 self._prepared_maturities[member.symbol] = (
                     min(day, previous[0]) if previous else day,
@@ -313,6 +316,7 @@ class _HostMemberTerms(FuturesTerms):
                             "source": proof.source,
                             "revision_id": proof.revision_id,
                             "content_digest": proof.content_digest,
+                            "research_membership": getattr(proof, "research_membership", False),
                             "known_at": (
                                 proof.known_at.isoformat() if proof.known_at is not None else None
                             ),
@@ -353,7 +357,10 @@ def admit_terms(
 
     days = {cell.day for cell in cost_cells if cell.day is not None}
     if (
-        isinstance(planned.strategy, FuturesHost)
+        (
+            isinstance(planned.strategy, FuturesHost)
+            or getattr(state.config.dal, "research_futures_catalog", False)
+        )
         and state.config.dal.manifest is not None
         and any(is_selector(name) for name in instruments(planned.strategy))
     ):
@@ -393,6 +400,20 @@ def admit_terms(
             raise BatchError("futures execution requires physical futures contracts or selectors")
         by_product[product] = (*by_product.get(product, ()), symbol)
     is_host = isinstance(strategy, FuturesHost)
+    if (
+        getattr(state.config.dal, "research_futures_catalog", False)
+        and symbols
+        and all(not is_selector(symbol) for symbol in symbols)
+    ):
+        member_terms = _HostMemberTerms(
+            planned, margin_class, state, work_dir, cache_dir, provenance
+        )
+        for day in sorted(days):
+            cutoff = cutoffs.get(day)
+            if cutoff is None or cutoff.utcoffset() is None:
+                raise BatchError(f"missing decision clock for futures terms on {day}")
+            member_terms.admit_day(day, set(symbols), cutoff)
+        return member_terms
     groups = [{day} for day in sorted(days)] if is_host else [days]
     rows: dict[str, list[Any]] = {FUTURE_CONTRACT_CATALOG: []}
     rows[EXECUTION_TERMS] = []
