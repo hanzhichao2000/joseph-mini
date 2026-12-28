@@ -60,4 +60,30 @@ def test_new_ledger_file_syncs_parent_directory(tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, "fsync", record_sync)
     append_jsonl(tmp_path / "new.jsonl", {"entry": 1})
-    assert synced == [False, True]
+    # Windows cannot fsync a directory, so only the file is synced there.
+    assert synced == ([False] if sys.platform == "win32" else [False, True])
+
+
+def test_nonblocking_lock_reports_contention(tmp_path):
+    from joseph_mini.experimental._locks import LOCK_EX, LOCK_NB, LOCK_UN, flock
+
+    lock_path = tmp_path / "ledger.lock"
+    with lock_path.open("a") as first, lock_path.open("a") as second:
+        flock(first, LOCK_EX)
+        with pytest.raises(BlockingIOError):
+            flock(second, LOCK_EX | LOCK_NB)
+        flock(first, LOCK_UN)
+        flock(second, LOCK_EX | LOCK_NB)
+        flock(second, LOCK_UN)
+
+
+def test_atomic_write_replaces_file(tmp_path):
+    import json
+
+    from joseph_mini.experimental._ledger import atomic_write
+
+    target = tmp_path / "record.json"
+    atomic_write(target, {"entry": 1})
+    atomic_write(target, {"entry": 2})
+    assert json.loads(target.read_text(encoding="utf-8")) == {"entry": 2}
+    assert list(tmp_path.iterdir()) == [target]
