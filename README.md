@@ -253,7 +253,8 @@ When decisions and executions need distinct daily-bar sources, explicitly set
 `dal.future_bar_roles: {decision: <provider>, execution: <provider>}` and list exactly those two
 distinct providers under `dal.sources.future-bar`. The decision and execution admissions use
 separate source bindings and caches; order in the source list does not choose a role. The dual
-source mode currently supports futures host strategies at daily `next_close` only. It rejects
+source mode requires a futures host with selectors only, execution terms, and daily `next_close`.
+It rejects fixed contracts and mixed instrument lists before admission. It also rejects
 fixed input pins and manifests until each role can bind its own authenticated input version;
 ordinary single-source pinned and manifest inputs retain their existing behavior.
 

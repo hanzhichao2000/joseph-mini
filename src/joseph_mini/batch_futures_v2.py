@@ -36,6 +36,10 @@ def validate_strategy(config: BatchConfig, strategy: Any, declaration: Any, timi
         )
     names = instruments(strategy)
     is_host = isinstance(strategy, FuturesHost)
+    if getattr(config.dal, "future_bar_roles", None) is not None and (
+        not is_host or timing != "next_close" or not all(map(is_selector, names))
+    ):
+        raise BatchError("dual-source future-bar requires a selector futures host at next_close")
     if (
         not names
         or any(canonical_physical_product(name) is None and not is_selector(name) for name in names)

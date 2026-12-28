@@ -227,3 +227,21 @@ def test_execution_role_rejects_late_physical_bar(tmp_path):
             daily_close=True,
             contract_day=True,
         )
+
+
+@pytest.mark.parametrize("extra", [(), ("CFFEX.IF%1",)])
+def test_fixed_host_cannot_use_decision_source_as_execution(extra):
+    from types import SimpleNamespace
+
+    from joseph_mini.batch_futures_v2 import validate_strategy
+    from joseph_mini.futures_host import FuturesHost
+
+    host = object.__new__(FuturesHost)
+    host.primary_instrument = SYMBOL
+    host.additional_instruments = extra
+    cfg = SimpleNamespace(
+        dal=dal(),
+        trading_gateway=SimpleNamespace(params={"bar_class": "daily"}),
+    )
+    with pytest.raises(BatchError, match="requires a selector"):
+        validate_strategy(cfg, host, SimpleNamespace(clock=BAR), "next_close")

@@ -1271,9 +1271,11 @@ def _run_batch(
                     raise BatchError("futures require explicit decision timing")
                 validate_strategy(config, strategy, declaration, timing)
             if config.dal.future_bar_roles is not None and (
-                not isinstance(strategy, FuturesHost) or timing != "next_close"
+                security is not None
+                or declaration is None
+                or EXECUTION_TERMS not in config.dal.sources
             ):
-                raise BatchError("dual-source future-bar requires a futures host at next_close")
+                raise BatchError("dual-source future-bar requires futures execution terms")
             validated.append(
                 (entry.klass, strategy, declaration, _DecisionSettings(timing, callback))
             )
