@@ -6,9 +6,11 @@ from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import closing
 from copy import deepcopy
+from dataclasses import replace
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 import joseph_exec
 from joseph_dal import CoverageCell, parse_selector
@@ -292,20 +294,43 @@ def _prepare_clock_cutoffs(
         for day in days:
             day_clock_cells = {cell for cell in clock_cells if cell.day == day}
             cutoff: datetime | None = None
+            product_clock = (
+                daily_close
+                and clock == FUTURE_BAR
+                and any(is_canonical_product_symbol(cell.symbol) for cell in day_clock_cells)
+            )
+            explicit: datetime | None = None
+            if product_clock:
+                configured = admission_cache.config.decision_cutoffs
+                explicit = configured.get(day) if configured is not None else None
+                if (
+                    explicit is None
+                    or explicit.utcoffset() is None
+                    or explicit.astimezone(ZoneInfo(strategy.timezone)).date() != day
+                ):
+                    raise SelectorPrepareError(
+                        f"missing or invalid explicit decision cutoff on {day}",
+                        stage_status="unresolved",
+                    )
             if day_clock_cells:
                 try:
+                    context = admission_cache.bar_context(day_clock_cells, calendar)
+                    if explicit is not None:
+                        context = replace(context, cutoff=explicit)
                     _, clock_admitted = admission_cache.admit_cached(
                         clock,
                         day_clock_cells,
                         work_dir=work_dir / str(index) / day.isoformat(),
                         cache_dir=cache,
                         allow_manifest_subset=True,
-                        context=admission_cache.bar_context(day_clock_cells, calendar),
+                        context=context,
                     )
                     with closing(stream := _merged_events(clock, clock_admitted, day_clock_cells)):
                         for stamp, row in stream:
                             if isinstance(row, Mapping):
                                 if _trading_day(row.get("day"), clock) == day:
+                                    if explicit is not None and stamp > explicit:
+                                        continue
                                     cutoff = stamp
                                     break
                             elif cutoff is None and not getattr(

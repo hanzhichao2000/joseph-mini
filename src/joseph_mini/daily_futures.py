@@ -61,7 +61,7 @@ def _is_daily_clock_stream(result: PreflightResult, capability: str) -> bool:
     )
 
 
-def contract_day_bar(row: Mapping[str, Any]) -> Bar:
+def contract_day_bar(row: Mapping[str, Any], *, execution_close: bool = False) -> Bar:
     from joseph_api import Exchange
 
     from joseph_mini.batch_providers import BatchError
@@ -77,7 +77,7 @@ def contract_day_bar(row: Mapping[str, Any]) -> Bar:
         }
         if any(value is None for value in values.values()):
             raise ValueError("missing field")
-        return Bar(
+        bar = Bar(
             symbol=symbol,
             exchange=Exchange(symbol.split(".")[0]),
             start=datetime.combine(session, time(9), _MARKET_ZONE).astimezone(UTC),
@@ -87,6 +87,11 @@ def contract_day_bar(row: Mapping[str, Any]) -> Bar:
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise BatchError(f"missing or invalid daily row for {symbol} on {day}") from exc
+    if execution_close:
+        visible = _visible_row(row, bar.end, True)
+        if visible is None or "close" not in visible:
+            raise BatchError(f"daily bar unavailable at close for {symbol} on {day}")
+    return bar
 
 
 def _daily_bar_row(bar: Any, stamp: datetime, cell: CoverageCell) -> dict[str, Any]:
@@ -172,7 +177,7 @@ def contract_day_execution_events(
                 or str(row.get("day")) != str(cell.day)
             ):
                 raise BatchError(f"invalid {FUTURE_BAR} for {cell.symbol} on {cell.day}")
-            bar = contract_day_bar(row)
+            bar = contract_day_bar(row, execution_close=True)
             if stream.peek() is not None:
                 raise BatchError(f"duplicate {FUTURE_BAR} for {cell.symbol} on {cell.day}")
             yield (
@@ -640,6 +645,22 @@ def dynamic_execution_points(
     from joseph_mini.batch import BatchError, _merged_events, _read_provenance
 
     stamped: list[tuple[datetime, Any]] = []
+    roles = getattr(config.dal, "future_bar_roles", None)
+    if roles is not None:
+        if not (daily_close and contract_day):
+            raise BatchError("dual-source future-bar requires daily close execution")
+        from joseph_mini.batch_admission import AdmissionState
+
+        execution_config = config.model_copy(deep=True)
+        execution_config.dal.sources[FUTURE_BAR] = [roles["execution"]]
+        admission_cache = AdmissionState(
+            config=execution_config,
+            providers=providers,
+            base_dir=base_dir,
+            cache_dir=cache,
+            manifests=manifests,
+            authority=admission_cache.authority,
+        )
     for symbol in sorted(contracts):
         rows: dict[str, list[Any]] = {}
         daily_capability = FUTURE_BAR if contract_day else clock

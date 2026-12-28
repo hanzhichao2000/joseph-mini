@@ -30,12 +30,16 @@ from joseph_mini.futures_terms import FuturesTerms, next_open_bar_end
 def validate_strategy(config: BatchConfig, strategy: Any, declaration: Any, timing: str) -> None:
     from joseph_mini.futures_host import FuturesHost
 
-    if declaration is None or timing not in ("same_close", "next_open"):
+    if declaration is None or timing not in ("same_close", "next_open", "next_close"):
         raise BatchError(
-            "futures execution supports same_close or intraday next_open weight strategies"
+            "futures execution supports same_close, intraday next_open, or daily next_close weight strategies"
         )
     names = instruments(strategy)
     is_host = isinstance(strategy, FuturesHost)
+    if getattr(config.dal, "future_bar_roles", None) is not None and (
+        not is_host or timing != "next_close" or not all(map(is_selector, names))
+    ):
+        raise BatchError("dual-source future-bar requires a selector futures host at next_close")
     if (
         not names
         or any(canonical_physical_product(name) is None and not is_selector(name) for name in names)
@@ -47,7 +51,13 @@ def validate_strategy(config: BatchConfig, strategy: Any, declaration: Any, timi
         raise BatchError(
             "futures execution requires a single fixed physical futures contract or selector"
         )
-    if declaration.clock == FUTURE_BAR:
+    if timing == "next_close":
+        if (
+            declaration.clock != FUTURE_BAR
+            or config.trading_gateway.params.get("bar_class") != "daily"
+        ):
+            raise BatchError("daily next_close requires future-bar and an explicit daily gateway")
+    elif declaration.clock == FUTURE_BAR:
         raise BatchError("futures execution requires an intraday decision clock")
     if CONTRACT_OBSERVATION in config.dal.sources:
         raise BatchError(
