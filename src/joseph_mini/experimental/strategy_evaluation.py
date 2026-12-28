@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import math
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -215,6 +218,97 @@ def reconcile_ledger(
             raise ValueError("Daily equity disagrees with ledger closing balance")
 
 
+def _funded_balances(
+    daily: list[dict[str, Any]], ledger: list[dict[str, Any]], fills: list[dict[str, Any]]
+) -> list[float]:
+    """Reconcile cash movements separately from the marked value of a funded account."""
+    trades = {}
+    changes: dict[date, list[tuple[str, float]]] = defaultdict(list)
+    holdings: dict[str, float] = defaultdict(float)
+    for fill in fills:
+        if fill.get("side") not in ("BUY", "SELL") or fill.get("fill_price") is None:
+            raise ValueError("Invalid funded fill")
+        sign = -1 if fill["side"] == "BUY" else 1
+        key = (_day(fill["trading_date"]), fill["symbol"], fill["fill_id"])
+        changes[key[0]].append((key[1], -sign * float(fill["fill_quantity"])))
+        trades[key] = sign * float(fill["fill_quantity"]) * float(fill["fill_price"])
+    payments: Counter[tuple[date, str, float]] = Counter()
+    pending: Counter[tuple[date, str, float]] = Counter()
+    balances = []
+    for row in daily:
+        if any(row.get(k) is None for k in ("cash", "positions_value", "receivable")):
+            raise ValueError("Incomplete funded daily balances")
+        cash = float(row["cash"])
+        marked = cash + float(row["positions_value"]) + float(row["receivable"])
+        if not _close(marked, float(row["equity"]), 1e-6):
+            raise ValueError("Funded equity disagrees with cash, positions and receivables")
+        balances.append(cash)
+        day = _day(row["trading_date"])
+        accrued = set()
+        converted = set()
+        for action in json.loads(row.get("corporate_actions") or "[]"):
+            if action["action"] == "conversion":
+                symbol = action["symbol"]
+                ratio = float(action["ratio"])
+                units = float(action["new_units"])
+                if (
+                    symbol in converted
+                    or holdings[symbol] <= 0
+                    or not _close(holdings[symbol], float(action["units"]), 1e-6)
+                    or not math.isfinite(ratio)
+                    or ratio <= 0
+                ):
+                    raise ValueError("Conversion disagrees with opening holdings")
+                exact = Decimal(str(holdings[symbol])) * Decimal(str(ratio))
+                if units not in (math.floor(exact), math.ceil(exact)):
+                    raise ValueError("Conversion quantity disagrees with ratio")
+                converted.add(symbol)
+                holdings[symbol] = units
+                continue
+            if action["action"] not in ("dividend_accrued", "dividend_paid"):
+                continue
+            due = date.fromisoformat(action["payment_date"])
+            symbol, amount = action["symbol"], float(action["amount"])
+            entitlement = (due, symbol, amount)
+            if action["action"] == "dividend_accrued":
+                if (
+                    symbol in accrued
+                    or symbol in converted
+                    or holdings[symbol] <= 0
+                    or not _close(holdings[symbol], float(action["units"]), 1e-6)
+                    or due < day
+                    or not _close(
+                        amount, float(action["units"]) * float(action["cash_per_unit"]), 1e-6
+                    )
+                ):
+                    raise ValueError("Invalid dividend accrual")
+                accrued.add(symbol)
+                pending[entitlement] += 1
+            else:
+                if due > day or not pending[entitlement]:
+                    raise ValueError("Early or unmatched dividend payment")
+                pending[entitlement] -= 1
+                payments[(day, symbol, amount)] += 1
+        # Corporate actions precede fills on the same trading day.
+        for symbol, delta in changes[day]:
+            holdings[symbol] += delta
+        outstanding = math.fsum(key[2] * count for key, count in pending.items())
+        if not _close(outstanding, float(row["receivable"]), 1e-6):
+            raise ValueError("Dividend accruals disagree with receivable")
+    for entry in ledger:
+        kind = entry["entry_type"]
+        day = _day(entry["trading_date"])
+        if kind == "TRADE_VALUE":
+            expected = trades.pop((day, entry.get("symbol"), entry.get("source_id")), None)
+            if expected is None or not _close(expected, float(entry["amount"]), 1e-6):
+                raise ValueError("Trade value disagrees with fill")
+        elif kind == "DIVIDEND":
+            payments[(day, entry["symbol"], float(entry["amount"]))] -= 1
+    if trades or any(payments.values()):
+        raise ValueError("Unmatched trade or dividend payment")
+    return balances
+
+
 def _read_instance(
     instance: Any,
 ) -> tuple[float, list[dict[str, Any]], list[dict[str, Any]], int]:
@@ -268,18 +362,26 @@ def _read_instance(
     fractional = int(sum(1 for q in quantities if abs(q - round(q)) > 1e-9))
 
     ledger = _records(tables["ledger"])
+    funded = any(
+        r.get(k) is not None for r in raw_daily for k in ("cash", "positions_value", "receivable")
+    )
+    allowed = _ALLOWED_ENTRIES
+    balances = [r["equity"] for r in daily]
+    if funded:
+        allowed = frozenset({"INIT", "TRADE_VALUE", "COMMISSION", "DIVIDEND", "PORTFOLIO_TRANSFER"})
+        balances = _funded_balances(raw_daily, ledger, fills)
     reconcile_ledger(
         ledger,
         fills,
         [r["trading_date"] for r in daily],
-        [r["equity"] for r in daily],
+        balances,
     )
     init_amounts = [float(r["amount"]) for r in ledger if r.get("entry_type") == "INIT"]
     if (
         len(init_amounts) != 1
         or not math.isfinite(init_amounts[0])
         or init_amounts[0] < 0
-        or not all(r.get("entry_type") in _ALLOWED_ENTRIES for r in ledger)
+        or not all(r.get("entry_type") in allowed for r in ledger)
     ):
         raise ValueError("Invalid capital or unsupported ledger entries")
     transfers = [r for r in ledger if r.get("entry_type") == "PORTFOLIO_TRANSFER"]
