@@ -397,6 +397,7 @@ def _replay(
     account: AccountConfig,
     progress: ReplayProgress | None = None,
     timers: TimerHost | None = None,
+    schedule: Mapping[date, tuple[bool, datetime | None]] | None = None,
 ) -> tuple[tuple[date, DayResult], ...]:
     start, end = _window(config)
     plans = strategy.prepare(start, end, events)
@@ -412,6 +413,7 @@ def _replay(
         account=account,
         session_admission=strategy.session_admission,
         route=False,
+        schedule=schedule,
     )
     if timers is not None:
         engine._owner_wakeups = True
@@ -697,11 +699,19 @@ def _plan(
     expiry_schedule: dict[date, tuple[bool, datetime | None]],
     security: SecurityMarket | None = None,
     timer_calendar: dict[date, tuple[bool, datetime | None]] | None = None,
+    daily_close: bool = False,
 ) -> list[dict[str, Any]]:
     """Derive sessions and warm-up from the admitted calendar before data demands exist."""
     count = _warmup_sessions(strategy)
     start, end = _window(config)
-    first = _calendar_start(config, strategy, start, timer=timer_calendar is not None)
+    session_clock = (
+        config.trading_sessions is not None
+        and (daily_close or strategy.session_admission)
+        and security is None
+    )
+    first = _calendar_start(
+        config, strategy, start, timer=timer_calendar is not None or session_clock
+    )
     if first < start and config.dal.manifest is not None and timer_calendar is None:
         lower = admission_cache.bundle_start(CALENDAR, work_dir)
         if lower is not None:
@@ -741,8 +751,10 @@ def _plan(
         provider, result = admit_calendar(suffix)
     events, source = _decode(CALENDAR, provider, result)
     with closing(events):
-        days = _calendar_days(events, expiry_schedule if last > end else timer_calendar)
-    if timer_calendar is not None and last > end:
+        days = _calendar_days(
+            events, expiry_schedule if last > end or session_clock else timer_calendar
+        )
+    if timer_calendar is not None and (last > end or session_clock):
         timer_calendar.update(expiry_schedule)
     sessions = sorted(day for day in days if start <= day <= end)
     if not sessions:
@@ -1404,6 +1416,7 @@ def _run_batch(
                         expiry_schedule=expiry_schedule,
                         security=security,
                         timer_calendar=timer_calendar,
+                        daily_close=settings.timing == "next_close",
                     )
                 except BatchError:
                     raise
@@ -1994,7 +2007,7 @@ def _run_batch(
                 _tracker["in_admission"] = False
             for inputs in prepare_minutes:
                 bar_class, _ = admitted_execution_binding(inputs, FUTURE_BAR_MINUTE, "minute")
-                gateway_execution_params(config, bar_class)
+                gateway_execution_params(config, bar_class, required=(FUTURE_BAR_MINUTE,))
             return _build_prepare_report(
                 config=config,
                 start=start,
@@ -2159,6 +2172,7 @@ def _run_batch(
                         account,
                         replay,
                         timers,
+                        instance.expiry_schedule,
                     )
                     if timers is not None:
                         timer_fields["decisions_recorded"] = True

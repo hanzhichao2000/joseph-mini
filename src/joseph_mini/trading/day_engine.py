@@ -2,7 +2,7 @@ import re
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, time
+from datetime import date, datetime
 from decimal import Decimal
 from itertools import groupby
 from math import isfinite
@@ -49,6 +49,7 @@ from joseph_mini.trading.position import (
     leg_margin_rate,
     margin_rate_values,
 )
+from joseph_mini.trading.session_clock import PhysicalSession, blocks_target
 from joseph_mini.trading.settlement import settle_day
 from joseph_mini.trading.sizing import PositionSizer, SizingTarget
 from joseph_mini.trading.target_execution import plan_target_execution, plan_target_legs
@@ -516,6 +517,7 @@ def replay_day(
     _feed: GatewayFeed,
     _owner: OrderOwner | None = None,
     _session_admission: bool = False,
+    _session_windows: tuple[PhysicalSession, ...] | None = None,
     _finalize: bool = False,
     _liquidation_timestamp: datetime | None = None,
     _target: tuple[Sequence[tuple[str, float, set[str], Mapping[str, Bar]]], set[str]]
@@ -1149,16 +1151,13 @@ def replay_day(
                 batch = adjusted
             admitted: list[tuple[int, str, float, set[str], Mapping[str, Bar]]] = []
             increases: list[WeightTarget] = []
+            if _session_admission and blocks_target(batch_stamp, _session_windows):
+                allocations.extend(
+                    AllocationRequest(index, symbol, quantity, None, "session admission window")
+                    for index, (symbol, quantity, _, _) in batch
+                )
+                continue
             if isinstance(owner, WeightTargetOwner):
-                stamp = batch_stamp.time()
-                if _session_admission and (
-                    time(11, 25) <= stamp <= time(11, 30) or time(14, 55) <= stamp <= time(15, 0)
-                ):
-                    allocations.extend(
-                        AllocationRequest(index, symbol, quantity, None, "session admission window")
-                        for index, (symbol, quantity, _, _) in batch
-                    )
-                    continue
                 active = bool(positions.get_all_positions())
                 pending = any(owner.has_open_order(item) for item in symbols)
                 requests: list[WeightTarget] = []
@@ -1304,17 +1303,6 @@ def replay_day(
                 available = max(0.0, ledger.balance() - used_margin)
                 active = any(p.current_long > 0 or p.current_short > 0 for p in snap.positions)
                 for index, (symbol, quantity, managed, opportunity) in batch:
-                    stamp = batch_stamp.time()
-                    if _session_admission and (
-                        time(11, 25) <= stamp <= time(11, 30)
-                        or time(14, 55) <= stamp <= time(15, 0)
-                    ):
-                        allocations.append(
-                            AllocationRequest(
-                                index, symbol, quantity, None, "session admission window"
-                            )
-                        )
-                        continue
                     if any(owner.has_open_order(item) for item in managed):
                         allocations.append(
                             AllocationRequest(index, symbol, quantity, None, "order pending")
@@ -1789,6 +1777,7 @@ class TradingDayEngine:
         cost_inputs: CostInputs,
         fill_timing: str | None = None,
         session_admission: bool = False,
+        session_windows: Callable[[date], tuple[PhysicalSession, ...]] | None = None,
         gateway: GatewaySession | None = None,
         feed: GatewayFeed | None = None,
         execution: joseph_exec.Execution | None = None,
@@ -1820,6 +1809,7 @@ class TradingDayEngine:
             else None
         )
         self._session_admission = session_admission
+        self._session_windows = session_windows
         self._feed = feed if feed is not None else GatewayFeed()
         session = gateway
         if session is None:
@@ -2217,6 +2207,9 @@ class TradingDayEngine:
                 _owner_touched=owner_touched,
                 _fill_history=fill_history,
                 _session_admission=self._session_admission,
+                _session_windows=self._session_windows(trading_date)
+                if self._session_admission and self._session_windows is not None
+                else None,
                 _finalize=finalize,
                 _liquidation_timestamp=self._liquidation_timestamp,
                 _target=(opportunities, used_ids),

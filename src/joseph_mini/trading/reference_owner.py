@@ -20,6 +20,7 @@ from joseph_api.execution import (
 from joseph_dal.execution_costs import CostRecord as FrozenCostRecord
 
 from joseph_mini.oms import OrderOwnerError
+from joseph_mini.oms.order_identity import OrderIdentityRegistry
 from joseph_mini.oms.protocols import (
     AdmissionResult,
     CheckedSessionPort,
@@ -237,6 +238,8 @@ class MiniReferenceOrderOwner:
         self.planner = planner
         self.policy = dict(policy or {})
         self._hard_risk = hard_risk
+        self._account_id: str | None = None
+        self._identities = OrderIdentityRegistry()
         self.positions: dict[str, dict[str, float]] = {
             symbol: dict(position)
             for symbol, position in self.policy.get("initial_positions", {}).items()
@@ -269,6 +272,11 @@ class MiniReferenceOrderOwner:
         self._deadlines: dict[str, datetime] = {}
         self._wakeups: dict[str, datetime] = {}
         self._timer_children: dict[str, PhysicalOrder] = {}
+
+    def bind_account(self, account_id: str) -> None:
+        if self._account_id is not None and self._account_id != account_id:
+            raise OrderOwnerError("cannot change execution account")
+        self._account_id = account_id
 
     def begin_day(self, context: MiniDayContext) -> None:
         if self._day is not None:
@@ -568,6 +576,7 @@ class MiniReferenceOrderOwner:
         return admitted
 
     def enable_linked_open(self, account_id: str) -> None:
+        self.bind_account(account_id)
         self._linked_account = account_id
 
     def prepare_linked_open(self, requests: list[WeightTarget], held: Mapping[str, float]) -> None:
@@ -879,9 +888,13 @@ class MiniReferenceOrderOwner:
         ended: list[str] = []
         day.partial_close_id = None
         for report in self.session.reports():
+            order = self._known_orders.get(report.order_id)
+            if self._account_id is not None:
+                identity = self._identities.resolve(self._account_id, report)
+                if order is None or identity.symbol != order.symbol:
+                    raise OrderOwnerError("physical order symbol mismatch")
             if report.kind is ExecutionReportKind.RECEIVED:
                 continue
-            order = self._known_orders.get(report.order_id)
             if order is None:
                 raise ValueError(f"report for an unknown order: {report.order_id}")
             if report.kind is ExecutionReportKind.PLACED:
@@ -1190,6 +1203,8 @@ class MiniReferenceOrderOwner:
                         )
                     )
                     continue
+            if self._account_id is not None:
+                self._identities.register(self._account_id, order)
             self.session.submit(order.as_command())
             self.physical[order.order_id] = _Physical(order)
             admitted.append(order)
@@ -1246,6 +1261,8 @@ class MiniReferenceOrderOwner:
             return AdmissionResult(refused=(PhysicalRefusal(order.order_id, reason),))
         self._oms.submit(mini)
         self._oms.accept(order.order_id)
+        if self._account_id is not None:
+            self._identities.register(self._account_id, order)
         self._known_orders[order.order_id] = mini
         if day.funded and purchase is not None and not linked:
             batch = order.as_of
@@ -1645,6 +1662,8 @@ class MiniReferenceOrderOwner:
         before = self.checkpoint()
         try:
             for report in self.session.reports():
+                if self._account_id is not None:
+                    self._identities.resolve(self._account_id, report)
                 if report.order_id not in self.physical:
                     raise OrderOwnerError(f"unknown order {report.order_id}")
                 if report.report_id in self.reports:
@@ -1877,6 +1896,7 @@ class MiniReferenceOrderOwner:
             dict(self.logical),
             dict(self.physical),
             dict(self.reports),
+            self._identities.copy(),
             self._oms._fork(),
             self._held_orders.copy(),
             self._known_orders.copy(),
@@ -1908,6 +1928,7 @@ class MiniReferenceOrderOwner:
             logical,
             physical,
             reports,
+            identities,
             oms,
             held,
             known,
@@ -1937,6 +1958,7 @@ class MiniReferenceOrderOwner:
                 dict[str, _Logical],
                 dict[str, _Physical],
                 dict[str, ExecutionReport],
+                OrderIdentityRegistry,
                 OrderManager,
                 dict[str, tuple[Order, Bar, tuple[date, int]]],
                 dict[str, Order],
@@ -1967,6 +1989,7 @@ class MiniReferenceOrderOwner:
         self.logical = dict(logical)
         self.physical = dict(physical)
         self.reports = dict(reports)
+        self._identities = identities.copy()
         self._oms = oms._fork()
         self._held_orders = held.copy()
         self._known_orders = known.copy()

@@ -19,6 +19,7 @@ from joseph_dal.verify import AdmittedRevision
 
 from joseph_mini.as_of import _instant, _visible_row
 from joseph_mini.capabilities import FUTURE_BAR, FUTURES_OPEN
+from joseph_mini.trading.session_clock import PhysicalSession
 
 _MARKET_ZONE = ZoneInfo("Asia/Shanghai")
 _FUTURES_VENUES = {"CFFEX", "SHFE", "DCE", "CZCE", "INE", "GFEX"}
@@ -61,7 +62,12 @@ def _is_daily_clock_stream(result: PreflightResult, capability: str) -> bool:
     )
 
 
-def contract_day_bar(row: Mapping[str, Any], *, execution_close: bool = False) -> Bar:
+def contract_day_bar(
+    row: Mapping[str, Any],
+    windows: tuple[PhysicalSession, ...] | None = None,
+    *,
+    execution_close: bool = False,
+) -> Bar:
     from joseph_api import Exchange
 
     from joseph_mini.batch_providers import BatchError
@@ -77,11 +83,15 @@ def contract_day_bar(row: Mapping[str, Any], *, execution_close: bool = False) -
         }
         if any(value is None for value in values.values()):
             raise ValueError("missing field")
+        if windows is not None and (not windows or any(w.trading_day != session for w in windows)):
+            raise ValueError("no physical session for trading day")
+        start = windows[0].start if windows else datetime.combine(session, time(9), _MARKET_ZONE)
+        end = windows[-1].end if windows else datetime.combine(session, time(15), _MARKET_ZONE)
         bar = Bar(
             symbol=symbol,
             exchange=Exchange(symbol.split(".")[0]),
-            start=datetime.combine(session, time(9), _MARKET_ZONE).astimezone(UTC),
-            end=datetime.combine(session, time(15), _MARKET_ZONE).astimezone(UTC),
+            start=start.astimezone(UTC),
+            end=end.astimezone(UTC),
             extra=row.get("extra", {}),
             **{key: value for key, value in values.items() if key != "known_at"},
         )
@@ -151,7 +161,9 @@ def _stamped_events(
 
 
 def contract_day_execution_events(
-    result: PreflightResult, cells: set[CoverageCell]
+    result: PreflightResult,
+    cells: set[CoverageCell],
+    windows: tuple[PhysicalSession, ...] | None = None,
 ) -> Generator[tuple[datetime, Any], None, None]:
     from joseph_mini.batch_providers import BatchError
 
@@ -177,7 +189,7 @@ def contract_day_execution_events(
                 or str(row.get("day")) != str(cell.day)
             ):
                 raise BatchError(f"invalid {FUTURE_BAR} for {cell.symbol} on {cell.day}")
-            bar = contract_day_bar(row, execution_close=True)
+            bar = contract_day_bar(row, windows, execution_close=True)
             if stream.peek() is not None:
                 raise BatchError(f"duplicate {FUTURE_BAR} for {cell.symbol} on {cell.day}")
             yield (
@@ -534,12 +546,17 @@ def reconcile_held_selectors(
 
 
 def fixed_instrument_points(
-    inputs: Any, day: Any, instruments: Any, daily_close: bool, clock: str = FUTURE_BAR
+    inputs: Any,
+    day: Any,
+    instruments: Any,
+    daily_close: bool,
+    clock: str = FUTURE_BAR,
+    windows: tuple[PhysicalSession, ...] | None = None,
 ) -> list[Any]:
     return [
         point
         for symbol in instruments
-        for point in fixed_execution_points(inputs, day, symbol, daily_close, clock)
+        for point in fixed_execution_points(inputs, day, symbol, daily_close, clock, windows)
     ]
 
 
@@ -560,7 +577,12 @@ def _native_daily_points(rows: list[Any]) -> list[Any]:
 
 
 def fixed_execution_points(
-    inputs: Any, day: Any, symbol: str, daily_close: bool = False, clock: str = FUTURE_BAR
+    inputs: Any,
+    day: Any,
+    symbol: str,
+    daily_close: bool = False,
+    clock: str = FUTURE_BAR,
+    windows: tuple[PhysicalSession, ...] | None = None,
 ) -> list[tuple[datetime, Any]]:
     """Read the preplanned physical execution observations for a fixed instrument."""
     from joseph_mini.batch import BatchError, _weight_events, _window_provenance
@@ -576,7 +598,11 @@ def fixed_execution_points(
         else:
             provider, result = window.select(cells)
             inputs.provenance.append(_window_provenance(capability, provider, result, window))
-        stream = contract_day_execution_events(result, cells)
+        stream = (
+            contract_day_execution_events(result, cells, windows)
+            if windows is not None
+            else contract_day_execution_events(result, cells)
+        )
     else:
         stream = _weight_events(inputs, capability, cells)
     with closing(stream):
@@ -639,6 +665,7 @@ def dynamic_execution_points(
     *,
     daily_close: bool = False,
     contract_day: bool = False,
+    windows: tuple[PhysicalSession, ...] | None = None,
     clock: str = FUTURE_BAR,
 ) -> list[tuple[datetime, Any]]:
     """Admit each selected, held or pending physical contract independently."""
@@ -679,7 +706,11 @@ def dynamic_execution_points(
                 raise BatchError(f"{exc} for {symbol} on {day}") from exc
             provenance.append(_read_provenance(capability, provider, admitted, admission_cache))
             stream = (
-                contract_day_execution_events(admitted, cells)
+                (
+                    contract_day_execution_events(admitted, cells, windows)
+                    if windows is not None
+                    else contract_day_execution_events(admitted, cells)
+                )
                 if capability == FUTURE_BAR
                 else _merged_events(capability, admitted, cells)
             )

@@ -280,3 +280,9 @@ tests/test_experimental_research.py
 tests/test_research_parity.py
 tests/test_research_report.py
 tests/test_research_study.py
+src/joseph_mini/oms/order_identity.py
+src/joseph_mini/trading/execution_capability.py
+src/joseph_mini/trading/session_clock.py
+tests/test_execution_capability.py
+tests/test_order_identity.py
+tests/test_session_clock.py

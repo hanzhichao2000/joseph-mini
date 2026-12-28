@@ -127,7 +127,9 @@ class EngineDay:
     liquidation_bar_visible: Callable[[str, datetime], bool] | None = None
 
 
-def gateway_execution_params(config: BatchConfig, bar_class: str | None) -> dict[str, Any]:
+def gateway_execution_params(
+    config: BatchConfig, bar_class: str | None, *, required: tuple[str, ...] = ()
+) -> dict[str, Any]:
     """Validate independently observed execution class without exposing plugin errors."""
     from joseph_mini.batch_providers import BatchError
 
@@ -135,6 +137,19 @@ def gateway_execution_params(config: BatchConfig, bar_class: str | None) -> dict
     if not callable(validate):
         raise BatchError("trading gateway execution validation unavailable")
     try:
+        params = dict(config.trading_gateway.params)
+        if bar_class is not None and "fill_timing" in params:
+            from joseph_mini.trading.execution_capability import validate_execution_capability
+
+            factory = joseph_trading_gw.discover_gateways().get(config.gateway)
+            if factory is not None:
+                return validate_execution_capability(
+                    factory,
+                    params,
+                    bar_class=bar_class,
+                    declared_capabilities=config.dal.sources if required else (),
+                    required_capabilities=required,
+                )
         return cast(
             dict[str, Any],
             validate(config.gateway, dict(config.trading_gateway.params), bar_class=bar_class),
@@ -154,6 +169,7 @@ def create_replay_engine(
     route: bool = True,
     execution_bar_class: str | None = None,
     funded_security: bool = False,
+    schedule: Mapping[date, tuple[bool, datetime | None]] | None = None,
 ) -> tuple[TradingDayEngine, dict[str, float], dict[str, MarginRate]]:
     """Create the engine and the economics maps its scheduler updates per day."""
     multiplier: dict[str, float] = {}
@@ -172,6 +188,18 @@ def create_replay_engine(
 
         raise BatchError("sell_then_buy requires daily next_open cash execution")
     linked_open = is_daily_open and policy != "sell_and_buy"
+    resolve_sessions = None
+    if session_admission and config.trading_sessions is not None:
+        from joseph_mini.batch_providers import BatchError
+        from joseph_mini.trading.session_clock import PhysicalSession, physical_sessions
+
+        if not schedule:
+            raise BatchError("session admission requires an admitted calendar")
+        template = config.trading_sessions.template()
+
+        def resolve_sessions(day: date) -> tuple[PhysicalSession, ...]:
+            return physical_sessions(template, schedule, day, day)
+
     session = joseph_trading_gw.open_session(
         config.gateway,
         feed=feed,
@@ -180,19 +208,19 @@ def create_replay_engine(
     )
     if linked_open:
         from joseph_mini.batch_providers import BatchError
+        from joseph_mini.trading.execution_capability import (
+            supports_linked_open,
+            supports_opening_fee,
+        )
 
-        supports = getattr(session, "supports_linked_open", None)
-        submit = getattr(session, "submit_linked_open", None)
         try:
-            supported = callable(supports) and callable(submit) and supports() is True
+            supported = supports_linked_open(session)
+            review = supported and supports_opening_fee(session)
         except Exception:  # noqa: BLE001 - untrusted plugin boundary
             raise BatchError("sell_then_buy gateway capability check failed") from None
         if not supported:
             raise BatchError("sell_then_buy requires linked-open gateway support")
-        if (
-            config.order_owner != "mini-reference"
-            or not getattr(session, "supports_purchase_review", lambda: False)()
-        ):
+        if config.order_owner != "mini-reference" or not review:
             raise BatchError("sell_then_buy requires order-owner integration and purchase review")
     engine = TradingDayEngine(
         initial_capital=initial_capital,
@@ -200,6 +228,7 @@ def create_replay_engine(
         margin_rate=margin_rates,
         cost_inputs=cost_inputs,
         session_admission=session_admission,
+        session_windows=resolve_sessions,
         order_owner=config.order_owner,
         integer_lots=not account.fractional_diagnostic,
         leverage_limit=account.leverage_limit,
@@ -208,6 +237,9 @@ def create_replay_engine(
         execution=execution,
         route=route,
     )
+    bind_account = getattr(getattr(engine, "order_owner", None), "bind_account", None)
+    if callable(bind_account):
+        bind_account(account.id)
     if linked_open:
         configure = getattr(engine.order_owner, "enable_linked_open", None)
         if not callable(configure):

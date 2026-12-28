@@ -311,6 +311,21 @@ How orders travel:
   futures weight execution, `--prepare-only` also validates gateway settings against admitted
   execution inputs before reporting success, even when `bar_class` is omitted. A replay
   that proceeds with unknown execution class records `execution_class_unverified` in its warnings.
+- For daily futures weight replay with `next_close`, a configured `trading_sessions`
+  template supplies the first start and last close for each admitted trading day. Without a
+  template the existing Shanghai daily bounds apply. Session bounds do not establish when
+  a price became available. Late execution prices fail at the configured close.
+- With session admission enabled, the engine checks each target against the admitted
+  calendar and configured session windows. The final five minutes of each window and
+  times outside the windows block targets, including reductions. Naive timestamps use
+  the template's local clock. Without a template the two legacy closing guards remain.
+  Disabling session admission skips this target check.
+- Futures catalog identities use DAL validation against the admitted product. Short
+  legacy names inherit that product’s exchange. Conflicting contract identities fail.
+- For a known execution bar class and explicit fill timing, Batch checks the selected
+  gateway's execution validation hook before opening the session. The reference order
+  owner binds each physical order ID to its account and symbol before submission and
+  checks reports against that binding.
 - A weight strategy whose clock is `future-bar-minute` gets framework execution bars at the
   clock's declared interval, and each replay bar starts one row interval before its end. Cells of
   1-minute and 5-minute intervals of one product coexist in a batch as separate cells with separate

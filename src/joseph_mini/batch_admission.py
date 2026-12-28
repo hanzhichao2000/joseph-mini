@@ -9,7 +9,6 @@ contexts into DAL admission requests and preserves Mini's diagnostics/provenance
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Iterable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field, replace
@@ -69,17 +68,14 @@ from joseph_mini.capabilities import (
 )
 
 _UNSET = object()
-_CFE_RAW = re.compile(r"([A-Z]{1,3}\d{4})\.CFE")
 
 
 def _catalog_physical(symbol: str, product: str) -> str:
-    """Canonical physical contract name for one catalog row symbol."""
-    match = _CFE_RAW.fullmatch(symbol)
-    if match is not None:
-        return f"CFFEX.{match.group(1)}"
-    if "." not in symbol and "." in product:
-        return f"{product.split('.', 1)[0]}.{symbol}"
-    return symbol
+    """Use DAL identity validation, including historical catalog aliases."""
+    if "." not in symbol:
+        # Historical short names inherit the exchange only from the admitted product.
+        symbol = f"{product.partition('.')[0]}.{symbol}"
+    return joseph_dal.canonical_futures_contract(product, symbol)
 
 
 def _context_key(context: AdmissionContext | None) -> Any:
