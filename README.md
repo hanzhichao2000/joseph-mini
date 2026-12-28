@@ -801,6 +801,21 @@ review or trading session and columns follow the same asset order.
   for either ideal weights or a funded account. Divide account equity by
   initial capital to keep first-day fees in the result.
 
+### Single-account batch evaluation
+
+Use `joseph_mini.experimental.strategy_evaluation.evaluate_batch(batch)` or
+`evaluate_batch_result(result_dir)` for a single account. For funded spot
+positions, the ledger closes to cash. Equity also includes marked positions
+and outstanding dividends. A payment moves the dividend from receivables
+to cash without adding a second return. For example, buying 100 of assets
+with 1 in fees from 1,000 leaves cash of 899 and equity of 999.
+
+The evaluator checks trade values and commissions against fills and matches
+dividend payments to recorded actions. The result tables lack a unique
+dividend event ID, so identical payments can only be distinguished when
+separate accruals are recorded. Position values use the published marks.
+Futures results without funded balances retain their settlement checks.
+
 ### Equal-weight benchmarks
 
 Use `experimental.analytics.evaluate_equal_weight` on total-return levels
