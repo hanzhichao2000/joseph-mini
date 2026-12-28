@@ -43,6 +43,7 @@ src/joseph_mini/experimental/hard_risk.py
 src/joseph_mini/experimental/holdout.py
 src/joseph_mini/experimental/hypothesis.py
 src/joseph_mini/experimental/__init__.py
+src/joseph_mini/experimental/_locks.py
 src/joseph_mini/experimental/_ledger.py
 src/joseph_mini/experimental/paired.py
 src/joseph_mini/experimental/performance.py

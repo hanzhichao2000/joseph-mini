@@ -1,8 +1,8 @@
 """Durable, locked JSONL storage helpers."""
 
-import fcntl
 import json
 import os
+import sys
 import tempfile
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from joseph_mini.experimental._canonical import canonical_json
+from joseph_mini.experimental._locks import LOCK_EX, flock
 
 
 class LedgerTruncated(ValueError):
@@ -17,6 +18,9 @@ class LedgerTruncated(ValueError):
 
 
 def _sync_directory(path: Path) -> None:
+    # Windows cannot open directories for fsync; NTFS journals the rename itself.
+    if sys.platform == "win32":
+        return
     fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
@@ -33,7 +37,7 @@ def locked(*paths: Path) -> Iterator[None]:
             stream = stack.enter_context(lock_path.open("a"))
             if created:
                 _sync_directory(lock_path.parent)
-            fcntl.flock(stream, fcntl.LOCK_EX)
+            flock(stream, LOCK_EX)
         yield
 
 
@@ -69,11 +73,7 @@ def atomic_write(path: Path, data: Any) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, path)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        _sync_directory(path.parent)
     finally:
         if os.path.exists(name):
             os.unlink(name)
