@@ -106,3 +106,25 @@ def test_dividend_requires_holdings_and_matching_accrual():
     )
     with pytest.raises(ValueError, match="dividend"):
         evaluate_batch(batch)
+
+
+def test_conversion_quantity_limits_dividend_ownership(basket):  # noqa: F811
+    decisions = dict.fromkeys(DAYS)
+    decisions[DAYS[0]] = [[BASKET[0], 0.1], [BASKET[1], 0.0]]
+    events = {
+        (DAYS[2], BASKET[0]): {"split": 2, "round_up": False},
+        (DAYS[3], BASKET[0]): {"dividend": 1, "payment": DAYS[3]},
+    }
+    rc, batch, _ = basket(decisions, {}, capital=1000, bp=0, events=events)
+    assert rc == 0
+    evaluate_batch(batch)
+    instance = batch.instances["strategy-1"]
+    tables = {k: instance.tables[k].to_pylist() for k in ("daily", "ledger", "fills")}
+    row = tables["daily"][2]
+    actions = json.loads(row["corporate_actions"])
+    assert actions[0]["new_units"] == 20
+    actions[0]["new_units"] = 100
+    row["corporate_actions"] = json.dumps(actions)
+    altered = SimpleNamespace(tables=tables, summary=instance.summary)
+    with pytest.raises(ValueError, match="Conversion"):
+        evaluate_batch(SimpleNamespace(run=batch.run, instances={"strategy-1": altered}))

@@ -812,7 +812,9 @@ with 1 in fees from 1,000 leaves cash of 899 and equity of 999.
 
 The evaluator checks trade values and commissions against fills and matches
 each dividend payment to an outstanding accrual. Eligible units follow
-opening holdings from prior fills and conversions, before same-day fills. The result tables lack a unique
+opening holdings from prior fills and conversions, before same-day fills.
+Conversion quantities must match the ratio rounded up or down because
+the result omits the rounding direction. The result tables lack a unique
 dividend event ID, so identical payments can only be distinguished when
 separate accruals are recorded. Position values use the published marks.
 Futures results without funded balances retain their settlement checks.

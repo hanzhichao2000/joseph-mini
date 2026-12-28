@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -244,14 +245,25 @@ def _funded_balances(
         balances.append(cash)
         day = _day(row["trading_date"])
         accrued = set()
+        converted = set()
         for action in json.loads(row.get("corporate_actions") or "[]"):
             if action["action"] == "conversion":
                 symbol = action["symbol"]
-                if holdings[symbol] <= 0 or not _close(
-                    holdings[symbol], float(action["units"]), 1e-6
+                ratio = float(action["ratio"])
+                units = float(action["new_units"])
+                if (
+                    symbol in converted
+                    or holdings[symbol] <= 0
+                    or not _close(holdings[symbol], float(action["units"]), 1e-6)
+                    or not math.isfinite(ratio)
+                    or ratio <= 0
                 ):
                     raise ValueError("Conversion disagrees with opening holdings")
-                holdings[symbol] = float(action["new_units"])
+                exact = Decimal(str(holdings[symbol])) * Decimal(str(ratio))
+                if units not in (math.floor(exact), math.ceil(exact)):
+                    raise ValueError("Conversion quantity disagrees with ratio")
+                converted.add(symbol)
+                holdings[symbol] = units
                 continue
             if action["action"] not in ("dividend_accrued", "dividend_paid"):
                 continue
@@ -261,6 +273,7 @@ def _funded_balances(
             if action["action"] == "dividend_accrued":
                 if (
                     symbol in accrued
+                    or symbol in converted
                     or holdings[symbol] <= 0
                     or not _close(holdings[symbol], float(action["units"]), 1e-6)
                     or due < day
