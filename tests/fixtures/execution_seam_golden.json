@@ -1,7 +1,7 @@
 {
   "cut_between_order_and_fill": {
     "manifest.json": "bb1a4cf679cd1d31fe2ea2ca7ccb38e0fd2f9d5c5ab98ac3e0803335cbc0abc1",
-    "run.json": "a74e08d0f026c2f22836a2b9c037eacde94eb3b00a14d51e2b128ea6bfea307a",
+    "run.json": "cccd7d5147b7c2c918af8408bfe7fa4f480af389d7c5a13e989cc3542c2feca7",
     "strategy-1/actions.parquet": "fda3e1612dec01ec799aaab1f3ec8168f2a0c26d11e55cdfc2ee58db523f5e3d",
     "strategy-1/allocations.parquet": "688f172feec009387b8f616743ae6201fd4ed3093baf000f1753da5ff22e56b1",
     "strategy-1/daily.parquet": "4f4ab717c1e6a901fb4f99f2c8eacd818e2147a991bcd1b1af705f0811ac881c",
@@ -14,7 +14,7 @@
   },
   "example_same_close": {
     "manifest.json": "90747053a36eaaa3df4b768540fd7293bb9ca2fc66556d919c876905d8e1f240",
-    "run.json": "d633bd1e279dd049a3655e1baa69a7c239fce71a2c922703091d91f97ef3c7ea",
+    "run.json": "9233921d30f97ff99ad510a00618233071d974e05c5b72c236628a6540958047",
     "strategy-1/actions.parquet": "fda3e1612dec01ec799aaab1f3ec8168f2a0c26d11e55cdfc2ee58db523f5e3d",
     "strategy-1/allocations.parquet": "f827da7c42bf04cbba80ff15d8b42d59965bb238dbef204dcfb7f7f8ee724b91",
     "strategy-1/daily.parquet": "6a167f9d3fbda689dc0f350f3efba3846efeffee1f6c4e2ec5181740201b6f12",
@@ -36,7 +36,7 @@
   },
   "finalization": {
     "manifest.json": "bb1a4cf679cd1d31fe2ea2ca7ccb38e0fd2f9d5c5ab98ac3e0803335cbc0abc1",
-    "run.json": "a74e08d0f026c2f22836a2b9c037eacde94eb3b00a14d51e2b128ea6bfea307a",
+    "run.json": "cccd7d5147b7c2c918af8408bfe7fa4f480af389d7c5a13e989cc3542c2feca7",
     "strategy-1/actions.parquet": "fda3e1612dec01ec799aaab1f3ec8168f2a0c26d11e55cdfc2ee58db523f5e3d",
     "strategy-1/allocations.parquet": "688f172feec009387b8f616743ae6201fd4ed3093baf000f1753da5ff22e56b1",
     "strategy-1/daily.parquet": "4f4ab717c1e6a901fb4f99f2c8eacd818e2147a991bcd1b1af705f0811ac881c",
@@ -49,7 +49,7 @@
   },
   "held_across_session": {
     "manifest.json": "f1d021f4c38a5c5df5440da92bd91a61440f3ead5da07fb6d71bc5a0acce74a5",
-    "run.json": "44b3b553cf4a0c21b7a87c905abc337330657a4256491b01b2c2fb97d4ea2b93",
+    "run.json": "ed05a6d814ee337a859237a15482f5ee16f3e7ddc611d4a115e1da4935e2e990",
     "strategy-1/actions.parquet": "fda3e1612dec01ec799aaab1f3ec8168f2a0c26d11e55cdfc2ee58db523f5e3d",
     "strategy-1/allocations.parquet": "0da2567fc43a859b4627a69625800483167855bb2155ce3316f9b589a3ec7845",
     "strategy-1/daily.parquet": "bff857a26d64b2ecc1b55d73904ec86cda3b3afc32b5ab21bd65d797462ac06d",
@@ -62,7 +62,7 @@
   },
   "legacy_five_minute_breakout_style": {
     "manifest.json": "1f062943a048f6ae794052d07835d33ebf9c8bacc4624b12b7634ca636361ef8",
-    "run.json": "d45d8d54c5a2e2acaceb5a0ddc948837b7cd185bf68b60cf3967f8c0bc8a68db",
+    "run.json": "9d891a2804fe5dca9fb045d0566bf70dda32ebf417982551fc22f1f976c12798",
     "strategy-1/actions.parquet": "fda3e1612dec01ec799aaab1f3ec8168f2a0c26d11e55cdfc2ee58db523f5e3d",
     "strategy-1/allocations.parquet": "18b2201b02a634b8f4a621b76fbeb1fb9fa997d099fbf614f126ed402c69d9e9",
     "strategy-1/daily.parquet": "bc2adb7988aead21e94294e658624d6a8d6512781abae713abb51eff1e500e65",
@@ -75,7 +75,7 @@
   },
   "legacy_one_minute_fixed_contract": {
     "manifest.json": "42d84f7d13c961ae47af38b98c82562aa193aabd237bdc91d8e51868cef5ebdd",
-    "run.json": "da0f235f85ac0c4dc250677ade97fa8253daeed1a643d53549e49d62b1ba3623",
+    "run.json": "047c25b4c73a880f0c6c92e1ce1629f20bc04c4ab0ff370370fe45cc3b7b8a41",
     "strategy-1/actions.parquet": "fda3e1612dec01ec799aaab1f3ec8168f2a0c26d11e55cdfc2ee58db523f5e3d",
     "strategy-1/allocations.parquet": "18b2201b02a634b8f4a621b76fbeb1fb9fa997d099fbf614f126ed402c69d9e9",
     "strategy-1/daily.parquet": "0e399707a6ad729f95c1829310e8cf2cc039cc649c032052fb18ded5e29e46ac",
@@ -88,7 +88,7 @@
   },
   "margin_rejection": {
     "manifest.json": "c9a9ee713087b7765048024a548f8b99ee554cdd2b5ce82b87b8db4ca8572d24",
-    "run.json": "d5df0e21e9678278c064c007d8b8114fb8f5dabf32381d332a347129522b6476",
+    "run.json": "532251f781a4a5bc92f73dff3b13a208813f666d8be015208cc90c3f2612a27c",
     "strategy-1/actions.parquet": "fda3e1612dec01ec799aaab1f3ec8168f2a0c26d11e55cdfc2ee58db523f5e3d",
     "strategy-1/allocations.parquet": "3f1d11b8b59610abc5d21a0847a2f0172ea42c7a2eb1b448439c59bee6c50f74",
     "strategy-1/daily.parquet": "0cb66c618dbee8e0769a823a9e10bbe2577f2413bbe8545614cd97b42e615f8b",
@@ -101,7 +101,7 @@
   },
   "order_pending": {
     "manifest.json": "bb1a4cf679cd1d31fe2ea2ca7ccb38e0fd2f9d5c5ab98ac3e0803335cbc0abc1",
-    "run.json": "a74e08d0f026c2f22836a2b9c037eacde94eb3b00a14d51e2b128ea6bfea307a",
+    "run.json": "cccd7d5147b7c2c918af8408bfe7fa4f480af389d7c5a13e989cc3542c2feca7",
     "strategy-1/actions.parquet": "fda3e1612dec01ec799aaab1f3ec8168f2a0c26d11e55cdfc2ee58db523f5e3d",
     "strategy-1/allocations.parquet": "0e5f0cd9e942f39115b0224f96bc79d02f04cedb345e66a22adbaf32fc19131e",
     "strategy-1/daily.parquet": "4f4ab717c1e6a901fb4f99f2c8eacd818e2147a991bcd1b1af705f0811ac881c",
@@ -118,7 +118,7 @@
   },
   "risk_recheck_cancel": {
     "manifest.json": "3405b2e737216cd5fe787453a8e8c92d841149f849514e5238568a311ad9f12e",
-    "run.json": "432a4d1c3df53289f455ef34e64e001743fa5d260e2ad159a2a1698e1b58669a",
+    "run.json": "a12daa72ef4ff6e1f86fee5b9ef0e0746d9ed80e66a7b90aafbfd2e2e11af7f0",
     "strategy-1/actions.parquet": "62e3849e0b8c7bb07322189e59808edece423b379091d16ada908740df5d2bd1",
     "strategy-1/allocations.parquet": "6bea085a4dd1a2ed836f0baf6703fb65d991befdbd2600d0bd35ccf5b12ee744",
     "strategy-1/daily.parquet": "73205c641fb74ed1828399daf107ab294bc13333d1bcc2802b0466ae649d30c4",
@@ -131,7 +131,7 @@
   },
   "roll_across_session": {
     "manifest.json": "25c83b497bcb2a242ac03f5cb64ab018bfcd42a8b8b2f80f1913cbfe2abfee00",
-    "run.json": "9e8328fc8fe373c267d1fb9beafd7e20b168150ba05370071b6d38d76c8ecb5d",
+    "run.json": "fa067953efab409211b347dacc6ee64b4b2cac1bcf8b0390808b2c61bb6eabd1",
     "strategy-1/actions.parquet": "fda3e1612dec01ec799aaab1f3ec8168f2a0c26d11e55cdfc2ee58db523f5e3d",
     "strategy-1/allocations.parquet": "117d2c46af656de8eabdda08e4eb2cfb66018a55632d700cbe0e251e59ba999b",
     "strategy-1/daily.parquet": "69ffa2e9ffa982ec7812a0153935cb409b18c55d60dec6061099193f73005bc3",
@@ -144,7 +144,7 @@
   },
   "roll_inside_session": {
     "manifest.json": "b2625273743d075648b0a10e8b41a1f91e33e0b8974ed140f2889d8a47fdc4d6",
-    "run.json": "2f31652bcc14467aa67a8f2e7f6c18a91048c88041dd0e3dd2509e26151495c0",
+    "run.json": "aacd3d18b10dc1838853570cd4f59d27bae6b656105a577569b54dfd584ce62c",
     "strategy-1/actions.parquet": "fda3e1612dec01ec799aaab1f3ec8168f2a0c26d11e55cdfc2ee58db523f5e3d",
     "strategy-1/allocations.parquet": "8c3bde35f5215f0a53158757e83444d17b54fba3f258bd358e60ae65c1f1a64e",
     "strategy-1/daily.parquet": "e03679b3cba1a985cc145536160520d7a22f30b3de20345e0a7e9df3bce95762",
@@ -157,7 +157,7 @@
   },
   "weights_next_open": {
     "manifest.json": "d151d67128e99d531f24096e59aa95dd19269756744ac64eb0b074736eb97571",
-    "run.json": "ed02e65c7ac9884a331382e0f5e0fe764f92854ed5847f829aced3023a58fdf9",
+    "run.json": "48a3b1a07da73f41855609c74a26152a78c35b036b853659cf2ad93b057453d9",
     "strategy-1/actions.parquet": "fda3e1612dec01ec799aaab1f3ec8168f2a0c26d11e55cdfc2ee58db523f5e3d",
     "strategy-1/allocations.parquet": "8c3bde35f5215f0a53158757e83444d17b54fba3f258bd358e60ae65c1f1a64e",
     "strategy-1/daily.parquet": "85c26947a8026725c14e02bec25e43b286ba3088219621df759f2589805d1e39",
@@ -170,7 +170,7 @@
   },
   "weights_same_close": {
     "manifest.json": "82efae4e74c7586c45914d8eff566dece95e0415356acd7d89e1149bd5bab5af",
-    "run.json": "55fddd0918f3d06425373ca1d40611d4ced3fafdc7e50e51fcf7f3601bb3afcf",
+    "run.json": "edeea960f4e70535899b8f29d5a0ac966e6ec9e7bb0449f2a15d3de723f656c7",
     "strategy-1/actions.parquet": "fda3e1612dec01ec799aaab1f3ec8168f2a0c26d11e55cdfc2ee58db523f5e3d",
     "strategy-1/allocations.parquet": "8c3bde35f5215f0a53158757e83444d17b54fba3f258bd358e60ae65c1f1a64e",
     "strategy-1/daily.parquet": "85c26947a8026725c14e02bec25e43b286ba3088219621df759f2589805d1e39",
