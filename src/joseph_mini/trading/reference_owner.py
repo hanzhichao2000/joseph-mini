@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal, getcontext, localcontext
+from fractions import Fraction
 from math import fsum, isfinite
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
@@ -263,6 +264,8 @@ class MiniReferenceOrderOwner:
         self._cash_order_batches: dict[str, datetime] = {}
         self._sized: dict[str, float] = {}
         self._funded_target_orders: set[str] = set()
+        self._conditional_purchase_ids: set[str] = set()
+        self._pending_purchase_fills: dict[str, tuple[datetime, Fraction, Fraction, Fraction]] = {}
         self._day: MiniDayContext | None = None
         self._last_positions: PositionManager | None = None
         self._day_counter = 0
@@ -285,6 +288,56 @@ class MiniReferenceOrderOwner:
         self._last_positions = context.positions
         self._day_counter = 0
 
+    def _resolve_close_allocation(
+        self, symbol: str, side: str, offset: str, trading_day: date
+    ) -> str | None:
+        day = self._day
+        if day is None or day.trading_date != trading_day:
+            raise OrderOwnerError("close allocation has no bound trading day")
+        candidates = [
+            key
+            for key, order in self._known_orders.items()
+            if (order.symbol, order.side, order.offset) == (symbol, side, offset)
+            and self._oms.snapshot(key).status not in ("FILLED", "CANCELLED", "REJECTED")
+            and (
+                (
+                    key in self._held_orders
+                    and self._held_orders[key][2][0] < trading_day
+                    and any(
+                        event_symbol == symbol and stamp > order.timestamp
+                        for event_symbol, stamp in day.execution_bars
+                    )
+                )
+                or (key not in self._held_orders and order.timestamp.date() == trading_day)
+            )
+        ]
+        if len(candidates) != 1:
+            raise OrderOwnerError("close allocation has ambiguous or missing order identity")
+        key = candidates[0]
+        if key in self._held_orders:
+            return key
+        if self._known_orders[key].timestamp.date() == trading_day:
+            # Immediate same-day matching is outside the next-close guard.
+            return None
+        raise OrderOwnerError("close allocation has no held order")
+
+    def _next_close_unconfirmed(
+        self, day: MiniDayContext, *, at: datetime | None = None
+    ) -> list[str]:
+        """Find live orders offered an execution bar without a terminal report."""
+        pending: list[str] = []
+        for key, (order, _, (decision_day, _)) in self._held_orders.items():
+            if self._oms.snapshot(key).status in ("FILLED", "CANCELLED", "REJECTED"):
+                continue
+            if day.trading_date <= decision_day:
+                continue
+            if any(
+                symbol == order.symbol and stamp > order.timestamp and (at is None or stamp <= at)
+                for symbol, stamp in day.execution_bars
+            ):
+                pending.append(key)
+        return pending
+
     def review_purchase(
         self, *, order_id: str, at: datetime, price: float, quantity: float, fee: float
     ) -> str | None:
@@ -292,24 +345,79 @@ class MiniReferenceOrderOwner:
         if day is None or not day.funded:
             return None
         order = self._known_orders[order_id]
-        cash = day.ledger.balance() - fsum(
-            value for key, value in self._cash_holds.items() if key != order_id
-        )
+        if getattr(day, "next_close", False):
+            close_allocation = getattr(day, "close_allocation", None)
+            if close_allocation is not None:
+                close_allocation.require_close_confirmed()
+            if self._pending_purchase_fills:
+                raise OrderOwnerError("earlier next_close purchase fill is unconfirmed")
+            unconfirmed = set(self._next_close_unconfirmed(day, at=at))
+            for key in self._held_orders:
+                if key == order_id:
+                    break
+                state = self._oms.snapshot(key)
+                if (
+                    key in self._funded_target_orders
+                    and 0 < state.filled_quantity < self._known_orders[key].quantity
+                ):
+                    raise PartialTargetError(state, tuple(day.fills), self.reserved_cash())
+                if self._known_orders[key].side != "BUY":
+                    continue
+                if key in unconfirmed:
+                    raise OrderOwnerError("earlier next_close execution is unconfirmed")
         opening = getattr(day, "next_open", False) or getattr(
             getattr(day, "latest_bars", {}).get(order.symbol), "is_opening_point", False
         )
+        independent_batch = opening or getattr(day, "next_close", False)
         batch = self._cash_order_batches.get(order_id)
+        # Lower-priority reservations in the same batch may compete only when
+        # their own next-close bar is present at this very execution moment.
+        # They remain held until a terminal report confirms their release.
+        competing: set[str] = set()
+        if getattr(day, "next_close", False) and batch is not None:
+            seen = False
+            for key, key_batch in self._cash_order_batches.items():
+                if key == order_id:
+                    seen = True
+                    continue
+                if (
+                    not seen
+                    or key_batch != batch
+                    or key in self._cancel_reasons
+                    or key in self._conditional_purchase_ids
+                ):
+                    continue
+                held = self._held_orders.get(key)
+                if held is None:
+                    continue
+                later, _, (decision_day, _) = held
+                bar = day.latest_bars.get(later.symbol)
+                if (
+                    bar is not None
+                    and bar.timestamp == at
+                    and (later.symbol, at) in day.execution_bars
+                    and bar.trading_date > decision_day
+                    and later.timestamp < at
+                ):
+                    competing.add(key)
+        cash = day.ledger.balance() - fsum(
+            value
+            for key, value in self._cash_holds.items()
+            if key != order_id and key not in competing
+        )
         if self._linked_ids and order_id == self._linked_ids[1]:
             if self._oms.snapshot(self._linked_ids[0]).status != "FILLED":
                 return "dependency unfilled"
-        elif opening and batch is None:
-            # A carried opening buy without its original budget cannot consume sale cash.
+        elif independent_batch and batch is None:
+            # A carried independent buy without its original budget cannot consume sale cash.
             cash = 0.0
-        elif opening and batch is not None:
+        elif independent_batch and batch is not None:
             other_batch_holds = fsum(
                 amount
                 for key, amount in self._cash_holds.items()
-                if key != order_id and self._cash_order_batches.get(key) == batch
+                if key != order_id
+                and key not in competing
+                and self._cash_order_batches.get(key) == batch
             )
             cash = min(
                 cash,
@@ -348,6 +456,13 @@ class MiniReferenceOrderOwner:
             return review.reason
         if review.action != "keep":
             raise OrderOwnerError("hard-risk execution review returned an invalid action")
+        if getattr(day, "next_close", False):
+            self._pending_purchase_fills[order_id] = (
+                at,
+                Fraction(str(price)),
+                Fraction(str(quantity)),
+                Fraction(str(fee)),
+            )
         return None
 
     def end_day(self) -> None:
@@ -637,6 +752,14 @@ class MiniReferenceOrderOwner:
     def sized_targets(self) -> Mapping[str, float]:
         """The last sized request per symbol; a holding below it still needs sizing."""
         return dict(self._sized)
+
+    def pending_funded_buy_symbols(self) -> tuple[str, ...]:
+        """Return outstanding buy symbols in their original submission order."""
+        return tuple(
+            order.symbol
+            for order, _, _ in self._held_orders.values()
+            if order.side == "BUY" and order.offset == "OPEN"
+        )
 
     def _recheck_funded_orders(self, day: MiniDayContext) -> None:
         # A new close can change both price and fees. Cancel before polling the
@@ -928,6 +1051,32 @@ class MiniReferenceOrderOwner:
                 if self._oms.has_fill(report.report_id):
                     self._oms.apply_fill(fill)
                     continue
+                close_allocation = getattr(day, "close_allocation", None)
+                if (
+                    close_allocation is not None
+                    and order.side == "SELL"
+                    and order.offset == "CLOSE"
+                    and order.order_id in self._held_orders
+                ):
+                    close_allocation.confirm_close(fill)
+                if (
+                    day.funded
+                    and getattr(day, "next_close", False)
+                    and order.side == "BUY"
+                    and order.offset == "OPEN"
+                ):
+                    expected = self._pending_purchase_fills.get(order.order_id)
+                    actual = (
+                        report.venue_clock,
+                        Fraction(str(report.price)),
+                        Fraction(str(report.quantity)),
+                        Fraction(str(fee)),
+                    )
+                    if expected != actual:
+                        raise OrderOwnerError(
+                            "next_close purchase fill differs from reviewed execution"
+                        )
+                    del self._pending_purchase_fills[order.order_id]
                 day.positions.validate_fill_batch([fill], target_leg=order.target_leg)
                 state = self._oms.apply_fill(fill)
                 day.partial_close_id = (
@@ -941,7 +1090,11 @@ class MiniReferenceOrderOwner:
                 opening_fill = getattr(day, "next_open", False) or getattr(
                     getattr(day, "latest_bars", {}).get(fill.symbol), "is_opening_point", False
                 )
-                if opening_fill and fill.side == "BUY" and fill.offset == "OPEN":
+                if (
+                    (opening_fill or getattr(day, "next_close", False))
+                    and fill.side == "BUY"
+                    and fill.offset == "OPEN"
+                ):
                     spent = Decimal(str(fill.fill_price)) * Decimal(
                         str(fill.fill_quantity)
                     ) + Decimal(str(fill.fee))
@@ -958,8 +1111,25 @@ class MiniReferenceOrderOwner:
                 landed = True
                 if report.order_id in self._funded_target_orders:
                     filled_targets.add(report.order_id)
-            elif report.kind is ExecutionReportKind.CANCEL:
-                if self._oms.snapshot(report.order_id).status in ("ACCEPTED", "PARTIAL"):
+            elif report.kind in (ExecutionReportKind.CANCEL, ExecutionReportKind.REJECT):
+                if day.funded and getattr(day, "next_close", False):
+                    close_allocation = getattr(day, "close_allocation", None)
+                    if close_allocation is not None:
+                        close_allocation.require_close_confirmed()
+                    if report.order_id in self._pending_purchase_fills:
+                        raise OrderOwnerError("next_close purchase fill is unconfirmed")
+                    current = self._oms.snapshot(report.order_id)
+                    if (
+                        (order.side != "SELL" or order.offset != "CLOSE")
+                        and current.placed_at is not None
+                        and current.filled_quantity == 0
+                    ):
+                        raise OrderOwnerError(
+                            "next_close terminal after placement lacks fill evidence"
+                        )
+                if report.kind is ExecutionReportKind.REJECT:
+                    self._oms.reject(report.order_id, report.reason or "rejected")
+                elif self._oms.snapshot(report.order_id).status in ("ACCEPTED", "PARTIAL"):
                     self._oms.cancel(
                         report.order_id, self._cancel_reasons.get(report.order_id, report.reason)
                     )
@@ -982,6 +1152,7 @@ class MiniReferenceOrderOwner:
                 day.published.add(order_id)
                 day.snapshots.append(self._oms.snapshot(order_id))
         self._funded_target_orders.difference_update(ended)
+        self._conditional_purchase_ids.difference_update(ended)
         if self._linked_ids and all(key in ended for key in self._linked_ids):
             filled_targets.difference_update(self._linked_ids)
             self._linked_ids = None
@@ -989,6 +1160,20 @@ class MiniReferenceOrderOwner:
             state = self._oms.snapshot(order_id)
             if 0 < state.filled_quantity < self._known_orders[order_id].quantity:
                 raise PartialTargetError(state, tuple(day.fills), self.reserved_cash())
+        close_allocation = getattr(day, "close_allocation", None)
+        if close_allocation is not None:
+            close_allocation.require_close_confirmed()
+        if day.funded and getattr(day, "next_close", False) and self._pending_purchase_fills:
+            raise OrderOwnerError("next_close purchase fill is unconfirmed")
+        if day.funded and getattr(day, "next_close", False) and self._next_close_unconfirmed(day):
+            raise OrderOwnerError("next_close execution is unconfirmed")
+        if (
+            day.funded
+            and getattr(day, "next_close", False)
+            and Fraction(str(day.ledger.balance()))
+            < sum((Fraction(str(value)) for value in self._cash_holds.values()), Fraction(0))
+        ):
+            raise OrderOwnerError("unconfirmed purchase reservations exceed cash after review")
         return landed
 
     @staticmethod
@@ -1270,6 +1455,8 @@ class MiniReferenceOrderOwner:
                 self._cash_batches[batch] = max(0.0, day.ledger.balance() - self.reserved_cash())
                 self._cash_batch_spent[batch] = 0.0
             self._cash_order_batches[order.order_id] = batch
+            if order.after or order.funding_order_ids:
+                self._conditional_purchase_ids.add(order.order_id)
         if day.funded and day.has_target:
             self._funded_target_orders.add(order.order_id)
         if linked:
@@ -1916,6 +2103,8 @@ class MiniReferenceOrderOwner:
             self._day_logical_refusals.copy(),
             self._sized.copy(),
             self._funded_target_orders.copy(),
+            self._conditional_purchase_ids.copy(),
+            self._pending_purchase_fills.copy(),
             self._deadlines.copy(),
             self._wakeups.copy(),
             self._timer_children.copy(),
@@ -1948,6 +2137,8 @@ class MiniReferenceOrderOwner:
             day_refusals,
             sized,
             funded_target_orders,
+            conditional_purchase_ids,
+            pending_purchase_fills,
             deadlines,
             wakeups,
             timer_children,
@@ -1978,6 +2169,8 @@ class MiniReferenceOrderOwner:
                 dict[str, str],
                 dict[str, float],
                 set[str],
+                set[str],
+                dict[str, tuple[datetime, Fraction, Fraction, Fraction]],
                 dict[str, datetime],
                 dict[str, datetime],
                 dict[str, PhysicalOrder],
@@ -2006,6 +2199,8 @@ class MiniReferenceOrderOwner:
         self._day_logical_refusals = day_refusals.copy()
         self._sized = sized.copy()
         self._funded_target_orders = funded_target_orders.copy()
+        self._conditional_purchase_ids = conditional_purchase_ids.copy()
+        self._pending_purchase_fills = pending_purchase_fills.copy()
         self._deadlines = deadlines.copy()
         self._wakeups = wakeups.copy()
         self._timer_children = timer_children.copy()

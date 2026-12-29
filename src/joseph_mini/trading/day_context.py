@@ -1,5 +1,5 @@
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from fractions import Fraction
@@ -8,6 +8,7 @@ from typing import Any
 
 from joseph_api.execution import ExecutionReport
 
+from joseph_mini.oms import OrderOwnerError
 from joseph_mini.trading.accounting import FuturesFillAccounting
 from joseph_mini.trading.economics import AccountMarginBasis
 from joseph_mini.trading.ledger import LedgerStore
@@ -79,7 +80,10 @@ class MiniDayContext:
     session_admission: bool
     has_target: bool
     funded: bool = False
+    next_close: bool = False
     purchase_review_enabled: bool = False
+    close_allocation: Any = None
+    execution_bars: set[tuple[str, datetime]] = field(default_factory=set)
     finalizing: bool = False
     decision_order_ids: set[str] = field(default_factory=set)
     fills: list[Fill] = field(default_factory=list)
@@ -139,6 +143,9 @@ class FillAllocation:
         self._confirmed_count = 0
         self.available: dict[tuple[str, Direction], tuple[float, float]] = {}
         self.purchase_reviewer = None
+
+        self.close_order_resolver: Callable[[str, str, str, date], str | None] | None = None
+        self.close_pending: tuple[str, str, str, str, Fraction] | None = None
 
     def review_purchase(
         self, *, order_id: str, at: datetime, price: float, quantity: float, fee: float
@@ -231,12 +238,39 @@ class FillAllocation:
                 # Require the owner to confirm that ID before any posting.
                 self.day.allocated_close_id = self.day.partial_close_id
                 td = quantity
+        if (
+            not self.batched
+            and self.close_order_resolver is not None
+            and side == "SELL"
+            and offset == "CLOSE"
+        ):
+            if self.close_pending is not None:
+                raise OrderOwnerError("previous close allocation is unconfirmed")
+            order_id = self.close_order_resolver(symbol, side, offset, trading_day)
+            if order_id is not None:
+                self.close_pending = (order_id, symbol, side, offset, Fraction(str(quantity)))
         if self.batched:
             # An external owner can return several fills together from step().
             # Only unbooked fills in this step affect subsequent allocations.
             self.available[key] = today, prior
             self.pending.append((symbol, side, offset, quantity, required_count))
         return td
+
+    def confirm_close(self, fill: Fill) -> None:
+        actual = (
+            fill.order_id,
+            fill.symbol,
+            fill.side,
+            fill.offset,
+            Fraction(str(fill.fill_quantity)),
+        )
+        if self.close_pending != actual:
+            raise OrderOwnerError("close fill does not match a unique gateway allocation")
+        self.close_pending = None
+
+    def require_close_confirmed(self) -> None:
+        if self.close_pending is not None:
+            raise OrderOwnerError("gateway close allocation has no confirmed fill")
 
     def confirm(self, fill: Fill) -> None:
         if not self.pending or self.pending[0][:4] != (
