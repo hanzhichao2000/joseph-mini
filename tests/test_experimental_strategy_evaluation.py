@@ -272,7 +272,7 @@ def test_commission_tolerance_wrong_contract_and_unbooked():
 def test_ledger_balance_fill_pnl_and_sequence_rejections():
     b1 = _batch()
     b1.instances["SleeveA"].tables["ledger"][2]["balance_after"] += 1e-5
-    with pytest.raises(ValueError, match="ledger sequence"):
+    with pytest.raises(ValueError, match="ledger balance"):
         evaluate_batch(b1)
 
     b_ok = _batch()
@@ -316,7 +316,7 @@ def test_ledger_balance_fill_pnl_and_sequence_rejections():
 
     b7 = _batch()
     b7.instances["SleeveA"].tables["ledger"][0]["balance_after"] = 999.0
-    with pytest.raises(ValueError, match="ledger sequence"):
+    with pytest.raises(ValueError, match="ledger balance"):
         evaluate_batch(b7)
 
 
@@ -413,3 +413,537 @@ def test_configured_negative_capital_within_tolerance_fails_end_to_end():
     positive = _batch()
     assert positive.run["configuration"]["accounts"][0]["initial_capital"] == 400
     assert len(evaluate_batch(positive).metrics) == 6
+
+
+@pytest.mark.parametrize("opening_day", [D1, D1 - timedelta(days=1)])
+def test_opening_is_carried_once_into_idle_and_traded_first_day(opening_day):
+    from joseph_mini.experimental.strategy_evaluation import reconcile_ledger
+
+    opening = {
+        "entry_type": "INIT",
+        "trading_date": opening_day,
+        "amount": 100,
+        "balance_after": 100,
+    }
+    reconcile_ledger([opening], [], [D1, D2], [100, 100])
+    fill = {"trading_date": D1, "symbol": "AU", "fill_id": "f", "fee": 1}
+    commission = {
+        "entry_type": "COMMISSION",
+        "trading_date": D1,
+        "amount": -1,
+        "balance_after": 99,
+        "symbol": "AU",
+        "source_id": "f",
+    }
+    reconcile_ledger([opening, commission], [fill], [D1, D2], [99, 99])
+    assert opening["trading_date"] == opening_day
+
+
+@pytest.mark.parametrize("case", ["missing", "duplicate", "late", "regression", "gap", "empty"])
+def test_opening_rejects_invalid_date_sequence(case):
+    from joseph_mini.experimental.strategy_evaluation import reconcile_ledger
+
+    opening = {"entry_type": "INIT", "trading_date": D1, "amount": 100, "balance_after": 100}
+    entry = {"entry_type": "SETTLEMENT", "trading_date": D2, "amount": 0, "balance_after": 100}
+    ledger, days, equity = [opening], [D1, D2], [100, 100]
+    if case == "missing":
+        ledger = [entry]
+    elif case == "duplicate":
+        ledger.append(dict(opening, amount=0))
+    elif case == "late":
+        ledger[0] = dict(opening, trading_date=D2)
+    elif case == "regression":
+        ledger += [entry, dict(entry, trading_date=D1)]
+    elif case == "gap":
+        ledger.append(dict(entry, trading_date=D2))
+        days, equity = [D1, D2 + timedelta(days=1)], [100, 100]
+    else:
+        days, equity = [], []
+    with pytest.raises(ValueError, match="date|sequence|trading dates"):
+        reconcile_ledger(ledger, [], days, equity)
+
+
+@pytest.mark.parametrize(
+    "amount,balance", [(100, 99), (-1, -1), (float("nan"), 100), (100, float("inf"))]
+)
+def test_opening_rejects_invalid_amounts(amount, balance):
+    from joseph_mini.experimental.strategy_evaluation import reconcile_ledger
+
+    with pytest.raises(ValueError, match="balance|amount"):
+        reconcile_ledger(
+            [
+                {
+                    "entry_type": "INIT",
+                    "trading_date": D1,
+                    "amount": amount,
+                    "balance_after": balance,
+                }
+            ],
+            [],
+            [D1],
+            [100],
+        )
+
+
+def _allocation_evidence(batch, policy="EqualNotional"):
+    batch.run["configuration"].update(
+        {
+            "accounts": [{"id": "account", "initial_capital": 400}],
+            "portfolios": [{"id": "pool", "klass": policy}],
+            "strategies": [
+                {"id": name, "portfolio": "pool", "accounts": ["account"]}
+                for name in batch.instances
+            ],
+        }
+    )
+    batch.run["strategies"] = [
+        {
+            "instance_id": name,
+            "portfolio": "pool",
+            "account": "account",
+            "execution_scope": "independent_subledger",
+            "budget": 200,
+        }
+        for name in batch.instances
+    ]
+
+
+def test_fixed_allocation_rejects_offsetting_openings_but_active_pool_does_not():
+    batch = _batch()
+    _allocation_evidence(batch)
+    with pytest.raises(ValueError, match="fixed allocation"):
+        evaluate_batch(batch)
+    batch.run["configuration"]["portfolios"][0]["klass"] = "ActiveEqualNotional"
+    assert evaluate_batch(batch).metrics
+    batch.run["configuration"]["portfolios"][0]["klass"] = "EqualNotional"
+    batch.run["strategies"][0]["execution_scope"] = "shared_portfolio"
+    batch.run["strategies"][1]["execution_scope"] = "shared_portfolio"
+    assert evaluate_batch(batch).metrics
+
+
+def test_fixed_allocation_rejects_conflicting_and_duplicate_records():
+    batch = _batch()
+    _allocation_evidence(batch)
+    batch.run["strategies"][0]["budget"] = 201
+    with pytest.raises(ValueError, match="budget"):
+        evaluate_batch(batch)
+    batch.run["strategies"][0]["budget"] = 200
+    batch.run["strategies"].append(dict(batch.run["strategies"][0]))
+    with pytest.raises(ValueError, match="Duplicate"):
+        evaluate_batch(batch)
+
+
+def test_native_uncached_batch_opening_reconciles(tmp_path, monkeypatch):
+    from types import ModuleType
+
+    import test_batch_memory as memory
+
+    module = ModuleType("memory_fixture_plugin")
+    module.DAL_PROVIDERS = {
+        "memory_daily": memory.MemoryDaily,
+        "memory_calendar": memory.MemoryCalendar,
+    }
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    memory.isolated(tmp_path, monkeypatch)
+    config = memory.document()
+    config["strategies"][0]["params"]["threshold"] = 100.0
+    result = memory.memory_run(tmp_path, config)
+    ledger = result.instances["decision"].tables["ledger"].to_pylist()
+    daily = result.instances["decision"].tables["daily"].to_pylist()
+    assert ledger[0]["entry_type"] == "INIT"
+    assert ledger[0]["amount"] == ledger[0]["balance_after"] == 100000
+    assert ledger[0]["trading_date"] <= daily[0]["trading_date"]
+    assert sum(row["entry_type"] == "INIT" for row in ledger) == 1
+    assert evaluate_batch(result).metrics
+
+
+def test_funded_opening_first_day_trade_reconciles_cash_and_equity():
+    batch = SimpleNamespace(
+        run={"configuration": {"accounts": [{"initial_capital": 100}]}},
+        instances={
+            "funded": SimpleNamespace(
+                summary={"terminal_equity": 99, "fill_count": 1, "total_fees": 1},
+                tables={
+                    "daily": [
+                        {
+                            "trading_date": D1,
+                            "cash": 79,
+                            "positions_value": 20,
+                            "receivable": 0,
+                            "equity": 99,
+                            "fees": 1,
+                            "fill_count": 1,
+                        },
+                        {
+                            "trading_date": D2,
+                            "cash": 79,
+                            "positions_value": 20,
+                            "receivable": 0,
+                            "equity": 99,
+                            "fees": 0,
+                            "fill_count": 0,
+                        },
+                    ],
+                    "fills": [
+                        {
+                            "trading_date": D1,
+                            "symbol": "AU",
+                            "fill_id": "f",
+                            "fee": 1,
+                            "side": "BUY",
+                            "fill_price": 20,
+                            "fill_quantity": 1,
+                        }
+                    ],
+                    "ledger": [
+                        {
+                            "trading_date": D1 - timedelta(days=1),
+                            "entry_type": "INIT",
+                            "amount": 100,
+                            "balance_after": 100,
+                        },
+                        {
+                            "trading_date": D1,
+                            "entry_type": "TRADE_VALUE",
+                            "amount": -20,
+                            "balance_after": 80,
+                            "symbol": "AU",
+                            "source_id": "f",
+                        },
+                        {
+                            "trading_date": D1,
+                            "entry_type": "COMMISSION",
+                            "amount": -1,
+                            "balance_after": 79,
+                            "symbol": "AU",
+                            "source_id": "f",
+                        },
+                    ],
+                },
+            )
+        },
+    )
+    result = evaluate_batch(batch)
+    assert result.curves[0]["nav"] == pytest.approx(0.99)
+
+
+def test_zero_opening_and_later_paired_transfers():
+    def sleeve(initial, transfer):
+        return SimpleNamespace(
+            summary={"terminal_equity": initial + transfer, "fill_count": 0, "total_fees": 0},
+            tables={
+                "daily": [
+                    {"trading_date": D1, "equity": initial, "fees": 0, "fill_count": 0},
+                    {"trading_date": D2, "equity": initial + transfer, "fees": 0, "fill_count": 0},
+                ],
+                "fills": [],
+                "ledger": [
+                    {
+                        "trading_date": D1 - timedelta(days=1),
+                        "entry_type": "INIT",
+                        "amount": initial,
+                        "balance_after": initial,
+                    },
+                    {
+                        "trading_date": D2,
+                        "entry_type": "PORTFOLIO_TRANSFER",
+                        "amount": transfer,
+                        "balance_after": initial + transfer,
+                    },
+                ],
+            },
+        )
+
+    batch = SimpleNamespace(
+        run={"configuration": {"accounts": [{"initial_capital": 100}]}},
+        instances={"left": sleeve(100, -10), "right": sleeve(0, 10)},
+    )
+    result = evaluate_batch(batch)
+    assert result.excluded_instances == ("left", "right")
+    assert all(row["nav"] == 1 for row in result.curves)
+    opening = batch.instances["right"].tables["ledger"][0]
+    opening["balance_after"] = -5e-7
+    with pytest.raises(ValueError, match="Invalid ledger balance"):
+        evaluate_batch(batch)
+    opening["balance_after"] = 0.0
+    batch.instances["right"].tables["ledger"][1]["amount"] = 9
+    batch.instances["right"].tables["ledger"][1]["balance_after"] = 9
+    batch.instances["right"].tables["daily"][1]["equity"] = 9
+    batch.instances["right"].summary["terminal_equity"] = 9
+    with pytest.raises(ValueError, match="transfers do not balance"):
+        evaluate_batch(batch)
+
+
+def test_fixed_evidence_matches_ids_instead_of_list_order():
+    batch = _batch()
+    batch.instances["SleeveA"] = _instance(200, 210)
+    batch.instances["SleeveB"] = _instance(200, 198)
+    _allocation_evidence(batch)
+    batch.run["strategies"].reverse()
+    assert evaluate_batch(batch).metrics
+    batch.run["strategies"][0]["account"] = "wrong"
+    with pytest.raises(ValueError, match="binding"):
+        evaluate_batch(batch)
+
+
+def test_unmapped_generated_identity_is_not_assigned_nominal_budget():
+    batch = _batch()
+    _allocation_evidence(batch)
+    batch.run["strategies"][0]["instance_id"] = "generated"
+    batch.run["strategies"][1]["instance_id"] = "also-generated"
+    assert evaluate_batch(batch).metrics
+    batch.run["configuration"]["accounts"][0]["initial_capital"] = 401
+    with pytest.raises(ValueError, match="Initial capital"):
+        evaluate_batch(batch)
+
+
+@pytest.mark.parametrize("case", ["missing", "duplicate", "late", "amount", "negative_balance"])
+def test_native_writer_rejects_invalid_opening(case):
+    from dataclasses import replace
+
+    from test_batch_results import END, START, instance
+
+    from joseph_mini.batch_results import build_results
+    from joseph_mini.trading.ledger import EntryType
+
+    original = instance.__wrapped__()
+    days = list(original.days)
+    if case == "missing":
+        days = [
+            (
+                day,
+                replace(
+                    result,
+                    entries=tuple(
+                        entry for entry in result.entries if entry.entry_type != EntryType.INIT
+                    ),
+                ),
+            )
+            for day, result in days
+        ]
+    elif case == "late":
+        days[0] = (days[0][0], replace(days[0][1], entries=(), fills=()))
+    else:
+        day, result = days[0]
+        opening = result.entries[0]
+        if case == "duplicate":
+            entries = (*result.entries, opening.model_copy(update={"entry_id": "duplicate"}))
+        elif case == "negative_balance":
+            entries = (
+                opening.model_copy(update={"amount": 0.0, "balance_after": -5e-7}),
+                *result.entries[1:],
+            )
+        else:
+            entries = (
+                opening.model_copy(update={"balance_after": opening.amount - 1}),
+                *result.entries[1:],
+            )
+        days[0] = (day, replace(result, entries=entries))
+    with pytest.raises(ValueError, match="opening ledger"):
+        build_results(START, END, [replace(original, days=tuple(days))], date_source=None)
+
+
+def test_session_funding_reachable_opening_and_transfer():
+    from joseph_mini.portfolio import SessionCapital, SessionFunding
+
+    funding = SessionFunding(100)
+    count, first = funding.allocate(
+        {0: SessionCapital(True, 0, False), 1: SessionCapital(False, 0, False)}
+    )
+    assert count == 1 and first == {0: 100, 1: 0}
+    count, second = funding.allocate(
+        {0: SessionCapital(True, 100, False), 1: SessionCapital(True, 0, False)}
+    )
+    assert count == 2 and second == {0: -50, 1: 50}
+
+
+@pytest.mark.parametrize(
+    "null_day,eligibility,openings,transfers",
+    [
+        ("2025-01-02", [True, True], [1_500_000, 1_500_000], [-1_500_000, 1_500_000]),
+        ("2024-12-31", [False, True], [0, 3_000_000], [1_500_000, -1_500_000]),
+    ],
+)
+def test_native_active_funding_transfers_reconcile_from_disk(
+    tmp_path, monkeypatch, null_day, eligibility, openings, transfers
+):
+    import yaml
+    from test_batch_universe_wiring import (
+        _activate_selector_fixture,
+        _selector_config,
+        _selector_data_with_null_on,
+    )
+    from test_batch_weights import env_builder, run
+
+    build = env_builder(tmp_path, monkeypatch)
+    _activate_selector_fixture(monkeypatch)
+    data = _selector_data_with_null_on(null_day)
+    full = _selector_data_with_null_on(None)
+    for capability in (
+        "example-bars",
+        "future-bar",
+        "future-bar-minute",
+        "future-contract-catalog",
+        "execution-terms",
+    ):
+        for row in full[capability]:
+            if "IF" not in row["symbol"]:
+                continue
+            clone = copy.deepcopy(row)
+            for key in ("subject", "symbol", "product"):
+                if clone.get(key) is not None:
+                    clone[key] = clone[key].replace("IF", "IM")
+            if capability in ("future-bar", "future-contract-catalog"):
+                clone["product"] = "CFFEX.IM"
+            data[capability].append(clone)
+    for row in data["execution-terms"]:
+        for key in (
+            "margin_rate_long",
+            "margin_rate_short",
+            "hedge_margin_rate_long",
+            "hedge_margin_rate_short",
+        ):
+            row[key] = 1.0
+    for capability in ("example-bars", "future-bar-minute"):
+        for row in data[capability]:
+            if row["day"] == "2025-01-03" and row["subject"] == "IF":
+                row["timestamp"] = row["timestamp"].replace("T01:35:", "T01:40:")
+    path = _selector_config(build, data)
+    config = yaml.safe_load(path.read_text())
+    config["strategies"][0]["params"]["weight"] = 0.0
+    config["strategies"].append(
+        {
+            "id": "strategy-2",
+            "portfolio": "equal",
+            "accounts": ["main"],
+            "klass": "WeightStub",
+            "params": {
+                "products": ["IM"],
+                "primary_instrument": "CFFEX.IM%1",
+                "weights_by_day": {"2025-01-02": 0.0},
+            },
+        }
+    )
+    path.write_text(yaml.safe_dump(config))
+    import joseph_mini.batch as native_batch
+    from joseph_mini.batch_results import build_results
+
+    saved = []
+    writer = native_batch.write_results
+    from joseph_mini.portfolio import SessionFunding
+
+    funding_states = []
+    allocate = SessionFunding.allocate
+
+    def observe_funding(pool, states):
+        result = allocate(pool, states)
+        funding_states.append((dict(states), result))
+        return result
+
+    monkeypatch.setattr(SessionFunding, "allocate", observe_funding)
+
+    def observe(path, start, end, instances, **kwargs):
+        saved.append(build_results(start, end, instances, **kwargs))
+        return writer(path, start, end, instances, **kwargs)
+
+    monkeypatch.setattr(native_batch, "write_results", observe)
+    result = run(tmp_path, path)
+    assert len(saved) == 1
+    assert len(funding_states) == 2
+    assert [state.eligible for state in funding_states[0][0].values()] == eligibility
+    memory = evaluate_batch(saved[0])
+    disk = evaluate_batch_result(tmp_path / "out")
+    assert memory.curves == disk.curves
+    assert memory.annual == disk.annual
+    assert memory.excluded_instances == disk.excluded_instances == ("strategy-1", "strategy-2")
+    assert memory.fractional_fills == disk.fractional_fills
+    for name in result.instances:
+        for table in ("ledger", "daily", "fills"):
+            assert (
+                saved[0].instances[name].tables[table].equals(result.instances[name].tables[table])
+            )
+    for left, right in zip(memory.metrics, disk.metrics, strict=True):
+        assert left.keys() == right.keys()
+        for key, value in left.items():
+            if isinstance(value, float):
+                assert value == pytest.approx(right[key], nan_ok=True)
+            else:
+                assert value == right[key]
+    for index, name in enumerate(("strategy-1", "strategy-2")):
+        ledger = result.instances[name].tables["ledger"].to_pylist()
+        assert ledger[0]["entry_type"] == "INIT" and ledger[0]["amount"] == openings[index]
+        assert [r["amount"] for r in ledger if r["entry_type"] == "PORTFOLIO_TRANSFER"] == [
+            transfers[index]
+        ]
+    assert disk.metrics
+    if openings[0] == 0:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "out" / "strategy-1" / "ledger.parquet"
+        table = pq.read_table(path)
+        records = table.to_pylist()
+        records[0]["balance_after"] = -5e-7
+        pq.write_table(pa.Table.from_pylist(records, schema=table.schema), path)
+        with pytest.raises(ValueError, match="Invalid ledger balance"):
+            evaluate_batch_result(tmp_path / "out")
+
+
+def test_native_uncached_weight_same_day_funding(tmp_path, monkeypatch):
+    from types import ModuleType
+
+    import test_batch_memory as memory
+    from joseph_dal import CoverageCell
+
+    class EmptyWeight:
+        instrument_kind = "etf"
+        target_kind = "weights"
+        clock = "spot-bar"
+        decision_timing = "next_close"
+        planning = "calendar"
+        session_admission = False
+        warmup_sessions = lookback_sessions = 0
+        lot_size = 1
+        timezone = "America/New_York"
+        primary_instrument = memory.SYMBOLS[0]
+
+        def plan(self, sessions, warmup_sessions):
+            self.sessions = sessions
+
+        def demands(self, start, end):
+            return [CoverageCell(self.clock, day, self.primary_instrument) for day in self.sessions]
+
+        def decide(self, as_of, view):
+            return [(self.primary_instrument, 0.0)]
+
+    module = ModuleType("memory_fixture_plugin")
+    module.DAL_PROVIDERS = {
+        "memory_daily": memory.MemoryDaily,
+        "memory_calendar": memory.MemoryCalendar,
+    }
+    module.STRATEGIES = {"EmptyWeight": EmptyWeight}
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    memory.isolated(tmp_path, monkeypatch)
+    config = memory.document()
+    for field in ("decision_path", "mode", "timezone", "factors", "signal_generators"):
+        config.pop(field)
+    config["accounts"][0].pop("lot_size")
+    config["portfolios"] = [{"id": "p", "klass": "EqualNotional"}]
+    config["strategies"] = [
+        {
+            "id": "decision",
+            "portfolio": "p",
+            "accounts": ["main"],
+            "klass": "EmptyWeight",
+            "params": {},
+        }
+    ]
+    config["universe"] = config["universe"][:1]
+    config["dal"]["providers"]["memory_daily"]["mappings"] = memory.mappings(memory.SYMBOLS[:1])
+    config["trading_gateway"]["params"]["fill_timing"] = "next_close"
+    result = memory.memory_run(tmp_path, config)
+    tables = result.instances["decision"].tables
+    ledger, daily = tables["ledger"].to_pylist(), tables["daily"].to_pylist()
+    assert [(r["entry_type"], r["amount"]) for r in ledger] == [("INIT", 100000)]
+    assert ledger[0]["trading_date"] == daily[0]["trading_date"]
+    assert evaluate_batch(result).metrics

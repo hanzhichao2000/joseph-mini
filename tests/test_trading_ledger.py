@@ -51,3 +51,14 @@ def test_default_clock_and_explicit_reset_clock() -> None:
     store.reset(timestamp=timestamp)
     assert store.append(EntryType.FILL_PNL, 2).timestamp == timestamp
     assert store.balance() == 3
+
+
+@pytest.mark.parametrize("capital", [-1, float("nan"), float("inf"), -float("inf")])
+def test_initial_capital_rejects_invalid_amounts(capital) -> None:
+    with pytest.raises(ValueError, match="finite and nonnegative"):
+        LedgerStore(capital)
+
+
+def test_zero_initial_capital_is_a_valid_opening() -> None:
+    opening = LedgerStore(0).entries()[0]
+    assert (opening.entry_type, opening.amount, opening.balance_after) == (EntryType.INIT, 0, 0)

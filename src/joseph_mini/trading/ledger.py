@@ -4,6 +4,7 @@ from copy import copy
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
+from math import isfinite
 
 from pydantic import BaseModel, Field
 
@@ -33,6 +34,8 @@ class LedgerEntry(BaseModel, frozen=True):
 
 class LedgerStore:
     def __init__(self, initial_capital: float, init_timestamp: datetime | None = None) -> None:
+        if not isfinite(initial_capital) or initial_capital < 0:
+            raise ValueError("Initial capital must be finite and nonnegative")
         self._entries: list[LedgerEntry] = []
         self._balance: float = 0.0
         self._seq = 0

@@ -189,32 +189,40 @@ def reconcile_ledger(
     daily_equity: Sequence[float],
 ) -> None:
     """Verify per-fill commissions and daily closing balances for one sleeve."""
-    _commission_and_fill_checks(ledger, fills)
-    norm_daily_dates = [_day(d) for d in daily_dates]
+    norm_daily_dates = _dates(daily_dates)
     daily_set = set(norm_daily_dates)
     days = [_day(r["trading_date"]) for r in ledger]
-    amounts = [float(r["amount"]) for r in ledger]
-    balances = [float(r["balance_after"]) for r in ledger]
     if (
         not ledger
         or ledger[0].get("entry_type") != "INIT"
+        or any(r.get("entry_type") == "INIT" for r in ledger[1:])
+        or days[0] > norm_daily_dates[0]
         or any(a > b for a, b in pairwise(days))
-        or any(d not in daily_set for d in days)
-        or not all(math.isfinite(v) for v in (*amounts, *balances))
+        or any(d not in daily_set for d in days[1:])
     ):
-        raise ValueError("Invalid ledger sequence or balance")
-    running = 0.0
+        raise ValueError("Invalid ledger sequence or date")
+    amounts = [float(r["amount"]) for r in ledger]
+    balances = [float(r["balance_after"]) for r in ledger]
+    if (
+        not all(math.isfinite(v) for v in (*amounts, *balances))
+        or amounts[0] < 0
+        or balances[0] < 0
+        or not _close(amounts[0], balances[0], 1e-6)
+    ):
+        raise ValueError("Invalid ledger balance or opening amount")
+    _commission_and_fill_checks(ledger, fills)
+    running = amounts[0]
     closing_by_day: dict[date, float] = {}
-    for day, amount, balance in zip(days, amounts, balances, strict=True):
+    for day, amount, balance in zip(days[1:], amounts[1:], balances[1:], strict=True):
         running += amount
         if not _close(running, balance, 1e-6):
-            raise ValueError("Invalid ledger sequence or balance")
+            raise ValueError("Invalid ledger balance or opening amount")
         closing_by_day[day] = balance
-    last: float | None = None
+    last = balances[0]
     for day, equity in zip(norm_daily_dates, daily_equity, strict=True):
         if day in closing_by_day:
             last = closing_by_day[day]
-        if last is None or not _close(last, float(equity), 1e-6):
+        if not _close(last, float(equity), 1e-6):
             raise ValueError("Daily equity disagrees with ledger closing balance")
 
 
@@ -423,9 +431,70 @@ def _read_account_config(batch: Any) -> float:
     return float(cap)
 
 
+def _fixed_openings(batch: Any, configured_capital: float) -> dict[str, float]:
+    """Use recorded budgets only when configuration proves an independent fixed share."""
+    run = batch.run
+    config = run.get("configuration", {})
+    accounts = config.get("accounts")
+    if accounts is None and isinstance(config.get("portfolio"), dict):
+        accounts = config["portfolio"].get("accounts")
+    strategies = config.get("strategies")
+    portfolios = config.get("portfolios")
+    records = run.get("strategies")
+    if not (
+        isinstance(accounts, list)
+        and isinstance(strategies, list)
+        and isinstance(portfolios, list)
+        and isinstance(records, list)
+    ):
+        return {}
+    account_id = accounts[0].get("id") if isinstance(accounts[0], dict) else None
+    if not isinstance(account_id, str):
+        return {}
+    result: dict[str, float] = {}
+    for name in batch.instances:
+        declarations = [r for r in strategies if isinstance(r, dict) and r.get("id") == name]
+        evidence = [r for r in records if isinstance(r, dict) and r.get("instance_id") == name]
+        if not declarations or not evidence:
+            continue
+        declaration = declarations[0]
+        portfolio_id = declaration.get("portfolio")
+        policies = [p for p in portfolios if isinstance(p, dict) and p.get("id") == portfolio_id]
+        if len(policies) != 1 or policies[0].get("klass") not in (
+            "EqualNotional",
+            "joseph_alpha.components.EqualWeight",
+        ):
+            continue
+        if len(declarations) != 1 or len(evidence) != 1:
+            raise ValueError("Duplicate fixed allocation evidence")
+        record = evidence[0]
+        if record.get("execution_scope") != "independent_subledger":
+            continue
+        if (
+            declaration.get("accounts") != [account_id]
+            or record.get("account") != account_id
+            or record.get("portfolio") != portfolio_id
+        ):
+            raise ValueError("Conflicting fixed allocation binding")
+        bound = [r for r in strategies if isinstance(r, dict) and r.get("accounts") == [account_id]]
+        if not bound:
+            raise ValueError("Invalid fixed allocation binding")
+        expected = configured_capital / len(bound)
+        budget = record.get("budget")
+        if (
+            isinstance(budget, bool)
+            or not isinstance(budget, (int, float))
+            or not _close(float(budget), expected, 1e-6)
+        ):
+            raise ValueError("Conflicting fixed allocation budget")
+        result[name] = expected
+    return result
+
+
 def evaluate_batch(batch: Any) -> StrategyEvaluation:
     """Reconcile single-account Mini sleeves and evaluate booked and fee-added NAV."""
     configured_capital = _read_account_config(batch)
+    fixed_openings = _fixed_openings(batch, configured_capital)
     fractional_fills = 0
     capital = 0.0
     combined: list[dict[str, Any]] | None = None
@@ -434,6 +503,8 @@ def evaluate_batch(batch: Any) -> StrategyEvaluation:
     series: dict[str, tuple[float, list[dict[str, Any]]]] = {}
     for name, instance in batch.instances.items():
         initial, daily, movements, fractional = _read_instance(instance)
+        if name in fixed_openings and not _close(initial, fixed_openings[name], 1e-6):
+            raise ValueError("Sleeve initial capital disagrees with fixed allocation")
         fractional_fills += fractional
         if combined is not None:
             if [r["trading_date"] for r in combined] != [r["trading_date"] for r in daily]:
