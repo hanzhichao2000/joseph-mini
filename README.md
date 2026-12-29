@@ -1020,6 +1020,8 @@ daily variation payment. Remaining shares stay in the account at window end and 
 the instance summary's `window_end_open_positions` warning.
 For raw bars a strategy can declare dated `security_events` keyed by (date, symbol).
 An explicit suspension carries the prior mark with zero execution volume.
+Dividend accrual multiplies eligible units and per-unit cash using their decimal values.
+The amount must survive conversion to the payment field without changing its decimal value.
 Distributions enter equity on the ex-date and become spendable at the replay's
 settlement timestamp on the payment date. If payment falls between replay
 sessions, the cash becomes spendable at the first event of the next session.
@@ -1512,3 +1514,35 @@ trading_sessions:
 See [independent daily factor research and comparison](RESEARCH.md) for
 admitted input windows, frozen predictions and paired loss reports, and
 [spot inputs for futures timers](TIMERS.md) for intraday visibility.
+
+### Optional account ownership audit
+
+For a supervised Python replay, retain the execution receipt separately from the output
+directory and derive the expected instance-to-account mapping from the approved run plan.
+
+```python
+from joseph_mini.batch import run_batch
+from joseph_mini.batch_results import audit_results
+
+receipts = []
+run_batch(config, base_dir=base, output=out, ownership_audit=True,
+          ownership_receipt=receipts.append)
+run_id, = receipts
+checked = audit_results(out, run_id=run_id, owners=expected_accounts)
+```
+
+The audit binds the replay, instance, account and table, including empty tables.
+Order identifiers may repeat across accounts. Use the account and instance when joining
+orders, fills and ledger entries. Audit-enabled files contain a fresh run identifier
+and differ across executions. Default output remains deterministic. Ordinary
+`read_results` can read legacy files, which lack the evidence required by the audit.
+Keep the receipt only for a successful run. Never take the expected run identifier from
+the files being audited. This detects substitution of intact tables, without authenticating
+a malicious writer that can change both the data and its metadata. It does not establish
+who initiated a closing order.
+
+The trusted inputs are the in-process day scheduler's results, the configured account
+routing and the table conversion code. The audit checks the replay handoff, projected
+rows and bound Arrow tables before publication. It requires serializable day results.
+A receipt callback failure can occur after files have been published. Without a retained
+receipt, treat those files as unaudited.

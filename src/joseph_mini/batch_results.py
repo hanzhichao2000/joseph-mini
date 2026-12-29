@@ -23,6 +23,12 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from joseph_mini.batch_config import FUTURES_PORTFOLIOS, valid_instance_id
 from joseph_mini.oms import LogicalOrderSummary, RemainderRecord
+from joseph_mini.result_ownership import (
+    ProjectedRows,
+    ReplaySource,
+    bind_source_tables,
+    validate_source_tables,
+)
 from joseph_mini.trading.day_engine import DayResult
 from joseph_mini.trading.ledger import EntryType
 
@@ -228,6 +234,7 @@ class BatchInstanceResult:
     initial_days: tuple[tuple[date, DayResult], ...] = ()
     warnings: list[dict[str, Any]] = field(default_factory=list)
     timers: list[dict[str, Any]] = field(default_factory=list)
+    source: ReplaySource | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -838,7 +845,7 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
                     ),
                 }
             )
-    return rows
+    return ProjectedRows(instance.source, rows) if instance.source is not None else rows
 
 
 def _redact_execution_value(value: Any) -> Any:
@@ -1163,6 +1170,7 @@ def _compose_results(
     base_dir: Path | None,
     runtime_config: dict[str, str] | None,
     contract_authority: dict[str, Any] | None,
+    require_source: bool,
 ) -> tuple[_Manifest, dict[str, PublishedInstance], dict[str, Any] | None]:
     """Validate and build one complete batch: its manifest, instance tables and run document."""
     if start > end:
@@ -1206,6 +1214,29 @@ def _compose_results(
             for instance in instances
         ],
     )
+    sources = [instance.source for instance in instances]
+    if require_source and (not sources or any(source is None for source in sources)):
+        raise ValueError("replay source evidence required")
+    if any(source is not None for source in sources) and any(source is None for source in sources):
+        raise ValueError("incomplete replay source evidence")
+    source_run = sources[0].run_id if sources and sources[0] is not None else None
+    if source_run is not None:
+        if not hasattr(configuration, "strategies"):
+            raise ValueError("replay source requires configured ownership")
+        declared = {entry.id: entry.account for entry in configuration.strategies}
+        if len(declared) != len(instances) or set(declared) != {
+            item.instance_id for item in instances
+        }:
+            raise ValueError("replay source does not match configured instances")
+        for instance in instances:
+            assert instance.source is not None
+            instance.source.check(
+                run_id=source_run,
+                account=declared[instance.instance_id],
+                instance_id=instance.instance_id,
+                days=instance.days,
+                initial_days=instance.initial_days,
+            )
     daily: dict[str, list[dict[str, Any]]] = {}
     published: dict[str, PublishedInstance] = {}
     for instance, registration in zip(instances, manifest.instances, strict=True):
@@ -1217,6 +1248,10 @@ def _compose_results(
         if not dates or dates != sorted(set(dates)) or dates[0] < start or dates[-1] > end:
             raise ValueError(f"invalid replay days for {instance.instance_id}")
         rows = _instance_rows(instance, trace)
+        if instance.source is not None:
+            if type(rows) is not ProjectedRows:
+                raise ValueError("missing replay source projection")
+            rows.verify(instance.source)
         ledger = rows["ledger"]
         if (
             not ledger
@@ -1286,6 +1321,25 @@ def _compose_results(
             if name not in registration.files:
                 continue
             tables[name] = pa.Table.from_pylist(rows[name], schema=schema)
+        if instance.source is not None:
+            expected_tables = tables.copy()
+            tables = bind_source_tables(
+                tables,
+                run_id=instance.source.run_id,
+                account=instance.source.account,
+                instance_id=instance.instance_id,
+            )
+            if tables.keys() != expected_tables.keys() or any(
+                not tables[name].equals(expected, check_metadata=False)
+                for name, expected in expected_tables.items()
+            ):
+                raise ValueError("replay source Arrow projection mismatch")
+            validate_source_tables(
+                tables,
+                run_id=instance.source.run_id,
+                account=instance.source.account,
+                instance_id=instance.instance_id,
+            )
         published[instance.instance_id] = PublishedInstance(summary.model_dump(), tables)
     run_document: dict[str, Any] | None = None
     if date_source is not None:
@@ -1304,6 +1358,8 @@ def _compose_results(
                 _account_results(configuration, daily) if hasattr(configuration, "accounts") else {}
             ),
         }
+        if source_run is not None:
+            run_document["result_ownership"] = {"version": 1, "run_id": source_run}
         _validate_account_details(
             run_document,
             {
@@ -1324,6 +1380,7 @@ def build_results(
     base_dir: Path | None = None,
     runtime_config: dict[str, str] | None = None,
     contract_authority: dict[str, Any] | None = None,
+    require_source: bool = False,
 ) -> PublishedBatch:
     """Build the complete result of one batch in memory through the publication contract.
 
@@ -1340,6 +1397,7 @@ def build_results(
         base_dir=base_dir,
         runtime_config=runtime_config,
         contract_authority=contract_authority,
+        require_source=require_source,
     )
     document = _Manifest.model_validate_json(
         json.dumps(_manifest_document(manifest), allow_nan=False)
@@ -1358,6 +1416,7 @@ def write_results(
     base_dir: Path | None = None,
     runtime_config: dict[str, str] | None = None,
     contract_authority: dict[str, Any] | None = None,
+    require_source: bool = False,
 ) -> None:
     """Write instance files and traced run metadata, then atomically publish the manifest."""
     reservation = path / _INCOMPLETE
@@ -1372,6 +1431,7 @@ def write_results(
         base_dir=base_dir,
         runtime_config=runtime_config,
         contract_authority=contract_authority,
+        require_source=require_source,
     )
     for instance, registration in zip(instances, manifest.instances, strict=True):
         composed = published[instance.instance_id]
@@ -1513,4 +1573,60 @@ def read_results(path: Path) -> PublishedBatch:
             for instance, data in instances.items()
         },
     )
+    if isinstance(run, dict) and "result_ownership" in run:
+        _validate_result_ownership(run, instances)
     return PublishedBatch(document, instances, run)
+
+
+def _validate_result_ownership(
+    run: dict[str, Any], instances: Mapping[str, PublishedInstance]
+) -> None:
+    evidence = run.get("result_ownership")
+    if (
+        not isinstance(evidence, dict)
+        or set(evidence) != {"version", "run_id"}
+        or evidence["version"] != 1
+        or not isinstance(evidence["run_id"], str)
+        or not evidence["run_id"]
+    ):
+        raise ValueError("invalid result ownership evidence")
+    strategies = run.get("strategies")
+    if not isinstance(strategies, list) or len(strategies) != len(instances):
+        raise ValueError("missing source ownership")
+    owners = {}
+    for item in strategies:
+        if (
+            not isinstance(item, dict)
+            or item.get("instance_id") in owners
+            or not isinstance(item.get("account"), str)
+        ):
+            raise ValueError("invalid source ownership")
+        owners[item.get("instance_id")] = item["account"]
+    if set(owners) != set(instances):
+        raise ValueError("invalid source ownership")
+    for instance_id, data in instances.items():
+        validate_source_tables(
+            data.tables,
+            run_id=evidence["run_id"],
+            account=owners[instance_id],
+            instance_id=instance_id,
+        )
+
+
+def audit_results(path: Path, *, run_id: str, owners: Mapping[str, str]) -> PublishedBatch:
+    """Read formal audit evidence against an independently supplied run and owner map.
+
+    Historical results remain readable with read_results but cannot pass this audit.
+    The evidence detects accidental substitutions; it is not a signature.
+    """
+    batch = read_results(path)
+    if not isinstance(batch.run, dict) or "result_ownership" not in batch.run:
+        raise ValueError("formal audit requires replay source evidence")
+    _validate_result_ownership(batch.run, batch.instances)
+    if batch.run["result_ownership"]["run_id"] != run_id or set(owners) != set(batch.instances):
+        raise ValueError("audit run or instance ownership mismatch")
+    for instance_id, data in batch.instances.items():
+        validate_source_tables(
+            data.tables, run_id=run_id, account=owners[instance_id], instance_id=instance_id
+        )
+    return batch

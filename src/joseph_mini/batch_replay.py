@@ -347,6 +347,8 @@ def run_direct_days(
     margin_rates: dict[str, MarginRate],
     settings: _DecisionSettings,
     progress: ReplayProgress | None = None,
+    *,
+    capture_days: Callable[[object], None] | None = None,
 ) -> tuple[tuple[date, DayResult], ...]:
     """Run prepared direct-strategy days through the shared scheduler."""
     from joseph_mini.batch_providers import BatchError
@@ -377,7 +379,10 @@ def run_direct_days(
         for day, result in results:
             if recorded[day] != len(result.allocations):
                 raise BatchError(f"recorded decisions do not match opportunities on {day}")
-    return tuple(results)
+    completed = tuple(results)
+    if capture_days is not None:
+        capture_days(completed)
+    return completed
 
 
 _run_direct_days = run_direct_days

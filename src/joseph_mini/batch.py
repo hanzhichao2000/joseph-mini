@@ -17,6 +17,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
 from typing import Any, Literal, Protocol, cast, overload, runtime_checkable
+from uuid import uuid4
 
 import joseph_exec
 from joseph_dal import (
@@ -191,6 +192,7 @@ from joseph_mini.portfolio import (
     SessionCapital,
     SessionFunding,
 )
+from joseph_mini.result_ownership import ReplaySource
 from joseph_mini.runtime import RuntimeContext, bootstrap_context
 from joseph_mini.trading.day_engine import CostInputs, DayResult
 from joseph_mini.trading.models import Position
@@ -398,6 +400,8 @@ def _replay(
     progress: ReplayProgress | None = None,
     timers: TimerHost | None = None,
     schedule: Mapping[date, tuple[bool, datetime | None]] | None = None,
+    *,
+    capture: Callable[[str, object, object], None] | None = None,
 ) -> tuple[tuple[date, DayResult], ...]:
     start, end = _window(config)
     plans = strategy.prepare(start, end, events)
@@ -417,8 +421,21 @@ def _replay(
     )
     if timers is not None:
         engine._owner_wakeups = True
+
+    def capture_days(completed: object) -> None:
+        if capture is not None:
+            capture(account.id, completed, ())
+
     return _run_direct_days(
-        engine, strategy, days, plans, multiplier, margin_rates, settings, progress
+        engine,
+        strategy,
+        days,
+        plans,
+        multiplier,
+        margin_rates,
+        settings,
+        progress,
+        **({"capture_days": capture_days} if capture is not None else {}),
     )
 
 
@@ -979,6 +996,8 @@ def run_batch(
     runtime: RuntimeContext | None = None,
     progress: Progress | None = None,
     prepare_only: Literal[False] = False,
+    ownership_audit: bool = False,
+    ownership_receipt: Callable[[str], None] | None = None,
 ) -> PublishedBatch | None: ...
 
 
@@ -992,6 +1011,8 @@ def run_batch(
     runtime: RuntimeContext | None = None,
     progress: Progress | None = None,
     prepare_only: Literal[True],
+    ownership_audit: bool = False,
+    ownership_receipt: Callable[[str], None] | None = None,
 ) -> dict[str, Any]: ...
 
 
@@ -1004,8 +1025,14 @@ def run_batch(
     runtime: RuntimeContext | None = None,
     progress: Progress | None = None,
     prepare_only: bool = False,
+    ownership_audit: bool = False,
+    ownership_receipt: Callable[[str], None] | None = None,
 ) -> PublishedBatch | dict[str, Any] | None:
     """Replay and publish a batch, or admit its pre-replay demands and report preparation."""
+    if ownership_audit and prepare_only:
+        raise BatchError("ownership audit requires replay")
+    if ownership_receipt is not None and not ownership_audit:
+        raise BatchError("ownership receipt requires ownership audit")
     if not prepare_only:
         return _run_batch(
             config,
@@ -1015,6 +1042,8 @@ def run_batch(
             runtime=runtime,
             progress=progress,
             prepare_only=False,
+            ownership_audit=ownership_audit,
+            ownership_receipt=ownership_receipt,
         )
     tracker: dict[str, Any] = {
         "stage_statuses": {},
@@ -1079,6 +1108,8 @@ def _run_batch(
     progress: Progress | None = None,
     prepare_only: bool = False,
     _tracker: dict[str, Any] | None = None,
+    ownership_audit: bool = False,
+    ownership_receipt: Callable[[str], None] | None = None,
 ) -> PublishedBatch | dict[str, Any] | None:
     """Return uncached results in process or publish a cached batch to the required output."""
     report(progress, "validation")
@@ -1743,6 +1774,17 @@ def _run_batch(
                 reserve_output(output)
             except (FileExistsError, ValueError) as exc:
                 raise BatchError("output directory must be new or empty") from exc
+        run_id = uuid4().hex if ownership_audit else None
+        sources: dict[str, ReplaySource] = {}
+
+        def recorder(key: str) -> Callable[[str, object, object], None]:
+            def capture(owner: str, days: object, initial: object) -> None:
+                if run_id is None or key in sources:
+                    raise BatchError("invalid replay source")
+                sources[key] = ReplaySource(run_id, owner, key, days, initial)
+
+            return capture
+
         published: list[BatchInstanceResult] = []
         pending_weights: list[tuple[int, Any, Any]] = []
         timer_hosts: dict[int, WeightTimers] = {}
@@ -2128,6 +2170,7 @@ def _run_batch(
                         expiry_schedule=instance.expiry_schedule,
                         timers=weight_timers,
                         warnings=instance.warnings,
+                        **({"capture": recorder(instance_id)} if run_id is not None else {}),
                     )
                     if weight_timers is not None:
                         timer_hosts[len(published)] = weight_timers
@@ -2173,6 +2216,7 @@ def _run_batch(
                         replay,
                         timers,
                         instance.expiry_schedule,
+                        **({"capture": recorder(instance_id)} if run_id is not None else {}),
                     )
                     if timers is not None:
                         timer_fields["decisions_recorded"] = True
@@ -2219,6 +2263,8 @@ def _run_batch(
                     **extra,
                 )
             )
+            if declaration is None and run_id is not None:
+                published[-1] = replace(published[-1], source=sources.pop(instance_id, None))
         scheduled: dict[int, date] = {}
 
         def advance(index: int, worker: Any, strategy: Any, allocation: Any = None) -> None:
@@ -2266,6 +2312,11 @@ def _run_batch(
                     else [],
                     decisions_recorded=index in timer_hosts or published[index].decisions_recorded,
                 )
+                if run_id is not None:
+                    current = published[index]
+                    published[index] = replace(
+                        current, source=sources.pop(current.instance_id, None)
+                    )
                 if index in timer_hosts:
                     instances[index].warnings.extend(timer_hosts[index].warnings)
             except BatchError:
@@ -2329,7 +2380,7 @@ def _run_batch(
     report(progress, "publication")
     runtime_config = runtime.redacted_config() if runtime is not None else None
     if output is None:
-        return build_results(
+        result = build_results(
             start,
             end,
             published,
@@ -2338,7 +2389,11 @@ def _run_batch(
             base_dir=base_dir,
             runtime_config=runtime_config,
             contract_authority=authority_provenance,
+            require_source=ownership_audit,
         )
+        if run_id is not None and ownership_receipt is not None:
+            ownership_receipt(run_id)
+        return result
     write_results(
         output,
         start,
@@ -2349,5 +2404,8 @@ def _run_batch(
         base_dir=base_dir,
         runtime_config=runtime_config,
         contract_authority=authority_provenance,
+        require_source=ownership_audit,
     )
+    if run_id is not None and ownership_receipt is not None:
+        ownership_receipt(run_id)
     return None
