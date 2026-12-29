@@ -56,8 +56,8 @@ proceeds. This same-open reuse is a research assumption. The run records
 `funding_policy` and `same_open_net_sale_reuse_assumed` in strategy identity.
 A missing or partial sale cancels the purchase. A gap can reduce the purchase
 to affordable whole lots including fees, or cancel it. Linked execution
-requires gateway and order-owner support before replay. Other timings keep
-their existing behavior, including two-phase `same_close`.
+requires gateway and order-owner support before replay. This does not change
+two-phase `same_close`.
 
 ```yaml
 accounts:
@@ -71,6 +71,29 @@ To migrate an older daily next-open configuration and retain independent
 admission, set `funding_policy: sell_and_buy`. Purchases share the original
 available cash after reservations. An unaffordable opening purchase cancels
 in full even if a sale has just filled. Only these two values are valid.
+
+For funded daily `next_close` purchases, the gateway must support purchase
+review. Purchases share the cash available at submission after reservations.
+A sale at the same close cannot increase that budget. Purchases compete in
+submission order at the same timestamp, even if bars arrive in reverse order.
+The review includes execution fees and cancels an unaffordable purchase
+without resizing it. Concurrent timed releases and interleaved purchase
+symbols are unsupported when multiple buy symbols compete.
+Later buys in the same batch compete only when their execution bars reach
+the gateway at that time. Other batches, conditional orders, pending
+cancellations and orders without a matching bar keep their reservations.
+Reservations stay recorded until confirmation. If cash cannot cover the
+remaining reservations after processing reports, replay rolls back the day.
+
+Report checks for funded `next_close` cover ordinary fixed-quantity orders
+on the locked native GW/Bar 0.1.7 (`NaiveBarGateway`). The gateway must
+invoke the bound callbacks. An approved purchase or a uniquely matched
+sell allocation requires a corresponding fill report. Ambiguous allocations
+and missing confirmations fail the day. Only confirmed fills enter the ledger.
+A sale cancelled without an allocation or fill can legitimately have zero
+executions. If a plugin claims to bind the callback, skips it and drops both
+`PLACED` and `FILL`, the remaining `CANCEL` is indistinguishable from that
+legitimate case. These checks provide no such guarantee for other gateways.
 
 For synchronous futures, bind each strategy to the same portfolio ID and account.
 Use `joseph_alpha.exposure.FixedBudget` to reserve equal slices of gross for the

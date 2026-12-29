@@ -722,6 +722,7 @@ def replay_day(
         _session_admission,
         _target is not None,
         funded=_funded,
+        next_close=_next_close,
         integer_lots=_integer_lots,
         leverage_limit=_leverage_limit,
         margin_basis=basis,
@@ -977,6 +978,7 @@ def replay_day(
                 same_time = list(grouped)
                 for observed in {bar.symbol: bar for _, bar in same_time}.values():
                     _feed.push(observed)
+                    context.execution_bars.add((observed.symbol, observed.timestamp))
                     getattr(owner, "observe_bar", lambda bar: latest.update({bar.symbol: bar}))(
                         observed
                     )
@@ -1067,7 +1069,23 @@ def replay_day(
                                 bar
                             )
             due = _gateway.due(batch_stamp) if _submissions is not None or _owner_wakeups else []
-            steps: list[Bar | OrderCommand] = list(moment.values())
+            moment_bars = list(moment.values())
+            if _funded and _next_close:
+                pending = getattr(owner, "pending_funded_buy_symbols", None)
+                if not callable(pending):
+                    raise ValueError("cash next_close requires ordered pending purchases")
+                submitted = pending()
+                buy_priority = {symbol: i for i, symbol in reversed(tuple(enumerate(submitted)))}
+                if len(buy_priority) > 1:
+                    if due:
+                        raise ValueError("cash next_close cannot order concurrent timed releases")
+                    groups = [symbol for symbol, _ in groupby(submitted)]
+                    if len(groups) != len(set(groups)):
+                        raise ValueError(
+                            "cash next_close cannot order interleaved purchase symbols"
+                        )
+                    moment_bars.sort(key=lambda bar: buy_priority.get(bar.symbol, len(submitted)))
+            steps: list[Bar | OrderCommand] = list(moment_bars)
             if due:
                 # A released order sees only the bars that opened before its submission;
                 # a bar opening at or after it arrives once the order is with the gateway.
@@ -1090,6 +1108,7 @@ def replay_day(
                     _gateway.hand_over(step)
                     continue
                 _feed.push(step)
+                context.execution_bars.add((step.symbol, step.timestamp))
                 getattr(owner, "observe_bar", lambda bar: latest.update({bar.symbol: bar}))(step)
                 last_pushed = step.timestamp
             yield "drain"
@@ -1524,6 +1543,14 @@ def replay_day(
             and supports_review() is True
             and callable(reviewer)
         )
+        if _funded and _next_close and not enabled:
+            raise ValueError("cash next_close requires bound purchase review capability")
+        if _funded and _next_close and not allocation.batched:
+            close_resolver = getattr(owner, "_resolve_close_allocation", None)
+            if not bound or not callable(close_resolver):
+                raise ValueError("cash next_close requires bound close allocation identity")
+            allocation.close_order_resolver = close_resolver
+            context.close_allocation = allocation
         if (
             _funded
             and not enabled

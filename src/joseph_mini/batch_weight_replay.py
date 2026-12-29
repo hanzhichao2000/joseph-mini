@@ -1298,6 +1298,9 @@ def _replay_weights(
                 )
                 assert isinstance(allocation, tuple)
                 _, transfer = allocation
+                next_close = (
+                    planner.config.trading_gateway.effective.get("fill_timing") == "next_close"
+                )
                 initial_review = planner.initial_security_review
                 if day == planner.days[0] and initial_review is not None and initial_review < day:
                     initial_request, initial_records = plan_security_engine_day(
@@ -1310,6 +1313,7 @@ def _replay_weights(
                         planner.replay,
                         finalize=False,
                         transfer=transfer,
+                        next_close=next_close,
                     )
                     planner.replay.recorded_decisions.extend(initial_records)
                     guard.check(_execution_input_binding(planner))
@@ -1328,6 +1332,7 @@ def _replay_weights(
                     planner.replay,
                     finalize=day == planner.days[-1],
                     transfer=transfer,
+                    next_close=next_close,
                 )
                 planner.replay.recorded_decisions.extend(records)
                 guard.check(_execution_input_binding(planner))

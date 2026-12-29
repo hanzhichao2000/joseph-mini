@@ -200,6 +200,11 @@ tests/test_multi_acceptance.py
 tests/test_multi_selector_integration.py
 tests/test_multi_selector_planning.py
 tests/test_named_accounts.py
+tests/test_next_close_cash_review.py
+tests/test_next_close_close_allocation.py
+tests/test_next_close_missing_reports.py
+tests/test_next_close_permutation.py
+tests/test_next_close_priority_boundaries.py
 tests/test_notebook.py
 tests/test_oms_compatibility.py
 tests/test_oms_docs.py

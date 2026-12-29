@@ -1118,6 +1118,7 @@ def plan_security_engine_day(
     *,
     finalize: bool,
     transfer: float,
+    next_close: bool = False,
 ) -> tuple[EngineDay, list[dict[str, Any]]]:
     """Plan one funded daily-security session without touching the engine."""
     targets, trace = (
@@ -1192,6 +1193,7 @@ def plan_security_engine_day(
             plan=cast(ReplayDay, plan),
             finalize=finalize,
             next_open=False,
+            next_close=next_close,
             funded=True,
             decision_bars_to_feed=False,
             contract_bars=opening_bars,
