@@ -1217,6 +1217,22 @@ def _compose_results(
         if not dates or dates != sorted(set(dates)) or dates[0] < start or dates[-1] > end:
             raise ValueError(f"invalid replay days for {instance.instance_id}")
         rows = _instance_rows(instance, trace)
+        ledger = rows["ledger"]
+        if (
+            not ledger
+            or ledger[0]["entry_type"] != EntryType.INIT
+            or any(entry["entry_type"] == EntryType.INIT for entry in ledger[1:])
+            or ledger[0]["trading_date"] > dates[0]
+        ):
+            raise ValueError("invalid opening ledger date or sequence")
+        if ledger and (
+            not isfinite(ledger[0]["amount"])
+            or ledger[0]["amount"] < 0
+            or not isfinite(ledger[0]["balance_after"])
+            or ledger[0]["balance_after"] < 0
+            or abs(ledger[0]["amount"] - ledger[0]["balance_after"]) > 1e-6
+        ):
+            raise ValueError("invalid opening ledger amount or balance")
         transfers: dict[date, float] = {}
         for entry in rows["ledger"]:
             if entry["entry_type"] in (EntryType.INIT, EntryType.PORTFOLIO_TRANSFER):

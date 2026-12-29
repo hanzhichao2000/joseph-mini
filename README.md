@@ -876,6 +876,14 @@ dividend event ID, so identical payments can only be distinguished when
 separate accruals are recorded. Position values use the published marks.
 Futures results without funded balances retain their settlement checks.
 
+Each sleeve has one opening `INIT`, dated no later than its first daily close.
+The evaluator carries it into that close once and requires all later postings to
+belong to reported trading dates. It checks opening balances, account totals and
+independently recorded fixed allocations; pooled nominal budgets do not prove an
+individual opening. Invalid dates and monetary mismatches fail separately. A
+zero-opening or transferred sleeve contributes to the portfolio but is excluded
+from its own performance report. Original posting dates remain unchanged.
+
 ### Equal-weight benchmarks
 
 Use `experimental.analytics.evaluate_equal_weight` on total-return levels

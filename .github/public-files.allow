@@ -287,3 +287,6 @@ src/joseph_mini/trading/session_clock.py
 tests/test_execution_capability.py
 tests/test_order_identity.py
 tests/test_session_clock.py
+src/joseph_mini/experimental/signal_charts.py
+tests/test_experimental_signal_charts.py
+docs/signal-charts.md
