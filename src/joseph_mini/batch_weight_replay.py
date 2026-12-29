@@ -1221,6 +1221,7 @@ def _replay_weights(
     expiry_schedule: Mapping[date, tuple[bool, datetime | None]],
     timers: Any = None,
     warnings: list[dict[str, Any]] | None = None,
+    capture: Callable[[str, object, object], None] | None = None,
 ) -> Generator[
     date | datetime | SessionCapital | None,
     datetime | tuple[int, float] | None,
@@ -1589,8 +1590,8 @@ def _replay_weights(
         for day, _ in results:
             if recorded[day] != planner.replay.target_counts[day]:
                 raise BatchError(f"recorded decisions do not match targets on {day}")
-    return (
-        tuple((day, result) for day, result in results if day in planner.days),
-        planner.replay,
-        tuple(initial_results),
-    )
+    completed = tuple((day, result) for day, result in results if day in planner.days)
+    initial = tuple(initial_results)
+    if capture is not None:
+        capture(account.id, completed, initial)
+    return completed, planner.replay, initial

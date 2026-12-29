@@ -24,6 +24,7 @@ src/joseph_mini/batch_providers.py
 src/joseph_mini/batch.py
 src/joseph_mini/batch_replay.py
 src/joseph_mini/batch_results.py
+src/joseph_mini/result_ownership.py
 src/joseph_mini/batch_signals.py
 src/joseph_mini/batch_timers.py
 src/joseph_mini/batch_universe.py
@@ -124,6 +125,7 @@ tests/test_batch_memory.py
 tests/test_batch_next_open.py
 tests/test_batch_planning.py
 tests/test_batch_results.py
+tests/test_result_ownership.py
 tests/test_batch_signals_binding.py
 tests/test_batch_streaming.py
 tests/test_batch_timers.py

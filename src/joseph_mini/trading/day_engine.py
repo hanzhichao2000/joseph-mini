@@ -4,6 +4,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal
+from fractions import Fraction
 from itertools import groupby
 from math import isfinite
 from typing import Any, Protocol
@@ -416,6 +417,18 @@ def _funded_requests(
     )
     snapshot[0] = weights
     return sized
+
+
+def _dividend_amount(units: float, cash_per_unit: float) -> float:
+    """Accrue the same decimal amount that the payment ledger will read."""
+    exact = Fraction(str(units)) * Fraction(str(cash_per_unit))
+    try:
+        amount = float(exact)
+    except OverflowError as exc:
+        raise ValueError("unrepresentable dividend amount") from exc
+    if Fraction(str(amount)) != exact:
+        raise ValueError("unrepresentable dividend amount")
+    return amount
 
 
 def _sized_requests(
@@ -2117,7 +2130,7 @@ class TradingDayEngine:
                 continue
             if action["dividend"]:
                 payment = date.fromisoformat(action["payment"])
-                amount = holding.quantity * action["dividend"]
+                amount = _dividend_amount(holding.quantity, action["dividend"])
                 distributions.append((payment, code, amount))
                 actions_applied.append(
                     {

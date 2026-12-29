@@ -2512,3 +2512,56 @@ def test_pending_order_stays_in_one_session_when_binding_check_fails(batch, tmp_
     assert len(opened) == 1
     assert pending and pending[-1]
     assert not (tmp_path / "out" / "run.json").exists()
+
+
+@pytest.mark.parametrize(("units", "expected"), [(9995, 349.825), (1000, 35.0)])
+def test_dividend_preserves_decimal_product_through_payment(basket, units, expected):
+    decisions = {day: [[BASKET[0], 1.0], [BASKET[1], 0.0]] for day in DAYS}
+    events = {(DAYS[2], BASKET[0]): {"dividend": 0.035, "payment": DAYS[3]}}
+    rc, result, captured = basket(decisions, {}, capital=10 * units, bp=0, events=events)
+    assert rc == 0
+    (accrued,) = captured[2][1].corporate_actions
+    assert accrued["units"] == units
+    assert accrued["amount"] == captured[2][1].receivables == expected
+    (paid,) = captured[3][1].corporate_actions
+    assert paid["amount"] == expected
+    ledger = result.instances["strategy-1"].tables["ledger"].to_pylist()
+    assert [
+        (str(r["trading_date"]), r["amount"]) for r in ledger if r["entry_type"] == "DIVIDEND"
+    ] == [(DAYS[3], expected)]
+
+
+def test_dividend_rejects_inexact_display(basket):
+    decisions = {day: [[BASKET[0], 1.0], [BASKET[1], 0.0]] for day in DAYS}
+    events = {(DAYS[2], BASKET[0]): {"dividend": 0.1234567890123456, "payment": DAYS[3]}}
+    rc, result, _ = basket(decisions, {}, events=events)
+    assert rc != 0 and result is None
+
+
+def test_daily_weight_audit_checks_action_table(tmp_path, monkeypatch):
+    import pyarrow.parquet as pq
+
+    from joseph_mini.batch import run_batch
+    from joseph_mini.batch_config import load_config
+    from joseph_mini.batch_results import audit_results
+
+    path, _, _ = _build_controlled_manifest(tmp_path, monkeypatch)
+    config = load_config(path)
+    owners = {entry.id: entry.account for entry in config.strategies}
+    receipts = []
+    output = tmp_path / "audited"
+    run_batch(
+        config,
+        base_dir=tmp_path,
+        output=output,
+        ownership_audit=True,
+        ownership_receipt=receipts.append,
+    )
+    (run_id,) = receipts
+    audited = audit_results(output, run_id=run_id, owners=owners)
+    assert set(audited.instances) == set(owners)
+    actions = output / "strategy-1" / "actions.parquet"
+    table = pq.read_table(actions)
+    pq.write_table(table.replace_schema_metadata(None), actions)
+    with pytest.raises(ValueError, match="source evidence for actions"):
+        audit_results(output, run_id=run_id, owners=owners)
