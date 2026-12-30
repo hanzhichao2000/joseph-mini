@@ -55,17 +55,21 @@ class RunClockQueue(Generic[PayloadT]):
     current contents as the whole input, as before.
     """
 
-    def __init__(self, *, watermarked: bool = False) -> None:
+    def __init__(self, *, watermarked: bool = False, precision: str = "microsecond") -> None:
+        if precision != "microsecond":
+            raise RunClockError(f"run clock supports microsecond precision, not {precision!r}")
         self._heap: list[tuple[tuple[datetime, int, int], ScheduledEvent[PayloadT]]] = []
         self._keys: set[tuple[datetime, int, int]] = set()
         self._clock: datetime | None = None
         self._last_key: tuple[datetime, int, int] | None = None
         self._stepped: datetime | None = None
+        self._ticks_closed: datetime | None = None
         self._aware: bool | None = None
         self._watermarked = watermarked
         self._watermark: datetime | None = None
         self._input_closed = False
         self._failure: str | None = None
+        self._draining = False
 
     @property
     def clock(self) -> datetime | None:
@@ -133,6 +137,8 @@ class RunClockQueue(Generic[PayloadT]):
                 f"{category} event at {clock.isoformat()} is not after the owner step at "
                 f"{self._stepped.isoformat()}; the run clock does not move backwards"
             )
+        if category == "tick" and self._ticks_closed is not None and clock <= self._ticks_closed:
+            raise RunClockError(f"tick group at {clock.isoformat()} is already closed")
         if self._last_key is not None and key <= self._last_key:
             raise RunClockError(
                 f"{category} event {key!r} is not after consumed event {self._last_key!r}"
@@ -163,6 +169,11 @@ class RunClockQueue(Generic[PayloadT]):
 
     def pop(self) -> ScheduledEvent[PayloadT]:
         self._check_running()
+        if self._draining:
+            raise RunClockError("cannot pop while draining")
+        return self._pop()
+
+    def _pop(self) -> ScheduledEvent[PayloadT]:
         if not self._heap:
             raise RunClockError("event queue is empty")
         key, event = heapq.heappop(self._heap)
@@ -177,26 +188,64 @@ class RunClockQueue(Generic[PayloadT]):
         on_step: Callable[[datetime], None],
         *,
         until: datetime | None = None,
+        before_event: Callable[[ScheduledEvent[PayloadT]], None] | None = None,
+        after_ticks: Callable[[datetime], None] | None = None,
     ) -> None:
         """Process events one at a time and step the owner after each clock.
 
         Events pushed by ``on_event`` join the same ordering. Events after ``until``
         stay queued. In a watermarked queue, events after the watermark stay queued until
         the watermark advances or the input closes. An exception from either callback stops
-        the queue and propagates.
+        the queue and propagates. ``before_event`` reconciles already-visible reports
+        before the event decision. ``after_ticks`` runs once after the last tick at a
+        closed clock, before bar and timer events. Neither callback schedules work.
+        Callers must close complete input buckets and implement report visibility and
+        accounting; the queue does not infer either from timestamps. For a tick-only
+        bucket, ``after_ticks`` must reconcile any report already visible before it
+        returns, so ``on_step`` sees it. Reports not yet visible must not be backdated.
+        Nested ``drain`` and ``pop`` calls are refused; valid ``push`` calls remain allowed.
         """
         self._check_running()
+        if self._draining:
+            raise RunClockError("cannot drain while draining")
+        self._draining = True
+        try:
+            self._drain(on_event, on_step, until, before_event, after_ticks)
+        finally:
+            self._draining = False
+
+    def _drain(
+        self,
+        on_event: Callable[[ScheduledEvent[PayloadT]], None],
+        on_step: Callable[[datetime], None],
+        until: datetime | None,
+        before_event: Callable[[ScheduledEvent[PayloadT]], None] | None,
+        after_ticks: Callable[[datetime], None] | None,
+    ) -> None:
         while self._heap:
             head = self._heap[0][1]
             if (until is not None and head.clock > until) or not self._ready(head.clock):
                 return
-            event = self.pop()
+            event = self._pop()
             try:
+                if before_event is not None:
+                    before_event(event)
                 on_event(event)
             except BaseException as exc:
                 self._failure = f"event {event.key!r} failed: {exc!r}"
                 raise
             following = self.peek()
+            if event.category == "tick" and (
+                following is None or following.clock != event.clock or following.category != "tick"
+            ):
+                self._ticks_closed = event.clock
+                if after_ticks is not None:
+                    try:
+                        after_ticks(event.clock)
+                    except BaseException as exc:
+                        self._failure = f"tick group at {event.clock.isoformat()} failed: {exc!r}"
+                        raise
+                following = self.peek()
             if following is None or following.clock != self._clock:
                 clock = self._clock
                 assert clock is not None

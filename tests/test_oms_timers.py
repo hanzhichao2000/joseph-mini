@@ -740,3 +740,229 @@ def test_runtime_schedule_honors_resolve_target_interval_and_scope():
     )
     with pytest.raises(TimerReplayError, match="overlapping managed scope for IF2503"):
         run_with(pair, {"entry": {"IF": 1.0}}).run()
+
+
+def test_event_callbacks_reconcile_scripted_report_before_later_decisions():
+    t = datetime(2025, 1, 2, 13)
+    queue = RunClockQueue(watermarked=True)
+    for category, sequence, payload in (
+        ("timer", 0, "timer"),
+        ("tick", 1, "tick-2"),
+        ("bar-known-at", 0, "bar"),
+        ("tick", 0, "tick-1"),
+    ):
+        queue.push(t, category, sequence, payload)
+    queue.advance_watermark(t)
+    ledger = []
+    trace = []
+
+    def reconcile(event):
+        if event.payload == "tick-1":
+            ledger.append("fill")  # An already-visible scripted report.
+
+    queue.drain(
+        lambda event: trace.append((event.payload, tuple(ledger))),
+        lambda _: trace.append(("step", tuple(ledger))),
+        before_event=reconcile,
+    )
+    assert trace == [(name, ("fill",)) for name in ("tick-1", "tick-2", "bar", "timer", "step")]
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+def test_closed_tick_group_callback_precedes_later_decisions(delayed):
+    t = datetime(2025, 1, 2, 13)
+    later = t + MINUTE
+    queue = RunClockQueue(watermarked=True)
+    queue.push(t, "tick", 0, 5)
+    queue.push(t, "tick", 1, 2)
+    queue.push(t, "bar-known-at", 0, "bar")
+    queue.push(t, "timer", 0, "timer")
+    queue.push(later, "timer", 0, "later")
+    trace = []
+    prefix = []
+    ledger = []
+    reports = []
+
+    def event(item):
+        if item.category == "tick":
+            prefix.append(item.payload)
+            trace.append(("tick", tuple(prefix), tuple(ledger)))
+        else:
+            trace.append((item.payload, tuple(ledger)))
+
+    def match(clock):
+        assert clock == t
+        trace.append(("match", prefix[-1]))
+        reports.append((later if delayed else t, prefix[-1]))
+
+    def reconcile(item):
+        for visible, quantity in list(reports):
+            if visible <= item.clock:
+                ledger.append(quantity)
+                reports.remove((visible, quantity))
+
+    queue.advance_watermark(t)
+    queue.drain(
+        event,
+        lambda _: trace.append(("step", tuple(ledger))),
+        before_event=reconcile,
+        after_ticks=match,
+    )
+    assert trace[:3] == [("tick", (5,), ()), ("tick", (5, 2), ()), ("match", 2)]
+    expected = () if delayed else (2,)
+    assert trace[3:] == [("bar", expected), ("timer", expected), ("step", expected)]
+    queue.advance_watermark(later)
+    queue.drain(
+        event,
+        lambda _: trace.append(("step", tuple(ledger))),
+        before_event=reconcile,
+        after_ticks=match,
+    )
+    assert trace[-2:] == [("later", (2,)), ("step", (2,))]
+
+
+def test_tick_group_failure_stops_queue_and_nanoseconds_are_refused():
+    with pytest.raises(RunClockError, match="microsecond precision"):
+        RunClockQueue(precision="nanosecond")
+    t = datetime(2025, 1, 2, 13)
+    queue = RunClockQueue()
+    queue.push(t, "tick", 0, None)
+    queue.push(t, "timer", 0, None)
+
+    def fail(_):
+        with pytest.raises(RunClockError, match="already closed"):
+            queue.push(t, "tick", 1, None)
+        raise ValueError("match failed")
+
+    with pytest.raises(ValueError, match="match failed"):
+        queue.drain(lambda _: None, lambda _: None, after_ticks=fail)
+    with pytest.raises(RunClockError, match="stopped: tick group"):
+        queue.drain(lambda _: None, lambda _: None)
+
+
+def test_event_callback_future_perturbation_preserves_prefix():
+    t = datetime(2025, 1, 2, 13)
+
+    def run(future):
+        queue = RunClockQueue(watermarked=True)
+        for category, sequence, value in (
+            ("tick", 0, 5),
+            ("tick", 1, 2),
+            ("bar-known-at", 0, "bar"),
+            ("timer", 0, "timer"),
+        ):
+            queue.push(t, category, sequence, value)
+        queue.push(t + MINUTE, "tick", 0, future)
+        queue.close_input()
+        trace = []
+        queue.drain(
+            lambda event: trace.append((event.clock, event.category, event.payload)),
+            lambda clock: trace.append((clock, "step", None)),
+            before_event=lambda event: trace.append((event.clock, "reconcile", event.category)),
+            after_ticks=lambda clock: trace.append((clock, "match", None)),
+        )
+        return [entry for entry in trace if entry[0] <= t]
+
+    assert run(1) == run(999)
+
+
+@pytest.mark.parametrize("phase", ["before", "event", "group", "step"])
+@pytest.mark.parametrize("consume", ["drain", "pop"])
+def test_callback_cannot_reenter_consumption(phase, consume):
+    t = datetime(2025, 1, 2, 13)
+    queue = RunClockQueue()
+    queue.push(t, "tick", 0, "tick")
+    queue.push(t, "bar-known-at", 0, "bar")
+    trace = []
+
+    def try_consume():
+        if consume == "drain":
+            queue.drain(
+                lambda _: trace.append("nested-event"), lambda _: trace.append("nested-step")
+            )
+        else:
+            queue.pop()
+
+    def event(item):
+        trace.append(item.payload)
+        if phase == "event":
+            try_consume()
+
+    def before(item):
+        if phase == "before":
+            trace.append("before")
+            try_consume()
+
+    def after(_):
+        if phase == "group":
+            trace.append("group")
+            try_consume()
+
+    def step(_):
+        trace.append("step")
+        if phase == "step":
+            try_consume()
+
+    with pytest.raises(RunClockError, match=f"cannot {consume} while draining"):
+        queue.drain(event, step, before_event=before, after_ticks=after)
+    assert "nested-event" not in trace and "nested-step" not in trace
+    assert trace.count("step") == (1 if phase == "step" else 0)
+    if phase == "group":
+        assert trace == ["tick", "group"]
+    if phase == "before":
+        assert trace == ["before"]
+    with pytest.raises(RunClockError, match="run clock stopped"):
+        queue.pop()
+
+
+def test_event_callback_can_push_later_tick_before_group_closes():
+    t = datetime(2025, 1, 2, 13)
+    queue = RunClockQueue()
+    queue.push(t, "tick", 0, 0)
+    trace = []
+
+    def on_event(event):
+        trace.append(event.payload)
+        if event.payload == 0:
+            queue.push(t, "tick", 1, 1)
+
+    queue.drain(
+        on_event, lambda _: trace.append("step"), after_ticks=lambda _: trace.append("group")
+    )
+    assert trace == [0, 1, "group", "step"]
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+def test_tick_only_group_reconciles_visible_fill_before_step(delayed):
+    t = datetime(2025, 1, 2, 13)
+    later = t + MINUTE
+    queue = RunClockQueue(watermarked=True)
+    queue.push(t, "tick", 0, "tick")
+    queue.push(later, "timer", 0, "later")
+    ledger = []
+    pending = []
+    trace = []
+
+    def reconcile(clock):
+        for visible, fill in pending[:]:
+            if visible <= clock:
+                ledger.append(fill)
+                pending.remove((visible, fill))
+
+    def match(clock):
+        trace.append("match")
+        pending.append((later if delayed else clock, "fill"))
+        reconcile(clock)
+
+    def on_event(event):
+        trace.append((event.payload, tuple(ledger)))
+
+    def step(clock):
+        trace.append(("step", clock, tuple(ledger)))
+
+    queue.advance_watermark(t)
+    queue.drain(on_event, step, before_event=lambda e: reconcile(e.clock), after_ticks=match)
+    assert trace == [("tick", ()), "match", ("step", t, () if delayed else ("fill",))]
+    queue.advance_watermark(later)
+    queue.drain(on_event, step, before_event=lambda e: reconcile(e.clock), after_ticks=match)
+    assert trace[-2:] == [("later", ("fill",)), ("step", later, ("fill",))]
