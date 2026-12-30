@@ -21,6 +21,9 @@ nanoseconds must reject this queue in its complete admission check rather than r
 For a complete watermarked bucket, `drain` accepts `before_event` to reconcile reports
 already visible before each decision and `after_ticks` once after the last tick at a clock,
 before any bar or timer there. These callbacks do not themselves schedule work; `on_step`
-remains the single end-of-clock scheduling callback. A host owns report visibility,
+remains the single end-of-clock scheduling callback. For a tick-only clock, `after_ticks`
+must reconcile reports already visible from matching before returning to `on_step`; a later
+report waits until visible and cannot be backdated. Callbacks may push valid later events,
+but cannot recursively drain or pop the queue. A host owns report visibility,
 deduplication, accounting and session matching. A failed callback stops the queue. The
 callbacks do not establish an installed execution or account integration on their own.

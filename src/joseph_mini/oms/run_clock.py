@@ -69,6 +69,7 @@ class RunClockQueue(Generic[PayloadT]):
         self._watermark: datetime | None = None
         self._input_closed = False
         self._failure: str | None = None
+        self._draining = False
 
     @property
     def clock(self) -> datetime | None:
@@ -168,6 +169,11 @@ class RunClockQueue(Generic[PayloadT]):
 
     def pop(self) -> ScheduledEvent[PayloadT]:
         self._check_running()
+        if self._draining:
+            raise RunClockError("cannot pop while draining")
+        return self._pop()
+
+    def _pop(self) -> ScheduledEvent[PayloadT]:
         if not self._heap:
             raise RunClockError("event queue is empty")
         key, event = heapq.heappop(self._heap)
@@ -194,14 +200,33 @@ class RunClockQueue(Generic[PayloadT]):
         before the event decision. ``after_ticks`` runs once after the last tick at a
         closed clock, before bar and timer events. Neither callback schedules work.
         Callers must close complete input buckets and implement report visibility and
-        accounting; the queue does not infer either from timestamps.
+        accounting; the queue does not infer either from timestamps. For a tick-only
+        bucket, ``after_ticks`` must reconcile any report already visible before it
+        returns, so ``on_step`` sees it. Reports not yet visible must not be backdated.
+        Nested ``drain`` and ``pop`` calls are refused; valid ``push`` calls remain allowed.
         """
         self._check_running()
+        if self._draining:
+            raise RunClockError("cannot drain while draining")
+        self._draining = True
+        try:
+            self._drain(on_event, on_step, until, before_event, after_ticks)
+        finally:
+            self._draining = False
+
+    def _drain(
+        self,
+        on_event: Callable[[ScheduledEvent[PayloadT]], None],
+        on_step: Callable[[datetime], None],
+        until: datetime | None,
+        before_event: Callable[[ScheduledEvent[PayloadT]], None] | None,
+        after_ticks: Callable[[datetime], None] | None,
+    ) -> None:
         while self._heap:
             head = self._heap[0][1]
             if (until is not None and head.clock > until) or not self._ready(head.clock):
                 return
-            event = self.pop()
+            event = self._pop()
             try:
                 if before_event is not None:
                     before_event(event)
