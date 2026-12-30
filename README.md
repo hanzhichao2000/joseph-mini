@@ -1430,6 +1430,11 @@ strategy with one fixed physical contract such as `CFFEX.IF2502` per instance.
   do not request them. Securities retain their existing commission or
   `execution-costs` inputs.
 
+For fixed single-contract daily weight execution at `next_close`, Batch checks for
+an `execution-terms` source after calendar planning and before requesting daily
+bars. A missing source fails execution-cost admission. Preparation retains the
+completed calendar evidence and leaves unattempted stages unresolved.
+
 For next-open execution, every requested member must have a complete bar by the
 first admitted decision of the session. A later bar cannot replace that input.
 Contracts may open at different times. Preparation checks terms at the first

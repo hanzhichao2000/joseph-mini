@@ -359,7 +359,7 @@ def daily_batch(tmp_path, monkeypatch):
 
     monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", DailyStrategy)
     monkeypatch.setattr(futures, "sample_row", sample)
-    path, _ = futures.configure(tmp_path, monkeypatch)
+    path, calls = futures.configure(tmp_path, monkeypatch)
     doc = yaml.safe_load(path.read_text())
     doc["accounts"][0]["fractional_diagnostic"] = False
     doc["trading_sessions"] = {
@@ -370,7 +370,15 @@ def daily_batch(tmp_path, monkeypatch):
     dal = doc["dal"]
     dal["sources"] = {cap: dal["sources"][cap] for cap in (CAT, TERMS, BAR, "trading-calendar")}
 
-    def run(*, cached=False, change=None, decision_cutoffs=None, post_close="17:00"):
+    def run(
+        *,
+        cached=False,
+        change=None,
+        decision_cutoffs=None,
+        post_close="17:00",
+        prepare=False,
+        missing_terms=False,
+    ):
         class Source:
             provider_id = "memory-bars"
             availability = "assumed_publication"
@@ -416,8 +424,13 @@ def daily_batch(tmp_path, monkeypatch):
             if decision_cutoffs is not None
             else doc["close_confirmation_cutoffs"].copy()
         )
+        if missing_terms:
+            del dal["sources"][TERMS]
         path.write_text(yaml.safe_dump(doc))
         cfg = load_config(path, start=days[0], end=days[1])
+        if prepare:
+            report = run_batch(cfg, base_dir=tmp_path, date_source="cli", prepare_only=True)
+            return report, {cell.symbol for cap, cells in calls if cap == BAR for cell in cells}
         output = tmp_path / "out" if cached else None
         result = run_batch(cfg, base_dir=tmp_path, date_source="cli", output=output)
         if cached:
@@ -551,3 +564,30 @@ def test_confirmation_requires_settlement():
     row.pop("settle")
     with pytest.raises(BatchError, match="settlement unavailable"):
         list(contract_day_execution_events(admission(row), {CELL}, confirmation=PUBLICATION))
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_fixed_daily_preparation_terms_source(daily_batch, missing):
+    run, observed = daily_batch
+    report, symbols = run(cached=True, prepare=True, missing_terms=missing)
+    assert observed == []
+    if missing:
+        assert report["status"] == "partial"
+        assert "execution-terms" in report["error"]
+        assert not symbols
+        stages = {s["name"]: s["status"] for s in report["stages"]}
+        assert stages["calendar-planning"] == "completed"
+        assert stages["execution-cost-admission"] == "failed"
+        assert stages["demand-admission"] == "unresolved"
+        assert "trading-calendar" in report["capabilities"]
+    else:
+        assert report["status"] == "prepared"
+        assert symbols == {SYMBOL}
+        assert TERMS in report["capabilities"]
+
+
+def test_fixed_daily_execution_requires_terms_source(daily_batch):
+    run, observed = daily_batch
+    with pytest.raises(BatchError, match="execution-terms"):
+        run(cached=True, missing_terms=True)
+    assert observed == []

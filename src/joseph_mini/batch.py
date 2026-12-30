@@ -1747,6 +1747,21 @@ def _run_batch(
                         "weight strategies sharing an account require the same trading sessions"
                     )
 
+        # Fixed daily weights need terms to bind framework days to physical bars.
+        # Diagnose the missing source before admitting product-keyed fallback demands.
+        if EXECUTION_TERMS not in config.dal.sources and any(
+            instance.security is None
+            and instance.declaration is not None
+            and instance.declaration.clock == FUTURE_BAR
+            and instance.settings.timing == "next_close"
+            and not instance.uses_selector
+            and len(_instruments(instance.strategy)) == 1
+            for instance in instances
+        ):
+            if prepare_only and _tracker is not None:
+                _tracker["current"] = "execution-cost-admission"
+            raise BatchError(FUTURES_COSTS_MIGRATION_ERROR)
+
         report(progress, "admission", 0, len(instances))
         if authority is not None:
             _enter_replay_verification(replay_scope, [authority.revision])
