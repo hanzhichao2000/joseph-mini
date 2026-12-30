@@ -16,7 +16,7 @@ import joseph_exec
 from joseph_dal import CoverageCell, parse_selector
 from joseph_dal import is_selector as _is_selector
 
-from joseph_mini.as_of import AsOfView, _trading_day
+from joseph_mini.as_of import AsOfView, _instant, _trading_day
 from joseph_mini.batch_admission import (
     AdmissionState,
 )
@@ -1366,6 +1366,12 @@ def _replay_weights(
             if (planner.daily_open or planner.daily_close) and not planner.uses_selector:
                 from joseph_mini.daily_futures import fixed_instrument_points
 
+                confirmations = getattr(planner.config, "close_confirmation_cutoffs", None)
+                confirmation = None
+                if confirmations is not None:
+                    confirmation = confirmations[day]
+                    if cutoff != confirmation:
+                        raise BatchError(f"close confirmation must match decision on {day}")
                 stamped = fixed_instrument_points(
                     planner.inputs,
                     day,
@@ -1373,7 +1379,12 @@ def _replay_weights(
                     planner.daily_close,
                     planner.declaration.clock,
                     windows,
+                    confirmation,
                 )
+                if confirmation is not None and any(
+                    _instant(row.get("source_timestamp")) != confirmation for _, row in stamped
+                ):
+                    raise BatchError(f"daily settlement must match close confirmation on {day}")
             unfinished = scheduler.unfinished_contracts
             carried = {position.symbol for position in positions if position.quantity > 0} | set(
                 unfinished

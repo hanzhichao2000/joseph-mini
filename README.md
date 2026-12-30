@@ -1190,6 +1190,29 @@ they do not require a separate decision-clock source. Use whole lots, `NaiveBarG
 explicit participation in (0, 1]. Execution uses each physical contract's admitted `future-bar`
 row; no independent opening observation is needed.
 
+For one fixed physical contract you can explicitly confirm the close after the
+physical session ends. Supply `close_confirmation_cutoffs` as a date-to-instant
+map covering every replay session, for example
+`{"2025-01-02": "2025-01-02T17:00:00+08:00"}` for a one-day replay.
+Use the same instant for the daily source timestamp, settlement, decision and gateway
+`post_close_time`. Separate `session_close` and `settlement_cutoffs` are unsupported here. A prior
+session's order can use the next session's published close. The fill timestamp
+is the time of modeled confirmation. The observation retains the physical
+close and source timestamp. No order decided at confirmation can use that
+day's close. The bar and execution fields must be visible at confirmation,
+which must follow physical close on the same trading date. Without this map
+the physical close remains the cutoff.
+
+For in-process fixed daily replay set `dal.memory_future_bars: true` and set
+`cache: false` on the `future-bar` provider alone. Use separate cacheable
+trading calendar, contract catalog and execution terms sources. Mini admits
+these reference inputs separately in temporary storage under their regular
+revision rules. The market rows and result tables stay in memory. Use
+`run_batch(config, base_dir=...)` without an output directory. This path
+does not support cache preparation, bundles, pinned revisions, selectors or
+a cache directory. The provider must supply an exact physical symbol and day
+per event. Keep origin and availability assumptions with the input receipt.
+
 A selector-based snapshot strategy supplies its selector-to-contract mappings through
 `selection_evidence(as_of, view)` after publishing. The hook receives the same decision view;
 Mini checks selector identity, declared product, and physical contract shape before ordering.

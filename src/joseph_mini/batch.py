@@ -67,6 +67,7 @@ from joseph_mini.batch_config import (
     BatchConfig,
     ConfigError,
     bind_universe_symbols,
+    canonical_physical_product,
     open_configured_execution,
     universe_filter_plugins,
     validate_execution_config,
@@ -317,7 +318,16 @@ def _merged_events(
 
     if result.manifest.get("mode") == "memory":
         # Rows stay in this process; the source's ordered events replace revision streams.
+        from joseph_mini.daily_futures import physical_bar_cell
+
+        physical = (
+            cells is not None
+            and capability == FUTURE_BAR
+            and all(canonical_physical_product(cell.symbol) is not None for cell in cells)
+        )
         for event in cast(Any, result).events():
+            if physical and cells is not None and physical_bar_cell(event[1]) not in cells:
+                continue
             yield validate_event(event)
         return
     with ExitStack() as stack:

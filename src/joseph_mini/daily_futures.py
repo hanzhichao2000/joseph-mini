@@ -99,7 +99,11 @@ def contract_day_bar(
         raise BatchError(f"missing or invalid daily row for {symbol} on {day}") from exc
     if execution_close:
         visible = _visible_row(row, bar.end, True)
-        if visible is None or "close" not in visible:
+        if (
+            visible is None
+            or not {"open", "high", "low", "close", "volume", "open_interest"} <= visible.keys()
+            or ("extra" in row and "extra" not in visible)
+        ):
             raise BatchError(f"daily bar unavailable at close for {symbol} on {day}")
     return bar
 
@@ -160,10 +164,23 @@ def _stamped_events(
         raise ValueError("missing admitted daily futures bar")
 
 
+def physical_bar_cell(row: Mapping[str, Any]) -> CoverageCell:
+    from joseph_mini.batch_providers import BatchError
+
+    try:
+        symbol = row["symbol"]
+        if not isinstance(symbol, str) or not symbol:
+            raise ValueError
+        return CoverageCell(FUTURE_BAR, date.fromisoformat(str(row["day"])), symbol)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise BatchError("invalid physical daily observation identity") from exc
+
+
 def contract_day_execution_events(
     result: PreflightResult,
     cells: set[CoverageCell],
     windows: tuple[PhysicalSession, ...] | None = None,
+    confirmation: datetime | None = None,
 ) -> Generator[tuple[datetime, Any], None, None]:
     from joseph_mini.batch_providers import BatchError
 
@@ -175,51 +192,92 @@ def contract_day_execution_events(
         except (ValueError, IndexError) as exc:
             raise BatchError(f"invalid physical execution cell {cell}") from exc
 
-    def events(scoped: Any, cell: CoverageCell) -> Generator[tuple[datetime, Any], None, None]:
+    def point(
+        row: Any, cell: CoverageCell, arrived: datetime | None = None
+    ) -> tuple[datetime, Any]:
         assert cell.day is not None
+        if (
+            not isinstance(row, Mapping)
+            or row.get("symbol") != cell.symbol
+            or str(row.get("day")) != str(cell.day)
+        ):
+            raise BatchError(f"invalid {FUTURE_BAR} for {cell.symbol} on {cell.day}")
+        bar = contract_day_bar(row, windows, execution_close=confirmation is None)
+        observed = bar.end
+        if confirmation is not None:
+            visible = _visible_row(row, confirmation, True)
+            if (
+                confirmation <= bar.end
+                or confirmation.astimezone(_MARKET_ZONE).date() != cell.day
+                or visible is None
+                or not {"open", "high", "low", "close", "volume", "open_interest"} <= visible.keys()
+                or ("extra" in row and "extra" not in visible)
+            ):
+                raise BatchError(
+                    f"daily bar unavailable at confirmation for {cell.symbol} on {cell.day}"
+                )
+            observed = confirmation.astimezone(UTC)
+        if arrived is not None and arrived > observed:
+            raise BatchError(f"late execution event for {cell.symbol} on {cell.day}")
+        return observed, {
+            "day": cell.day.isoformat(),
+            "subject": cell.symbol,
+            "symbol": bar.symbol,
+            "timestamp": observed.isoformat(),
+            "known_at": row["known_at"],
+            "start": bar.start.isoformat(),
+            "open": bar.open,
+            "high": bar.high,
+            "low": bar.low,
+            "close": bar.close,
+            "volume": bar.volume,
+            "open_interest": bar.open_interest,
+            "extra": dict(bar.extra),
+            **(
+                {"physical_close": bar.end.isoformat(), "source_timestamp": row["timestamp"]}
+                if confirmation is not None
+                else {}
+            ),
+            **(
+                {"availability": dict(row["availability"])}
+                if isinstance(row.get("availability"), Mapping)
+                else {}
+            ),
+        }
+
+    def events(scoped: Any, cell: CoverageCell) -> Generator[tuple[datetime, Any], None, None]:
         revision = ScopedRevision(scoped.revision, frozenset({cell}), scoped.provider)
         stream: Stream[AdmittedRevision, Any] = open_stream((revision,), FUTURE_BAR)
         with closing(stream):
-            if stream.peek() is None:
+            arrived = stream.peek()
+            if arrived is None:
                 raise BatchError(f"missing {FUTURE_BAR} for {cell.symbol} on {cell.day}")
-            row = stream.next()
-            if (
-                not isinstance(row, Mapping)
-                or row.get("symbol") != cell.symbol
-                or str(row.get("day")) != str(cell.day)
-            ):
-                raise BatchError(f"invalid {FUTURE_BAR} for {cell.symbol} on {cell.day}")
-            bar = contract_day_bar(row, windows, execution_close=True)
+            event = point(stream.next(), cell, arrived)
             if stream.peek() is not None:
                 raise BatchError(f"duplicate {FUTURE_BAR} for {cell.symbol} on {cell.day}")
-            yield (
-                bar.end,
-                {
-                    "day": cell.day.isoformat(),
-                    "subject": cell.symbol,
-                    "symbol": bar.symbol,
-                    "timestamp": bar.end.isoformat(),
-                    "known_at": row["known_at"],
-                    "start": bar.start.isoformat(),
-                    "open": bar.open,
-                    "high": bar.high,
-                    "low": bar.low,
-                    "close": bar.close,
-                    "volume": bar.volume,
-                    "open_interest": bar.open_interest,
-                    "extra": dict(bar.extra),
-                    **(
-                        {"availability": dict(row["availability"])}
-                        if isinstance(row.get("availability"), Mapping)
-                        else {}
-                    ),
-                },
-            )
+            yield event
 
     covered = set().union(*(scoped.scope for scoped in result.revisions))
     if missing := cells - covered:
         cell = min(missing, key=str)
         raise BatchError(f"missing {FUTURE_BAR} for {cell.symbol} on {cell.day}")
+    if getattr(result, "manifest", {}).get("mode") == "memory":
+        from joseph_dal.memory_batch import MemoryPreflight
+
+        if not isinstance(result, MemoryPreflight):
+            raise BatchError("invalid memory daily admission")
+        found = {}
+        for stamp, row in result.events():
+            cell = physical_bar_cell(row)
+            if cell not in cells:
+                continue
+            if cell in found:
+                raise BatchError(f"duplicate {FUTURE_BAR} for {cell.symbol} on {cell.day}")
+            found[cell] = point(row, cell, stamp)
+        if set(found) != cells:
+            raise BatchError("missing future-bar memory observation")
+        yield from sorted(found.values(), key=lambda event: (event[0], event[1]["symbol"]))
+        return
     with ExitStack() as stack:
         streams = [
             stack.enter_context(closing(events(scoped, cell)))
@@ -552,11 +610,14 @@ def fixed_instrument_points(
     daily_close: bool,
     clock: str = FUTURE_BAR,
     windows: tuple[PhysicalSession, ...] | None = None,
+    confirmation: datetime | None = None,
 ) -> list[Any]:
     return [
         point
         for symbol in instruments
-        for point in fixed_execution_points(inputs, day, symbol, daily_close, clock, windows)
+        for point in fixed_execution_points(
+            inputs, day, symbol, daily_close, clock, windows, confirmation
+        )
     ]
 
 
@@ -583,6 +644,7 @@ def fixed_execution_points(
     daily_close: bool = False,
     clock: str = FUTURE_BAR,
     windows: tuple[PhysicalSession, ...] | None = None,
+    confirmation: datetime | None = None,
 ) -> list[tuple[datetime, Any]]:
     """Read the preplanned physical execution observations for a fixed instrument."""
     from joseph_mini.batch import BatchError, _weight_events, _window_provenance
@@ -599,8 +661,8 @@ def fixed_execution_points(
             provider, result = window.select(cells)
             inputs.provenance.append(_window_provenance(capability, provider, result, window))
         stream = (
-            contract_day_execution_events(result, cells, windows)
-            if windows is not None
+            contract_day_execution_events(result, cells, windows, confirmation)
+            if windows is not None or confirmation is not None
             else contract_day_execution_events(result, cells)
         )
     else:
@@ -805,6 +867,20 @@ def plan_execution_inputs(
     from joseph_mini.batch_universe import instruments as _instruments
 
     timing = getattr(strategy, "decision_timing", "next_open")
+    confirmations = getattr(config, "close_confirmation_cutoffs", None)
+    if confirmations is not None or getattr(config.dal, "memory_future_bars", False):
+        if (
+            timing != "next_close"
+            or uses_selector
+            or getattr(strategy, "clock", None) != FUTURE_BAR
+        ):
+            raise BatchError("close confirmation requires fixed daily next_close")
+        if confirmations is not None and (
+            config.settlement_cutoffs is not None or config.session_close is not None
+        ):
+            raise BatchError("close confirmation uses daily settlement without separate cutoffs")
+        if confirmations is not None and set(confirmations) != set(sessions):
+            raise BatchError("expected one close confirmation per session")
     if config.gateway != DEFAULT_BAR_GATEWAY:
         raise BatchError(f"daily {timing} requires {DEFAULT_BAR_GATEWAY}")
 
@@ -816,6 +892,13 @@ def plan_execution_inputs(
     ):
         raise BatchError(f"daily {timing} requires gateway participation in (0, 1]")
     instruments = _instruments(strategy)
+    # An extra observation-only row would invoke an unconfirmed second decision.
+    if (confirmations is not None or getattr(config.dal, "memory_future_bars", False)) and (
+        len(instruments) != 1
+        or set(demands.get(FUTURE_BAR, ()))
+        != {CoverageCell(FUTURE_BAR, day, instruments[0]) for day in sessions}
+    ):
+        raise BatchError("expected exactly one fixed contract clock per session")
     if uses_selector:
         capability = FUTURE_BAR if timing == "next_close" else OPEN_CAPABILITY
         if not config.dal.sources.get(capability):
