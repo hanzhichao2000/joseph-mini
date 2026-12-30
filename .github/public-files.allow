@@ -40,6 +40,7 @@ src/joseph_mini/decision_host.py
 src/joseph_mini/experimental/analytics.py
 src/joseph_mini/experimental/_canonical.py
 src/joseph_mini/experimental/factor_evaluation.py
+src/joseph_mini/experimental/fixed_stats.py
 src/joseph_mini/experimental/hard_risk.py
 src/joseph_mini/experimental/holdout.py
 src/joseph_mini/experimental/hypothesis.py
@@ -169,6 +170,7 @@ tests/test_execution_routing.py
 tests/test_frozen_fees.py
 tests/test_execution_seam_golden.py
 tests/test_expected_record_independence.py
+tests/test_fixed_evaluation_boundary.py
 tests/test_experimental_analytics.py
 tests/test_experimental_blocker_trials.py
 tests/test_experimental_boundary.py
@@ -298,6 +300,7 @@ TIMERS.md
 src/joseph_mini/experimental/research.py
 src/joseph_mini/experimental/research_parity.py
 src/joseph_mini/experimental/research_report.py
+src/joseph_mini/experimental/research_sample.py
 src/joseph_mini/experimental/research_study.py
 tests/test_experimental_research.py
 tests/test_research_parity.py

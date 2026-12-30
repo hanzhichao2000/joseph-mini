@@ -13,7 +13,7 @@ from typing import Any
 
 from .factor_evaluation import evaluate_factor
 from .paired import paired_loss_comparison
-from .research_study import Sample
+from .research_sample import Sample
 
 
 @dataclass(frozen=True)

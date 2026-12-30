@@ -12,6 +12,7 @@ from joseph_dal.universe_filter import Resolved
 from joseph_mini.capabilities import capability_descriptor
 
 from .research import DailyClose, FactorRequest, _validate_decision_clock, observe
+from .research_sample import Sample as Sample  # noqa: PLC0414
 
 
 @dataclass(frozen=True)
@@ -56,20 +57,6 @@ class Review:
                 for k, r in selections.items()
             },
         )
-
-
-@dataclass(frozen=True)
-class Sample:
-    day: date
-    cutoff: datetime
-    asset: str
-    contract: str | None
-    factor_id: str
-    horizon: int
-    score: float | None
-    actual: float | None
-    reason: str | None
-    availability_assumption: str | None = None
 
 
 def _clock(row: Mapping[str, Any], field: str) -> datetime:

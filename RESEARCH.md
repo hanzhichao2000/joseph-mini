@@ -128,3 +128,8 @@ asset and horizon has a separate comparison. Declare the full sampling grid
 before evaluation. An internal gap suppresses the interval, retaining the point
 estimate and missing dates. The Bartlett HAC 95% interval uses the declared row
 lag. Undefined values serialize as null. See [trace comparison](PARITY.md).
+
+Fixed-sample statistics are available from `joseph_mini.experimental.fixed_stats`:
+`tsic_regression` and `monthly_scores` require NumPy but do not load search or
+trial governance. The existing `joseph_mini.experimental.stats` imports remain
+available for compatibility, including the statistical result types.

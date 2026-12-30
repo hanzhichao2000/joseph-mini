@@ -12,8 +12,8 @@ from zoneinfo import ZoneInfo
 import numpy as np
 from numpy.typing import NDArray
 
+from joseph_mini.experimental.fixed_stats import _ranks
 from joseph_mini.experimental.signal_evaluation import icir
-from joseph_mini.experimental.stats import _ranks
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 _MODES = ("cross_sectional", "time_series", "event_strength")
