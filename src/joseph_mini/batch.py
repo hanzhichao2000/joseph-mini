@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta
 from heapq import merge
 from importlib import import_module
 from inspect import signature
+from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
@@ -20,8 +21,12 @@ from typing import Any, Literal, Protocol, cast, overload, runtime_checkable
 from uuid import uuid4
 
 import joseph_exec
+from joseph_api import RevisionRecord
 from joseph_dal import (
     RETIRED_CAPABILITY_IDS,
+    AdmissionRequest,
+    AdmissionResult,
+    BatchProviderRegistration,
     CoverageCell,
     discover_batch_providers,
     resolve_cache_root,
@@ -71,6 +76,7 @@ from joseph_mini.batch_config import (
     open_configured_execution,
     universe_filter_plugins,
     validate_execution_config,
+    validate_tick_selection,
 )
 from joseph_mini.batch_pin import _provenance
 from joseph_mini.batch_progress import Progress, ReplayProgress, report
@@ -479,9 +485,454 @@ def batch_sources(
     return providers, has_uncached_source(config, providers)
 
 
+def _build_published_tick_request(
+    config: BatchConfig,
+    *,
+    providers: Mapping[str, BatchProviderRegistration],
+    trusted_provider: type[Any],
+    days: tuple[date, ...],
+    base_dir: Path,
+    work_dir: Path,
+) -> tuple[AdmissionRequest, RevisionRecord]:
+    """Prepare one fixed published Tick request using a host-selected provider identity.
+
+    The caller supplies the trusted provider class from its own binding, never from
+    configuration or a strategy. This does not enable Tick replay: the standard
+    host must first establish all execution and decision capabilities.
+    """
+    profile = config.tick_replay
+    if profile is None:
+        raise BatchError("tick profile is required")
+    capability = profile.capability
+    names = config.dal.sources.get(capability, [])
+    revisions = config.dal.revisions.get(capability, [])
+    expected_path = config.dal.expected_records.get(capability)
+    if (
+        type(trusted_provider) is not type
+        or len(names) != 1
+        or len(revisions) != 1
+        or expected_path is None
+        or type(days) is not tuple
+        or not days
+        or any(type(day) is not date for day in days)
+        or tuple(sorted(set(days))) != days
+        or config.start is None
+        or config.end is None
+        or days[0] < config.start
+        or days[-1] > config.end
+        or profile.mode != "tick"
+        or profile.policy != "next_fresh_tick"
+        or profile.resolution != "microsecond"
+        or type(profile.contracts) is not tuple
+        or not profile.contracts
+        or any(canonical_physical_product(symbol) is None for symbol in profile.contracts)
+        or len(set(profile.contracts)) != len(profile.contracts)
+    ):
+        raise BatchError("tick published input requires one pinned provider and complete scope")
+    registration = providers.get(names[0])
+    if (
+        not isinstance(registration, BatchProviderRegistration)
+        or registration.provider_id != names[0]
+        or registration.provider is not trusted_provider
+        or registration.transports != ("file",)
+        or getattr(trusted_provider, "published_only", None) is not True
+        or getattr(trusted_provider, "requires_expected_record", None) is not True
+        or getattr(trusted_provider, "tick_cell_v1", None) is not True
+        or capability not in registration.capabilities
+    ):
+        raise BatchError("tick published provider is not trusted for this binding")
+    try:
+        expected_record = RevisionRecord.model_validate_json(
+            (base_dir / expected_path).read_bytes()
+        )
+    except (OSError, ValueError, TypeError):
+        raise BatchError("tick expected record is unavailable or invalid") from None
+    if (
+        expected_record.capability_id != capability
+        or expected_record.revision_id != profile.revision
+    ):
+        raise BatchError("tick expected record does not match the configured revision")
+    demand = frozenset(
+        CoverageCell(capability, day, symbol) for day in days for symbol in profile.contracts
+    )
+    request = AdmissionRequest(
+        demands={capability: demand},
+        sources={capability: names},
+        providers={names[0]: registration},
+        work_dir=work_dir,
+        base_dir=base_dir,
+        revisions={capability: revisions},
+        expected_records={capability: expected_path},
+        declared_capabilities={capability: registration.capabilities[capability]},
+        read_policy="strict_local",
+    )
+    return request, expected_record
+
+
+@dataclass(frozen=True, slots=True)
+class _TickCalendarBinding:
+    days: tuple[date, ...]
+    sessions: tuple[Any, ...]
+    contracts: frozenset[str]
+    window_start: datetime
+    window_end: datetime
+
+    def trading_day_at(self, *, symbol: str, at: datetime) -> date:
+        if (
+            symbol not in self.contracts
+            or not isinstance(at, datetime)
+            or at.utcoffset() is None
+            or at.tzinfo != self.window_start.tzinfo
+            or not self.window_start <= at <= self.window_end
+        ):
+            raise ValueError("tick is outside its admitted window")
+        matches = [
+            window.trading_day for window in self.sessions if window.start <= at <= window.end
+        ]
+        if len(matches) != 1:
+            raise ValueError("tick does not belong to one admitted session")
+        return cast(date, matches[0])
+
+
+def _bind_tick_calendar(
+    result: AdmissionResult,
+    *,
+    expected_record: RevisionRecord,
+    config: BatchConfig,
+    planned_days: tuple[date, ...],
+    window_start: datetime,
+    window_end: datetime,
+    base_dir: Path,
+) -> _TickCalendarBinding:
+    """Bind an independently pinned calendar and session template to a Tick window.
+
+    The caller must obtain ``result`` through strict-local published admission;
+    this function verifies its public window and rows without reading Tick data.
+    """
+    if (
+        not isinstance(result, AdmissionResult)
+        or not isinstance(expected_record, RevisionRecord)
+        or expected_record.capability_id != CALENDAR
+        or config.tick_replay is None
+        or type(config.tick_replay.contracts) is not tuple
+        or not config.tick_replay.contracts
+        or any(
+            canonical_physical_product(symbol) is None for symbol in config.tick_replay.contracts
+        )
+        or len(set(config.tick_replay.contracts)) != len(config.tick_replay.contracts)
+        or config.trading_sessions is None
+        or type(config.start) is not date
+        or type(config.end) is not date
+        or config.start > config.end
+        or type(planned_days) is not tuple
+        or not planned_days
+        or any(type(day) is not date for day in planned_days)
+        or tuple(sorted(set(planned_days))) != planned_days
+        or not isinstance(window_start, datetime)
+        or not isinstance(window_end, datetime)
+        or window_start.utcoffset() is None
+        or window_end.utcoffset() is None
+        or window_start.tzinfo != window_end.tzinfo
+        or window_start > window_end
+    ):
+        raise BatchError("invalid tick calendar binding")
+    from joseph_mini.batch_tick_admission import reject_submicrosecond
+
+    template = config.trading_sessions.template()
+    # Resolving an evening session needs the previous trading day and every
+    # intervening civil day, up to the scheduler's 31-day search bound.
+    first = (
+        config.start - timedelta(days=31)
+        if any(w.previous_evening for w in template.windows)
+        else config.start
+    )
+    required = frozenset(_calendar_cells(first, config.end))
+    try:
+        expected_path = config.dal.expected_records.get(CALENDAR)
+        if (
+            expected_path is None
+            or len(config.dal.sources.get(CALENDAR, ())) != 1
+            or len(config.dal.revisions.get(CALENDAR, ())) != 1
+        ):
+            raise ValueError("calendar requires a fixed source, revision and expected record")
+        configured_record = RevisionRecord.model_validate_json(
+            (base_dir / expected_path).read_bytes()
+        )
+        window = result.window(CALENDAR)
+        if (
+            configured_record != expected_record
+            or window.mode != "revision"
+            or window.expected_record != expected_record
+            or not required <= window.demand
+            or not required <= window.scope
+            or window.gaps
+            or expected_record.window is None
+            or expected_record.window.start > first
+            or expected_record.window.end < config.end
+        ):
+            raise ValueError("calendar revision or coverage is incomplete")
+        rows: dict[date, tuple[bool, datetime | None]] = {}
+        day_bounds: dict[date, tuple[datetime, datetime]] = {}
+        for stamp, row in result.iter_events(CALENDAR, required):
+            if (
+                not isinstance(stamp, datetime)
+                or stamp.utcoffset() is None
+                or stamp > window_start
+                or not isinstance(row, Mapping)
+            ):
+                raise ValueError("invalid calendar event")
+            raw_day = row.get("trade_date")
+            if type(raw_day) is date:
+                day = raw_day
+            elif type(raw_day) is str:
+                day = date.fromisoformat(raw_day)
+            else:
+                raise ValueError("invalid calendar day")
+            if (
+                type(raw_day) is str
+                and day.isoformat() != raw_day
+                or day in rows
+                or ("day" in row and str(row["day"]) != day.isoformat())
+                or CoverageCell(CALENDAR, day, None) not in required
+                or type(row.get("is_trading")) is not bool
+            ):
+                raise ValueError("ambiguous calendar day")
+            known = _instant(reject_submicrosecond(row.get("known_at")))
+            if known is None or known > window_start:
+                raise ValueError("calendar was not known by window start")
+            for key in ("availability", "field_known_at"):
+                fields = row.get(key)
+                if fields is None:
+                    continue
+                if not isinstance(fields, Mapping):
+                    raise TypeError("invalid calendar field availability")
+                for name in ("trade_date", "is_trading", "session_start", "session_end"):
+                    if name in fields:
+                        available = _instant(reject_submicrosecond(fields[name]))
+                        if available is None or available > window_start:
+                            raise ValueError("calendar field was not known by window start")
+            if row["is_trading"] and config.start <= day <= config.end:
+                session_start = _instant(reject_submicrosecond(row.get("session_start")))
+                session_end = _instant(reject_submicrosecond(row.get("session_end")))
+                if session_start is None or session_end is None or session_start > session_end:
+                    raise ValueError("missing or invalid calendar session bounds")
+                day_bounds[day] = (session_start, session_end)
+            rows[day] = (row["is_trading"], known)
+        if set(rows) != {cell.day for cell in required}:
+            raise ValueError("calendar rows are missing")
+        actual_days = tuple(
+            day for day in sorted(rows) if config.start <= day <= config.end and rows[day][0]
+        )
+        if actual_days != planned_days:
+            raise ValueError("trading days do not match calendar")
+        from joseph_mini.trading.session_clock import physical_sessions
+
+        raw_sessions = physical_sessions(template, rows, config.start, config.end)
+        sessions = tuple(
+            replace(
+                item,
+                start=max(
+                    item.start.astimezone(window_start.tzinfo),
+                    day_bounds[item.trading_day][0],
+                    window_start,
+                ),
+                end=min(
+                    item.end.astimezone(window_start.tzinfo),
+                    day_bounds[item.trading_day][1],
+                    window_end,
+                ),
+            )
+            for item in sorted(raw_sessions, key=lambda item: item.start)
+            if item.trading_day in day_bounds
+            and max(item.start, day_bounds[item.trading_day][0], window_start)
+            <= min(item.end, day_bounds[item.trading_day][1], window_end)
+        )
+        if not sessions or any(a.end >= b.start for a, b in pairwise(sessions)):
+            raise ValueError("trading sessions overlap or are unavailable")
+        binding = _TickCalendarBinding(
+            actual_days, sessions, frozenset(config.tick_replay.contracts), window_start, window_end
+        )
+        for endpoint, day in ((window_start, actual_days[0]), (window_end, actual_days[-1])):
+            matching = [item for item in sessions if item.start <= endpoint <= item.end]
+            if len(matching) != 1 or matching[0].trading_day != day:
+                raise ValueError("tick window endpoint does not cover its boundary trading day")
+        if any(
+            not any(
+                item.trading_day == day and item.start <= window_end and item.end >= window_start
+                for item in sessions
+            )
+            for day in actual_days
+        ):
+            raise ValueError("tick window omits an admitted trading day")
+    except Exception as exc:  # noqa: BLE001 - external calendar boundary
+        raise BatchError(f"tick calendar admission failed: {type(exc).__name__}") from None
+    return binding
+
+
+def _admit_bound_published_ticks(
+    config: BatchConfig,
+    *,
+    providers: Mapping[str, BatchProviderRegistration],
+    trusted_provider: type[Any],
+    binding: _TickCalendarBinding,
+    base_dir: Path,
+    work_dir: Path,
+    encode: Callable[[Mapping[str, Any]], bytes],
+) -> tuple[Any, Any]:
+    """Pass one request and the same calendar-derived bounds to the published adapter."""
+    from joseph_mini.batch_tick_published import PublishedTickDay, admit_published_tick_window
+
+    if config.tick_replay is None or binding.contracts != frozenset(config.tick_replay.contracts):
+        raise BatchError("tick calendar and profile contracts differ")
+    plans = []
+    for day in binding.days:
+        sessions = tuple(session for session in binding.sessions if session.trading_day == day)
+        if not sessions:
+            raise BatchError("tick calendar day has no effective session")
+        plans.append(PublishedTickDay(day, sessions[0].start, sessions[-1].end, binding.contracts))
+    request, expected = _build_published_tick_request(
+        config,
+        providers=providers,
+        trusted_provider=trusted_provider,
+        days=binding.days,
+        base_dir=base_dir,
+        work_dir=work_dir,
+    )
+
+    def encode_checked(row: Mapping[str, Any]) -> bytes:
+        if any(
+            type(row.get(key)) is not datetime
+            for key in ("event_at", "received_at", "available_at")
+        ):
+            raise ValueError("tick clocks require exact microsecond datetimes")
+        return encode(row)
+
+    try:
+        return admit_published_tick_window(
+            request,
+            trusted_provider=trusted_provider,
+            capability=config.tick_replay.capability,
+            expected_record=expected,
+            days=tuple(plans),
+            encode=encode_checked,
+            trading_day_at=binding.trading_day_at,
+        )
+    except Exception as exc:  # noqa: BLE001 - external published input boundary
+        raise BatchError(f"tick published input admission failed: {type(exc).__name__}") from None
+
+
+class _TickDecisionBinding:
+    """Build decisions only from the active day port's pre-advance snapshot."""
+
+    def __init__(self, callback: Callable[..., Any], *, contracts: tuple[str, ...]) -> None:
+        from joseph_mini.tick_strategy import TickIntentValidator
+
+        self._validator = TickIntentValidator(callback, contracts=contracts)
+        self._port: Any = None
+        self._observations: tuple[Any, ...] = ()
+
+    def begin_day(self, day: date, port: Any) -> None:
+        from joseph_mini.trading.intraday_driver import IntradayReplayPort
+
+        if type(port) is not IntradayReplayPort:
+            raise ValueError("tick decision requires an actual intraday host port")
+        self._validator.begin_day(day)
+        self._port = port
+        self._observations = ()
+
+    def decide(self, event: Any) -> tuple[Any, ...]:
+        from joseph_mini.tick_strategy import (
+            TickAccountFacts,
+            TickDecisionContext,
+            TickFill,
+            TickObservation,
+            TickPosition,
+        )
+
+        if self._port is None or event.category != "tick":
+            raise ValueError("tick decision is outside an active trading day")
+        tick = event.payload
+        observation = TickObservation(
+            tick.symbol,
+            tick.event_at,
+            tick.received_at,
+            tick.available_at,
+            tick.visible_at,
+            tick.sequence,
+            tick.payload,
+        )
+        snapshot = self._port.snapshot(event.clock)
+        if snapshot.account.cutoff != event.clock:
+            raise ValueError("tick account snapshot has the wrong cutoff")
+        legs: dict[str, dict[str, Any]] = {}
+        for leg in snapshot.account.legs:
+            if leg.direction not in ("LONG", "SHORT"):
+                raise ValueError("unsupported tick position direction")
+            bucket = legs.setdefault(leg.symbol, {})
+            if leg.direction in bucket:
+                raise ValueError("duplicate tick position direction")
+            bucket[leg.direction] = leg
+        positions = []
+        for symbol, directions in sorted(legs.items()):
+            long = directions.get("LONG")
+            short = directions.get("SHORT")
+            positions.append(
+                TickPosition(
+                    symbol,
+                    long.today_quantity if long else 0,
+                    long.yesterday_quantity if long else 0,
+                    short.today_quantity if short else 0,
+                    short.yesterday_quantity if short else 0,
+                )
+            )
+        fills = tuple(
+            TickFill(
+                fill.fill_id,
+                fill.order_id,
+                fill.symbol,
+                fill.side,
+                fill.offset,
+                fill.timestamp,
+                fill.visible_at,
+                fill.quantity,
+                fill.price,
+                fill.fee,
+            )
+            for fill in snapshot.fills
+        )
+        observations = (*self._observations, observation)
+        account = TickAccountFacts(
+            event.clock, snapshot.account.cash_balance, tuple(positions), fills
+        )
+        context = TickDecisionContext(event.clock, observation, observations, account)
+        result = self._validator.decide(context)
+        self._observations = observations
+        return result
+
+
+def _validate_tick_host(config: BatchConfig, *, offline: dict[str, Any] | None = None) -> Any:
+    """Refuse an unbound tick profile even if configuration validation was bypassed."""
+    try:
+        validate_tick_selection(config)
+        if config.tick_replay is not None:
+            from joseph_mini.batch_tick_host import preflight_tick
+
+            return preflight_tick(config, offline)
+        return None
+    except ConfigError as exc:
+        raise BatchError(f"tick host admission failed: {exc}") from None
+    except Exception as exc:  # noqa: BLE001 - untrusted registration boundary
+        raise BatchError(f"tick host admission failed: {type(exc).__name__}") from None
+
+
 def runtime_context(config: BatchConfig) -> RuntimeContext:
     """Register the selected providers' offline declarations in one runtime context."""
-    modules, _ = _load_plugins(config.plugins, composed=config.decision_path is not None)
+    prepared = _validate_tick_host(config)
+    modules = (
+        prepared.modules
+        if prepared is not None
+        else _load_plugins(config.plugins, composed=config.decision_path is not None)[0]
+    )
     declarations, reservations = offline_settings(config, modules)
     return bootstrap_context(declarations=declarations, reservations=reservations)
 
@@ -1124,6 +1575,69 @@ def _run_batch(
     ownership_receipt: Callable[[str], None] | None = None,
 ) -> PublishedBatch | dict[str, Any] | None:
     """Return uncached results in process or publish a cached batch to the required output."""
+    prepared_tick = _validate_tick_host(
+        config, offline=dict(runtime.values) if runtime is not None else None
+    )
+    if config.tick_replay is not None:
+        if prepare_only or ownership_audit:
+            raise BatchError("tick batch does not support prepare-only or ownership audit")
+        if output is not None and (
+            output.is_symlink()
+            or (output.exists() and (not output.is_dir() or any(output.iterdir())))
+        ):
+            raise BatchError("output directory must be new or empty")
+        from joseph_mini.batch_tick_host import assemble_tick_instance
+
+        try:
+            report(progress, "validation")
+            tick_instance = assemble_tick_instance(
+                config,
+                base_dir=base_dir,
+                prepared=prepared_tick,
+            )
+        except Exception as exc:
+            reason = (
+                "unsupported snapshot payload"
+                if str(exc) == "unsupported snapshot payload"
+                else type(exc).__name__
+            )
+            raise BatchError(f"tick batch replay failed: {reason}") from exc
+        report(progress, "publication")
+        start, end = _window(config)
+        runtime_config = runtime.redacted_config() if runtime is not None else None
+        if output is None:
+            return build_results(
+                start,
+                end,
+                [tick_instance],
+                date_source=date_source,
+                configuration=config,
+                base_dir=base_dir,
+                runtime_config=runtime_config,
+            )
+        try:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(prefix=".batch-stage-", dir=output.parent) as staging:
+                staged = Path(staging) / "result"
+                reserve_output(staged)
+                write_results(
+                    staged,
+                    start,
+                    end,
+                    [tick_instance],
+                    date_source=date_source,
+                    configuration=config,
+                    base_dir=base_dir,
+                    runtime_config=runtime_config,
+                )
+                if output.is_symlink():
+                    raise ValueError("output is a symlink")
+                if output.exists():
+                    output.rmdir()
+                staged.rename(output)
+        except (OSError, ValueError) as exc:
+            raise BatchError("tick batch result publication failed") from exc
+        return None
     report(progress, "validation")
     if config.dal.research_inputs is not None:
         print("joseph batch: WARNING: research_inputs_low_quality", file=sys.stderr)
@@ -1459,7 +1973,12 @@ def _run_batch(
                         expiry_schedule=expiry_schedule,
                         security=security,
                         timer_calendar=timer_calendar,
-                        daily_close=settings.timing == "next_close",
+                        daily_close=settings.timing == "next_close"
+                        or (
+                            settings.timing == "next_open"
+                            and declaration is not None
+                            and declaration.clock == FUTURE_BAR
+                        ),
                     )
                 except BatchError:
                     raise
@@ -1543,14 +2062,15 @@ def _run_batch(
                             ),
                         )
                         daily_clock = _is_daily_clock_stream(clock_admission, declaration.clock)
-                        if (
-                            daily_clock
-                            and security is None
-                            and EXECUTION_TERMS in config.dal.sources
-                        ):
-                            raise BatchError(
-                                "futures execution requires an intraday clock for next_open"
-                            )
+                        if security is None and EXECUTION_TERMS in config.dal.sources:
+                            if daily_clock and declaration.clock != FUTURE_BAR:
+                                raise BatchError(
+                                    "futures execution requires an intraday clock for next_open"
+                                )
+                            if declaration.clock == FUTURE_BAR and not daily_clock:
+                                raise BatchError(
+                                    "daily next_open requires a daily future-bar clock"
+                                )
                     if security is None and (daily_clock or settings.timing == "next_close"):
                         from joseph_mini.daily_futures import plan_execution_inputs
 
@@ -2133,6 +2653,12 @@ def _run_batch(
                             and instance.settings.timing == "next_close"
                             and declaration.clock == FUTURE_BAR
                             else frozenset()
+                        ),
+                        settled_open=(
+                            instance.security is None
+                            and instance.settings.timing == "next_open"
+                            and declaration.clock == FUTURE_BAR
+                            and EXECUTION_TERMS in config.dal.sources
                         ),
                         daily_clock=instance.daily_clock,
                         security=instance.security,

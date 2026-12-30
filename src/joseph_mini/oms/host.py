@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from dataclasses import dataclass
 from importlib.metadata import entry_points
 from typing import Any, cast
 
@@ -24,6 +25,16 @@ class OrderOwnerRefused(OrderOwnerError):
 OwnerFactory = Callable[..., OrderOwner]
 
 
+@dataclass(frozen=True, slots=True)
+class CheckedOwnerDeclaration:
+    factory: OwnerFactory
+    name: str
+    features: tuple[str, ...]
+    batch_features: tuple[str, ...]
+    admitted_gateways: tuple[str, ...]
+    methods: tuple[tuple[str, Any], ...]
+
+
 def discover_order_owners() -> dict[str, OwnerFactory]:
     entries = list(entry_points(group=OWNER_ENTRY_POINT_GROUP))
     names = [entry.name for entry in entries]
@@ -38,22 +49,107 @@ def discover_order_owners() -> dict[str, OwnerFactory]:
     return factories
 
 
+def preflight_checked_owner(name: str, gateway_id: str) -> CheckedOwnerDeclaration:
+    """Validate declared checked-owner capabilities before opening a market source."""
+    factory = discover_order_owners().get(name)
+    if factory is None:
+        raise OrderOwnerError(f"unknown owner {name!r}")
+    if getattr(factory, "owner_id", None) != name:
+        raise OrderOwnerError("checked owner identity is not declared")
+    features = getattr(factory, "features", None)
+    batch = getattr(factory, "batch_features", None)
+    gateways = getattr(factory, "admitted_gateways", None)
+    if (
+        not isinstance(features, tuple)
+        or "tick" not in features
+        or any(type(item) is not str or item not in OWNER_FEATURES for item in features)
+        or len(set(features)) != len(features)
+        or not isinstance(batch, tuple)
+        or "direct-quantity" not in batch
+        or "tick" not in batch
+        or any(type(item) is not str or item not in BATCH_OWNER_FEATURES for item in batch)
+        or len(set(batch)) != len(batch)
+        or getattr(factory, "coherent_risk", None) is not True
+        or not isinstance(gateways, tuple)
+        or any(type(item) is not str or not item for item in gateways)
+        or len(set(gateways)) != len(gateways)
+        or gateway_id not in gateways
+    ):
+        raise OrderOwnerRefused("checked owner capability or gateway is not declared")
+    required = (
+        "bind_batch_account",
+        "unbind_batch_account",
+        "bind_risk_session",
+        "reconcile_reports",
+        "report_progress",
+        "dispatch_guard",
+        "submit_physical",
+        "submit_logical",
+        "cancel_order",
+        "step",
+        "snapshot",
+        "logical_status",
+        "has_open_order",
+        "checkpoint",
+        "restore",
+    )
+    if any(not callable(getattr(factory, name, None)) for name in required):
+        raise OrderOwnerRefused("checked owner methods are not declared")
+    return CheckedOwnerDeclaration(
+        factory,
+        name,
+        features,
+        batch,
+        gateways,
+        tuple((method, getattr(factory, method)) for method in required),
+    )
+
+
 def open_order_owner(
-    name: str, *, session: CheckedSessionPort, planner: PlanningPort | None = None, **inputs: Any
+    name: str,
+    *,
+    session: CheckedSessionPort,
+    planner: PlanningPort | None = None,
+    _verified_factory: CheckedOwnerDeclaration | None = None,
+    **inputs: Any,
 ) -> OrderOwner:
     if not isinstance(session, CheckedSessionPort):
         raise OrderOwnerError("session does not implement CheckedSessionPort")
     if planner is not None and not isinstance(planner, PlanningPort):
         raise OrderOwnerError("planner does not implement PlanningPort")
-    factories = discover_order_owners()
-    if name not in factories:
-        raise OrderOwnerError(f"unknown order owner {name!r}; installed ids: {sorted(factories)}")
-    factory = factories[name]
+    if _verified_factory is None:
+        factories = discover_order_owners()
+        if name not in factories:
+            raise OrderOwnerError(
+                f"unknown order owner {name!r}; installed ids: {sorted(factories)}"
+            )
+        factory = factories[name]
+    else:
+        factory = _verified_factory.factory
     owner = factory(session=session, planner=planner, **inputs)
     if not isinstance(owner, OrderOwner):
         raise OrderOwnerError(f"owner {name!r} does not implement OrderOwner")
     if type(owner.owner_id) is not str or not owner.owner_id:
         raise OrderOwnerError(f"owner {name!r} has invalid owner_id")
+    if _verified_factory is not None and (
+        name != _verified_factory.name
+        or owner.owner_id != name
+        or getattr(factory, "owner_id", None) != name
+        or owner.features != _verified_factory.features
+        or getattr(factory, "features", None) != _verified_factory.features
+        or getattr(factory, "batch_features", None) != _verified_factory.batch_features
+        or getattr(owner, "batch_features", None) != _verified_factory.batch_features
+        or owner.admitted_gateways != _verified_factory.admitted_gateways
+        or getattr(factory, "admitted_gateways", None) != _verified_factory.admitted_gateways
+        or getattr(factory, "coherent_risk", None) is not True
+        or getattr(owner, "coherent_risk", None) is not True
+        or any(
+            getattr(factory, method, None) is not original
+            or not callable(getattr(owner, method, None))
+            for method, original in _verified_factory.methods
+        )
+    ):
+        raise OrderOwnerRefused("checked owner instance differs from its factory")
     if (
         type(owner.features) is not tuple
         or any(type(x) is not str or x not in OWNER_FEATURES for x in owner.features)

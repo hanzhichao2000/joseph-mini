@@ -2,7 +2,9 @@
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from math import isfinite
+from decimal import Decimal
+from fractions import Fraction
+from math import fsum, isfinite
 from typing import Any, Protocol
 
 from joseph_mini.trading.sizing import FractionalContracts, PositionSizer, SizingTarget
@@ -59,6 +61,106 @@ class Sizing:
     contract: str
     weight: float
     target_quantity: float
+
+
+@dataclass(frozen=True, slots=True)
+class SettledLots:
+    """One immutable final target for a settled futures decision leg."""
+
+    product: str
+    contract: str
+    weight: float
+    net_weight: Fraction
+    price: float
+    multiplier: float
+    equity: float
+    quantity: int
+
+
+class SettledSizing:
+    """Size each decision leg once from its funded account, without episode memory."""
+
+    def __init__(self) -> None:
+        self._results: dict[int, SettledLots] = {}
+
+    def decide(
+        self,
+        index: int,
+        product: str,
+        contract: str,
+        weight: float,
+        price: float,
+        multiplier: float,
+        equity: float,
+        *,
+        contributions: tuple[float, ...] | None = None,
+    ) -> SettledLots:
+        values = (weight, price, multiplier, equity)
+        if any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) or not isfinite(v)
+            for v in values
+        ):
+            raise ValueError("settled sizing requires finite numeric inputs")
+        if price <= 0 or multiplier <= 0 or equity < 0:
+            raise ValueError("settled sizing requires nonnegative equity and positive terms")
+        if index in self._results:
+            raise ValueError("settled decision leg was already sized")
+        members = (weight,) if contributions is None else contributions
+        if (
+            not members
+            or any(
+                isinstance(v, bool) or not isinstance(v, (int, float)) or not isfinite(v)
+                for v in members
+            )
+            or fsum(members) != weight
+        ):
+            raise ValueError("settled contributions differ from the resolved weight")
+        net_weight = sum((Fraction(Decimal(str(value))) for value in members), Fraction())
+        ratio = (
+            Fraction(Decimal(str(equity)))
+            * abs(net_weight)
+            / (Fraction(Decimal(str(price))) * Fraction(Decimal(str(multiplier))))
+        )
+        lots = ratio.numerator // ratio.denominator
+        result = SettledLots(
+            product,
+            contract,
+            weight,
+            net_weight,
+            price,
+            multiplier,
+            equity,
+            -lots if net_weight < 0 else lots,
+        )
+        self._results[index] = result
+        return result
+
+    def result(self, index: int) -> SettledLots:
+        try:
+            return self._results[index]
+        except KeyError as exc:
+            raise ValueError("settled decision leg has not been sized") from exc
+
+
+def settled_resize_callback(replay: Any, plan: Any, day: date, sizing: SettledSizing) -> Any:
+    """Submit exactly the result already used by the target builder."""
+
+    def resize(
+        index: int, symbol: str, quantity: float, active: bool, pending: bool, equity: float
+    ) -> float:
+        result = sizing.result(index)
+        if (
+            symbol != result.contract
+            or symbol != plan.opportunities[index][0]
+            or equity != result.equity
+        ):
+            raise ValueError("settled submission differs from Portfolio result")
+        replay.context[(day, index)].update(
+            share=result.equity, notional=result.equity * abs(float(result.net_weight))
+        )
+        return result.quantity
+
+    return resize
 
 
 class Allocation(Protocol):

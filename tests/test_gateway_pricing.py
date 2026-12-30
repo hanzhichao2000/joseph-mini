@@ -68,6 +68,310 @@ def test_post_settlement_decision_uses_only_next_close(second_volume):
         assert result.positions == ()
 
 
+def test_next_open_feedback_observes_settled_account_before_targets():
+    host = gateway_engine(
+        initial_capital=1000,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=Costs(multiplier=1),
+        integer_lots=True,
+        gateway_inputs={"fill_timing": "next_open", "participation": 1},
+    )
+    snapshots = []
+
+    def run(n, price, settle):
+        mark = engine_bar(n, "15:00", SYMBOL, price)
+        first = engine_bar(n, "09:30", SYMBOL, price)
+        return host.replay_batch_day(
+            trading_date=mark.trading_date,
+            opportunities=[(SYMBOL, 2, {SYMBOL}, {SYMBOL: mark})],
+            contract_bars=[{SYMBOL: first}],
+            settlement_price={SYMBOL: settle},
+            margin_rates={SYMBOL: 0.1},
+            settlement_timestamp=datetime(2025, 1, n, 17),
+            next_open=True,
+            decision_bars_to_feed=False,
+            post_settlement_decision_times=[datetime(2025, 1, n, 18)],
+            on_settled=snapshots.append,
+        )
+
+    assert not run(2, 100, 100).fills
+    result = run(3, 110, 115)
+    initial, after = snapshots
+    assert initial.net_equity == initial.available_funds == 1000
+    assert not initial.positions and not initial.pending_orders and not initial.fills
+    assert after.as_of == datetime(2025, 1, 3, 18)
+    assert after.fills[0].price == 110
+    assert after.positions[0].quantity == 2
+    assert after.net_equity == result.capital == 1010
+    assert after.occupied_margin == 23 and after.frozen_margin == 0
+    # Risk also reserves the loss from the settled basis 115 to the visible mark 110.
+    assert after.available_funds == 977
+    with pytest.raises(AttributeError):
+        after.positions[0].quantity = 1
+
+
+def test_settled_feedback_uses_settlement_not_higher_opening_mark():
+    host = gateway_engine(
+        initial_capital=1000,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=Costs(multiplier=1),
+        integer_lots=True,
+        gateway_inputs={"fill_timing": "next_open", "participation": 1},
+    )
+    snapshots = []
+    for n, opening, settlement in [(2, 100, 100), (3, 150, 110)]:
+        mark = engine_bar(n, "15:00", SYMBOL, opening)
+        host.replay_batch_day(
+            trading_date=mark.trading_date,
+            opportunities=[(SYMBOL, 2, {SYMBOL}, {SYMBOL: mark})],
+            contract_bars=[{SYMBOL: engine_bar(n, "09:30", SYMBOL, opening)}],
+            settlement_price={SYMBOL: settlement},
+            margin_rates={SYMBOL: 0.1},
+            settlement_timestamp=datetime(2025, 1, n, 17),
+            next_open=True,
+            decision_bars_to_feed=False,
+            post_settlement_decision_times=[datetime(2025, 1, n, 18)],
+            on_settled=snapshots.append,
+        )
+    account = snapshots[-1]
+    assert account.net_equity == 920
+    assert account.occupied_margin == 22
+    assert account.frozen_margin == 0
+    # Admission uses the higher visible mark as a conservative collateral floor.
+    assert account.available_funds == 890
+
+
+def test_settled_callback_failure_after_gateway_contact_requires_new_engine():
+    host = gateway_engine(
+        initial_capital=1000,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=Costs(multiplier=1),
+        integer_lots=True,
+        gateway_inputs={"fill_timing": "next_open", "participation": 1},
+    )
+
+    def run(n, callback):
+        mark = engine_bar(n, "15:00", SYMBOL, 100)
+        return host.replay_batch_day(
+            trading_date=mark.trading_date,
+            opportunities=[(SYMBOL, 1, {SYMBOL}, {SYMBOL: mark})],
+            contract_bars=[{SYMBOL: engine_bar(n, "09:30", SYMBOL, 100)}],
+            settlement_price={SYMBOL: 100},
+            margin_rates={SYMBOL: 0.1},
+            settlement_timestamp=datetime(2025, 1, n, 17),
+            next_open=True,
+            decision_bars_to_feed=False,
+            post_settlement_decision_times=[datetime(2025, 1, n, 18)],
+            on_settled=callback,
+        )
+
+    run(2, lambda account: None)
+
+    def fail(account):
+        assert account.positions[0].quantity == 1
+        raise RuntimeError("callback failed")
+
+    with pytest.raises(RuntimeError, match="callback failed"):
+        run(3, fail)
+    with pytest.raises(ValueError, match="new engine"):
+        run(3, lambda account: None)
+
+
+@pytest.mark.parametrize("symbol", [SYMBOL, "SHFE.RB2503"])
+@pytest.mark.parametrize("fee", [0, 5])
+def test_pending_cancel_keeps_only_unfilled_reservation(symbol, fee, monkeypatch):
+    host = gateway_engine(
+        initial_capital=1000,
+        multiplier=10,
+        margin_rate=0.1,
+        cost_inputs=Costs(multiplier=10, fixed_per_lot=fee),
+        integer_lots=True,
+        gateway_inputs={"fill_timing": "next_open", "participation": 1},
+    )
+    snapshots = []
+
+    def run(n, volume):
+        mark = engine_bar(n, "15:00", symbol, 100)
+        opening = (
+            []
+            if volume is None
+            else [
+                {symbol: engine_bar(n, "09:30", symbol, 100).model_copy(update={"volume": volume})}
+            ]
+        )
+        return host.replay_batch_day(
+            trading_date=mark.trading_date,
+            opportunities=[(symbol, 2, {symbol}, {symbol: mark})],
+            contract_bars=opening,
+            settlement_price={symbol: 100},
+            margin_rates={symbol: 0.1},
+            settlement_timestamp=datetime(2025, 1, n, 17),
+            next_open=True,
+            decision_bars_to_feed=False,
+            post_settlement_decision_times=[datetime(2025, 1, n, 18)],
+            on_settled=snapshots.append,
+        )
+
+    run(2, 100)
+    owner = host.order_owner
+    order_id = owner.working_orders()[0].order_id
+    run(3, None)
+    before_cancel = snapshots[-1]
+    assert before_cancel.pending_orders[0].filled_quantity == 0
+    assert not before_cancel.pending_cancellations
+    assert (
+        before_cancel.net_equity,
+        before_cancel.occupied_margin,
+        before_cancel.frozen_margin,
+    ) == (
+        1000,
+        0,
+        200,
+    )
+    assert before_cancel.available_funds == 800 - 2 * fee
+    monkeypatch.setattr(owner.session, "cancel", lambda order_id: None)
+    reports = owner.session.reports
+    delayed = []
+
+    def delay_terminal():
+        for report in reports():
+            if report.order_id == order_id and report.kind.value == "cancel":
+                delayed.append(report)
+            else:
+                yield report
+
+    monkeypatch.setattr(owner.session, "reports", delay_terminal)
+    owner.cancel_order(order_id, reason="test", at=datetime(2025, 1, 3, 19))
+    run(4, 1)
+    account = snapshots[-1]
+    assert account.positions[0].quantity == 1
+    assert account.pending_orders[0].filled_quantity == 1
+    assert account.pending_cancellations == (order_id,)
+    assert (account.net_equity, account.occupied_margin, account.frozen_margin) == (
+        1000 - fee,
+        100,
+        100,
+    )
+    assert account.available_funds == 800 - 2 * fee
+    assert len(delayed) == 1
+
+    def confirm_terminal():
+        yield from delayed
+        delayed.clear()
+        yield from reports()
+
+    monkeypatch.setattr(owner.session, "reports", confirm_terminal)
+    run(5, 0)
+    account = snapshots[-1]
+    assert not account.pending_orders
+    assert not account.pending_cancellations
+    assert (account.occupied_margin, account.frozen_margin, account.available_funds) == (
+        100,
+        0,
+        900 - fee,
+    )
+
+
+@pytest.mark.parametrize(
+    ("volume", "direction", "quantity"), [(100, "SHORT", 1), (0, "LONG", 2), (1, "LONG", 1)]
+)
+def test_next_open_reversal_closes_before_opening(volume, direction, quantity):
+    host = gateway_engine(
+        initial_capital=10000,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=Costs(multiplier=1),
+        integer_lots=True,
+        gateway_inputs={"fill_timing": "next_open", "participation": 1},
+    )
+
+    def run(n, target, capacity):
+        mark = engine_bar(n, "15:00", SYMBOL, 100)
+        opening = engine_bar(n, "09:30", SYMBOL, 100).model_copy(update={"volume": capacity})
+        return host.replay_batch_day(
+            trading_date=mark.trading_date,
+            opportunities=[(SYMBOL, target, {SYMBOL}, {SYMBOL: mark})],
+            contract_bars=[{SYMBOL: opening}],
+            settlement_price={SYMBOL: 100},
+            margin_rates={SYMBOL: 0.1},
+            settlement_timestamp=datetime(2025, 1, n, 17),
+            next_open=True,
+            decision_bars_to_feed=False,
+            post_settlement_decision_times=[datetime(2025, 1, n, 18)],
+        )
+
+    run(2, 2, 100)
+    run(3, -1, 100)
+    result = run(4, -1, volume)
+    assert [(p.direction, p.quantity) for p in result.positions] == [(direction, quantity)]
+    if volume < 2:
+        assert all(fill.offset != "OPEN" for fill in result.fills)
+    else:
+        assert [(fill.offset, fill.fill_quantity) for fill in result.fills] == [
+            ("CLOSE", 2),
+            ("OPEN", 1),
+        ]
+
+
+def test_daily_opening_point_roll_gap_and_costs_are_booked_once():
+    old, new = SYMBOL, "CFFEX.IF2506"
+    host = gateway_engine(
+        initial_capital=10000,
+        multiplier=1,
+        margin_rate=0.1,
+        cost_inputs=Costs(multiplier=1, fixed_per_lot=1),
+        integer_lots=True,
+        gateway_inputs={"fill_timing": "next_open", "bar_class": "daily", "slippage_bp": 100},
+    )
+
+    def run(n, target, prices, opening_prices):
+        marks = {symbol: engine_bar(n, "15:00", symbol, price) for symbol, price in prices.items()}
+        openings = {
+            symbol: engine_bar(n, "09:30", symbol, price).model_copy(
+                update={"is_opening_point": True, "volume": 0}
+            )
+            for symbol, price in opening_prices.items()
+        }
+        return host.replay_batch_day(
+            trading_date=date(2025, 1, n),
+            opportunities=[(target, 1, {old, new}, marks)],
+            contract_bars=[openings],
+            settlement_price=prices,
+            margin_rates=dict.fromkeys(prices, 0.1),
+            settlement_timestamp=datetime(2025, 1, n, 17),
+            next_open=True,
+            decision_bars_to_feed=False,
+            post_settlement_decision_times=[datetime(2025, 1, n, 18)],
+        )
+
+    run(2, old, {old: 100, new: 120}, {})
+    first = run(3, new, {old: 100, new: 120}, {old: 100})
+    assert first.capital == pytest.approx(9998)
+    assert [(f.timestamp.hour, f.fill_price, f.fee) for f in first.fills] == [(9, 101, 1)]
+    result = run(4, new, {old: 110, new: 120}, {old: 110, new: 120})
+    assert [(f.symbol, f.offset, f.fill_price, f.fee) for f in result.fills] == [
+        (old, "CLOSE", 108.9, 1),
+        (new, "OPEN", 121.2, 1),
+    ]
+    assert result.capital == pytest.approx(10003.7)
+    assert [(p.symbol, p.quantity) for p in result.positions] == [(new, 1)]
+    assert all(f.timestamp == datetime(2025, 1, 4, 9, 30) for f in result.fills)
+
+
+def test_daily_next_open_gateway_rejects_participation_capacity():
+    with pytest.raises(ValueError, match="participation requires trustworthy opening volume"):
+        gateway_engine(
+            initial_capital=1000,
+            multiplier=1,
+            margin_rate=0.1,
+            cost_inputs=Costs(multiplier=1),
+            gateway_inputs={"fill_timing": "next_open", "bar_class": "daily", "participation": 1},
+        )
+
+
 def test_post_settlement_decision_sizes_from_settled_equity():
     host = gateway_engine(
         initial_capital=1000,

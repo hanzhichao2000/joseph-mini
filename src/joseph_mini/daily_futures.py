@@ -6,6 +6,7 @@ from collections.abc import Generator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import ExitStack, closing
 from datetime import UTC, date, datetime, time, timedelta
+from enum import Enum
 from heapq import merge
 from math import isclose
 from typing import Any
@@ -17,12 +18,19 @@ from joseph_dal.preflight import PreflightResult
 from joseph_dal.streaming import ScopedRevision, Stream, open_stream
 from joseph_dal.verify import AdmittedRevision
 
-from joseph_mini.as_of import _instant, _visible_row
-from joseph_mini.capabilities import FUTURE_BAR, FUTURES_OPEN
+from joseph_mini.as_of import _field_clocks, _instant, _visible_row
+from joseph_mini.capabilities import EXECUTION_TERMS, FUTURE_BAR, FUTURES_OPEN
 from joseph_mini.trading.session_clock import PhysicalSession
 
 _MARKET_ZONE = ZoneInfo("Asia/Shanghai")
 _FUTURES_VENUES = {"CFFEX", "SHFE", "DCE", "CZCE", "INE", "GFEX"}
+
+
+class _ExecutionPoint(Enum):
+    """Host-only marker added after opening and closing observations are admitted."""
+
+    OPEN = "open"
+    VALUATION = "valuation"
 
 
 def _first_admitted_event(
@@ -56,9 +64,9 @@ def _is_daily_clock_stream(result: PreflightResult, capability: str) -> bool:
             "volume",
             "open_interest",
             "settle",
-            "maturity_date",
         }
         <= row.keys()
+        and ("maturity_date" in row or capability == FUTURE_BAR)
     )
 
 
@@ -98,11 +106,21 @@ def contract_day_bar(
     except (KeyError, TypeError, ValueError) as exc:
         raise BatchError(f"missing or invalid daily row for {symbol} on {day}") from exc
     if execution_close:
-        visible = _visible_row(row, bar.end, True)
+        try:
+            visible = _visible_row(row, bar.end, True)
+        except ValueError as exc:
+            raise BatchError(
+                f"daily bar unavailable at close for {symbol} on {day}: {exc}"
+            ) from exc
+        availability = _field_clocks(visible) if visible is not None else None
         if (
             visible is None
             or not {"open", "high", "low", "close", "volume", "open_interest"} <= visible.keys()
             or ("extra" in row and "extra" not in visible)
+            or (
+                "availability" in visible
+                and (not isinstance(availability, Mapping) or "close" not in availability)
+            )
         ):
             raise BatchError(f"daily bar unavailable at close for {symbol} on {day}")
     return bar
@@ -139,7 +157,7 @@ def _daily_bar_row(bar: Any, stamp: datetime, cell: CoverageCell) -> dict[str, A
         "open_interest": bar.open_interest,
         "extra": dict(bar.extra),
     }
-    for key in ("known_at", "availability"):
+    for key in ("known_at", "availability", "field_known_at"):
         if key in bar.extra:
             row[key] = bar.extra[key]
     return row
@@ -249,6 +267,12 @@ def contract_day_execution_events(
             "subject": cell.symbol,
             "symbol": bar.symbol,
             "timestamp": observed.isoformat(),
+            **({"settle": row["settle"]} if "settle" in row and confirmation is None else {}),
+            **(
+                {"field_known_at": dict(row["field_known_at"])}
+                if isinstance(row.get("field_known_at"), Mapping)
+                else {}
+            ),
             "known_at": row["known_at"],
             "start": bar.start.isoformat(),
             "open": bar.open,
@@ -326,7 +350,12 @@ OPEN_CAPABILITY = FUTURES_OPEN
 
 
 def execution_points(
-    day: Any, symbol: str, daily: list[Any], opens: list[tuple[datetime, Any]]
+    day: Any,
+    symbol: str,
+    daily: list[Any],
+    opens: list[tuple[datetime, Any]],
+    *,
+    settled_open: bool = False,
 ) -> list[dict[str, Any]]:
     """Validate an independently admitted opening observation and a daily close."""
     from math import isfinite
@@ -367,7 +396,27 @@ def execution_points(
             or capacity <= 0
         ):
             raise ValueError("invalid independent opening observation")
+        visible = _visible_row(observation, stamp, True)
+        required_open = {"price", "capacity", "session_open", "tradable"}
+        availability = _field_clocks(visible) if visible is not None else None
+        if (
+            visible is None
+            or not required_open <= visible.keys()
+            or (
+                "availability" in visible
+                and (
+                    not isinstance(availability, Mapping)
+                    or not required_open <= availability.keys()
+                )
+            )
+        ):
+            raise ValueError("independent opening fields unavailable at open")
         close = closed["close"]
+        clocks = _field_clocks(closed)
+        if clocks is not None and "close" in clocks:
+            published = _instant(clocks["close"])
+            if published is None or published > end:
+                raise ValueError("daily close unavailable at close")
         if (
             isinstance(close, bool)
             or not isinstance(close, (int, float))
@@ -393,7 +442,17 @@ def execution_points(
             "_point_observation": True,
         }
 
-    return [point(stamp, float(price), float(capacity)), point(end, float(close), 0.0)]
+    opening_point = point(stamp, float(price), 0.0 if settled_open else float(capacity))
+    closing_point = point(end, float(close), 0.0)
+    if settled_open:
+        opening_point["opening_capacity"] = float(capacity)
+        opening_point["_trusted_execution_point"] = _ExecutionPoint.OPEN
+        closing_point["_trusted_execution_point"] = _ExecutionPoint.VALUATION
+    # Settlement is a separately published observation, never opening evidence.
+    for field in ("known_at", "availability", "field_known_at", "settle"):
+        if field in closed:
+            closing_point[field] = closed[field]
+    return [opening_point, closing_point]
 
 
 def validate_fixed_contract(symbol: str, product: str) -> None:
@@ -667,12 +726,21 @@ def fixed_instrument_points(
     clock: str = FUTURE_BAR,
     windows: tuple[PhysicalSession, ...] | None = None,
     confirmation: datetime | None = None,
+    *,
+    settled_open: bool = False,
 ) -> list[Any]:
     return [
         point
         for symbol in instruments
         for point in fixed_execution_points(
-            inputs, day, symbol, daily_close, clock, windows, confirmation
+            inputs,
+            day,
+            symbol,
+            daily_close,
+            clock,
+            windows,
+            confirmation,
+            settled_open=settled_open,
         )
     ]
 
@@ -701,6 +769,8 @@ def fixed_execution_points(
     clock: str = FUTURE_BAR,
     windows: tuple[PhysicalSession, ...] | None = None,
     confirmation: datetime | None = None,
+    *,
+    settled_open: bool = False,
 ) -> list[tuple[datetime, Any]]:
     """Read the preplanned physical execution observations for a fixed instrument."""
     from joseph_mini.batch import BatchError, _weight_events, _window_provenance
@@ -734,10 +804,11 @@ def fixed_execution_points(
         )
     ):
         opens = list(stream)
-    return [
-        (datetime.fromisoformat(row["timestamp"]), row)
-        for row in execution_points(day, symbol, daily, opens)
-    ]
+    try:
+        points = execution_points(day, symbol, daily, opens, settled_open=settled_open)
+    except ValueError as exc:
+        raise BatchError(f"invalid opening evidence for {symbol} on {day}: {exc}") from exc
+    return [(datetime.fromisoformat(row["timestamp"]), row) for row in points]
 
 
 def close_execution_point(daily: list[Any], symbol: str) -> tuple[datetime, Any]:
@@ -783,6 +854,7 @@ def dynamic_execution_points(
     *,
     daily_close: bool = False,
     contract_day: bool = False,
+    settled_open: bool = False,
     windows: tuple[PhysicalSession, ...] | None = None,
     clock: str = FUTURE_BAR,
 ) -> list[tuple[datetime, Any]]:
@@ -848,9 +920,16 @@ def dynamic_execution_points(
                 point["known_at"] = known.isoformat()
             stamped.append((at, point))
         else:
-            points = execution_points(
-                day, symbol, _native_daily_points(daily), rows[OPEN_CAPABILITY]
-            )
+            try:
+                points = execution_points(
+                    day,
+                    symbol,
+                    _native_daily_points(daily),
+                    rows[OPEN_CAPABILITY],
+                    settled_open=settled_open,
+                )
+            except ValueError as exc:
+                raise BatchError(f"invalid opening evidence for {symbol} on {day}: {exc}") from exc
             stamped.extend((datetime.fromisoformat(row["timestamp"]), row) for row in points)
     return stamped
 
@@ -893,8 +972,12 @@ def post_close_resize_callback(replay: Any, plan: Any, day: date) -> Any:
     return resize
 
 
-def post_close_engine_options(replay: Any, plan: Any, day: date) -> dict[str, Any]:
+def post_close_engine_options(
+    replay: Any, plan: Any, day: date, settled_sizing: Any = None
+) -> dict[str, Any]:
     """Supply the engine's explicit post-settlement timing and sizing contract."""
+    from joseph_mini.portfolio import settled_resize_callback
+
     return {
         "funding_timestamp": min(
             (bar.timestamp for group in plan.bars for bar in group.values()),
@@ -902,7 +985,11 @@ def post_close_engine_options(replay: Any, plan: Any, day: date) -> dict[str, An
         ),
         "post_settlement_decision_times": plan.decision_times,
         "post_settlement_margin_rates": plan.post_settlement_margin_rates,
-        "post_settlement_resize_target": post_close_resize_callback(replay, plan, day),
+        "post_settlement_resize_target": (
+            post_close_resize_callback(replay, plan, day)
+            if settled_sizing is None
+            else settled_resize_callback(replay, plan, day, settled_sizing)
+        ),
     }
 
 
@@ -924,7 +1011,9 @@ def plan_execution_inputs(
 
     timing = getattr(strategy, "decision_timing", "next_open")
     confirmations = getattr(config, "close_confirmation_cutoffs", None)
-    if confirmations is not None or getattr(config.dal, "memory_future_bars", False):
+    if confirmations is not None or getattr(
+        getattr(config, "dal", None), "memory_future_bars", False
+    ):
         if (
             timing != "next_close"
             or uses_selector
@@ -948,7 +1037,10 @@ def plan_execution_inputs(
                     for stamp in confirmations.values()
                 ):
                     raise BatchError("post_close_time must match close_confirmation_cutoffs")
-    if config.gateway != DEFAULT_BAR_GATEWAY:
+    settled_open = timing == "next_open" and EXECUTION_TERMS in getattr(
+        getattr(config, "dal", None), "sources", {}
+    )
+    if not settled_open and config.gateway != DEFAULT_BAR_GATEWAY:
         raise BatchError(f"daily {timing} requires {DEFAULT_BAR_GATEWAY}")
 
     participation = config.trading_gateway.params.get("participation")
@@ -958,6 +1050,30 @@ def plan_execution_inputs(
         or not 0 < participation <= 1
     ):
         raise BatchError(f"daily {timing} requires gateway participation in (0, 1]")
+    if settled_open:
+        from joseph_mini.batch_replay import gateway_execution_params
+
+        for day in sessions:
+            stamps = [
+                getattr(config, name, None)
+                for name in ("session_close", "settlement_cutoffs", "decision_cutoffs")
+            ]
+            if any(mapping is None or day not in mapping for mapping in stamps):
+                raise BatchError(f"daily next_open requires explicit clocks on {day}")
+            close, settlement, decision = (
+                mapping[day] for mapping in stamps if mapping is not None
+            )
+            if any(stamp.utcoffset() is None for stamp in (close, settlement, decision)) or not (
+                close < settlement <= decision
+            ):
+                raise BatchError(f"invalid daily next_open clock order on {day}")
+        if not config.dal.sources.get(OPEN_CAPABILITY):
+            raise BatchError(f"configure sources for {OPEN_CAPABILITY}")
+        if "bar_class" in config.trading_gateway.params:
+            raise BatchError("opening execution class must be established by the host")
+        resolved = gateway_execution_params(config, "opening_point")
+        if resolved.get("fill_timing") != "next_open":
+            raise BatchError("daily next_open requires a next_open gateway")
     instruments = _instruments(strategy)
     # An extra observation-only row would invoke an unconfirmed second decision.
     if (confirmations is not None or getattr(config.dal, "memory_future_bars", False)) and (

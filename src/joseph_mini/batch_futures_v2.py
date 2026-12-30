@@ -23,6 +23,7 @@ from joseph_mini.capabilities import (
     FUTURE_BAR,
     FUTURE_BAR_MINUTE,
     FUTURE_CONTRACT_CATALOG,
+    FUTURES_OPEN,
 )
 from joseph_mini.futures_terms import FuturesTerms, next_open_bar_end
 
@@ -46,6 +47,11 @@ def validate_strategy(config: BatchConfig, strategy: Any, declaration: Any, timi
         or (
             not is_host
             and (len(names) != 1 or callable(getattr(strategy, "decide_composite", None)))
+            and not (
+                timing == "next_open"
+                and declaration.clock == FUTURE_BAR
+                and callable(getattr(strategy, "build_composite_targets", None))
+            )
         )
     ):
         raise BatchError(
@@ -58,7 +64,15 @@ def validate_strategy(config: BatchConfig, strategy: Any, declaration: Any, timi
         ):
             raise BatchError("daily next_close requires future-bar and an explicit daily gateway")
     elif declaration.clock == FUTURE_BAR:
-        raise BatchError("futures execution requires an intraday decision clock")
+        if timing != "next_open":
+            raise BatchError("futures execution requires an intraday decision clock")
+        if any(
+            getattr(config, name, None) is None
+            for name in ("decision_cutoffs", "settlement_cutoffs", "session_close")
+        ):
+            raise BatchError("daily next_open requires explicit clocks")
+        if not config.dal.sources.get(FUTURES_OPEN):
+            raise BatchError(f"configure sources for {FUTURES_OPEN}")
     if CONTRACT_OBSERVATION in config.dal.sources:
         raise BatchError(
             "futures execution uses future-bar instead of contract-observation; "
@@ -153,6 +167,61 @@ def _host_opening_cutoffs(
     if missing := cells - seen:
         cell = min(missing, key=lambda item: (item.day, item.symbol))
         raise BatchError(f"missing opening bar for {cell.symbol} on {cell.day}")
+    return opens
+
+
+def _daily_opening_cutoffs(
+    planned: Any,
+    state: AdmissionState,
+    work_dir: Path,
+    cache_dir: Path | None,
+    physical: Mapping[date, set[str]],
+) -> dict[tuple[date, str], datetime]:
+    """Use the independent opening observation for each physical execution leg."""
+    from joseph_mini.batch import _merged_events
+
+    cells = {
+        CoverageCell(FUTURES_OPEN, day, symbol)
+        for day, symbols in physical.items()
+        for symbol in symbols
+    }
+    if not cells:
+        return {}
+    _, admitted = state.admit_cached(
+        FUTURES_OPEN,
+        cells,
+        work_dir=work_dir / "opening-points",
+        cache_dir=cache_dir,
+        allow_manifest_subset=True,
+    )
+    opens: dict[tuple[date, str], datetime] = {}
+    with closing(_merged_events(FUTURES_OPEN, admitted, cells)) as stream:
+        for emitted, row in stream:
+            try:
+                day = date.fromisoformat(str(row["day"]))
+                symbol = row["symbol"]
+                stamp = datetime.fromisoformat(row["timestamp"])
+                known = datetime.fromisoformat(row["known_at"])
+                session_open = datetime.fromisoformat(row["session_open"])
+                if (
+                    CoverageCell(FUTURES_OPEN, day, symbol) not in cells
+                    or row.get("subject") != symbol
+                    or stamp.utcoffset() is None
+                    or known.utcoffset() is None
+                    or session_open.utcoffset() is None
+                    or emitted != stamp
+                    or session_open != stamp
+                    or known > stamp
+                    or (day, symbol) in opens
+                ):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError) as exc:
+                raise BatchError("invalid independent opening clock") from exc
+            opens[(day, symbol)] = stamp
+    expected = {(day, symbol) for day, symbols in physical.items() for symbol in symbols}
+    if missing := expected - opens.keys():
+        day, symbol = min(missing)
+        raise BatchError(f"missing independent opening clock for {symbol} on {day}")
     return opens
 
 
@@ -256,14 +325,27 @@ class _HostMemberTerms(FuturesTerms):
             return
         if cutoff.utcoffset() is None:
             raise BatchError(f"missing decision clock for futures terms on {day}")
-        opens = _host_opening_cutoffs(
-            self.planned,
-            self.state,
-            self.work_dir / day.isoformat(),
-            self.cache_dir,
-            {day},
-            {day: symbols},
-            decisions={day: cutoff},
+        opens = (
+            _daily_opening_cutoffs(
+                self.planned,
+                self.state,
+                self.work_dir / day.isoformat(),
+                self.cache_dir,
+                {day: symbols},
+            )
+            if getattr(self.planned, "daily_clock", False)
+            and self.planned.settings.timing == "next_open"
+            else {}
+            if getattr(self.planned, "daily_clock", False)
+            else _host_opening_cutoffs(
+                self.planned,
+                self.state,
+                self.work_dir / day.isoformat(),
+                self.cache_dir,
+                {day},
+                {day: symbols},
+                decisions={day: cutoff},
+            )
         )
         if any(stamp > cutoff for stamp in opens.values()):
             raise BatchError(f"opening bar is later than the decision clock on {day}")
@@ -377,13 +459,17 @@ def admit_terms(
         return _HostMemberTerms(planned, margin_class, state, work_dir, cache_dir, provenance)
     strategy = planned.strategy
     opens = (
-        (
-            _host_opening_cutoffs(planned, state, work_dir, cache_dir, days)
-            if isinstance(planned.strategy, FuturesHost)
-            else _overnight_opens(planned, state, work_dir, cache_dir, days)
+        {}
+        if getattr(planned, "daily_clock", False)
+        else (
+            (
+                _host_opening_cutoffs(planned, state, work_dir, cache_dir, days)
+                if isinstance(planned.strategy, FuturesHost)
+                else _overnight_opens(planned, state, work_dir, cache_dir, days)
+            )
+            if planned.declaration is not None
+            else {day: at for day, at in cutoffs.items() if at is not None}
         )
-        if planned.declaration is not None
-        else {day: at for day, at in cutoffs.items() if at is not None}
     )
     if planned.declaration is None:
         primary = getattr(strategy, "primary_instrument", None)
@@ -401,6 +487,10 @@ def admit_terms(
         )
     else:
         symbols = instruments(strategy)
+    if getattr(planned, "daily_clock", False) and planned.settings.timing == "next_open":
+        # Selector legs are bound after resolution, including outstanding obligations.
+        physical = {day: {name for name in symbols if not is_selector(name)} for day in days}
+        opens = _daily_opening_cutoffs(planned, state, work_dir, cache_dir, physical)
     by_product: dict[str, tuple[str, ...]] = {}
     for symbol in symbols:
         product = (

@@ -14,7 +14,14 @@ from datetime import UTC, date, datetime, timedelta
 from joseph_dal import CoverageCell
 from joseph_dal.preflight import PreflightResult
 
-from joseph_mini.as_of import AsOfView, _instant, _ParsedRow, _trading_day, _visible_parsed
+from joseph_mini.as_of import (
+    AsOfView,
+    _field_clocks,
+    _instant,
+    _ParsedRow,
+    _trading_day,
+    _visible_parsed,
+)
 from joseph_mini.as_of import validate_decision_rows as _validate_decision_rows
 from joseph_mini.batch import _merged_events
 
@@ -150,7 +157,7 @@ def _admit_incremental_clock(
             known = _instant(row.get("known_at"))
             if known is None or known > clock:
                 raise ValueError("clock row is missing or late")
-            availability = row.get("availability")
+            availability = _field_clocks(row)
             if availability is None:
                 availability = {}
             if not isinstance(availability, Mapping):
@@ -158,7 +165,7 @@ def _admit_incremental_clock(
             for name in fields:
                 if name not in row or row[name] is None:
                     raise ValueError("required signal field missing")
-                if "availability" in row:
+                if "availability" in row or name in availability:
                     visible = _instant(availability.get(name))
                     if visible is None or visible > clock:
                         raise ValueError(

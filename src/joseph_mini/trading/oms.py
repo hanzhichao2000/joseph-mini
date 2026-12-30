@@ -32,6 +32,7 @@ class OrderSnapshot:
     submitted_at: datetime | None = None
     filled_at: datetime | None = None
     placed_at: datetime | None = None
+    terminal_at: datetime | None = None
 
 
 class OrderManager:

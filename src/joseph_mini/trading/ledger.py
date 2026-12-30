@@ -4,9 +4,23 @@ from copy import copy
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
-from math import isfinite
+from fractions import Fraction
+from math import inf, isfinite, nextafter
 
 from pydantic import BaseModel, Field
+
+
+def checked_floor_float(value: Fraction) -> float:
+    """Convert an exact amount without overstating its decimal value."""
+    result = float(value)
+    if isfinite(result) and Fraction(str(result)) > value:
+        return nextafter(result, -inf)
+    return result
+
+
+def checked_fraction_text(value: Fraction) -> str:
+    """Canonical signed numerator and positive denominator, including zero."""
+    return f"{value.numerator}/{value.denominator}"
 
 
 class EntryType(StrEnum):
@@ -38,6 +52,7 @@ class LedgerStore:
             raise ValueError("Initial capital must be finite and nonnegative")
         self._entries: list[LedgerEntry] = []
         self._balance: float = 0.0
+        self._checked_balance: Fraction | None = None
         self._seq = 0
         self._last_ts = init_timestamp or datetime.min
         self._append_internal(
@@ -47,7 +62,7 @@ class LedgerStore:
     def append(
         self,
         entry_type: EntryType,
-        amount: float | Decimal,
+        amount: float | Decimal | Fraction,
         *,
         source_id: str | None = None,
         symbol: str | None = None,
@@ -68,6 +83,20 @@ class LedgerStore:
     def balance(self) -> float:
         return self._balance
 
+    def enable_checked_precision(self) -> None:
+        """Retain exact decimal inputs for a checked account across day forks."""
+        if self._checked_balance is None:
+            self._checked_balance = Fraction(str(self._balance))
+
+    @property
+    def checked_precision(self) -> bool:
+        return self._checked_balance is not None
+
+    def checked_balance(self) -> Fraction:
+        if self._checked_balance is None:
+            raise ValueError("checked ledger precision is unavailable")
+        return self._checked_balance
+
     def entries(self) -> list[LedgerEntry]:
         return list(self._entries)
 
@@ -78,9 +107,11 @@ class LedgerStore:
         return [entry for entry in self._entries if start <= entry.timestamp <= end]
 
     def reset(self, *, timestamp: datetime | None = None) -> None:
-        carry = self._balance
+        carry = self._checked_balance if self._checked_balance is not None else self._balance
         self._entries.clear()
         self._balance = 0.0
+        if self._checked_balance is not None:
+            self._checked_balance = Fraction(0)
         self._append_internal(
             EntryType.INIT,
             carry,
@@ -91,7 +122,7 @@ class LedgerStore:
     def _append_internal(
         self,
         entry_type: EntryType,
-        amount: float | Decimal,
+        amount: float | Decimal | Fraction,
         source_id: str | None = None,
         symbol: str | None = None,
         strategy_id: str | None = None,
@@ -99,7 +130,10 @@ class LedgerStore:
         timestamp: datetime | None = None,
     ) -> LedgerEntry:
         self._seq += 1
-        if isinstance(amount, Decimal):
+        if self._checked_balance is not None:
+            self._checked_balance += Fraction(str(amount))
+            self._balance = checked_floor_float(self._checked_balance)
+        elif isinstance(amount, Decimal):
             self._balance = float(Decimal(str(self._balance)) + amount)
         else:
             self._balance += amount

@@ -1,9 +1,12 @@
 from collections.abc import Iterator, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import date, datetime
+from hashlib import sha256
 from types import MappingProxyType
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, cast, runtime_checkable
 
+import rfc8785
 from joseph_api.execution import (
     ExecutionReport,
     LogicalOrder,
@@ -14,10 +17,17 @@ from joseph_api.execution import (
 
 OWNER_ENTRY_POINT_GROUP = "joseph_oms.owners"
 OWNER_FEATURES = frozenset({"stepping", "deadline-cancel", "bar", "tick"})
-BATCH_OWNER_FEATURES = frozenset({"direct-quantity", "weight-target"})
+BATCH_OWNER_FEATURES = frozenset({"direct-quantity", "weight-target", "tick"})
 ALGO_FEATURES = frozenset({"single-physical", "split", "gap-fill"})
 LogicalOrderStatus = Literal["PENDING", "ACCEPTED", "PARTIAL", "FILLED", "CANCELLED", "REJECTED"]
 PlanningTrigger = Literal["decision", "wakeup", "delta"]
+ReportPrefixEntry = tuple[str, str]
+
+
+def report_prefix_entry(report: ExecutionReport) -> ReportPrefixEntry:
+    """Encode one delivery, including duplicates, as ID and canonical content digest."""
+    payload = report.model_dump(mode="json", exclude_none=False)
+    return report.report_id, sha256(rfc8785.dumps(cast(Any, payload))).hexdigest()
 
 
 @runtime_checkable
@@ -126,6 +136,25 @@ class StepResult:
     placed: tuple[OrderPlacement, ...] = ()
 
 
+@runtime_checkable
+class CoherentRiskOwner(Protocol):
+    coherent_risk: bool
+
+    def reconcile_reports(self, *, at: datetime, marks: Mapping[str, float]) -> StepResult: ...
+
+    def report_progress(
+        self,
+    ) -> tuple[tuple[ReportPrefixEntry, ...] | None, tuple[str, ...]]: ...
+
+    def dispatch_guard(
+        self,
+        commands: tuple[OrderCommand, ...],
+        *,
+        at: datetime,
+        linked_kwargs: Mapping[str, Any] | None = None,
+    ) -> AbstractContextManager[None]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class WeightTarget:
     opportunity_index: int
@@ -163,6 +192,8 @@ class BatchContractEconomics:
     margin_rate_short: float
     opening_fee_rate: float
     opening_fee_fixed_per_lot: float
+    margin_group: str | None = None
+    known_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,9 +206,67 @@ class BatchAccountSnapshot:
         object.__setattr__(self, "economics", MappingProxyType(dict(self.economics)))
 
 
+@dataclass(frozen=True, slots=True)
+class BatchRiskMark:
+    price: float
+    source_time: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class BatchRiskLeg:
+    symbol: str
+    direction: Literal["LONG", "SHORT"]
+    quantity: float
+    today_quantity: float
+    yesterday_quantity: float
+    average_price: float
+    mark: float
+    mark_time: datetime
+    booked_margin: float
+    current_margin: float
+    unrealized_pnl: float
+    margin_group: str
+    unrealized_pnl_exact: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BatchRiskProjection:
+    """Host facts only; an absent report watermark cannot authorize new risk."""
+
+    schema_version: int
+    account_id: str
+    session_id: str | None
+    fee_revision: str | None
+    fee_window_start: datetime | None
+    fee_window_end: datetime | None
+    binding_generation: str
+    cutoff: datetime
+    ledger_revision: str
+    valuation_revision: str
+    processed_fill_ids: tuple[str, ...]
+    report_watermark: tuple[ReportPrefixEntry, ...] | None
+    cash_balance: float
+    margin_basis: str
+    legs: tuple[BatchRiskLeg, ...]
+    economics: Mapping[str, BatchContractEconomics]
+    marks: Mapping[str, BatchRiskMark]
+    cash_balance_exact: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "economics", MappingProxyType(dict(self.economics)))
+        object.__setattr__(self, "marks", MappingProxyType(dict(self.marks)))
+
+
 @runtime_checkable
 class BatchAccountView(Protocol):
     def snapshot(self, at: datetime) -> BatchAccountSnapshot: ...
+
+
+@runtime_checkable
+class BatchRiskProjectionView(Protocol):
+    def risk_projection(
+        self, at: datetime, *, symbols: tuple[str, ...] = ()
+    ) -> BatchRiskProjection: ...
 
 
 @runtime_checkable

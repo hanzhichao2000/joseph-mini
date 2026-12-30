@@ -580,3 +580,32 @@ def test_unknown_session_validates_a_later_observed_class():
     guard = ExecutionInputGuard((None, 5), validate_class=reject_minute)
     with pytest.raises(BatchError, match="invalid trading gateway execution"):
         guard.check(("minute", 5))
+
+
+def test_scheduler_forwards_settled_callback() -> None:
+    from datetime import date, datetime
+    from typing import cast
+
+    from joseph_mini.batch_replay import Engine, EngineDay, ReplayDay, ReplayScheduler
+
+    class RecordingEngine:
+        def replay_batch_day(self, **kwargs: Any) -> Any:
+            assert kwargs["on_settled"] is callback
+            assert kwargs["post_settlement_decision_times"] == [stamp]
+            return sentinel
+
+    stamp = datetime(2026, 1, 2, 16)
+    sentinel = object()
+
+    def callback(account: Any) -> None:
+        pass
+
+    plan = ReplayDay((), {}, {}, {}, stamp)
+    request = EngineDay(
+        trading_date=date(2026, 1, 2),
+        plan=plan,
+        finalize=False,
+        on_settled=callback,
+        post_settlement_decision_times=[stamp],
+    )
+    assert ReplayScheduler(cast(Engine, RecordingEngine()), {}, {}).run_day(request) is sentinel

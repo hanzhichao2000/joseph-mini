@@ -16,6 +16,7 @@ from joseph_dal.preflight import PreflightResult
 
 from joseph_mini.as_of import (
     AsOfView,
+    _field_clocks,
     _instant,
     _ParsedRow,
     _trading_day,
@@ -47,6 +48,7 @@ class _WeightInputs:
     security: SecurityMarket | None = None
     minute_interval: int = FUTURE_BAR_MINUTE_INTERVAL
     fixed_daily_symbols: frozenset[str] = frozenset()
+    settled_open: bool = False
 
 
 def _window_days(day: date, calendar: tuple[date, ...], lookback: int) -> tuple[date, ...]:
@@ -80,7 +82,7 @@ class _ParsedWindow:
                     raise BatchError(f"capability {capability!r} requires named observation rows")
                 _validate_decision_rows(capability, (row,))
                 day = _trading_day(row.get("day"), capability)
-                availability = row.get("availability")
+                availability = _field_clocks(row)
                 clocks = (
                     tuple((key, _instant(value)) for key, value in availability.items())
                     if isinstance(availability, Mapping)
@@ -228,13 +230,24 @@ def _weight_view(
             for index, (arrival, row) in enumerate(events[capability]):
                 if (
                     capability == CONTRACT_DAY
-                    and inputs.fixed_daily_symbols
+                    and (inputs.fixed_daily_symbols or inputs.settled_open)
                     and ("field_known_at" in row or "availability" in row)
                 ):
                     from joseph_mini.daily_futures import fixed_decision_row, physical_bar_cell
 
                     cell = physical_bar_cell(row)
-                    if cell not in selected or cell.symbol not in inputs.fixed_daily_symbols:
+                    # A selector can request a fixed observation independently of today's target.
+                    # Project only physical keys admitted for this exact day and symbol.
+                    if (
+                        inputs.settled_open
+                        and isinstance(row.get("product"), str)
+                        and row.get("subject") == row.get("product")
+                        and CoverageCell(capability, cell.day, row.get("product")) in selected
+                    ):
+                        continue
+                    if cell not in selected or (
+                        inputs.fixed_daily_symbols and cell.symbol not in inputs.fixed_daily_symbols
+                    ):
                         raise BatchError("physical future-bar does not match an admitted contract")
                     events[capability][index] = arrival, fixed_decision_row(row, arrival)
                 elif "availability" in row and "subject" in row:
@@ -260,6 +273,8 @@ def _weight_decisions(
     verified_clock: str | None = None,
     views: dict[datetime, AsOfView] | None = None,
     selection_history: list[Any] | None = None,
+    *,
+    settled: bool = False,
 ) -> WeightDecision:
     from joseph_mini import batch as batch_module
 
@@ -267,9 +282,14 @@ def _weight_decisions(
     if selection_history is not None:
         object.__setattr__(view, "_selection_history", tuple(selection_history))
     recorded = len(getattr(strategy, "decisions", ()))
-    decision = batch_module._call_weight_decision(strategy, stamp, view)
+    if settled:
+        if views is None:
+            raise BatchError("settled decisions require a retained decision view")
+        decision = WeightDecision(stamp, tuple((product, 0.0) for product in strategy.products))
+    else:
+        decision = batch_module._call_weight_decision(strategy, stamp, view)
     evidence_hook = getattr(strategy, "selection_evidence", None)
-    if callable(evidence_hook):
+    if callable(evidence_hook) and not settled:
         inputs.selector_evidence[stamp] = _read_selection_evidence(strategy, stamp, view)
         _record_selection_evidence(strategy, recorded, inputs.selector_evidence[stamp])
     if views is not None:

@@ -1,5 +1,5 @@
 import re
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
@@ -7,7 +7,8 @@ from decimal import Decimal
 from fractions import Fraction
 from itertools import groupby
 from math import isfinite
-from typing import Any, Protocol
+from types import MappingProxyType
+from typing import Any, Protocol, cast
 
 import joseph_exec
 from joseph_api.execution import (
@@ -20,11 +21,19 @@ from joseph_api.execution import (
 )
 from joseph_trading_gw import GatewaySession
 
-from joseph_mini.oms import WeightAdmission, WeightTarget, WeightTargetOwner, open_order_owner
+from joseph_mini.oms import (
+    BatchRiskMark,
+    WeightAdmission,
+    WeightTarget,
+    WeightTargetOwner,
+    open_order_owner,
+)
+from joseph_mini.oms.host import preflight_checked_owner
 from joseph_mini.oms.protocols import (
     AdmissionResult,
     LogicalOrderSummary,
     OrderOwner,
+    PhysicalRefusal,
     PlanningState,
     PlanningTrigger,
     PlanResult,
@@ -32,6 +41,7 @@ from joseph_mini.oms.protocols import (
 )
 from joseph_mini.trading.accounting import FuturesFillAccounting
 from joseph_mini.trading.batch_account import MiniBatchAccountView
+from joseph_mini.trading.checked_session import _CountingSession
 from joseph_mini.trading.day_context import (
     AllocationRequest,
     FillAllocation,
@@ -40,7 +50,14 @@ from joseph_mini.trading.day_context import (
     opening_margin,
 )
 from joseph_mini.trading.economics import AccountMarginBasis, account_collateral_margin
+from joseph_mini.trading.frozen_fees import FrozenFeeBinding
 from joseph_mini.trading.gateway_feed import GatewayFeed
+from joseph_mini.trading.intraday_driver import (
+    IntradayReplayPort,
+    IntradayVisibleFill,
+    IntradayVisibleSnapshot,
+)
+from joseph_mini.trading.intraday_policy import check_risk_terms, freeze_risk_terms
 from joseph_mini.trading.ledger import EntryType, LedgerEntry, LedgerStore
 from joseph_mini.trading.models import Bar, Fill, Order, Position, require_fixed_quantity
 from joseph_mini.trading.oms import OrderSnapshot, OrderStatus
@@ -63,6 +80,8 @@ __all__ = [
     "IntradayContext",
     "ObservedFill",
     "OrderAction",
+    "SettledAccount",
+    "SettledPosition",
     "TargetCallback",
     "TradingDayEngine",
     "opening_margin",
@@ -180,96 +199,6 @@ class _ExecutionPlanningPort:
         return PlanResult(tuple(children))
 
 
-class _CountingSession:
-    """The gateway session with a count of what was asked of it and of what it reported."""
-
-    def __init__(self, session: GatewaySession) -> None:
-        self._session = session
-        self.calls = 0
-        self.reports_seen = 0
-        self.hold_until: datetime | None = None
-        self._held: list[tuple[datetime, OrderCommand]] = []
-
-    def submit(self, command: OrderCommand) -> None:
-        self.calls += 1
-        if self.hold_until is not None:
-            # Admitted now, handed to the gateway only once ``release`` is reached.
-            self._held.append((self.hold_until, command))
-            return
-        self._session.submit(command)
-
-    def submit_linked_open(self, sell: OrderCommand, buy: OrderCommand, **kwargs: Any) -> None:
-        if self.hold_until is not None:
-            raise ValueError("a linked pair cannot be deferred")
-        self.calls += 2
-        submit_pair = getattr(self._session, "submit_linked_open", None)
-        if not callable(submit_pair):
-            raise TypeError("missing linked gateway")
-        submit_pair(sell, buy, **kwargs)
-
-    def cancel(self, order_id: str) -> None:
-        self.calls += 1
-        for item in [item for item in self._held if item[1].order_id == order_id]:
-            self._held.remove(item)
-            self._session.submit(item[1])
-        self._session.cancel(order_id)
-
-    def due(self, at: datetime) -> list[OrderCommand]:
-        """Remove and return the held commands due at ``at``."""
-        due = [command for until, command in self._held if until <= at]
-        self._held = [item for item in self._held if item[0] > at]
-        return due
-
-    def hand_over(self, command: OrderCommand) -> None:
-        self._session.submit(command)
-
-    def release(self) -> None:
-        """Hand over every command still held."""
-        held, self._held = self._held, []
-        for _, command in held:
-            self._session.submit(command)
-
-    def bind_fill_economics(self, resolver: FillAllocation | None) -> bool:
-        bind = getattr(self._session, "bind_fill_economics", None)
-        return bool(bind and bind(resolver))
-
-    def supports_purchase_review(self) -> bool:
-        check = getattr(self._session, "supports_purchase_review", None)
-        return bool(callable(check) and check() is True)
-
-    def estimate_execution_price(self, *, side: str, price: float) -> float:
-        estimator = getattr(self._session, "estimate_execution_price", None)
-        return price if estimator is None else float(estimator(side=side, price=price))
-
-    def estimate_opening_fee(
-        self, *, symbol: str, trading_day: date, at: datetime, price: float, quantity: float
-    ) -> float | None:
-        estimator = getattr(self._session, "estimate_opening_fee", None)
-        if estimator is None:
-            return None
-        result = estimator(
-            symbol=symbol, trading_day=trading_day, at=at, price=price, quantity=quantity
-        )
-        return float(result) if result is not None else None
-
-    def snapshot_estimates(
-        self, *, symbols: frozenset[str], trading_day: date, at: datetime
-    ) -> Any:
-        snapshot = getattr(self._session, "snapshot_estimates", None)
-        if callable(snapshot):
-            return snapshot(symbols=symbols, trading_day=trading_day, at=at)
-        if callable(getattr(self._session, "estimate_execution_price", None)) or callable(
-            getattr(self._session, "estimate_opening_fee", None)
-        ):
-            raise TypeError("the gateway session does not provide estimation snapshots")
-        return None
-
-    def reports(self) -> Iterator[ExecutionReport]:
-        for report in self._session.reports():
-            self.reports_seen += 1
-            yield report
-
-
 @dataclass(frozen=True, slots=True)
 class _Submit:
     """An order to submit now, with the orders that must fill before it is placed."""
@@ -280,6 +209,11 @@ class _Submit:
     decision_id: str | None = None
     leg: int = 0
     release: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ClockEnd:
+    at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,6 +273,32 @@ class ObservedFill:
     quantity: float
     price: float
     fee: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class SettledPosition:
+    symbol: str
+    direction: str
+    quantity: float
+    margin: float
+
+
+@dataclass(frozen=True, slots=True)
+class SettledAccount:
+    """Detached futures account after settlement and before this session's targets."""
+
+    trading_date: date
+    as_of: datetime
+    settled_at: datetime
+    positions: tuple[SettledPosition, ...]
+    pending_orders: tuple[OrderSnapshot, ...]
+    pending_cancellations: tuple[str, ...]
+    fills: tuple[ObservedFill, ...]
+    margin_basis: AccountMarginBasis
+    occupied_margin: float
+    frozen_margin: float
+    available_funds: float
+    net_equity: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -542,8 +502,11 @@ def replay_day(
     _overdue_distributions: Sequence[tuple[str, float]] = (),
     _decision_bars_to_feed: bool = True,
     _decision_times: Sequence[datetime] | None = None,
+    _on_settled: Callable[[SettledAccount], None] | None = None,
     _submissions: Sequence[tuple[datetime, datetime]] | None = None,
     _arrivals: Mapping[tuple[str, datetime], datetime] | None = None,
+    _admission_day: date | None = None,
+    _remaining_margin_rate: Callable[[str], MarginRate] | None = None,
     _post_settlement_rates: Mapping[str, MarginRate] | None = None,
     _bars: Sequence[Mapping[str, Bar]] | None = None,
     _economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
@@ -563,8 +526,44 @@ def replay_day(
     _lot_size: int | None = None,
     _snapshot: list[dict[str, float] | None] | None = None,
     _owner_wakeups: bool = False,
+    _account_id: str | None = None,
+    _gateway_trusted: bool = False,
+    _intraday_driver: Callable[[IntradayReplayPort], None] | None = None,
+    _intraday_start: datetime | None = None,
+    _intraday_symbols: tuple[str, ...] = (),
+    _intraday_final_window: bool = False,
+    _intraday_terms: Mapping[str, Any] | None = None,
+    _intraday_marks: dict[str, tuple[BatchRiskMark, datetime]] | None = None,
 ) -> DayResult:
     """Replay index futures with scalar or per-contract fill economics."""
+    if not isinstance(_gateway, _CountingSession):
+        _gateway = _CountingSession(_gateway)
+    if _intraday_driver is not None:
+        if (
+            _intraday_start is None
+            or _intraday_start > settlement_timestamp
+            or _intraday_start.utcoffset() is None
+            or settlement_timestamp.utcoffset() is None
+            or _intraday_start.tzinfo != settlement_timestamp.tzinfo
+            or not _intraday_symbols
+            or events
+            or _target is not None
+            or _owner_wakeups
+            or _funded
+            or not _gateway_trusted
+            or _intraday_terms is None
+        ):
+            raise ValueError("unsupported or incomplete intraday driver configuration")
+        if _gateway.calls and not _gateway._checked_tick:
+            raise ValueError("cannot select checked tick after gateway activity")
+        if _gateway._fee_binding is None:
+            raise ValueError("checked frozen fee window is unavailable")
+        _gateway._fee_binding.verify(_intraday_start)
+        _gateway._fee_binding.verify(settlement_timestamp)
+        if _intraday_final_window != (settlement_timestamp == _gateway._fee_binding.checked_end):
+            raise ValueError("checked final window does not match the admitted boundary")
+        _gateway._checked_tick = True
+        _gateway._risk_terms = _intraday_terms
     if not isfinite(initial_capital) or initial_capital < 0:
         raise ValueError("invalid economics")
     if _sizer is not None and (
@@ -582,10 +581,12 @@ def replay_day(
     if (
         _target is None
         and not events
+        and _intraday_driver is None
         and (_positions is None or not _positions.get_all_positions())
     ):
         raise ValueError("at least one event or carried position is required")
     symbols = {order.symbol for order, _ in events}
+    symbols.update(_intraday_symbols)
     if _target is not None:
         symbols.update(symbol for _, _, _, bars in _target[0] for symbol in bars)
     if _positions is not None:
@@ -689,10 +690,15 @@ def replay_day(
         if _ledger is not None
         else LedgerStore(
             initial_capital,
-            init_timestamp=events[0][1].timestamp if events else settlement_timestamp,
+            init_timestamp=events[0][1].timestamp
+            if events
+            else _intraday_start or settlement_timestamp,
         )
     )
     positions = _positions if _positions is not None else PositionManager()
+    if _gateway._checked_tick:
+        ledger.enable_checked_precision()
+        positions.enable_checked_precision()
     accounting = FuturesFillAccounting(
         ledger=ledger, position_manager=positions, margin_basis=basis, funded=_funded
     )
@@ -706,7 +712,7 @@ def replay_day(
         if _owner is not None
         else open_order_owner(
             "mini-reference",
-            session=_gateway,
+            session=_gateway.owner_port if _gateway._checked_tick else _gateway,
             planner=planner,
         )
     )
@@ -729,6 +735,14 @@ def replay_day(
         lot_size=_lot_size,
         owner_timers=_owner_wakeups,
     )
+    if _intraday_driver is not None and _intraday_marks is not None:
+        assert _intraday_start is not None
+        if any(
+            visible > _intraday_start or mark.source_time > visible
+            for mark, visible in _intraday_marks.values()
+        ):
+            raise ValueError("carried mark is not yet visible")
+        context.intraday_marks.update(_intraday_marks)
     begin_day = getattr(owner, "begin_day", None)
     allocation = FillAllocation(context, batched=begin_day is None)
     bind_economics = getattr(_gateway, "bind_fill_economics", None)
@@ -747,6 +761,7 @@ def replay_day(
     remainders: list[RemainderRecord] = []
     physical_logical_ids: dict[str, str | None] = {}
     external_orders: dict[str, OrderSnapshot] = {}
+    observed_checked_reports = set(_gateway._reports_by_id)
     settled_equity: float | None = None
 
     def resized(index: int, symbol: str, quantity: float, active: bool, pending: bool) -> float:
@@ -789,15 +804,36 @@ def replay_day(
                 submitted_at=physical.as_of,
             )
 
-    def advance(at: datetime, *, window_end: bool = False) -> None:
+    def advance(at: datetime, *, window_end: bool = False, reconcile_only: bool = False) -> None:
+        if _gateway._risk_owner is not None and not reconcile_only:
+            advance(at, reconcile_only=True)
         if _owner_touched is not None:
             _owner_touched[0] = True
-        result = owner.step(
-            at=at,
-            marks={symbol: bar.close for symbol, bar in latest.items()},
-            window_end=window_end,
-        )
-        collect_planned(at)
+        _gateway._clock = at
+        marks = {symbol: bar.close for symbol, bar in latest.items()}
+        marks.update({symbol: item[0].price for symbol, item in context.intraday_marks.items()})
+        if reconcile_only:
+            previous_drains = _gateway._report_drains
+            _gateway.begin_report_reconcile()
+            _gateway._reconciling = True
+            try:
+                result = owner.reconcile_reports(at=at, marks=marks)  # type: ignore[attr-defined]
+            except BaseException:
+                _gateway.end_report_reconcile(previous_drains, failed=True)
+                raise
+            else:
+                _gateway.end_report_reconcile(previous_drains)
+            finally:
+                _gateway._reconciling = False
+            if result.actions or result.refused:
+                raise ValueError("report reconciliation cannot schedule or publish actions")
+            if _gateway._risk_failed:
+                raise ValueError("checked gateway session has failed")
+        else:
+            result = owner.step(at=at, marks=marks, window_end=window_end)
+            collect_planned(at)
+        if _gateway._risk_owner is not None and _gateway._risk_failed:
+            raise ValueError("checked gateway session has failed")
         if is_split:
             remainders.extend(result.remainders)
             physical_logical_ids.update(
@@ -821,7 +857,22 @@ def replay_day(
             )
         describe = getattr(owner, "describe_order", None)
         metadata_by_order = {}
-        batch_new = [report for report in result.fills if report.report_id not in published_reports]
+        unique_fills: dict[str, ExecutionReport] = {}
+        for report in result.fills:
+            previous = unique_fills.setdefault(report.report_id, report)
+            if previous != report:
+                raise ValueError("conflicting returned fill identity")
+            if (
+                _gateway._risk_owner is not None
+                and _gateway._reports_by_id.get(report.report_id) != report
+            ):
+                raise ValueError("owner returned an undelivered or conflicting fill")
+        batch_new = [
+            report
+            for report in unique_fills.values()
+            if report.report_id not in published_reports
+            and report.report_id not in _gateway._booked_fills
+        ]
         if allocation.pending and len(allocation.pending) != len(batch_new):
             raise ValueError("fill count does not match gateway allocation")
         for report in batch_new:
@@ -838,7 +889,7 @@ def replay_day(
             (p.symbol, p.direction): p.quantity for p in positions.get_all_positions()
         }
         for report in result.fills:
-            if report.report_id in published_reports:
+            if report.report_id in published_reports or report.report_id in _gateway._booked_fills:
                 continue
             if report.trading_day != trading_date:
                 raise ValueError("fill trading date differs from the replayed day")
@@ -893,6 +944,10 @@ def replay_day(
             positions.validate_fill_batch([fill], target_leg=None)
             accounting.apply(fill, multiplier=multipliers[symbol], margin_rate=fill_rates[symbol])
             fills.append(fill)
+            if _gateway._checked_tick:
+                if fill.timestamp > at:
+                    raise ValueError("fill is newer than confirmation clock")
+                context.fill_visible_at[fill.fill_id] = at
             published_reports.add(report.report_id)
             physical = planner.orders.get(report.order_id) if planner is not None else None
             if report.order_id not in external_orders and _fill_history is not None:
@@ -932,6 +987,37 @@ def replay_day(
                 )
         if allocation.pending:
             raise ValueError("missing fill for gateway allocation")
+        _gateway.acknowledge(result.fills)
+        if _gateway._checked_tick and reconcile_only:
+            for report_id, report in _gateway._reports_by_id.items():
+                if report_id in observed_checked_reports:
+                    continue
+                observed_checked_reports.add(report_id)
+                if report.kind not in ("placed", "cancel", "reject"):
+                    continue
+                observed_order(report.order_id, "ACCEPTED")
+                confirmed_snapshot = external_orders.get(report.order_id)
+                if confirmed_snapshot is None:
+                    raise ValueError("cannot attribute confirmed order report")
+                if report.kind == "placed":
+                    if (
+                        confirmed_snapshot.placed_at is not None
+                        and confirmed_snapshot.placed_at != report.venue_clock
+                    ):
+                        raise ValueError("conflicting placement clock")
+                    external_orders[report.order_id] = replace(
+                        confirmed_snapshot, placed_at=report.venue_clock
+                    )
+                else:
+                    status: OrderStatus = "CANCELLED" if report.kind == "cancel" else "REJECTED"
+                    if confirmed_snapshot.status in ("FILLED", "CANCELLED", "REJECTED"):
+                        raise ValueError("terminal report conflicts with order state")
+                    external_orders[report.order_id] = replace(
+                        confirmed_snapshot,
+                        status=status,
+                        reason=report.reason,
+                        terminal_at=report.venue_clock,
+                    )
         for refusal in result.refused:
             observed_order(refusal.order_id, "REJECTED", refusal.reason)
             refusal_snapshot = external_orders.get(refusal.order_id)
@@ -942,7 +1028,7 @@ def replay_day(
         for remainder in result.remainders:
             observed_order(remainder.physical_order_id, "CANCELLED", remainder.reason)
             remainder_snapshot = external_orders.get(remainder.physical_order_id)
-            if remainder_snapshot is not None:
+            if remainder_snapshot is not None and not _gateway._checked_tick:
                 external_orders[remainder.physical_order_id] = replace(
                     remainder_snapshot, status="CANCELLED", reason=remainder.reason
                 )
@@ -953,7 +1039,11 @@ def replay_day(
                 action.reason,
             )
             action_snapshot = external_orders.get(action.order_id)
-            if action_snapshot is not None and action.action == "cancel":
+            if (
+                action_snapshot is not None
+                and action.action == "cancel"
+                and not _gateway._checked_tick
+            ):
                 external_orders[action.order_id] = replace(
                     action_snapshot, status="CANCELLED", reason=action.reason
                 )
@@ -970,22 +1060,28 @@ def replay_day(
                 )
             )
 
-    def execution_events() -> Generator[str | _Submit | _Wake, AdmissionResult | None, None]:
+    def execution_events() -> Generator[
+        str | _Submit | _Wake | _ClockEnd, AdmissionResult | None, None
+    ]:
         """Push each moment's bars, then yield its submissions in decision-time order."""
         nonlocal last_pushed
         if _target is None:
             for _, grouped in groupby(events, key=lambda event: event[1].timestamp):
                 same_time = list(grouped)
+                _gateway._clock = same_time[0][1].timestamp
                 for observed in {bar.symbol: bar for _, bar in same_time}.values():
                     _feed.push(observed)
                     context.execution_bars.add((observed.symbol, observed.timestamp))
-                    getattr(owner, "observe_bar", lambda bar: latest.update({bar.symbol: bar}))(
-                        observed
-                    )
+                    latest[observed.symbol] = observed
+                    observe = getattr(owner, "observe_bar", None)
+                    if observe is not None:
+                        observe(observed)
                     last_pushed = observed.timestamp
                 yield "drain"
                 for order, bar in same_time:
                     yield _Submit(order, bar)
+                if _gateway._risk_owner is not None:
+                    yield _ClockEnd(same_time[0][1].timestamp)
             return
         opportunities, used_ids = _target
 
@@ -1048,6 +1144,7 @@ def replay_day(
             if not queue:
                 break
             batch_stamp = previous_stamp = queue.pop(0)
+            _gateway._clock = batch_stamp
             if overdue:
                 for code, amount in overdue:
                     ledger.append(EntryType.DIVIDEND, amount, symbol=code, timestamp=batch_stamp)
@@ -1061,13 +1158,17 @@ def replay_day(
             moment = arriving.get(batch_stamp, {})
             for _, (_, _, _, opportunity) in decisions.get(batch_stamp, ()):
                 for bar in opportunity.values():
-                    if bar.timestamp == batch_stamp and _arrivals is None:
-                        if _decision_bars_to_feed:
+                    if _arrivals is None and (
+                        bar.timestamp == batch_stamp
+                        or (_decision_times is not None and bar.timestamp <= batch_stamp)
+                    ):
+                        if _decision_bars_to_feed and bar.timestamp == batch_stamp:
                             moment[(bar.symbol, bar.timestamp)] = bar
                         else:
-                            getattr(owner, "observe_bar", lambda b: latest.update({b.symbol: b}))(
-                                bar
-                            )
+                            latest[bar.symbol] = bar
+                            observe = getattr(owner, "observe_bar", None)
+                            if observe is not None:
+                                observe(bar)
             due = _gateway.due(batch_stamp) if _submissions is not None or _owner_wakeups else []
             moment_bars = list(moment.values())
             if _funded and _next_close:
@@ -1105,11 +1206,16 @@ def replay_day(
                     yield "drain"
                 previous = type(step)
                 if not isinstance(step, Bar):
-                    _gateway.hand_over(step)
+                    if _gateway._risk_owner is not None:
+                        yield "drain"
+                    _gateway.hand_over(step, at=batch_stamp)
                     continue
                 _feed.push(step)
                 context.execution_bars.add((step.symbol, step.timestamp))
-                getattr(owner, "observe_bar", lambda bar: latest.update({bar.symbol: bar}))(step)
+                latest[step.symbol] = step
+                observe = getattr(owner, "observe_bar", None)
+                if observe is not None:
+                    observe(step)
                 last_pushed = step.timestamp
             yield "drain"
             if _funded and (
@@ -1123,8 +1229,10 @@ def replay_day(
                 yield "settle"
             batch = decisions.get(batch_stamp)
             if not batch:
+                if _gateway._risk_owner is not None:
+                    yield _ClockEnd(batch_stamp)
                 continue
-            if _on_opportunity is not None:
+            if _on_opportunity is not None or _on_settled is not None:
                 # A batch of simultaneous targets shares one snapshot. No order from
                 # this batch can affect a sibling, including under same_close.
                 new_fills = fills[len(observed_fills) :]
@@ -1144,6 +1252,43 @@ def replay_day(
                     )
                     for fill in new_fills
                 )
+            if _on_settled is not None:
+                working = getattr(owner, "working_orders", None)
+                cancellations = getattr(owner, "pending_cancellations", None)
+                margins = getattr(owner, "margin_state", None)
+                available = getattr(owner, "settled_available_funds", None)
+                if (
+                    settled_equity is None
+                    or not callable(working)
+                    or not callable(cancellations)
+                    or not callable(margins)
+                    or not callable(available)
+                ):
+                    raise ValueError("settled feedback requires a settled reference account")
+                held = positions.get_all_positions()
+                occupied = account_collateral_margin(held, margin_basis=basis)
+                _, _, _, long_reserved, short_reserved = margins(marked=False)
+                total = max(occupied, context.collateral(long_reserved, short_reserved))
+                _on_settled(
+                    SettledAccount(
+                        trading_date,
+                        batch_stamp,
+                        settlement_timestamp,
+                        tuple(
+                            SettledPosition(p.symbol, p.direction, p.quantity, p.margin)
+                            for p in held
+                        ),
+                        working(),
+                        cancellations(),
+                        observed_fills,
+                        basis,
+                        occupied,
+                        total - occupied,
+                        available(batch_stamp),
+                        settled_equity,
+                    )
+                )
+            if _on_opportunity is not None:
                 holdings = {p.symbol: p for p in owner.snapshot().positions}
                 adjusted = []
                 for index, (symbol, quantity, managed, opportunity) in batch:
@@ -1518,13 +1663,26 @@ def replay_day(
                 check = getattr(owner, "check_linked_submission", None)
                 if check is not None:
                     check()
+            if _gateway._risk_owner is not None:
+                yield _ClockEnd(batch_stamp)
         if _finalize:
             final_timestamp = _liquidation_timestamp or settlement_timestamp
             last_bars = {
                 symbol: bar for symbol, bar in latest.items() if bar.timestamp == final_timestamp
             }
             for position in positions.get_all_positions():
-                if not (_next_close or _funded) and position.symbol not in last_bars:
+                # The independent opening feed excludes the closing mark.
+                # Batch verifies that mark separately at the session close.
+                separate_mark = (
+                    _next_open
+                    and _decision_times is not None
+                    and _liquidation_timestamp is not None
+                    and _feed._liquidation_bar_visible is not None
+                )
+                if (
+                    not (_next_close or _funded or separate_mark)
+                    and position.symbol not in last_bars
+                ):
                     raise ValueError(f"missing final bar for {position.symbol}")
                 if _feed._liquidation_bar_visible is not None and not (
                     _feed._liquidation_bar_visible(position.symbol, final_timestamp)
@@ -1564,22 +1722,192 @@ def replay_day(
         context.purchase_review_enabled = enabled
         if enabled:
             allocation.purchase_reviewer = reviewer
+        if getattr(owner, "coherent_risk", False):
+            if bind_batch_account is None:
+                raise ValueError("coherent risk requires an account binding")
+            if begin_day is not None:
+                raise ValueError("coherent risk requires host-owned fill accounting")
         if begin_day is not None:
             begin_day(context)
         if bind_batch_account is not None:
-            bind_batch_account(MiniBatchAccountView(context))
-        event_stream = execution_events()
+            account_view = MiniBatchAccountView(context, account_id=_account_id)
+            _gateway.bind_risk(owner, account_view)
+            if _gateway._risk_owner is not None and not _gateway_trusted:
+                raise ValueError("coherent risk requires the host-provided gateway session")
+            if _gateway._risk_owner is not None and _owner_wakeups:
+                raise ValueError("coherent risk does not support owner wakeups")
+            if _intraday_driver is not None:
+                assert _intraday_start is not None
+                _gateway.verify_checked_fees(_intraday_start)
+            bind_batch_account(account_view)
+        if _intraday_driver is not None:
+            if _gateway._risk_owner is None or _intraday_start is None or planner is not None:
+                raise ValueError("intraday driver requires a checked direct owner")
+
+            def update_intraday_mark(
+                symbol: str, price: float, source_time: datetime, at: datetime
+            ) -> None:
+                if symbol not in multipliers:
+                    raise ValueError("intraday symbol was not admitted")
+                previous_mark = context.intraday_marks.get(symbol)
+                if previous_mark is not None and source_time < previous_mark[0].source_time:
+                    raise ValueError("intraday mark source clock moved backwards")
+                context.intraday_marks[symbol] = (BatchRiskMark(price, source_time), at)
+
+            def submit_intraday(order: PhysicalOrder, at: datetime) -> AdmissionResult:
+                if order.symbol not in multipliers:
+                    raise ValueError("intraday symbol was not admitted")
+                if order.offset == "OPEN":
+                    symbols = {order.symbol} | {
+                        position.symbol for position in positions.get_all_positions()
+                    }
+                    if any(
+                        symbol not in context.intraday_marks
+                        or context.intraday_marks[symbol][1] < _intraday_start
+                        or context.intraday_marks[symbol][0].source_time < _intraday_start
+                        for symbol in symbols
+                    ):
+                        raise ValueError("opening risk requires current-day marks")
+                quantity = require_fixed_quantity(order.quantity)
+                if not isfinite(quantity) or quantity <= 0 or not float(quantity).is_integer():
+                    raise ValueError("checked intraday orders require positive whole lots")
+                _gateway._verified_progress()
+                _gateway.verify_checked_fees(at)
+                check_risk_terms(
+                    _intraday_terms, account_id=_account_id, command=order.as_command(), at=at
+                )
+                context.cost(order.symbol, at)
+                if _owner_touched is not None:
+                    _owner_touched[0] = True
+                marks = {key: value[0].price for key, value in context.intraday_marks.items()}
+                requested = order.model_copy(deep=True)
+                _gateway.begin_checked_intent(requested.as_command(), at)
+                try:
+                    admission = owner.submit_physical(order, marks=marks, at=at)
+                finally:
+                    attempted, sent = _gateway.end_checked_intent()
+                if _gateway._risk_failed:
+                    raise ValueError("checked gateway session has failed")
+                if (
+                    not isinstance(admission, AdmissionResult)
+                    or (
+                        sent
+                        and (
+                            not attempted
+                            or admission.admitted != (requested,)
+                            or bool(admission.refused)
+                        )
+                    )
+                    or (
+                        not sent
+                        and (
+                            attempted
+                            or bool(admission.admitted)
+                            or len(admission.refused) != 1
+                            or not isinstance(admission.refused[0], PhysicalRefusal)
+                            or admission.refused[0].order_id != requested.order_id
+                            or not isinstance(admission.refused[0].reason, str)
+                            or not admission.refused[0].reason.strip()
+                        )
+                    )
+                ):
+                    _gateway._risk_failed = True
+                    raise ValueError("intraday admission does not match checked submission")
+                for item in admission.admitted:
+                    admitted_meta[item.order_id] = (item.symbol, item.side, item.offset)
+                    external_orders[item.order_id] = OrderSnapshot(
+                        item.order_id,
+                        item.symbol,
+                        item.side,
+                        item.offset,
+                        require_fixed_quantity(item.quantity),
+                        "ACCEPTED",
+                        submitted_at=at,
+                    )
+                if not sent:
+                    external_orders[requested.order_id] = OrderSnapshot(
+                        requested.order_id,
+                        requested.symbol,
+                        requested.side,
+                        requested.offset,
+                        require_fixed_quantity(requested.quantity),
+                        "REJECTED",
+                        reason=admission.refused[0].reason,
+                    )
+                return admission
+
+            def snapshot_intraday(at: datetime) -> IntradayVisibleSnapshot:
+                _gateway._verified_progress()
+                view = _gateway._risk_view
+                if view is None:
+                    raise ValueError("account binding is unavailable")
+                projection = view.risk_projection(at, symbols=tuple(sorted(context.intraday_marks)))
+                if any(fill.timestamp > at for fill in fills):
+                    raise ValueError("fill is newer than cutoff")
+                visible_fills = tuple(
+                    IntradayVisibleFill(
+                        fill.fill_id,
+                        fill.order_id,
+                        fill.timestamp,
+                        context.fill_visible_at[fill.fill_id],
+                        fill.trading_date,
+                        fill.symbol,
+                        fill.side,
+                        fill.offset,
+                        fill.fill_price,
+                        fill.fill_quantity,
+                        fill.fee,
+                    )
+                    for fill in fills
+                )
+                return IntradayVisibleSnapshot(projection, visible_fills)
+
+            port = IntradayReplayPort(
+                start=_intraday_start,
+                end=settlement_timestamp,
+                final_window=_intraday_final_window,
+                advance=_gateway.advance_checked,
+                update_mark=update_intraday_mark,
+                reconcile=lambda at: advance(at, reconcile_only=True),
+                submit=submit_intraday,
+                step=advance,
+                finish=_gateway.finish_checked,
+                snapshot=snapshot_intraday,
+            )
+            _intraday_driver(port)
+            port.close()
+
+        def no_events() -> Generator[
+            str | _Submit | _Wake | _ClockEnd, AdmissionResult | None, None
+        ]:
+            if False:
+                yield "drain"
+
+        event_stream = execution_events() if _intraday_driver is None else no_events()
         admission: AdmissionResult | None = None
         sizing: list[SizingRecord] = []
         settled_pnl: float | None = None
+        last_risk_step: datetime | None = None
+        risk_end_timestamp = (
+            max((settlement_timestamp, *(_decision_times or ())))
+            if _decision_times is not None
+            else settlement_timestamp
+        )
         while True:
             try:
                 event = event_stream.send(admission)
             except StopIteration:
                 break
             admission = None
+            if isinstance(event, _ClockEnd):
+                if event.at == risk_end_timestamp and (_finalize or _submissions is not None):
+                    advance(event.at, reconcile_only=True)
+                else:
+                    advance(event.at)
+                    last_risk_step = event.at
+                continue
             if event == "settle":
-                advance(settlement_timestamp)
+                advance(settlement_timestamp, reconcile_only=_gateway._risk_owner is not None)
                 multipliers.update(final_multipliers)
                 settled_pnl = settle_day(
                     positions,
@@ -1594,8 +1922,24 @@ def replay_day(
                     positions.get_all_positions(), margin_basis=basis
                 ):
                     raise ValueError("settlement would create an account deficit")
+                if _admission_day is not None:
+                    context.admission_day = _admission_day
                 if _post_settlement_rates is not None:
                     fill_rates.update(_post_settlement_rates)
+                if _remaining_margin_rate is not None:
+                    remaining = {p.symbol for p in positions.get_all_positions()}
+                    open_symbols = getattr(owner, "open_symbols", None)
+                    if not callable(open_symbols):
+                        raise ValueError("opening admission requires outstanding order symbols")
+                    remaining.update(open_symbols())
+                    context.admission_symbols = frozenset(remaining).union(
+                        _post_settlement_rates or {}
+                    )
+                    for symbol in sorted(remaining.difference(_post_settlement_rates or {})):
+                        rate = _remaining_margin_rate(symbol)
+                        if any(not isfinite(v) or not 0 < v <= 1 for v in margin_rate_values(rate)):
+                            raise ValueError(f"invalid remaining margin rate for {symbol}")
+                        fill_rates[symbol] = rate
                 continue
             if isinstance(event, _Wake):
                 # Children placed at the wake-up reach the gateway with the first bar that
@@ -1608,6 +1952,8 @@ def replay_day(
                 continue
             if isinstance(event, _Submit):
                 order, bar = event.order, event.bar
+                if _gateway._risk_owner is not None:
+                    advance(order.timestamp, reconcile_only=True)
                 if should_submit is not None and not should_submit(
                     order.model_copy(deep=True),
                     bar.model_copy(deep=True),
@@ -1684,8 +2030,12 @@ def replay_day(
                             physical.side,
                             physical.offset,
                         )
-                    advance(order.timestamp)
+                    advance(order.timestamp, reconcile_only=_gateway._risk_owner is not None)
             else:
+                if _gateway._risk_owner is not None:
+                    if _gateway._clock is not None:
+                        advance(_gateway._clock, reconcile_only=True)
+                    continue
                 drain = getattr(owner, "drain", None)
                 recheck = getattr(owner, "recheck", None)
                 if drain is not None and recheck is not None:
@@ -1695,23 +2045,26 @@ def replay_day(
                             drain()
                 elif last_pushed is not None:
                     advance(last_pushed)
-        if _submissions is not None or _owner_wakeups:
-            _gateway.release()
         multipliers.update(final_multipliers)
-        end_timestamp = (
-            max((settlement_timestamp, *(_decision_times or ())))
-            if _decision_times is not None
-            else settlement_timestamp
-        )
-        advance(end_timestamp, window_end=_finalize)
+        end_timestamp = risk_end_timestamp
+        if _intraday_driver is None and (_submissions is not None or _owner_wakeups):
+            if _gateway._risk_owner is not None:
+                advance(end_timestamp, reconcile_only=True)
+            _gateway.release(at=end_timestamp)
+            if _gateway._risk_owner is not None:
+                advance(end_timestamp, reconcile_only=True)
+        if _intraday_driver is None and (
+            _gateway._risk_owner is None or last_risk_step != end_timestamp
+        ):
+            advance(end_timestamp, window_end=_finalize)
         if not _finalize and begin_day is not None:
             recheck = getattr(owner, "recheck", None)
             drain = getattr(owner, "drain", None)
             if recheck is not None and drain is not None and recheck(end_timestamp):
                 drain()
-        if _finalize:
+        if _intraday_driver is None and _finalize:
             _feed.close()
-            advance(end_timestamp)
+            advance(end_timestamp, reconcile_only=_gateway._risk_owner is not None)
     finally:
         end_day = getattr(owner, "end_day", None)
         unbind_batch_account = getattr(owner, "unbind_batch_account", None)
@@ -1721,6 +2074,7 @@ def replay_day(
                     if bound and bind_economics is not None:
                         bind_economics(None)
                 finally:
+                    _gateway.unbind_risk()
                     if unbind_batch_account is not None:
                         unbind_batch_account()
             finally:
@@ -1771,8 +2125,13 @@ def replay_day(
         for order_id, snapshot in external_orders.items():
             if snapshot.status in ("FILLED", "CANCELLED", "REJECTED"):
                 _fill_history.pop(order_id, None)
-            elif snapshot.filled_quantity or snapshot.placed_at is not None:
+            elif (
+                _gateway._checked_tick or snapshot.filled_quantity or snapshot.placed_at is not None
+            ):
                 _fill_history[order_id] = snapshot
+    if _intraday_driver is not None and _intraday_marks is not None:
+        _intraday_marks.clear()
+        _intraday_marks.update(context.intraday_marks)
     return DayResult(
         tuple(snapshots),
         tuple(fills),
@@ -1826,6 +2185,12 @@ class TradingDayEngine:
         order_owner: str = "mini-reference",
         integer_lots: bool = False,
         leverage_limit: float | None = None,
+        account_id: str | None = None,
+        owner_policy: Mapping[str, Any] | None = None,
+        checked_session_factory: Callable[[], GatewaySession] | None = None,
+        checked_window_start: datetime | None = None,
+        checked_window_end: datetime | None = None,
+        checked_gateway_id: str | None = None,
     ) -> None:
         """Carry settled state between day replays. Without a session, the bar gateway `NaiveBarGateway`
         is opened on a fresh feed."""
@@ -1842,6 +2207,45 @@ class TradingDayEngine:
         ):
             raise ValueError("whole-lot and leverage settings require the reference owner")
         self._integer_lots = integer_lots
+        if account_id is not None and (not isinstance(account_id, str) or not account_id.strip()):
+            raise ValueError("account_id must be nonempty")
+        self._account_id = account_id
+        policy: Mapping[str, Any] | None = None
+        self._intraday_terms: Mapping[str, Any] | None = None
+        if owner_policy is not None:
+            values = dict(owner_policy)
+            raw_terms = values.get("coherent_risk_terms")
+            if raw_terms is not None:
+                if not isinstance(raw_terms, Mapping):
+                    raise ValueError("coherent risk terms must be a mapping")
+                self._intraday_terms = freeze_risk_terms(raw_terms, account_id=account_id)
+                values["coherent_risk_terms"] = self._intraday_terms
+            policy = MappingProxyType(values)
+        if checked_session_factory is not None and gateway is not None:
+            raise ValueError("choose either a gateway or a checked session factory")
+        if checked_session_factory is not None and self._intraday_terms is None:
+            raise ValueError("checked session requires coherent risk terms")
+        verified_factory = None
+        fee_binding = None
+        if checked_session_factory is not None:
+            if (
+                checked_window_start is None
+                or checked_window_end is None
+                or not isinstance(checked_gateway_id, str)
+                or not checked_gateway_id
+                or getattr(checked_session_factory, "gateway_id", None) != checked_gateway_id
+                or getattr(cost_inputs, "window_start", None) != checked_window_start
+                or getattr(cost_inputs, "window_end", None) != checked_window_end
+                or owner is not None
+            ):
+                raise ValueError("checked session identity or window is unavailable")
+            fee_binding = FrozenFeeBinding(
+                checked_session_factory,
+                cost_inputs,
+                start=checked_window_start,
+                end=checked_window_end,
+            )
+            verified_factory = preflight_checked_owner(order_owner, checked_gateway_id)
         self._leverage_limit = leverage_limit
         self._execution = (
             (execution if execution is not None else joseph_exec.open_execution("immediate"))
@@ -1852,7 +2256,7 @@ class TradingDayEngine:
         self._session_windows = session_windows
         self._feed = feed if feed is not None else GatewayFeed()
         session = gateway
-        if session is None:
+        if session is None and checked_session_factory is None:
             import joseph_trading_gw
 
             session = joseph_trading_gw.open_session(
@@ -1861,7 +2265,11 @@ class TradingDayEngine:
                 cost_inputs=cost_inputs,
                 fill_timing=fill_timing,
             )
-        self._session_counter = _CountingSession(session)
+        self._session_counter = _CountingSession(cast(GatewaySession, session))
+        self._session_counter._host_constructed_checked = checked_session_factory is not None
+        self._session_counter._checked_tick = checked_session_factory is not None
+        self._session_counter._fee_binding = fee_binding
+        self._session_counter._checked_gateway_id = checked_gateway_id
         self._decision_views: dict[datetime, joseph_exec.AsOfView] = {}
         self._liquidation_timestamp: datetime | None = None
         self._strict_session_order = False
@@ -1870,11 +2278,41 @@ class TradingDayEngine:
             _ExecutionPlanningPort(self._execution) if self._execution is not None else None
         )
         self._external_owner = owner is not None
+        owner_inputs: dict[str, Any] = {}
+        if verified_factory is not None:
+            owner_inputs["_verified_factory"] = verified_factory
+        if policy is not None:
+            owner_inputs["policy"] = policy
         self._owner = (
             owner
             if owner is not None
-            else open_order_owner(order_owner, session=self._session_counter, planner=self._planner)
+            else open_order_owner(
+                order_owner,
+                session=(
+                    self._session_counter.owner_port
+                    if self._session_counter._checked_tick
+                    else self._session_counter
+                ),
+                planner=self._planner,
+                **owner_inputs,
+            )
         )
+        if checked_session_factory is not None:
+            assert fee_binding is not None
+            assert checked_window_start is not None and checked_window_end is not None
+            fee_binding.verify(checked_window_start)
+            fee_binding.verify(checked_window_end)
+            if getattr(checked_session_factory, "gateway_id", None) != checked_gateway_id:
+                raise ValueError("checked gateway identity changed before opening")
+            session = checked_session_factory()
+            missing = tuple(
+                name
+                for name in ("submit", "cancel", "reports", "advance", "finish")
+                if not callable(getattr(session, name, None))
+            )
+            if missing:
+                raise TypeError(f"checked session missing required interfaces: {missing}")
+            self._session_counter._session = session
         self._failed = False
         self._initial_capital = initial_capital
         self._multiplier = multiplier
@@ -1890,6 +2328,8 @@ class TradingDayEngine:
         self._order_ids: set[str] = set()
         self._logical_ids: list[str] = []
         self._fill_history: dict[str, OrderSnapshot] = {}
+        self._intraday_marks: dict[str, tuple[BatchRiskMark, datetime]] = {}
+        self._intraday_mark_identity: tuple[str, str | None] | None = None
         self._symbols: set[str] = set()
 
     def set_decision_views(self, views: Mapping[datetime, joseph_exec.AsOfView]) -> None:
@@ -1966,7 +2406,10 @@ class TradingDayEngine:
         funded: bool = False,
         security_actions: Mapping[str, Mapping[str, Any]] | None = None,
         decision_bars_to_feed: bool = True,
+        admission_day: date | None = None,
+        remaining_margin_rate: Callable[[str], MarginRate] | None = None,
         post_settlement_decision_times: Sequence[datetime] | None = None,
+        on_settled: Callable[[SettledAccount], None] | None = None,
         post_settlement_margin_rates: Mapping[str, MarginRate] | None = None,
         contract_bars: Sequence[Mapping[str, Bar]] | None = None,
         economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
@@ -2018,8 +2461,21 @@ class TradingDayEngine:
                     raise ValueError("at least one event or carried position is required")
         elif any(value is not None for value in (symbol, target_quantity, managed_symbols, bars)):
             raise ValueError("choose single target or opportunities")
+        if remaining_margin_rate is not None and admission_day is None:
+            raise ValueError("remaining margin rates require opening admission")
+        if admission_day is not None and (
+            not next_open or not post_settlement_decision_times or admission_day <= trading_date
+        ):
+            raise ValueError("opening admission requires a later trading day")
+        if on_settled is not None and (
+            not next_open
+            or post_settlement_decision_times is None
+            or len(set(post_settlement_decision_times)) != 1
+            or self._external_owner
+        ):
+            raise ValueError("settled feedback requires one next-open decision time")
         if post_settlement_decision_times is not None and (
-            not next_close
+            not (next_close or next_open)
             or funded
             or decision_bars_to_feed
             or on_opportunity is not None
@@ -2260,8 +2716,11 @@ class TradingDayEngine:
                 _overdue_distributions=overdue_distributions,
                 _decision_bars_to_feed=decision_bars_to_feed,
                 _decision_times=post_settlement_decision_times,
+                _on_settled=on_settled,
                 _submissions=submissions,
                 _arrivals=arrivals,
+                _admission_day=admission_day,
+                _remaining_margin_rate=remaining_margin_rate,
                 _post_settlement_rates=post_settlement_margin_rates,
                 _bars=contract_bars,
                 _economic_updates=economic_updates,
@@ -2276,8 +2735,10 @@ class TradingDayEngine:
                 _decision_views=self._decision_views,
                 _logical_ids=self._logical_ids,
                 _owner_wakeups=self._owner_wakeups,
+                _account_id=self._account_id,
+                _gateway_trusted=not self._external_owner,
             )
-        except BaseException:
+        except BaseException as original:
             # A day that asked something of the gateway, applied one of its reports, or pushed a
             # bar while an order was held (the gateway may have filled it before failing) cannot
             # be replayed on this session; bars alone leave nothing to diverge on.
@@ -2287,11 +2748,17 @@ class TradingDayEngine:
                 or (bool(held_before) and self._feed.pushed > pushed_before)
                 or (self._external_owner and owner_touched[0])
             )
-            self._owner.restore(owner_before)
-            if self._planner is not None and planner_orders_before is not None:
-                self._planner.orders.clear()
-                self._planner.orders.update(planner_orders_before)
             self._failed = self._failed or reached_gateway
+            try:
+                self._owner.restore(owner_before)
+            except BaseException as restore_error:
+                self._failed = True
+                original.add_note("owner restore failed")
+                raise original from restore_error
+            finally:
+                if self._planner is not None and planner_orders_before is not None:
+                    self._planner.orders.clear()
+                    self._planner.orders.update(planner_orders_before)
             raise
         self._distributions = distributions
         if funded:
@@ -2321,16 +2788,29 @@ class TradingDayEngine:
         settlement_timestamp: datetime,
         margin_rates: Mapping[str, MarginRate] | None = None,
         should_submit: Callable[[Order, Bar, tuple[Fill, ...]], bool] | None = None,
+        intraday_driver: Callable[[IntradayReplayPort], None] | None = None,
+        intraday_start: datetime | None = None,
+        intraday_symbols: tuple[str, ...] = (),
+        intraday_final_window: bool = False,
     ) -> DayResult:
         if self._funded:
             raise ValueError("cannot change account funding policy during replay")
+        if (
+            intraday_driver is not None
+            and self._intraday_marks
+            and self._intraday_mark_identity != (self._session_counter.session_id, self._account_id)
+        ):
+            raise ValueError("carried marks belong to a different account or session")
         self._symbols.update(order.symbol for order, _ in events)
+        self._symbols.update(intraday_symbols)
         if any(order.order_id in self._order_ids for order, _ in events):
             raise ValueError("order id already used")
         if self._date is not None and trading_date <= self._date:
             raise ValueError("trading dates must increase")
         if self._settlement_timestamp is not None:
             try:
+                if intraday_start is not None and intraday_start <= self._settlement_timestamp:
+                    raise ValueError("intraday start must follow previous settlement")
                 if not events and settlement_timestamp <= self._settlement_timestamp:
                     raise ValueError("settlement must follow previous settlement")
                 if events and events[0][1].timestamp <= self._settlement_timestamp:
@@ -2340,8 +2820,11 @@ class TradingDayEngine:
         ledger = self._ledger._fork() if self._ledger is not None else None
         positions = deepcopy(self._positions)
         positions.reset_daily_pnl()
-        if ledger is None and events:
-            ledger = LedgerStore(self._initial_capital, init_timestamp=events[0][1].timestamp)
+        if ledger is None and (events or intraday_start is not None):
+            ledger = LedgerStore(
+                self._initial_capital,
+                init_timestamp=events[0][1].timestamp if events else intraday_start,
+            )
         self._require_usable()
         owner_before = self._owner.checkpoint()
         held_before = self.unfinished_contracts
@@ -2350,8 +2833,10 @@ class TradingDayEngine:
             self._session_counter.reports_seen,
         )
         pushed_before = self._feed.pushed
+        checked_clock_before = self._session_counter._advanced_clock
         owner_touched = [False]
         fill_history = dict(self._fill_history)
+        intraday_marks = dict(self._intraday_marks)
         try:
             result = replay_day(
                 trading_date=trading_date,
@@ -2373,8 +2858,16 @@ class TradingDayEngine:
                 _leverage_limit=self._leverage_limit,
                 _owner_touched=owner_touched,
                 _fill_history=fill_history,
+                _account_id=self._account_id,
+                _gateway_trusted=not self._external_owner,
+                _intraday_driver=intraday_driver,
+                _intraday_start=intraday_start,
+                _intraday_symbols=intraday_symbols,
+                _intraday_final_window=intraday_final_window,
+                _intraday_terms=self._intraday_terms,
+                _intraday_marks=intraday_marks,
             )
-        except BaseException:
+        except BaseException as original:
             # A day that asked something of the gateway, applied one of its reports, or pushed a
             # bar while an order was held (the gateway may have filled it before failing) cannot
             # be replayed on this session; bars alone leave nothing to diverge on.
@@ -2383,13 +2876,24 @@ class TradingDayEngine:
                 or self._session_counter.reports_seen > reports_before
                 or (bool(held_before) and self._feed.pushed > pushed_before)
                 or (self._external_owner and owner_touched[0])
+                or self._session_counter._advanced_clock != checked_clock_before
             )
-            self._owner.restore(owner_before)
-            self._failed = self._failed or reached_gateway
+            self._failed = self._failed or reached_gateway or intraday_driver is not None
+            if intraday_driver is not None:
+                self._session_counter._risk_failed = True
+            try:
+                self._owner.restore(owner_before)
+            except BaseException as restore_error:
+                self._failed = True
+                original.add_note("owner restore failed")
+                raise original from restore_error
             raise
         self._ledger = ledger
         self._positions = positions
         self._fill_history = fill_history
+        if intraday_driver is not None:
+            self._intraday_marks = intraday_marks
+            self._intraday_mark_identity = (self._session_counter.session_id, self._account_id)
         self._date = trading_date
         self._settlement_timestamp = settlement_timestamp
         self._order_ids.update(order.order_id for order, _ in events)

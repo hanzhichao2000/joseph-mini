@@ -167,3 +167,70 @@ def test_exact_cash_budget(balance, price, qty, fee):
         update={"symbol": "NYSE_ARCA.SPY"}
     )
     assert account.apply(buy, multiplier=1, margin_rate=0).capital == 0
+
+
+def test_checked_ledger_keeps_decimal_fees_and_exact_weighted_basis_across_days():
+    from fractions import Fraction
+
+    from joseph_mini.trading.settlement import settle_day
+
+    ledger = LedgerStore(500.40)
+    ledger.enable_checked_precision()
+    manager = PositionManager()
+    manager.enable_checked_precision()
+    accounting = FuturesFillAccounting(ledger=ledger, position_manager=manager)
+    first = make_fill("one", "BUY", "OPEN", 100, 2, fee=0.16)
+    accounting.apply(first, multiplier=10, margin_rate=0.1)
+    assert ledger.balance() == 500.24
+    accounting.apply(first, multiplier=10, margin_rate=0.1)
+    assert ledger.balance() == 500.24
+    accounting.apply(make_fill("two", "BUY", "OPEN", 100.01, 1), multiplier=10, margin_rate=0.1)
+    position = manager.get_all_positions()[0]
+    assert manager.checked_price(position) == Fraction(30001, 300)
+    result = accounting.apply(
+        make_fill("close", "SELL", "CLOSE_TODAY", 100.02, 1), multiplier=10, margin_rate=0.1
+    )
+    assert result.realized_pnl == float(Fraction(1, 6))
+    before = ledger.balance()
+    snapshot = ledger._fork()
+    snapshot.append(EntryType.COMMISSION, -0.08)
+    assert ledger.balance() == before
+    settle_day(
+        manager,
+        ledger,
+        {position.symbol: 100.03},
+        {position.symbol: 10},
+        datetime(2025, 1, 2, 15),
+        margin_rates={position.symbol: 0.1},
+    )
+    assert manager.checked_price(manager.get_all_positions()[0]) == Fraction("100.03")
+    assert manager.get_all_positions()[0].yd_quantity == 2
+    assert ledger.balance() == 500.94
+
+
+@pytest.mark.parametrize("initial,required", [(500.40, 500.24), (500.37, 500.29)])
+def test_checked_cash_keeps_predecessor_below_required_after_fee(initial, required):
+    from fractions import Fraction
+    from math import inf, nextafter
+
+    fee = 0.16 if initial == 500.40 else 0.08
+    exact = LedgerStore(initial)
+    exact.enable_checked_precision()
+    exact.append(EntryType.COMMISSION, -fee)
+    assert Fraction(str(exact.balance())) == Fraction(str(required))
+    short = LedgerStore(nextafter(initial, -inf))
+    short.enable_checked_precision()
+    short.append(EntryType.COMMISSION, -fee)
+    assert Fraction(str(short.balance())) < Fraction(str(required))
+
+
+def test_checked_cash_never_rounds_exact_fraction_up_at_float_boundary():
+    from fractions import Fraction
+
+    ledger = LedgerStore(1)
+    ledger.enable_checked_precision()
+    ledger.append(EntryType.FILL_PNL, -Fraction(2, 7))
+    assert Fraction(str(ledger.balance())) <= Fraction(5, 7)
+    assert ledger.balance() < float(Fraction(5, 7))
+    ledger.append(EntryType.FILL_PNL, Fraction(2, 7))
+    assert ledger.balance() == 1

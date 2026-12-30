@@ -1303,3 +1303,23 @@ def test_composed_timing_metadata_reader_compatibility(tmp_path, instance):
     run_path.write_text(json.dumps(run))
     with pytest.raises(ValueError, match="missing decision timing"):
         read_results(tmp_path)
+
+
+def test_tick_timing_metadata_round_trips_without_bar_timing(tmp_path, instance):
+    tick = replace(instance, decision_timing=None, look_ahead_sensitive=None)
+    reserve_output(tmp_path)
+    write_results(
+        tmp_path,
+        START,
+        END,
+        [tick],
+        date_source="cli",
+        configuration={"tick_replay": {"mode": "tick"}},
+    )
+    assert read_results(tmp_path).manifest["instances"][0]["decision_timing"] is None
+    path = tmp_path / "run.json"
+    run = json.loads(path.read_text())
+    run["configuration"]["tick_replay"]["mode"] = "mixed"
+    path.write_text(json.dumps(run))
+    with pytest.raises(ValueError, match="missing decision timing"):
+        read_results(tmp_path)

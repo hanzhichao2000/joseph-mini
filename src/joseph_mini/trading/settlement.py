@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from datetime import datetime
+from fractions import Fraction
 from math import isfinite
 
 from joseph_mini.trading.ledger import EntryType, LedgerStore
@@ -26,9 +27,10 @@ def settle_day(
     Without rates, existing position margins are retained. Account-level aggregation
     and any collateral sufficiency checks are the caller's responsibility.
     """
-    rows: list[tuple[Position, float, float, float | None]] = []
+    rows: list[tuple[Position, float, float | Fraction, float | None]] = []
     total = 0.0
     cash = ledger.balance()
+    checked_precision = getattr(ledger, "checked_precision", False) is True
     if not isfinite(cash):
         raise ValueError("settlement requires finite economics")
     for position in manager.get_all_positions():
@@ -44,9 +46,18 @@ def settle_day(
         if price <= 0 or multiplier <= 0:
             raise ValueError("settlement price and multiplier must be positive")
         direction = 1 if position.direction == "LONG" else -1
-        amount = (price - position.avg_price) * position.quantity * multiplier * direction
-        total += amount
-        cash += amount
+        amount: float | Fraction
+        if checked_precision:
+            amount = (
+                (Fraction(str(price)) - manager.checked_price(position))
+                * Fraction(str(position.quantity))
+                * Fraction(str(multiplier))
+                * direction
+            )
+        else:
+            amount = (price - position.avg_price) * position.quantity * multiplier * direction
+        total += float(amount)
+        cash += float(amount)
         if not all(isfinite(value) for value in (amount, total, cash)):
             raise ValueError("settlement requires finite economics")
         margin = None
@@ -66,6 +77,8 @@ def settle_day(
         if margin is not None:
             position.margin = margin
         position.avg_price = price
+        if checked_precision:
+            manager.set_checked_price(position, price)
         position.unrealized_pnl = 0.0
         if amount != 0:
             ledger.append(EntryType.SETTLEMENT, amount, symbol=position.symbol, timestamp=timestamp)

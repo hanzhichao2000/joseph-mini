@@ -105,9 +105,14 @@ def _has_live_estimation(session: Any) -> bool:
     )
 
 
+def _estimation_symbols(day: MiniDayContext) -> frozenset[str]:
+    symbols = getattr(day, "admission_symbols", None)
+    return frozenset(day.multipliers) if symbols is None else symbols
+
+
 class _RawEstimationSnapshot:
     def __init__(self, day: MiniDayContext, at: datetime) -> None:
-        self.trading_day = day.trading_date
+        self.trading_day = getattr(day, "admission_day", None) or day.trading_date
         self.at = at
         context = getcontext()
         self.precision = context.prec
@@ -117,9 +122,9 @@ class _RawEstimationSnapshot:
         self.emax = context.Emax
         self.clamp = context.clamp
         records = {}
-        for symbol in day.multipliers:
+        for symbol in _estimation_symbols(day):
             record = day.cost(symbol, at)
-            if record is None or record.symbol != symbol or record.trading_date != day.trading_date:
+            if record is None or record.symbol != symbol or record.trading_date != self.trading_day:
                 raise ValueError("missing or mismatched cost input")
             records[symbol] = FrozenCostRecord(
                 symbol=record.symbol,
@@ -167,7 +172,11 @@ class _OwnerRiskEconomics:
                 raise OrderOwnerError("custom live estimates require an estimation snapshot")
             self._snapshot = _RawEstimationSnapshot(day, at)
             return
-        detached = snapshot(symbols=frozenset(day.multipliers), trading_day=day.trading_date, at=at)
+        detached = snapshot(
+            symbols=_estimation_symbols(day),
+            trading_day=getattr(day, "admission_day", None) or day.trading_date,
+            at=at,
+        )
         if detached is None:
             if _has_live_estimation(owner.session):
                 raise OrderOwnerError("custom live estimates require an estimation snapshot")
@@ -479,12 +488,32 @@ class MiniReferenceOrderOwner:
         if previous is None or previous.timestamp <= bar.timestamp:
             self._day.latest_bars[bar.symbol] = bar
 
+    def working_orders(self) -> tuple[OrderSnapshot, ...]:
+        """Include a pending cancellation until its terminal report arrives."""
+        return tuple(
+            state
+            for key in sorted(self._held_orders)
+            if (state := self._oms.snapshot(key)).status not in {"FILLED", "CANCELLED", "REJECTED"}
+        )
+
+    def pending_cancellations(self) -> tuple[str, ...]:
+        return tuple(sorted(key for key in self._cancel_reasons if key in self._held_orders))
+
+    def settled_available_funds(self, at: datetime) -> float:
+        """Use the same pending cost reserve as opening risk, including cancel requests."""
+        day = self._day
+        if day is None:
+            raise OrderOwnerError("no Mini day is bound")
+        held, _, _, long_margin, short_margin = self.margin_state()
+        equity, _ = self._opening_capacity(day, held, at)
+        return equity - day.collateral(long_margin, short_margin)
+
     def margin_state(
-        self, exclude: str | None = None, pending_released: bool = False
+        self, exclude: str | None = None, pending_released: bool = False, *, marked: bool = True
     ) -> tuple[list[Position], float, float, float, float]:
         held = self.held_positions()
         day = self._day
-        if day is not None:
+        if day is not None and marked:
             # A short fill below the observed mark must not free collateral.
             # Keep the ledger's actual position untouched until settlement.
             for index, position in enumerate(held):
@@ -1079,6 +1108,15 @@ class MiniReferenceOrderOwner:
                     del self._pending_purchase_fills[order.order_id]
                 day.positions.validate_fill_batch([fill], target_leg=order.target_leg)
                 state = self._oms.apply_fill(fill)
+                if fill.offset == "OPEN" and fill.order_id in self._reserved_margins:
+                    record = self._reserved_margins[fill.order_id]
+                    previous_remaining = state.quantity - state.filled_quantity + fill.fill_quantity
+                    fraction = (state.quantity - state.filled_quantity) / previous_remaining
+                    self._reserved_margins[fill.order_id] = replace(
+                        record,
+                        reserved_margin=record.reserved_margin * fraction,
+                        required_margin=record.required_margin * fraction,
+                    )
                 day.partial_close_id = (
                     fill.order_id if state.status == "PARTIAL" and fill.offset == "CLOSE" else None
                 )

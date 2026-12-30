@@ -69,8 +69,25 @@ class PositionManager:
         self._positions: dict[str, dict[Direction, Position]] = {}
         self._open_roundoff: dict[tuple[str, Direction], tuple[str, float]] = {}
         self._close_runs: dict[tuple[str, Direction], _CloseRun] = {}
+        self._checked_prices: dict[tuple[str, Direction], Fraction] | None = None
         self.daily_realized_pnl = 0.0
         self.daily_commission = 0.0
+
+    def enable_checked_precision(self) -> None:
+        if self._checked_prices is None:
+            self._checked_prices = {
+                (position.symbol, position.direction): Fraction(str(position.avg_price))
+                for position in self.get_all_positions()
+            }
+
+    def checked_price(self, position: Position) -> Fraction:
+        if self._checked_prices is None:
+            raise ValueError("checked position precision is unavailable")
+        return self._checked_prices[(position.symbol, position.direction)]
+
+    def set_checked_price(self, position: Position, price: float) -> None:
+        if self._checked_prices is not None:
+            self._checked_prices[(position.symbol, position.direction)] = Fraction(str(price))
 
     def update(
         self, fill: Fill, multiplier: float, commission: float = 0.0, margin_rate: MarginRate = 0.12
@@ -81,6 +98,15 @@ class PositionManager:
             direction: Direction = "LONG" if fill.side == "BUY" else "SHORT"
             legs = self._positions.get(fill.symbol, {})
             position = legs.get(direction)
+            checked_price = None
+            if self._checked_prices is not None:
+                new_quantity = Fraction(str(fill.fill_quantity))
+                new_cost = Fraction(str(fill.fill_price)) * new_quantity
+                if position is not None:
+                    old_quantity = Fraction(str(position.quantity))
+                    new_cost += self.checked_price(position) * old_quantity
+                    new_quantity += old_quantity
+                checked_price = new_cost / new_quantity
             if position is None:
                 position = Position(
                     symbol=fill.symbol,
@@ -120,6 +146,10 @@ class PositionManager:
                     * leg_margin_rate(margin_rate, direction)
                 )
             self._close_runs.pop((fill.symbol, direction), None)
+            if checked_price is not None:
+                assert self._checked_prices is not None
+                self._checked_prices[(fill.symbol, direction)] = checked_price
+                position.avg_price = float(checked_price)
         else:
             close_direction: Direction = "SHORT" if fill.side == "BUY" else "LONG"
             legs = self._positions.get(fill.symbol, {})
@@ -166,6 +196,8 @@ class PositionManager:
                 * leg_margin_rate(margin_rate, close_direction)
             )
             if position.quantity == 0.0:
+                if self._checked_prices is not None:
+                    del self._checked_prices[(fill.symbol, close_direction)]
                 del self._close_runs[key]
                 del legs[close_direction]
                 if not legs:
