@@ -32,6 +32,20 @@ from joseph_mini.trading.day_engine import TradingDayEngine
 from joseph_mini.trading.gateway_feed import GatewayFeed
 
 
+class _Pause(Exception):
+    """One host-owned signal. Keep private state out of clock errors and tracebacks."""
+
+    body: dict[str, Any] | None = None
+
+    def publish(self, path: Path) -> None:
+        # The day engine re-raises the original signal chained from a failed restore.
+        if self.__cause__ is not None:
+            raise self.__cause__ from None
+        if self.body is None:
+            raise ValueError("missing intraday checkpoint")
+        write_checkpoint(path, self.body)
+
+
 @dataclass(frozen=True)
 class _Preflight:
     modules: list[ModuleType]
@@ -314,9 +328,7 @@ def assemble_tick_instance(
             callback, contracts=profile.contracts, history_limit=history_limit
         )
 
-        class Pause(Exception):
-            """Unwind the disposable simulation without finishing or settling the day."""
-
+        pause = _Pause()
         days = []
         for index, day in enumerate(binding.days):
             windows = tuple(w for w in binding.sessions if w.trading_day == day)
@@ -353,7 +365,8 @@ def assemble_tick_instance(
                     if active_journal is not None and at == cut_clock:
                         body = active_journal.stepped(at, port, engine)
                         if body is not None:
-                            raise Pause(body)
+                            pause.body = body
+                            raise pause
 
                 drive_tick_day(
                     queue,
@@ -378,15 +391,19 @@ def assemble_tick_instance(
                     intraday_symbols=profile.contracts,
                     intraday_final_window=final,
                 )
-            except Pause as pause:
-                assert checkpoint is not None and checkpoint.capturing
-                write_checkpoint(checkpoint.path, pause.args[0])
-                return None
+            except _Pause as signal:
+                if signal is not pause:
+                    raise
+                break
             if journal is not None and journal.settled(day, result, engine):
                 return None
             if journal is not None and journal.restored:
                 journal = None
             days.append((day, result))
+        if pause.body is not None:
+            assert checkpoint is not None and checkpoint.capturing
+            pause.publish(checkpoint.path)
+            return None
         if journal is not None:
             raise ValueError("tick checkpoint boundary was not reached")
         provenance = [
