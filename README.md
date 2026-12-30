@@ -1741,6 +1741,44 @@ A receipt callback failure can occur after files have been published. Without a 
 receipt, treat those files as unaudited.
 
 
+### Resuming a simulated Tick batch after settlement
+
+Use the same full-window configuration for both invocations. Choose an admitted
+trading day that has at least one following day. The first invocation stops after
+settlement, before any end-of-window cancellation. It creates a private checkpoint
+file in an existing directory and leaves result publication to the second invocation.
+
+```sh
+joseph batch --path-config sample.yaml --checkpoint-after 2025-01-15 --checkpoint-file day.cut
+joseph batch --path-config sample.yaml --resume-from day.cut --dir-output results
+```
+
+With Python, pass `tick_checkpoint=TickCheckpoint(path, after=day)` to `run_batch`
+without an output for capture (returns `None`). Pass `tick_checkpoint=TickCheckpoint(path)`
+to resume. Import `TickCheckpoint` from `joseph_mini.batch_tick_checkpoint`.
+Use a `pathlib.Path` and a `datetime.date`. An existing checkpoint is never overwritten.
+
+The strategy must implement `checkpoint_state()` returning a JSON object and
+`restore_state(state)` accepting that object. Include all continuation state such as
+counters, random generator state and model identity. Use finite numbers, string keys
+and lists. Restoring must reproduce the saved state on the next checkpoint call.
+Keep these hooks free of side effects. A stateless strategy can return an empty
+object and validate it on restore.
+
+Use deterministic, isolated simulation plugins and the same installed code, pinned
+data, configuration and runtime inputs. Recovery reopens the original full input
+window and replays recorded intents through a fresh simulator, including risk checks,
+accounting and settlement. It skips strategy decisions in the saved prefix. The
+host checks observations, account facts, daily results, report progress and pending
+contracts before restoring the strategy. A mismatch stops publication. No live
+session is reattached. Only the ordinary final output is published.
+
+Recovery time includes replay through the saved day. Checkpoint storage grows with
+strategy state and nonempty decisions. Protect this file like order and account data.
+The checksum detects accidental corruption. Only resume trusted files with trusted
+plugins. The host cannot verify unreported strategy state, mutable external resources
+or the behavior of a replacement plugin. Intraday restart and live routing are unsupported.
+
 ### Tick replay admission
 
 The optional `tick_replay` block records a Tick input capability, a 64-character

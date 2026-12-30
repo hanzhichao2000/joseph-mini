@@ -16,6 +16,7 @@ from joseph_dal import AdmissionRequest, BatchProviderRegistration, admit_capabi
 
 from joseph_mini.batch_config import BatchConfig, valid_instance_id, validate_tick_selection
 from joseph_mini.batch_results import BatchInstanceResult
+from joseph_mini.batch_tick_checkpoint import TickCheckpoint, TickJournal, implementation
 from joseph_mini.batch_tick_costs import CheckedTickSessionFactory
 from joseph_mini.batch_tick_day import drive_tick_day
 from joseph_mini.batch_tick_terms import load_tick_terms
@@ -150,7 +151,8 @@ def assemble_tick_instance(
     *,
     base_dir: Path,
     prepared: _Preflight,
-) -> BatchInstanceResult:
+    checkpoint: TickCheckpoint | None = None,
+) -> BatchInstanceResult | None:
     """Use the normal day engine and checked owner to assemble one Batch result."""
     from joseph_trading_gw.checked import CheckedConfig
 
@@ -249,6 +251,20 @@ def assemble_tick_instance(
         )
         queue = source.schedule()
         assert isinstance(config.checked_gateway_id, str)
+        journal = None
+        if checkpoint is not None:
+            journal = TickJournal(
+                checkpoint,
+                strategy,
+                days=binding.days,
+                identity=(
+                    config.model_dump(mode="json"),
+                    expected,
+                    ticks.window(profile.capability).expected_record,
+                    implementation(prepared.modules, config.checked_gateway_id, config.order_owner),
+                ),
+            )
+            callback = journal.decide
         checked = CheckedTickSessionFactory(
             gateway=config.checked_gateway_id,
             config=CheckedConfig(
@@ -326,6 +342,10 @@ def assemble_tick_instance(
                 intraday_symbols=profile.contracts,
                 intraday_final_window=final,
             )
+            if journal is not None and journal.settled(day, result, engine):
+                return None
+            if journal is not None and journal.restored:
+                journal = None
             days.append((day, result))
         provenance = [
             {
