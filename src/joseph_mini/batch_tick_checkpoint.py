@@ -1,10 +1,10 @@
-"""Day-boundary recovery for deterministic, isolated Tick simulations."""
+"""Settlement and intraday recovery for deterministic, isolated Tick simulations."""
 
 import json
 import os
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import date, datetime
 from hashlib import sha256
 from importlib.metadata import entry_points, version
 from inspect import signature
@@ -20,16 +20,25 @@ from joseph_mini.tick_strategy import TickDecisionContext, TickOrderIntent
 
 @dataclass(frozen=True)
 class TickCheckpoint:
-    """Save after the indicated settlement, or resume from path when after is omitted."""
+    """Save after settlement or a complete Tick group, or resume if neither is set."""
 
     path: Path
     after: date | None = None
+    after_ticks: int | None = None
+
+    @property
+    def capturing(self) -> bool:
+        return self.after is not None or self.after_ticks is not None
 
     def __post_init__(self) -> None:
         if not isinstance(self.path, Path) or (
             self.after is not None and type(self.after) is not date
         ):
             raise ValueError("invalid tick checkpoint request")
+        if self.after_ticks is not None and (
+            self.after is not None or type(self.after_ticks) is not int or self.after_ticks <= 0
+        ):
+            raise ValueError("invalid tick checkpoint boundary")
 
 
 def _json(value: Any, *, sort_keys: bool = False) -> bytes:
@@ -80,7 +89,7 @@ def implementation(modules: list[ModuleType], gateway: str, owner: str) -> list[
     return identity
 
 
-def _write(path: Path, body: dict[str, Any]) -> None:
+def write_checkpoint(path: Path, body: dict[str, Any]) -> None:
     """Publish one complete file without replacing an existing checkpoint."""
     encoded = _json(body)
     with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
@@ -103,7 +112,11 @@ def _read(path: Path) -> dict[str, Any]:
     if (
         type(body) is not dict
         or _json(body) != encoded
-        or set(body) != {"binding", "day", "orders", "trace", "state"}
+        or set(body)
+        not in (
+            {"binding", "day", "orders", "trace", "state"},
+            {"binding", "after_ticks", "orders", "trace", "state"},
+        )
     ):
         raise ValueError("invalid tick checkpoint")
     return body
@@ -120,23 +133,33 @@ class TickJournal:
         signature(strategy.checkpoint_state).bind()
         signature(strategy.restore_state).bind({})
         self.request = request
-        self.binding = _digest(("tick-day-v1", identity, days))
         self.restored = False
         self.trace = sha256()
         self.count = 0
         self.orders: dict[str, list[dict[str, Any]]] = {}
         self.saved = None
-        if request.after is None:
+        self.day = request.after
+        self.after_ticks = request.after_ticks
+        if request.capturing:
+            if request.path.exists() or request.path.is_symlink():
+                raise FileExistsError("checkpoint already exists")
+        else:
             self.saved = _read(request.path)
+            if "after_ticks" in self.saved:
+                self.after_ticks = self.saved["after_ticks"]
+                if type(self.after_ticks) is not int or self.after_ticks <= 0:
+                    raise ValueError("invalid tick checkpoint count")
+            else:
+                self.day = date.fromisoformat(self.saved["day"])
+        if self.after_ticks is None:
+            self.binding = _digest(("tick-day-v1", identity, days))
+        else:
+            self.binding = _digest(("tick-group-v1", identity, days, self.after_ticks))
+        if self.saved is not None:
             if self.saved["binding"] != self.binding or type(self.saved["orders"]) is not dict:
                 raise ValueError("incompatible tick checkpoint")
             self.orders = self.saved["orders"]
-            self.day = date.fromisoformat(self.saved["day"])
-        else:
-            if request.path.exists() or request.path.is_symlink():
-                raise FileExistsError("checkpoint already exists")
-            self.day = request.after
-        if self.day not in days[:-1]:
+        if self.after_ticks is None and self.day not in days[:-1]:
             raise ValueError("checkpoint requires a non-final trading day")
 
     def decide(self, context: TickDecisionContext) -> tuple[TickOrderIntent, ...]:
@@ -162,9 +185,36 @@ class TickJournal:
 
     def settled(self, day: date, result: Any, engine: Any) -> bool:
         """Return true only when this process has saved its last settled day."""
+        if self.restored:
+            return False
         self.trace.update(_digest((day, result)).encode())
         if day != self.day:
             return False
+        body = self._complete(engine, {"day": day.isoformat()})
+        if body is None:
+            return False
+        write_checkpoint(self.request.path, body)
+        return True
+
+    def stepped(self, at: datetime, port: Any, engine: Any) -> dict[str, Any] | None:
+        """Bind post-step facts before saving or re-enabling strategy callbacks."""
+        if self.restored or self.count != self.after_ticks:
+            raise ValueError("tick checkpoint group count changed")
+        view = port.checkpoint_snapshot(at)
+        self.trace.update(
+            _digest(
+                (
+                    at,
+                    view.account.ledger_revision,
+                    view.account.valuation_revision,
+                    view.fills,
+                    engine.order_owner.snapshot(),
+                )
+            ).encode()
+        )
+        return self._complete(engine, {"after_ticks": self.count})
+
+    def _complete(self, engine: Any, boundary: dict[str, Any]) -> dict[str, Any] | None:
         progress, fills = engine.order_owner.report_progress()
         if progress is None or fills is None:
             raise ValueError("missing checked report progress")
@@ -172,17 +222,13 @@ class TickJournal:
             _digest((progress, sorted(fills), sorted(engine.unfinished_contracts))).encode()
         )
         if self.saved is None:
-            _write(
-                self.request.path,
-                {
-                    "binding": self.binding,
-                    "day": day.isoformat(),
-                    "orders": self.orders,
-                    "trace": self.trace.hexdigest(),
-                    "state": json.loads(json_object(self.strategy.checkpoint_state())),
-                },
-            )
-            return True
+            return {
+                "binding": self.binding,
+                **boundary,
+                "orders": self.orders,
+                "trace": self.trace.hexdigest(),
+                "state": json.loads(json_object(self.strategy.checkpoint_state())),
+            }
         if self.orders or self.trace.hexdigest() != self.saved["trace"]:
             raise ValueError("tick checkpoint replay diverged")
         state = json_object(self.saved["state"])
@@ -191,4 +237,4 @@ class TickJournal:
             raise ValueError("strategy failed to restore checkpoint")
         self.saved = None
         self.restored = True
-        return False
+        return None

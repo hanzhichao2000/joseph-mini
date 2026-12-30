@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from inspect import signature
 from math import isfinite
 from pathlib import Path
@@ -21,6 +21,7 @@ from joseph_mini.batch_tick_checkpoint import (
     TickJournal,
     implementation,
     json_object,
+    write_checkpoint,
 )
 from joseph_mini.batch_tick_costs import CheckedTickSessionFactory
 from joseph_mini.batch_tick_day import drive_tick_day
@@ -29,6 +30,20 @@ from joseph_mini.decision_host import registered_factory
 from joseph_mini.oms.host import preflight_checked_owner
 from joseph_mini.trading.day_engine import TradingDayEngine
 from joseph_mini.trading.gateway_feed import GatewayFeed
+
+
+class _Pause(Exception):
+    """One host-owned signal. Keep private state out of clock errors and tracebacks."""
+
+    body: dict[str, Any] | None = None
+
+    def publish(self, path: Path) -> None:
+        # The day engine re-raises the original signal chained from a failed restore.
+        if self.__cause__ is not None:
+            raise self.__cause__ from None
+        if self.body is None:
+            raise ValueError("missing intraday checkpoint")
+        write_checkpoint(path, self.body)
 
 
 @dataclass(frozen=True)
@@ -175,6 +190,7 @@ def assemble_tick_instance(
         settings = json_object({"strategy": params, "providers": config.dal.providers})
         params = deepcopy(params)
     strategy = prepared.factory(**params)
+    history_limit = getattr(strategy, "tick_history_limit", None)
     callback = getattr(strategy, "on_tick", None)
     if not callable(callback):
         raise TypeError("registered tick strategy lacks on_tick")
@@ -262,6 +278,7 @@ def assemble_tick_instance(
         queue = source.schedule()
         assert isinstance(config.checked_gateway_id, str)
         journal = None
+        cut_clock = None
         if checkpoint is not None:
             journal = TickJournal(
                 checkpoint,
@@ -269,13 +286,15 @@ def assemble_tick_instance(
                 days=binding.days,
                 identity=(
                     config.model_dump(mode="json"),
-                    settings,
+                    settings if history_limit is None else (settings, history_limit),
                     expected,
                     ticks.window(profile.capability).expected_record,
                     implementation(prepared.modules, config.checked_gateway_id, config.order_owner),
                 ),
             )
             callback = journal.decide
+            if journal.after_ticks is not None:
+                cut_clock = source.checkpoint_clock(journal.after_ticks)
         checked = CheckedTickSessionFactory(
             gateway=config.checked_gateway_id,
             config=CheckedConfig(
@@ -305,7 +324,11 @@ def assemble_tick_instance(
             account_id=prepared.account_id,
             owner_policy={"coherent_risk_terms": terms.risk},
         )
-        decisions = _TickDecisionBinding(callback, contracts=profile.contracts)
+        decisions = _TickDecisionBinding(
+            callback, contracts=profile.contracts, history_limit=history_limit
+        )
+
+        pause = _Pause()
         days = []
         for index, day in enumerate(binding.days):
             windows = tuple(w for w in binding.sessions if w.trading_day == day)
@@ -329,9 +352,22 @@ def assemble_tick_instance(
                 return tick.symbol, float(value), tick.event_at
 
             def drive(
-                port: Any, day: Any = day, start: Any = start, end: Any = end, final: bool = final
+                port: Any,
+                day: Any = day,
+                start: Any = start,
+                end: Any = end,
+                final: bool = final,
+                active_journal: TickJournal | None = journal,
             ) -> None:
                 decisions.begin_day(day, port)
+
+                def after_step(at: datetime) -> None:
+                    if active_journal is not None and at == cut_clock:
+                        body = active_journal.stepped(at, port, engine)
+                        if body is not None:
+                            pause.body = body
+                            raise pause
+
                 drive_tick_day(
                     queue,
                     port=port,
@@ -340,24 +376,36 @@ def assemble_tick_instance(
                     final_window=final,
                     mark_for=mark_for,
                     decide=decisions.decide,
+                    after_step=after_step if cut_clock is not None else None,
                 )
 
-            result = engine.replay_day(
-                trading_date=day,
-                events=[],
-                settlement_price=terms.settlements[day],
-                settlement_timestamp=end,
-                margin_rates=terms.margins[day],
-                intraday_driver=drive,
-                intraday_start=start,
-                intraday_symbols=profile.contracts,
-                intraday_final_window=final,
-            )
+            try:
+                result = engine.replay_day(
+                    trading_date=day,
+                    events=[],
+                    settlement_price=terms.settlements[day],
+                    settlement_timestamp=end,
+                    margin_rates=terms.margins[day],
+                    intraday_driver=drive,
+                    intraday_start=start,
+                    intraday_symbols=profile.contracts,
+                    intraday_final_window=final,
+                )
+            except _Pause as signal:
+                if signal is not pause:
+                    raise
+                break
             if journal is not None and journal.settled(day, result, engine):
                 return None
             if journal is not None and journal.restored:
                 journal = None
             days.append((day, result))
+        if pause.body is not None:
+            assert checkpoint is not None and checkpoint.capturing
+            pause.publish(checkpoint.path)
+            return None
+        if journal is not None:
+            raise ValueError("tick checkpoint boundary was not reached")
         provenance = [
             {
                 "capability": CALENDAR,

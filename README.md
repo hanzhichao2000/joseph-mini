@@ -1741,9 +1741,10 @@ A receipt callback failure can occur after files have been published. Without a 
 receipt, treat those files as unaudited.
 
 
-### Resuming a simulated Tick batch after settlement
+### Resuming a simulated Tick batch
 
-Use the same full-window configuration for both invocations. Choose an admitted
+Use the same full-window configuration for both invocations. For a daily checkpoint,
+choose an admitted
 trading day that has at least one following day. The first invocation stops after
 settlement, before any end-of-window cancellation. It creates a private checkpoint
 file in an existing directory and leaves result publication to the second invocation.
@@ -1757,6 +1758,16 @@ With Python, pass `tick_checkpoint=TickCheckpoint(path, after=day)` to `run_batc
 without an output for capture (returns `None`). Pass `tick_checkpoint=TickCheckpoint(path)`
 to resume. Import `TickCheckpoint` from `joseph_mini.batch_tick_checkpoint`.
 Use a `pathlib.Path` and a `datetime.date`. An existing checkpoint is never overwritten.
+
+For an intraday checkpoint, replace `--checkpoint-after YYYY-MM-DD` with
+`--checkpoint-after-ticks N` (Python: `TickCheckpoint(path, after_ticks=N)`).
+Count individual Ticks from the start of the full window, starting at one, across
+all contracts and trading days. This count is independent of source sequence numbers.
+The count must end a complete visibility clock with a later Tick still in the
+window. A cut inside a group is rejected without rounding. The host pauses after
+group advancement, reconciliation, submission and the owner step, before settlement.
+Resume with the same `--resume-from` option. Processing continues with the next
+group, including any pending orders and the day's observation history.
 
 The strategy must implement `checkpoint_state()` returning a JSON object and
 `restore_state(state)` accepting that object. Include all continuation state such as
@@ -1774,11 +1785,12 @@ host checks observations, account facts, daily results, report progress and pend
 contracts before restoring the strategy. A mismatch stops publication. No live
 session is reattached. Only the ordinary final output is published.
 
-Recovery time includes replay through the saved day. Checkpoint storage grows with
+Recovery time includes replay through the saved boundary. Checkpoint storage grows with
 strategy state and nonempty decisions. Protect this file like order and account data.
 The checksum detects accidental corruption. Only resume trusted files with trusted
 plugins. The host cannot verify unreported strategy state, mutable external resources
-or the behavior of a replacement plugin. Intraday restart and live routing are unsupported.
+or the behavior of a replacement plugin. Live routing and recovery in the middle of
+a clock group are unsupported.
 
 ### Tick replay admission
 
@@ -1839,6 +1851,15 @@ order identities within its own staged stream; the owner must enforce run-wide
 identity across all strategies and existing orders. The host must still reconcile
 and dispatch through its checked owner; this interface alone does
 not enable Tick replay. Bar `on_opportunity` remains unchanged.
+
+By default `context.observations` contains every visible Tick of the current trading
+day. For dense inputs a strategy can declare `tick_history_limit = 32` (any positive
+integer) to receive only the most recent 32 observations including the current one,
+across all contracts. The host still calls the strategy on each Tick in order and
+checks sequence and order identities. This bounds the observation tuple copied and
+validated per callback. Full-window input admission, sequence tracking, orders and
+fills still consume memory as the batch grows. The limit is fixed at construction
+and must match when resuming.
 
 A pure Tick clock helper is available for integration with a checked session
 and a day-owning host. It invokes the host reconciliation before each Tick and

@@ -207,6 +207,7 @@ class TickIntentValidator:
         callback: Callable[[TickDecisionContext], tuple[TickOrderIntent, ...]],
         *,
         contracts: tuple[str, ...],
+        history_limit: int | None = None,
     ):
         if not callable(callback):
             raise TypeError("tick decision callback is required")
@@ -221,6 +222,12 @@ class TickIntentValidator:
             or len(set(contracts)) != len(contracts)
         ):
             raise ValueError("tick contracts must be unique and nonempty")
+        if history_limit is not None and (type(history_limit) is not int or history_limit < 1):
+            raise ValueError("tick history limit must be a positive integer")
+        self._history_limit = history_limit
+        self._sequences: set[int] = set()
+        self._last_sequence: int | None = None
+        self._history: tuple[TickObservation, ...] = ()
         self._callback = callback
         self._contracts = frozenset(contracts)
         self._seen: set[str] = set()
@@ -234,12 +241,26 @@ class TickIntentValidator:
             raise ValueError("tick trading days must advance")
         self._day = day
         self._prefix = ()
+        self._sequences.clear()
+        self._history = ()
+        self._last_sequence = None
+
+    def observations_with(self, current: TickObservation) -> tuple[TickObservation, ...]:
+        """Build a detached daily history without sharing the validator's saved objects."""
+        return (*self._history, current)
 
     def decide(self, context: TickDecisionContext) -> tuple[PhysicalOrder, ...]:
         if self._day is None or type(context) is not TickDecisionContext:
             raise ValueError("tick decision requires a trusted day and detached context")
-        if context.observations != (*self._prefix, context.current) or (
-            self._last_clock is not None and context.as_of < self._last_clock
+        if (
+            context.observations != (*self._prefix, context.current)
+            or context.current.sequence in self._sequences
+            or (
+                self._last_clock == context.as_of
+                and self._last_sequence is not None
+                and context.current.sequence <= self._last_sequence
+            )
+            or (self._last_clock is not None and context.as_of < self._last_clock)
         ):
             raise ValueError("tick observation prefix or clock changed")
         if (
@@ -295,5 +316,12 @@ class TickIntentValidator:
             staged.append(order)
         self._seen = ids
         self._prefix = detached.observations
+        self._history = context.observations
+        self._last_sequence = detached.current.sequence
+        if self._history_limit is not None:
+            self._sequences.add(detached.current.sequence)
+            if len(self._prefix) == self._history_limit:
+                self._prefix = self._prefix[1:]
+                self._history = self._history[1:]
         self._last_clock = detached.as_of
         return tuple(staged)

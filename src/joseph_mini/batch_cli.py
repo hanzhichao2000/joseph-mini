@@ -25,7 +25,9 @@ def main(argv: list[str] | None = None) -> int:
     batch.add_argument("--path-config", required=True, type=Path)
     batch.add_argument("--dir-output", type=Path)
     batch.add_argument("--prepare-only", action="store_true")
-    batch.add_argument("--checkpoint-after", type=date.fromisoformat, metavar="YYYY-MM-DD")
+    cut = batch.add_mutually_exclusive_group()
+    cut.add_argument("--checkpoint-after", type=date.fromisoformat, metavar="YYYY-MM-DD")
+    cut.add_argument("--checkpoint-after-ticks", type=int, metavar="N")
     batch.add_argument("--checkpoint-file", type=Path)
     batch.add_argument("--resume-from", type=Path)
     batch.add_argument("--start")
@@ -33,8 +35,12 @@ def main(argv: list[str] | None = None) -> int:
     batch.add_argument("--no-progress", action="store_true")
     batch.add_argument("--progress-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if (args.checkpoint_file is None) != (args.checkpoint_after is None):
-        batch.error("--checkpoint-file and --checkpoint-after must be supplied together")
+    if args.checkpoint_after_ticks is not None and args.checkpoint_after_ticks <= 0:
+        batch.error("--checkpoint-after-ticks must be positive")
+    if (args.checkpoint_file is None) != (
+        args.checkpoint_after is None and args.checkpoint_after_ticks is None
+    ):
+        batch.error("supply --checkpoint-file with one checkpoint boundary")
     if args.checkpoint_file and (args.resume_from or args.dir_output or args.prepare_only):
         batch.error("checkpoint capture cannot be combined with resume, output or preparation")
     if args.resume_from and args.prepare_only:
@@ -133,7 +139,11 @@ def _run(args: argparse.Namespace) -> int:
             return 0 if ok else 1
         checkpoint = None
         if args.checkpoint_file:
-            checkpoint = TickCheckpoint(args.checkpoint_file, after=args.checkpoint_after)
+            checkpoint = TickCheckpoint(
+                args.checkpoint_file,
+                after=args.checkpoint_after,
+                after_ticks=args.checkpoint_after_ticks,
+            )
         elif args.resume_from:
             checkpoint = TickCheckpoint(args.resume_from)
         run_batch(

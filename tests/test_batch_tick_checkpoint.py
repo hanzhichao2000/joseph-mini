@@ -223,3 +223,111 @@ def test_checkpoint_rejects_ambiguous_params_before_strategy_or_publication(
     assert not calls
     assert "JSON" in str(caught.value.__cause__)
     assert not output.exists()
+
+
+@pytest.mark.parametrize("count", [True, 0, -1, 1.0, "1"])
+def test_invalid_tick_boundaries(tmp_path, count):
+    with pytest.raises(ValueError):
+        TickCheckpoint(tmp_path / "cut", after_ticks=count)
+
+
+def test_intraday_capture_is_exclusive(tmp_path):
+    path = tmp_path / "cut"
+    with pytest.raises(ValueError):
+        TickCheckpoint(path, after=DAYS[0], after_ticks=2)
+    with pytest.raises(BatchError, match="cannot publish"):
+        run_batch(
+            SimpleNamespace(tick_replay=True),
+            base_dir=tmp_path,
+            output=tmp_path,
+            tick_checkpoint=TickCheckpoint(path, after_ticks=2),
+        )
+    for extra in (
+        ["--checkpoint-after-ticks", "0", "--checkpoint-file", str(path)],
+        [
+            "--checkpoint-after-ticks",
+            "2",
+            "--checkpoint-file",
+            str(path),
+            "--checkpoint-after",
+            "2025-01-01",
+        ],
+        ["--checkpoint-after-ticks", "2"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            main(["batch", "--path-config", "missing", *extra])
+        assert exc.value.code == 2
+
+
+def test_only_complete_visible_groups_before_last_tick_are_eligible():
+    from joseph_mini.batch_tick_memory import _ADMITTED_TOKEN, AdmittedTickMemory
+
+    at = datetime(2025, 1, 1, tzinfo=UTC)
+    # Multiple receipt groups can become visible on the same clock.
+    groups = tuple(
+        SimpleNamespace(ticks=(SimpleNamespace(visible_at=at + timedelta(seconds=i)),) * n)
+        for i, n in [(0, 2), (0, 1), (1, 1), (2, 2)]
+    )
+    source = AdmittedTickMemory(groups, (), _token=_ADMITTED_TOKEN)
+    assert source.checkpoint_clock(3) == at
+    assert source.checkpoint_clock(4) == at + timedelta(seconds=1)
+    for bad in (1, 2, 5, 6, 7):
+        with pytest.raises(ValueError, match="visibility group"):
+            source.checkpoint_clock(bad)
+
+
+def test_intraday_rebuild_checks_post_step_facts_before_next_callback(tmp_path):
+    from joseph_mini.batch_tick_checkpoint import write_checkpoint
+
+    path = tmp_path / "cut"
+    at = datetime(2025, 1, 1, tzinfo=UTC)
+
+    def simulate(strategy, *, capture=False, changed=False):
+        journal = TickJournal(
+            TickCheckpoint(path, after_ticks=2 if capture else None),
+            strategy,
+            days=DAYS[:1],
+            identity="plan",
+        )
+        validator = TickIntentValidator(journal.decide, contracts=(SYMBOL,), history_limit=2)
+        validator.begin_day(DAYS[0])
+        orders = []
+        for seq in range(4):
+            clock = at + timedelta(milliseconds=seq // 2)
+            tick = TickObservation(SYMBOL, clock, clock, clock, clock, seq, b"data")
+            context = TickDecisionContext(
+                clock,
+                tick,
+                validator.observations_with(tick),
+                TickAccountFacts(clock, 1000, (), ()),
+            )
+            orders.extend(validator.decide(context))
+            if seq == 1:
+                view = SimpleNamespace(
+                    account=SimpleNamespace(
+                        ledger_revision="changed" if changed else "ledger",
+                        valuation_revision="marks",
+                    ),
+                    fills=(),
+                )
+                port = SimpleNamespace(checkpoint_snapshot=lambda _, view=view: view)
+                owner = SimpleNamespace(report_progress=lambda: ((), ()), snapshot=lambda: orders)
+                engine = SimpleNamespace(order_owner=owner, unfinished_contracts=(SYMBOL,))
+                body = journal.stepped(clock, port, engine)
+                if capture:
+                    write_checkpoint(path, body)
+                    break
+                assert body is None and journal.restored
+        return orders
+
+    first = Strategy()
+    before = simulate(first, capture=True)
+    assert first.calls == [0, 1]
+    broken = Strategy()
+    with pytest.raises(ValueError, match="diverged"):
+        simulate(broken, changed=True)
+    assert broken.count == 0 and broken.calls == []
+    second = Strategy()
+    after = simulate(second)
+    assert after[:1] == before and [o.order_id for o in after] == ["2", "4"]
+    assert second.calls == [2, 3]

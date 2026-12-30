@@ -1634,3 +1634,45 @@ def test_cancel_request_alone_does_not_publish_confirmed_cancellation(monkeypatc
         intraday_final_window=True,
     )
     assert [(order.status, order.terminal_at) for order in result.orders] == [("ACCEPTED", None)]
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
+def test_intraday_pause_never_publishes_after_failed_rollback(monkeypatch, tmp_path, failure):
+    from joseph_mini.batch_tick_host import _Pause
+
+    engine, _ = make_engine(monkeypatch)
+    pause = _Pause()
+    path = tmp_path / "cut"
+
+    def failed_restore(state):
+        raise failure("restore failure")
+
+    def driver(port):
+        port.begin_clock(START)
+        port.reconcile(START)
+        port.advance(until=START)
+        port.reconcile(START)
+        port.step(START)
+        pause.body = {"state": "private-test-state"}
+        raise pause
+
+    engine.order_owner.restore = failed_restore
+    with pytest.raises(_Pause) as caught:
+        _run_one_intent(engine, driver)
+    assert caught.value is pause and "private-test-state" not in repr(pause)
+    with pytest.raises(failure, match="restore failure"):
+        pause.publish(path)
+    assert not path.exists() and engine._failed
+
+
+def test_pause_keeps_strategy_data_out_of_clock_and_write_errors(tmp_path):
+    import traceback
+
+    from joseph_mini.batch_tick_host import _Pause
+
+    pause = _Pause()
+    pause.body = {"state": "private-test-state"}
+    assert not pause.args
+    with pytest.raises(FileNotFoundError) as error:
+        pause.publish(tmp_path / "missing" / "checkpoint")
+    assert "private-test-state" not in "".join(traceback.format_exception(error.value))

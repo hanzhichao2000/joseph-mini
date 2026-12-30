@@ -143,6 +143,13 @@ class IntradayReplayPort:
             self._abort("intraday snapshot requires a visible event mark")
         return cast(IntradayVisibleSnapshot, self._invoke(self._snapshot, at))
 
+    def checkpoint_snapshot(self, at: datetime) -> IntradayVisibleSnapshot:
+        """Host-only facts at the completed step, never a strategy decision view."""
+        self._check(at)
+        if self._stepped != at:
+            self._abort("checkpoint requires a completed intraday step")
+        return cast(IntradayVisibleSnapshot, self._invoke(self._snapshot, at))
+
     def reconcile(self, at: datetime) -> None:
         self._check(at)
         self._invoke(self._reconcile, at)
