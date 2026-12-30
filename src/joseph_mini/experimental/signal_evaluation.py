@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-from joseph_mini.experimental.stats import _ranks
+from joseph_mini.experimental.fixed_stats import _ranks
 
 SERIES_COLUMNS = ["symbol", "horizon"]
 SIGNAL_COLUMNS = [

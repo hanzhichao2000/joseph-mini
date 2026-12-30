@@ -8,7 +8,7 @@ from itertools import pairwise
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from .stats import _ranks
+from .fixed_stats import _ranks
 
 
 def evaluate_factor(scores: ArrayLike, forward_returns: ArrayLike) -> NDArray[np.float64]:
