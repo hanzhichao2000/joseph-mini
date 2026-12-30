@@ -31,12 +31,20 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
     StringConstraints,
     ValidationError,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
+from joseph_mini.batch_tick_admission import (
+    TickHostCapabilities,
+    TickReplayConfig,
+    validate_tick_admission,
+)
 from joseph_mini.capabilities import (
     EXECUTION_COSTS,
     EXECUTION_TERMS,
@@ -603,7 +611,25 @@ class GatewayConfig(BaseModel):
     def effective(self) -> dict[str, Any]:
         return self._effective.copy()
 
+    _capacity_mode: bool | None = PrivateAttr(default=None)
+
+    def record_execution(self, capacity: bool, effective: dict[str, Any]) -> None:
+        """One run record cannot represent both opening and ordinary feeds."""
+        if self._capacity_mode is not None and (
+            capacity != self._capacity_mode or (capacity and effective != self._effective)
+        ):
+            raise ConfigError("mixed opening execution bindings require separate runs")
+        self._capacity_mode = capacity
+        if capacity:
+            self._effective = effective.copy()
+
     def validate_pricing(self) -> None:
+        self._capacity_mode = None
+        if (
+            self.params.get("bar_class") == "opening_point"
+            or "accepts_opening_capacity" in self.params
+        ):
+            raise ConfigError("opening execution is established by the host")
         try:
             self._effective = joseph_trading_gw.validate_gateway_params(
                 _gateway_registration(self.klass), self.params
@@ -844,12 +870,59 @@ class TradingSessionsConfig(BaseModel):
         return self
 
 
+def validate_tick_selection(config: Any) -> None:
+    """Fail closed on an unbound tick selection at every standard entry point."""
+    profile = config.tick_replay
+    checked_id = config.checked_gateway_id
+    if profile is None:
+        if checked_id is not None:
+            raise ConfigError("checked gateway requires tick replay")
+        return
+    if (
+        type(checked_id) is not str
+        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", checked_id) is None
+    ):
+        raise ConfigError("tick replay requires an explicit checked gateway id")
+    if checked_id != config.trading_gateway.klass:
+        raise ConfigError("checked gateway id must match the selected gateway")
+    try:
+        from datetime import timedelta
+
+        profile = TickReplayConfig.model_validate(profile.model_dump())
+        if (
+            profile.window_start is None
+            or profile.window_end is None
+            or profile.terms_file is None
+            or profile.terms_sha256 is None
+            or profile.fee_revision is None
+        ):
+            # A legacy or incomplete Tick profile has no host binding.
+            validate_tick_admission(profile, TickHostCapabilities())
+        if (
+            profile.mode != "tick"
+            or profile.resolution != "microsecond"
+            or profile.policy != "next_fresh_tick"
+            or profile.window_start is None
+            or profile.window_end is None
+            or profile.window_start.utcoffset() != timedelta(0)
+            or profile.window_end.utcoffset() != timedelta(0)
+            or profile.window_start > profile.window_end
+            or any(canonical_physical_product(c) is None for c in profile.contracts)
+            or len(set(profile.contracts)) != len(profile.contracts)
+        ):
+            raise ValueError("invalid tick replay scope or window")
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise ConfigError(str(exc)) from None
+
+
 class BatchConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     plugins: list[ModuleName] = Field(default_factory=list)
     start: date | None = None
     end: date | None = None
+    tick_replay: TickReplayConfig | None = Field(default=None, exclude_if=_unset)
+    checked_gateway_id: Name | None = Field(default=None, exclude_if=_unset)
     decision_path: Literal["composed"] | None = Field(default=None, exclude_if=_unset)
     mode: Literal["event", "hybrid"] | None = Field(default=None, exclude_if=_unset)
     timezone: str | None = Field(default=None, exclude_if=_unset)
@@ -871,6 +944,34 @@ class BatchConfig(BaseModel):
     settlement_cutoffs: dict[date, datetime] | None = None
     session_close: dict[date, datetime] | None = None
     trading_sessions: TradingSessionsConfig | None = Field(default=None, exclude_if=_unset)
+
+    @model_serializer(mode="wrap")
+    def serialize_tick_defaults(
+        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
+    ) -> dict[str, Any]:
+        """Preserve which unsupported Tick settings were actually supplied."""
+        data = cast(dict[str, Any], handler(self))
+        if self.tick_replay is not None:
+            names = (
+                "execution",
+                "settlement_cutoffs",
+                "decision_cutoffs",
+                "close_confirmation_cutoffs",
+                "session_close",
+            )
+            for name in names:
+                if name not in self.model_fields_set:
+                    data.pop(name, None)
+                elif (
+                    name in ("decision_cutoffs", "close_confirmation_cutoffs")
+                    and name not in data
+                    and not info.exclude_none
+                    and not info.exclude_defaults
+                    and (info.exclude is None or name not in info.exclude)
+                    and (info.include is None or name in info.include)
+                ):
+                    data[name] = None
+        return data
 
     @property
     def gateway(self) -> str:
@@ -936,6 +1037,7 @@ class BatchConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_window(self) -> Self:
+        validate_tick_selection(self)
         for name, items in (
             ("strategy", self.strategies),
             ("account", self.accounts),
@@ -1030,8 +1132,12 @@ class BatchConfig(BaseModel):
             if len({policies[s.portfolio] for s in self.strategies if s.account == account}) > 1:
                 raise ConfigError("an account must use a single allocation policy")
         validate_execution_config(self)
-        if self.order_owner != "mini-reference" and any(
-            not a.fractional_diagnostic or a.leverage_limit is not None for a in self.accounts
+        if (
+            self.tick_replay is None
+            and self.order_owner != "mini-reference"
+            and any(
+                not a.fractional_diagnostic or a.leverage_limit is not None for a in self.accounts
+            )
         ):
             raise ConfigError("whole-lot sizing and leverage require the reference owner")
         self.trading_gateway.validate_pricing()
@@ -1275,17 +1381,61 @@ class _UniqueLoader(yaml.SafeLoader):
         return _unique_pairs(self.construct_pairs(node, deep=deep))
 
 
+def _tick_yaml_timestamps(text: str) -> None:
+    """Inspect Tick YAML scalar text before SafeLoader can truncate timestamps."""
+    from joseph_mini.batch_tick_admission import reject_submicrosecond
+
+    root = yaml.compose(text, Loader=_UniqueLoader)
+
+    def declares_tick(node: Any, seen: set[int]) -> bool:
+        if id(node) in seen:
+            return False
+        seen.add(id(node))
+        if isinstance(node, yaml.SequenceNode):
+            return any(declares_tick(child, seen) for child in node.value)
+        if not isinstance(node, yaml.MappingNode):
+            return False
+        for key, value in node.value:
+            if isinstance(key, yaml.ScalarNode) and key.value == "tick_replay":
+                return True
+            if (
+                isinstance(key, yaml.ScalarNode)
+                and key.tag == "tag:yaml.org,2002:merge"
+                and declares_tick(value, seen)
+            ):
+                return True
+        return False
+
+    def inspect(node: Any, seen: set[int]) -> None:
+        if id(node) in seen:
+            return
+        seen.add(id(node))
+        if isinstance(node, yaml.ScalarNode):
+            if node.tag == "tag:yaml.org,2002:timestamp":
+                reject_submicrosecond(node.value)
+        elif isinstance(node, yaml.SequenceNode):
+            for child in node.value:
+                inspect(child, seen)
+        elif isinstance(node, yaml.MappingNode):
+            for key, value in node.value:
+                inspect(key, seen)
+                inspect(value, seen)
+
+    if declares_tick(root, set()):
+        inspect(root, set())
+
+
 def read_config(path: Path, *, start: str | None = None, end: str | None = None) -> Any:
     """Read one YAML or JSON document and apply optional date overrides."""
     suffix = path.suffix.lower()
     if suffix not in {".yaml", ".yml", ".json"}:
         raise ValueError("expected a YAML or JSON configuration")
     text = path.read_text(encoding="utf-8")
-    data = (
-        json.loads(text, object_pairs_hook=_unique_pairs)
-        if suffix == ".json"
-        else yaml.load(text, Loader=_UniqueLoader)
-    )
+    if suffix == ".json":
+        data = json.loads(text, object_pairs_hook=_unique_pairs)
+    else:
+        _tick_yaml_timestamps(text)
+        data = yaml.load(text, Loader=_UniqueLoader)
     if (start is None) != (end is None):
         raise ValueError("start and end must be supplied together")
     if start is not None and isinstance(data, dict):

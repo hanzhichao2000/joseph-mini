@@ -91,6 +91,12 @@ class FuturesTerms:
         self._terms = _index(terms_rows)
         self._member_proofs: dict[tuple[date, str], Any] = {}
 
+    def bind_opening_cutoffs(self, openings: Mapping[tuple[date, str], datetime]) -> None:
+        for key, stamp in openings.items():
+            if stamp.utcoffset() is None or self._opening_cutoffs.get(key, stamp) != stamp:
+                raise ValueError(f"invalid or conflicting opening clock for {key}")
+        self._opening_cutoffs.update(openings)
+
     def _resolve(self, day: date, symbol: str, cutoff: datetime) -> tuple[dict[str, Any], datetime]:
         # Session terms must already be known at the first possible overnight fill,
         # even when a gateway reports the fill using the bar close timestamp.

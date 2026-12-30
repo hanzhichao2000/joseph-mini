@@ -55,8 +55,11 @@ def test_only_real_host_can_use_multi_instrument_composite():
     )
     with pytest.raises(BatchError, match="single fixed"):
         validate_strategy(cfg, impostor, declaration, "next_open")
-    with pytest.raises(BatchError, match="intraday"):
-        validate_strategy(cfg, actual, SimpleNamespace(clock="future-bar"), "next_open")
+    daily = SimpleNamespace(clock="future-bar")
+    with pytest.raises(BatchError, match="single fixed"):
+        validate_strategy(cfg, impostor, daily, "next_open")
+    with pytest.raises(BatchError, match="requires explicit clocks"):
+        validate_strategy(cfg, actual, daily, "next_open")
 
 
 class State:

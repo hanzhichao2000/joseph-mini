@@ -683,6 +683,79 @@ short)` supplies a pair.
 
 ## Order owner contract
 
+The batch account view offers `risk_projection(at, symbols=())` as an immutable,
+host-produced view of cash, held legs and requested contract economics. It does not
+include outstanding orders or reservations. Each leg preserves booked margin and
+separately reports margin valued at the current mark. Directional rates and margin
+groups remain explicit. The account identity comes from the batch account binding;
+calls without that binding fail. Missing marks for held positions and missing or
+unsupported economics fail rather than substituting defaults.
+
+The projection includes an opaque binding generation, source times for the requested
+marks, and separate ledger and valuation content identifiers. Its report watermark is
+`None` until the host has matched the owner's processed prefix to every delivered
+report and booked the associated fills. A prefix entry is the report ID and the SHA-256
+digest of RFC 8785 canonical JSON from `report.model_dump(mode="json", exclude_none=False)`;
+duplicate deliveries stay in order.
+An owner explicitly selecting `coherent_risk = True` must implement all three optional
+reconciliation, progress and dispatch guard hooks. The host checks report and fill agreement and enters the owner
+guard around actual synchronous gateway submission. Held orders are checked again at
+handover, and the checked path refuses linked orders and cancellation of unsent held
+orders. Owner wakeups are also rejected on this checked path. The
+existing batch snapshot and owners without these hooks remain supported.
+
+The optional internal intraday replay driver uses a restricted port instead of handing a
+market source to the owner. At each visible clock it begins the clock, reconciles before
+each mark event, then advances the checked session once, reconciles the resulting reports,
+submits the collected decisions in order and steps once. It steps the admitted end even
+when there are no events, and finishes only the final window. Actual submission time is
+passed separately from the order's decision time. A checked owner must confirm the session
+identity and receive explicit immutable, account-matched contract terms with aware validity
+times, permissions and position limits; missing or incompatible terms refuse the run or
+affected order. The owner remains responsible for position and close reservation checks.
+For checked sessions the trusted host supplies `checked_session_factory`, which must
+construct a new session, and the owner confirms its session identity independently.
+Checked Tick permissions use `OPEN`, `CLOSE_TODAY` and `CLOSE_YESTERDAY`; an ambiguous
+`CLOSE` is refused. A report conflict or ambiguous send stops that checked session even
+if a plugin catches the underlying exception. Each checked direct submission freezes
+the requested physical command and actual clock; extra, changed or unreported physical
+sends fail the day. Reconciliation must drain the checked report iterator completely.
+The checked owner receives a stable session capability with only submit, cancel and
+reports; host authorization and clock controls are not forwarded. Report iterators may
+not overlap or survive their reconciliation. A refused direct order retains its reason
+as a rejected order record and does not reuse its physical identity.
+
+Checked sessions also require an explicit gateway identity and complete window. The
+trusted factory declares that identity and exposes the same frozen cost input object
+used by the host. Its revision and covered window are included in the account valuation
+and are checked throughout the session. Checked costs have known timestamps and fixed,
+whole-cent fees with zero proportional rates. Owner discovery validates both the
+`direct-quantity` and `tick` batch capabilities before opening the session; the owner
+instance must agree with its factory. A factory is trusted to construct the session it
+declares.
+
+During a visible event, after reconciliation and its mark update and before advancing
+the clock, `IntradayReplayPort.snapshot(at)` returns a frozen account projection and the
+day's confirmed, booked fills. It rejects other clock phases and does not expose the
+account view or gateway. Confirmed placement, cancellation and rejection reports update
+direct order records, including outstanding orders carried into a later day.
+Each visible fill includes its execution timestamp and `visible_at`, the first host
+reconciliation clock that confirmed and booked it. Repeated reports do not move this
+clock. A successful checked day carries its last marks into the next day of the same
+session with their original source times; opening new risk requires current-day marks
+for the submitted contract and all held contracts. The complete host window must match
+the frozen cost window, and checked reports must identify the declared gateway, an
+already submitted order, and a clock within the admitted window.
+For checked Tick accounts, cash entries and held cost bases retain exact decimal
+input values across fills and settlement. The host computes marked margin and PnL
+from those values before converting the projection to floats. Cash and PnL conversion
+never overstates the exact amount; this does not add a tolerance to risk checks.
+Checked projections additionally provide `cash_balance_exact` and each held leg's
+`unrealized_pnl_exact` as reduced signed `numerator/denominator` strings with a
+positive denominator; zero is `0/1`. These exact facts are included in valuation
+revisions and allow consumers to combine amounts before comparing available funds.
+The fields are absent (`None`) on the existing non-checked projection path.
+
 `joseph_mini.oms` provides the order owner contract, discovery in the `joseph_oms.owners`
 entry-point group, and baseline and extension admission vectors. It depends only on `joseph-api`
 among Joseph packages, plus `rfc8785` for canonicalization, and imports no owner plugin or other
@@ -1251,8 +1324,61 @@ in its `window_end_open_positions` warning.
 
 ### Daily futures at the next open
 
-This daily observation path belongs to the legacy contract. Versioned
-execution terms require an intraday decision clock for `next_open`.
+With versioned execution terms, use a `future-bar` decision clock, an
+integer-lot account and explicit timezone-aware `session_close`,
+`settlement_cutoffs` and `decision_cutoffs` for each trading day. Settlement
+must follow the close and precede or coincide with the decision. Supply
+`trading_sessions` for the instrument's physical opening time. The admitted
+settlement price and its publication time are separate from the closing mark.
+
+Use `NaiveBarGateway` with `fill_timing: next_open` and participation in (0, 1].
+Leave `bar_class` unset. Batch admits the opening inputs and asks gateway Core
+to resolve a daily stream with an independent open observation. Core maps this
+to the Bar adapter's `opening_point` and checks effective capacity support.
+Use separate runs for incompatible opening bindings. An opening observation
+grants no Tick subscription. Resend the complete corrected batch after a failed
+feed preflight or terminate the session.
+The selected order owner must also admit the gateway. Both gateway core and
+the Bar plugin must support this class. Version 0.1.7 lacks this capability.
+Older installations fail before submission without an unclassified fallback.
+
+An admitted opening event has `execution_point="open"`, `open_time=timestamp`,
+a separate positive `opening_capacity` in lots and zero volume. The closing
+mark is a valuation with no opening capacity. The gateway shares the floored
+participation budget across commands for each contract opening, prices fills
+and charges fees. A daily bar's volume never establishes that budget. Inspect
+`effective_gateway_params` in the run record to verify the binding.
+
+An optional weight strategy method
+`decide_after_settlement(as_of, view, account)` returns one finite
+`(product, weight)` pair for every declared product. It receives a single
+immutable account across products before new orders. Inspect `positions`,
+`pending_orders` (quantity minus filled quantity is outstanding), that day's
+`fills`, `occupied_margin`, `frozen_margin`, `available_funds` and `net_equity`.
+Available funds include the risk reservation for pending fees, slippage and
+potential losses. An unconfirmed cancellation retains its remaining reservation.
+Portfolio nets contributions per physical contract within the instance and
+decision. It uses the funded subaccount's settled equity, visible price and
+multiplier as exact decimal ratios, truncating toward zero once even for
+repeated weights. The order owner handles actual and pending positions and
+risk admission. Other execution modes retain their sizing policies.
+Admission uses visible next-session terms. A session with frozen costs must
+use its own day's records exclusively and cannot combine the two modes.
+For multiple selectors each contract retains its own selection receipt.
+The host records decisions automatically unless the callback appends its own
+records. Custom records must match the product, weight, trading date, local
+decision timestamp and `YYYY-MM-DD#i` identifier, where `i` is the zero-based
+planned product index. Rearranging the returned weights does not renumber orders.
+After the opening reports and settlement, a previous contract needs next-session
+terms only if still targeted, held or covered by an unfinished order. Cancelling
+a remainder without confirmation does not remove that obligation.
+The following session's terms must already be visible when admitting an order.
+A later price gap does not resize an admitted order.
+The last day settles and reports remaining positions without requesting a new
+target. Timers and strategy-provided selection evidence are unsupported with
+this feedback method.
+
+#### Legacy daily observations
 
 A weight strategy with `next_open` can use native daily bars keyed by trading date
 and physical contract. Its declared clock may use any source identifier; Mini uses the
@@ -1613,3 +1739,145 @@ routing and the table conversion code. The audit checks the replay handoff, proj
 rows and bound Arrow tables before publication. It requires serializable day results.
 A receipt callback failure can occur after files have been published. Without a retained
 receipt, treat those files as unaudited.
+
+
+### Tick replay admission
+
+The optional `tick_replay` block records a Tick input capability, a 64-character
+content revision, a unique list of physical contract identities, `mode: tick`,
+`policy: next_fresh_tick`, and `resolution: microsecond`. The standard Batch
+host admits this profile only with a registered checked Tick gateway, compatible
+account-bound owner, pinned calendar and published Tick provider. Missing
+capabilities are rejected before reading market data. Mixed input and nanosecond
+profiles are rejected.
+A Tick configuration must explicitly name `checked_gateway_id` equal to
+`trading_gateway.klass`; a declaration or a successful isolated capability check
+does not enable replay.
+Existing Bar configurations do not need this block.
+
+The bounded Tick profile also requires UTC `window_start` and `window_end`, a
+`terms_file` with an independently supplied `terms_sha256`, and a separately
+supplied `fee_revision`. The pinned `tick-terms-v1` document covers each admitted
+contract and trading day, including frozen costs, risk limits, settlement and
+its known time. A published Tick provider supplies `encode_tick(row) -> bytes`
+and `mark_tick(tick) -> float`. The host passes only the current admitted Tick
+to the mark function; day-end settlement is never used as a live mark. A complete
+profile alone does not establish the remaining host capabilities.
+
+The pinned terms JSON has `schema: "tick-terms-v1"`, a UTC `known_at`, a
+`risk` object (`account_id`, `revision`, and per-contract `contracts`), and a
+`records` list. Each risk contract specifies `valid_from`, `valid_until`,
+`allowed` side/offset pairs, `max_long` and `max_short`. Each contract/day record
+specifies `symbol`, `day`, `known_at`, `multiplier`, `rate`, `fixed_per_lot`,
+`close_rate`, `close_today_rate`, `close_fixed_per_lot`,
+`close_today_fixed_per_lot`, `margin_rate`, `settlement` and
+`settlement_known_at`. The calendar determines the effective session and must
+show that the settlement was known by its end. The provider must reject input
+whose timestamps cannot be represented without loss at microsecond precision.
+`tick_cost_revision` computes the separately supplied revision from the frozen
+`CostRecord` values, coverage and complete run window; keep that expected value
+independent of the document being checked. The `terms_sha256` likewise comes
+from the separately pinned document identity. ISO timestamp text with more than
+six fractional digits is rejected rather than rounded.
+
+The standard host binds the admitted input to one checked session and clock queue,
+reconciles visible reports before each decision, and publishes only after the
+whole window succeeds. This initial path supports one account and one strategy;
+prepare-only, ownership audit, mixed inputs and timer subscriptions are rejected.
+Explicit execution algorithms and `settlement_cutoffs`, `decision_cutoffs`,
+`close_confirmation_cutoffs` or `session_close` are rejected: this path uses physical intents and the admitted
+calendar sessions. A capability flag alone does not supply the required bindings.
+
+A Tick strategy callback uses `on_tick(context: TickDecisionContext)` and returns
+an ordered tuple of `TickOrderIntent` raw intents, or an empty tuple. The detached context
+contains only the visible Tick prefix and account and fill facts at its cutoff; it
+exposes no session or submission port. `TickIntentValidator` validates supported
+raw values before conversion to physical orders and stages them without sending.
+Validation applies to values entering the intent; it cannot recover values coerced
+by earlier code. The host explicitly advances the trusted trading day, resets the
+daily visible prefix, and keeps order identities unique across days. It checks
+order identities within its own staged stream; the owner must enforce run-wide
+identity across all strategies and existing orders. The host must still reconcile
+and dispatch through its checked owner; this interface alone does
+not enable Tick replay. Bar `on_opportunity` remains unchanged.
+
+A pure Tick clock helper is available for integration with a checked session
+and a day-owning host. It invokes the host reconciliation before each Tick and
+again after group activation, before the owner step. The helper creates no
+account or data source; its caller must bind one admitted input identity to both
+the queue and checked source, provide atomic accounting and rollback, and own
+publication. The standard Batch Tick path supplies those bindings when all
+required capabilities are present. Mixed clocks are not supported by this helper.
+
+An in-memory Tick input can be prepared with a separately supplied expected
+revision, source, schema, provider, day, coverage and availability label.
+The adapter snapshots each row and validates its coverage cell and independently
+resolved trading day before DAL admission,
+then checks the admitted revision and freezes one event snapshot. It restores
+source sequence within receipt groups, rejects gaps and incompatible group
+visibility, and privately builds one complete host schedule before allowing its single
+checked-session cursor to open. A scheduling, callback, day-boundary or finalization failure invalidates
+both the schedule and cursor; callers cannot add Tick events to the queue. A caller supplies the payload encoder; the adapter does
+not define an order-book encoding or fee model. This is an input component,
+not a Tick Batch admission or a claim that account rollback is connected.
+The standard runtime and replay entry points also reject an unbound Tick profile
+before loading plugins, including configuration objects copied without validation.
+
+A host integrating the pure Tick day driver opens each clock without reading
+market data, reconciles before each observation, and collects decisions as
+intents. It advances the checked session only after the complete Tick group,
+reconciles again, submits each intent through the host and reconciles each
+submission before the next intent or the single step. An
+admitted day-end boundary with no Tick is processed without a strategy callback;
+only the last day finishes the session. The driver requires a queue closed
+through the boundary and does not itself enable Batch or provide accounting.
+
+The host-port integration checks require the separately delivered day engine
+and checked-session support. They exercise synthetic costs and a scripted
+owner; they do not establish that an external owner or result publication is
+ready for Tick Batch.
+
+A checked Tick host may bind `FrozenTickCosts` to an independently published
+revision and an inclusive run window. Every admitted contract/day needs a
+`CostRecord` known by the window start, explicit zero proportional rates,
+whole-cent fixed fees for each offset, and a positive multiplier; the fixed
+terms for a contract cannot change within the window. `CheckedTickSessionFactory`
+passes that same immutable object and the admitted source to the checked gateway
+once. The standard host verifies account permissions, complete coverage, calendar
+and source identity and selects the registered checked owner.
+A host callback that catches an input error cannot resume the run: the driver
+checks the shared input again after each callback, including the end boundary
+and finalization.
+The tick cost revision uses context-independent decimal canonicalization. A
+fixed fee must be a whole number of cents, and a fee or multiplier that changes
+when stored and read back as a decimal is rejected before the pin is accepted.
+The factory exposes a read-only `gateway_id` so a host can compare it with its
+admitted gateway before invoking the factory or opening the source.
+Once the checked factory reserves an admitted source, only its private
+single-use opener can open that source. A direct or competing open attempt
+invalidates the source and its queue.
+
+A multi-day memory window requires an explicit ordered list of trading days,
+separate pins and non-overlapping admitted day boundaries. All days are validated
+before one source and queue are published; a failed day invalidates the whole
+window. Source sequence remains unchanged within each day, including when it
+restarts the next day. Later days remain behind their watermarks until advanced.
+The checked factory also requires the frozen cost coverage to equal the
+admitted input's contract/day coverage and every admitted clock to lie within
+the same frozen window before it can construct a gateway.
+
+A published Tick window can be admitted through `admit_published_tick_window`
+with an independently pinned revision and explicit `PublishedTickDay` plans.
+The caller supplies the trusted provider class from the same registration used
+by the strict-local request; the adapter checks that binding and the provider's
+published Tick contract before one DAL admission and one event pass. The
+original revision and pin paths are checked through DAL for independence; the
+verified pin, revision path list and declarations are then snapshotted for
+admission. The trusted provider must return the same coverage cell object in
+both the outer event and the bound row, which the adapter checks before DAL
+projects away the outer cell; providers using offline sessions are not yet
+supported. The caller must trust the provider to derive that cell and row from
+the verified revision bytes: the generic event interface cannot independently
+establish that semantic binding. Every row is checked against its coverage cell, clock, calendar,
+sequence and full window before a source or schedule is exposed. The standard
+Batch Tick path uses this same published input adapter.

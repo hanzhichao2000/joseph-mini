@@ -3,6 +3,8 @@
 from collections.abc import Collection, Mapping
 from typing import Any
 
+import joseph_trading_gw
+
 
 def validate_execution_capability(
     factory: Any,
@@ -11,6 +13,7 @@ def validate_execution_capability(
     bar_class: str,
     declared_capabilities: Collection[str],
     required_capabilities: Collection[str],
+    observation: str | None = None,
     session: Any = None,
     require_linked_open: bool = False,
     require_opening_fee: bool = False,
@@ -24,27 +27,49 @@ def validate_execution_capability(
     missing = set(required_capabilities) - set(declared_capabilities)
     if missing:
         raise ValueError(f"undeclared required capabilities: {sorted(missing)}")
-    if bar_class not in ("daily", "minute"):
-        raise ValueError("execution bar class must be daily or minute")
-    if bar_class == "minute" and params.get("fill_timing") == "next_close":
-        raise ValueError("minute next_close is unsupported")
-    validate_params = getattr(factory, "validate_params", None)
-    validate_execution = getattr(factory, "validate_execution", None)
-    if not callable(validate_params) or not callable(validate_execution):
-        raise TypeError("gateway does not declare execution validation")
-    validate_params(dict(params))
-    resolved = validate_execution(dict(params), bar_class=bar_class)
-    if not isinstance(resolved, dict):
-        raise TypeError("invalid execution validation result")
-    validate_params(resolved.copy())
+    resolved, _ = resolve_execution(factory, params, bar_class, observation)
     if require_linked_open:
-        if bar_class != "daily" or resolved.get("fill_timing") != "next_open":
+        if (
+            observation is not None
+            or bar_class != "daily"
+            or resolved.get("fill_timing") != "next_open"
+        ):
             raise ValueError("linked-open requires daily next_open")
         if not supports_linked_open(session):
             raise ValueError("linked-open gateway support is required")
     if require_opening_fee and not supports_opening_fee(session):
         raise ValueError("opening fee review support is required")
     return resolved
+
+
+def resolve_execution(
+    factory: Any, params: Mapping[str, Any], bar_class: str, observation: str | None = None
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Use Core's factory binding. Never downgrade independent openings."""
+    resolve = getattr(joseph_trading_gw, "resolve_gateway_execution", None)
+    if callable(resolve):
+        binding = resolve(
+            factory, dict(params), bar_class=bar_class, observation=observation, require_hooks=True
+        )
+        return binding.params, binding.effective
+    # Older cores support registered ordinary bar feeds only.
+    if observation is not None or bar_class not in ("daily", "minute"):
+        raise ValueError("gateway lacks opening execution support")
+    if not callable(getattr(factory, "validate_params", None)) or not callable(
+        getattr(factory, "validate_execution", None)
+    ):
+        raise TypeError("gateway does not declare execution validation")
+    if bar_class == "minute" and params.get("fill_timing") == "next_close":
+        raise ValueError("minute next_close is unsupported")
+    for name, registered in joseph_trading_gw.discover_gateways().items():
+        if registered is factory:
+            resolved = joseph_trading_gw.validate_gateway_execution(
+                name, dict(params), bar_class=bar_class
+            )
+            if resolved.get("bar_class") not in (None, bar_class):
+                raise ValueError("unexpected execution class")
+            return resolved, {}
+    raise ValueError("unregistered execution factory on legacy gateway")
 
 
 def supports_linked_open(session: Any) -> bool:

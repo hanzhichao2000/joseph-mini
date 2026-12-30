@@ -208,33 +208,77 @@ def _instant(value: object) -> datetime | None:
     return None
 
 
+def _field_clocks(row: Mapping[str, object]) -> dict[object, object] | None:
+    """Combine publication clocks, rejecting inconsistent claims about the same field."""
+    sources: list[dict[object, object]] = []
+    for name in ("availability", "field_known_at"):
+        if name not in row:
+            continue
+        value = row[name]
+        if value is None:
+            sources.append({})
+        elif not isinstance(value, Mapping):
+            raise ValueError(f"invalid {name} field clocks")
+        else:
+            if name == "availability" and any(
+                key in value for key in ("timestamp", "day", "known_at", "availability")
+            ):
+                raise ValueError("invalid availability field clocks")
+            sources.append(dict(value))
+    if not sources:
+        return None
+    if len(sources) == 2:
+        for key in sources[0].keys() & sources[1].keys():
+            left, right = _instant(sources[0][key]), _instant(sources[1][key])
+            if left != right or (left is None and sources[0][key] != sources[1][key]):
+                raise ValueError(f"conflicting field clocks for {key}")
+    clocks = sources[0] if len(sources) == 1 else sources[1] | sources[0]
+    return {
+        key: value
+        for key, value in clocks.items()
+        if key not in ("timestamp", "day", "known_at", "availability", "field_known_at")
+    }
+
+
+def _project_fields(
+    row: Mapping[str, object], controlled: set[object], published: tuple[object, ...]
+) -> Mapping[str, object]:
+    visible = {k: v for k, v in row.items() if k not in controlled or k in published}
+    for name in ("availability", "field_known_at"):
+        clocks = row.get(name)
+        if isinstance(clocks, Mapping):
+            visible[name] = {k: v for k, v in clocks.items() if k in published}
+    return _freeze_mapping(visible)
+
+
 def _visible_row(
     row: Mapping[str, object], cutoff: datetime, requires_known_at: bool
 ) -> Mapping[str, object] | None:
     stamp = _instant(row.get("timestamp"))
     if stamp is None or stamp > cutoff:
         return None
-    if requires_known_at or "known_at" in row or "availability" in row:
+    if requires_known_at or "known_at" in row or "availability" in row or "field_known_at" in row:
         known = _instant(row.get("known_at"))
         if known is None or known > cutoff:
             return None
-    availability = row.get("availability")
+    try:
+        availability = _field_clocks(row)
+    except ValueError as exc:
+        if str(exc).startswith("invalid "):
+            return None
+        raise
     if availability is None:
         return _freeze_mapping(row)
     if not isinstance(availability, Mapping) or any(
         key in availability for key in ("timestamp", "day", "known_at", "availability")
     ):
         return None
-    published = {
-        key: clock
-        for key, clock in availability.items()
-        if (known := _instant(clock)) is not None and known <= cutoff
-    }
-    visible = {
-        key: value for key, value in row.items() if key not in availability or key in published
-    }
-    visible["availability"] = published
-    return _freeze_mapping(visible)
+    keys = tuple(
+        key
+        for key, value in availability.items()
+        if (known := _instant(value)) is not None and known <= cutoff
+    )
+    return _project_fields(row, set(availability), keys)
 
 
 def _visible_parsed(
@@ -246,35 +290,15 @@ def _visible_parsed(
     row = record.row
     if record.timestamp is None or record.timestamp > cutoff:
         return None
-    if (requires_known_at or "known_at" in row or "availability" in row) and (
-        record.known_at is None or record.known_at > cutoff
-    ):
+    if (
+        requires_known_at or "known_at" in row or "availability" in row or "field_known_at" in row
+    ) and (record.known_at is None or record.known_at > cutoff):
         return None
-    availability = row.get("availability")
-    if availability is None:
-        published = None
-        keys: tuple[object, ...] = ()
-    elif not isinstance(availability, Mapping) or any(
-        key in availability for key in ("timestamp", "day", "known_at", "availability")
-    ):
-        return None
-    else:
-        keys = tuple(
-            key for key, clock in record.availability if clock is not None and clock <= cutoff
-        )
-        published = {key: availability[key] for key in keys}
+    keys = tuple(key for key, clock in record.availability if clock is not None and clock <= cutoff)
     cached = frozen.get(id(record)) if frozen is not None else None
     if cached is not None and cached[0] == keys:
         return cached[1]
-    if published is None:
-        result = _freeze_mapping(row)
-    else:
-        assert isinstance(availability, Mapping)
-        visible = {
-            key: value for key, value in row.items() if key not in availability or key in published
-        }
-        visible["availability"] = published
-        result = _freeze_mapping(visible)
+    result = _project_fields(row, {key for key, _ in record.availability}, keys)
     if frozen is not None:
         frozen[id(record)] = (keys, result)
     return result
@@ -318,8 +342,7 @@ def decision_view(view: AsOfView, validate: object) -> AsOfView:
             if "availability" not in row:
                 filtered.append(row)
                 continue
-            availability = row.get("availability")
-            known = availability if isinstance(availability, Mapping) else {}
+            known = _field_clocks(row) or {}
             identity = {"day", "timestamp", "known_at", "availability", "subject"}
             if capability == FUTURE_BAR:
                 validate(capability, (row,))
