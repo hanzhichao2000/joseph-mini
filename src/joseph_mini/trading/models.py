@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime
+from math import isfinite
 from typing import Any, Literal
 
 from joseph_api.enums import Exchange
@@ -139,6 +140,8 @@ class BarData:
     open_interest: float | None = None  # May be unavailable for intraday
     limit_up: float | None = None
     limit_down: float | None = None
+    execution_point: Literal["open", "valuation"] | None = None
+    opening_capacity: float | None = None
 
     def to_pydantic(self) -> Bar:
         """Convert to Pydantic Bar model for serialization/API boundaries.
@@ -179,6 +182,8 @@ class BarData:
             open_interest=self.open_interest,
             limit_up=self.limit_up,
             limit_down=self.limit_down,
+            execution_point=self.execution_point,
+            opening_capacity=self.opening_capacity,
         )
 
 
@@ -216,6 +221,39 @@ class Bar(MarketDataEvent):
     )
     limit_up: float | None = Field(default=None, gt=0, description="Upper price limit")
     limit_down: float | None = Field(default=None, gt=0, description="Lower price limit")
+    execution_point: Literal["open", "valuation"] | None = None
+    opening_capacity: float | None = None
+
+    @field_validator("opening_capacity", mode="before")
+    @classmethod
+    def validate_opening_capacity_type(cls, value: Any) -> Any:
+        if isinstance(value, bool) or (value is not None and not isinstance(value, (int, float))):
+            raise ValueError("opening capacity must be numeric")
+        return value
+
+    @model_validator(mode="after")
+    def validate_execution_point(self) -> Bar:
+        if self.execution_point is None:
+            if self.opening_capacity is not None:
+                raise ValueError("opening capacity requires an opening point")
+            return self
+        if (
+            self.volume != 0
+            or not isfinite(self.open)
+            or not (self.open == self.high == self.low == self.close)
+        ):
+            raise ValueError("execution points require finite equal prices and zero volume")
+        if self.execution_point == "open":
+            if (
+                self.opening_capacity is None
+                or not isfinite(self.opening_capacity)
+                or self.opening_capacity <= 0
+                or self.open_time != self.timestamp
+            ):
+                raise ValueError("opening point requires positive capacity and its opening time")
+        elif self.opening_capacity is not None:
+            raise ValueError("valuation point cannot carry opening capacity")
+        return self
 
     @field_validator("high")
     @classmethod
@@ -271,6 +309,8 @@ class Bar(MarketDataEvent):
             open_interest=bar_data.open_interest,
             limit_up=bar_data.limit_up,
             limit_down=bar_data.limit_down,
+            execution_point=bar_data.execution_point,
+            opening_capacity=bar_data.opening_capacity,
         )
 
     def to_dataclass(self) -> BarData:
@@ -297,6 +337,8 @@ class Bar(MarketDataEvent):
             open_interest=self.open_interest,
             limit_up=self.limit_up,
             limit_down=self.limit_down,
+            execution_point=self.execution_point,
+            opening_capacity=self.opening_capacity,
         )
 
 

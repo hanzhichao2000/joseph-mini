@@ -11,14 +11,14 @@ from math import isclose, isfinite
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 from zoneinfo import ZoneInfo
 
-from joseph_mini.as_of import _visible_row
+from joseph_mini.as_of import _field_clocks, _visible_row
 from joseph_mini.capabilities import (
     FUTURE_BAR,
     FUTURE_BAR_MINUTE,
     FUTURE_BAR_MINUTE_INTERVAL,
     FUTURE_CONTRACT_CATALOG,
 )
-from joseph_mini.portfolio import Allocation
+from joseph_mini.portfolio import Allocation, SettledLots, SettledSizing
 
 if TYPE_CHECKING:
     from joseph_mini.batch import TargetBuilder
@@ -89,12 +89,29 @@ class WeightDecision:
     composite: tuple[Mapping[str, Any], ...] | None = None
 
 
+@dataclass(frozen=True)
+class _PreparedPhysicalTarget:
+    contract: str | None
+    quantity: float | None
+
+
+@dataclass(frozen=True)
+class _PreparedCompositeTarget:
+    as_of: datetime
+    contract: str
+    product: str
+    weight: float
+    quantity: float = 0.0
+
+
 def _prepare_composite(
     builder: Any,
     as_of: datetime,
     signals: Sequence[Mapping[str, Any]],
     context: Any,
     products: tuple[str, ...],
+    *,
+    deferred: bool = False,
 ) -> tuple[list[Any], list[Any], list[Any]]:
     """Resolve all contributions before asking the strategy to allocate."""
     from joseph_alpha.identity import SignalTarget, compose_targets  # type: ignore[import-untyped]
@@ -139,7 +156,19 @@ def _prepare_composite(
     build = getattr(builder, "build_composite_targets", None)
     if not callable(build):
         raise WeightStrategyError("composite strategy requires build_composite_targets")
-    pairs = list(build(as_of, resolved, product_map, context))
+    pairs = (
+        [
+            (
+                _PreparedCompositeTarget(
+                    as_of, item.contract, product_map[item.contract], item.weight
+                ),
+                item,
+            )
+            for item in combined
+        ]
+        if deferred
+        else list(build(as_of, resolved, product_map, context))
+    )
     if len(pairs) != len(combined):
         raise WeightStrategyError("invalid composite target count")
     weights, targets, sources = [], [], []
@@ -286,6 +315,8 @@ class _BarInput(NamedTuple):
     limit_up: float | None
     limit_down: float | None
     interval: int
+    execution_point: Literal["open", "valuation"] | None = None
+    opening_capacity: float | None = None
 
 
 @dataclass
@@ -305,6 +336,7 @@ class WeightReplay:
     bar_interval: int = FUTURE_BAR_MINUTE_INTERVAL
     margin_class: Literal["speculative", "hedging"] = "speculative"
     futures_terms: "FuturesTerms | None" = None
+    settled_open: bool = False
     zone: ZoneInfo = field(init=False)
     bars: dict[tuple[date, datetime, str], Bar] = field(default_factory=dict, init=False)
     _bar_rows: dict[tuple[date, datetime, str], Mapping[str, Any]] = field(
@@ -338,6 +370,8 @@ class WeightReplay:
     )
 
     def __post_init__(self) -> None:
+        if type(self.settled_open) is not bool:
+            raise WeightStrategyError("settled_open must be a boolean")
         if self.futures_terms is not None and self.futures_terms.margin_class != self.margin_class:
             raise WeightStrategyError("execution terms and strategy margin classes disagree")
         try:
@@ -628,9 +662,24 @@ class WeightReplay:
         # Timestamp order does not imply trading-day order when night sessions overlap.
         grouped: dict[date, list[tuple[tuple[date, datetime, str], Mapping[str, Any]]]] = {}
         seen: set[tuple[date, datetime, str]] = set()
+        opening_points: set[tuple[date, str]] = set()
         cell_intervals: dict[tuple[date, Any], set[int]] = {}
         for row in rows:
             day = self._row_day(row)
+            if self.settled_open:
+                from joseph_mini.daily_futures import _ExecutionPoint
+
+                trusted = row.get("_trusted_execution_point")
+                if trusted not in (_ExecutionPoint.OPEN, _ExecutionPoint.VALUATION):
+                    raise WeightStrategyError("settled opening execution requires admitted points")
+                if trusted is _ExecutionPoint.OPEN:
+                    opening_key = (day, row["symbol"])
+                    if opening_key in opening_points or any(
+                        item.execution_point == "open" and item.symbol == row["symbol"]
+                        for item in self._bar_inputs.get(day, ())
+                    ):
+                        raise WeightStrategyError("duplicate opening point for contract and day")
+                    opening_points.add(opening_key)
             if not row.get("_point_observation", False):
                 interval = row.get("interval", self.bar_interval)
                 if type(interval) is not int or interval <= 0:
@@ -697,11 +746,26 @@ class WeightReplay:
                     row.get("_limit_up"),
                     row.get("_limit_down"),
                     row.get("interval", self.bar_interval),
+                    row["_trusted_execution_point"].value if self.settled_open else None,
+                    (
+                        row["opening_capacity"]
+                        if self.settled_open
+                        and row["_trusted_execution_point"] is _ExecutionPoint.OPEN
+                        else None
+                    ),
                 )
                 for key, row in session_rows
             ]
             for key, row in session_rows:
-                self._bar_rows[key] = row
+                self._bar_rows[key] = (
+                    {
+                        name: value
+                        for name, value in row.items()
+                        if name != "_trusted_execution_point"
+                    }
+                    if self.settled_open
+                    else row
+                )
         return dict(self._bar_inputs)
 
     def retain_bar_window(
@@ -748,6 +812,8 @@ class WeightReplay:
                     volume=row.volume,
                     limit_up=row.limit_up,
                     limit_down=row.limit_down,
+                    execution_point=row.execution_point,
+                    opening_capacity=row.opening_capacity,
                 )
                 self.bars[(session, row.timestamp, row.symbol)] = bar
                 day_bars.setdefault(row.symbol, []).append(bar)
@@ -793,7 +859,20 @@ class WeightReplay:
         unfinished_contracts: Iterable[str] = (),
     ) -> "ReplayDay":
         """Build the engine's day using its prepared daily snapshot."""
-        post_close = getattr(self.builder, "decision_timing", None) == "next_close"
+        post_close = (
+            getattr(self.builder, "decision_timing", None) == "next_close" or self.settled_open
+        )
+        if self.settled_open:
+            cutoff = self.settlement_cutoffs.get(day) if self.settlement_cutoffs else None
+            if cutoff is None or cutoff.utcoffset() is None:
+                raise WeightStrategyError(f"missing timezone-aware settlement cutoff for {day}")
+            if any(
+                decision.as_of.utcoffset() is None
+                or decision.as_of < cutoff
+                or self._local(decision.as_of).date() != day
+                for decision in decisions
+            ):
+                raise WeightStrategyError("decision precedes settlement cutoff")
         if post_close:
             decisions = tuple(d for d in decisions if d.weights or d.composite)
         self.target_counts[day] = sum(
@@ -836,7 +915,17 @@ class WeightReplay:
         ):
             raise WeightStrategyError("decision precedes daily snapshot cutoff")
         decision_stamps = {self._local(decision.as_of) for decision in decisions}
-        if snapshot is not None and snapshot.contract is None:
+        if (
+            snapshot is not None
+            and snapshot.contract is None
+            and not (
+                self.settled_open
+                and any(
+                    source_day == day and candidate.contract is not None
+                    for (source_day, _), candidate in self._selector_snapshots.items()
+                )
+            )
+        ):
             if any(decision.composite for decision in decisions):
                 raise WeightStrategyError("composite selector has no authoritative mapping")
             from joseph_mini.daily_futures import _physical_matches_product
@@ -867,6 +956,8 @@ class WeightReplay:
             )
             earliest = self._local(snapshot.cutoff)
             for symbol in sorted(carried & known):
+                if self.settled_open and not decisions:
+                    continue
                 stamp = min(
                     (
                         bar.timestamp
@@ -875,6 +966,8 @@ class WeightReplay:
                     ),
                     default=None,
                 )
+                if self.settled_open:
+                    stamp = self._local(decisions[0].as_of)
                 if stamp is None:
                     continue
                 opportunities.append(
@@ -891,7 +984,12 @@ class WeightReplay:
             composite_targets = None
             if weight_decision.composite is not None:
                 combined_weights, composite_targets, sources = _prepare_composite(
-                    self.builder, as_of, weight_decision.composite, context, self.products
+                    self.builder,
+                    as_of,
+                    weight_decision.composite,
+                    context,
+                    self.products,
+                    deferred=self.settled_open,
                 )
                 weights = tuple(combined_weights)
             if not weights:
@@ -914,9 +1012,18 @@ class WeightReplay:
             priced = [weight for index, weight in enumerate(weights) if index not in unpriced]
             if composite_targets is not None and unpriced:
                 raise WeightStrategyError("composite contract has no admissible price")
+            deferred = self.settled_open
             built = (
                 composite_targets
                 if composite_targets is not None
+                else [
+                    _PreparedPhysicalTarget(
+                        contract := context.main(product, as_of),
+                        0.0 if contract is not None else None,
+                    )
+                    for product, _ in priced
+                ]
+                if deferred
                 else list(self.builder.build_targets(as_of, priced, context))
                 if priced
                 else []
@@ -960,7 +1067,7 @@ class WeightReplay:
                     )
                 if contract is not None and quantity is None:
                     raise WeightStrategyError("a sized target must carry the allocation's quantity")
-                if contract is not None and quantity is not None:
+                if contract is not None and quantity is not None and not deferred:
                     sizing = self._sizing_inputs.get(contract)
                     if sizing is None or sizing[:2] != (contract, weight):
                         sizing = (
@@ -977,7 +1084,10 @@ class WeightReplay:
                         raise WeightStrategyError(
                             "a target's quantity must come from the injected allocation"
                         )
-                rule, receipt = _universe_evidence(snapshot if sources is None else None)
+                evidence_snapshot = snapshot if sources is None else None
+                if self.settled_open and sources is None and contract is not None:
+                    evidence_snapshot = context.snapshot_for_target(product, contract, as_of)
+                rule, receipt = _universe_evidence(evidence_snapshot)
                 receipts = []
                 if sources is not None:
                     for item in sources[offset]:
@@ -1132,7 +1242,11 @@ class WeightReplay:
             )
             if final_bar != session_end and not (final_bar is None and empty_universe):
                 raise WeightStrategyError(f"incomplete session close bars for {day}")
-            checked_stamps = stamps - decision_stamps if post_close else stamps | decision_stamps
+            checked_stamps = (
+                {bar.timestamp for bars in day_bars.values() for bar in bars}
+                if post_close
+                else stamps | decision_stamps
+            )
             if settlement_timestamp.date() != day or any(
                 stamp >= settlement_timestamp for stamp in checked_stamps
             ):
@@ -1152,7 +1266,11 @@ class WeightReplay:
             and getattr(self.builder, "decision_timing", None) == "next_open"
         ):
             fill_cutoffs = _opening_cutoffs(
-                day, opportunities, unfinished_contracts, self.bars_by_day.get(day, {}), self._aware
+                day,
+                () if self.settled_open else opportunities,
+                required if self.settled_open else unfinished_contracts,
+                self.bars_by_day.get(day, {}),
+                self._aware,
             )
             opening_fallback = min(fill_cutoffs.values(), default=default_fill_cutoff)
             for name in required:
@@ -1171,8 +1289,14 @@ class WeightReplay:
             if index + 1 < len(self.calendar):
                 next_day = self.calendar[index + 1]
                 decision_cutoff = self._aware(min(opportunity_times))
+                # Resolve next-session terms for old legs only if still obligated
+                # after today's fills, cancellations and settlement.
+                planned = (
+                    {name for name, _, _, _ in opportunities} if self.settled_open else required
+                )
                 post_rates = {
-                    name: self._margin_rates(next_day, name, decision_cutoff) for name in required
+                    name: self._margin_rates(next_day, name, decision_cutoff)
+                    for name in sorted(planned)
                 }
         rates = {
             name: (
@@ -1211,10 +1335,93 @@ class WeightReplay:
         )
         return replay
 
+    def build_settled_targets(
+        self,
+        day: date,
+        as_of: datetime,
+        weights: Mapping[str, float] | None,
+        plan: "ReplayDay",
+        equity: float,
+        sizing: SettledSizing,
+        composite: Sequence[Mapping[str, Any]] | None = None,
+    ) -> None:
+        """Bind Portfolio results to real targets after the account settles."""
+        results: dict[str, SettledLots] = {}
+        contributions: dict[str, list[float]] = {}
+        if composite is not None:
+            resolution = _Context(self, day, as_of, self._daily_snapshots.get(day), {})
+            for signal in composite:
+                contract, _ = resolution.composite_identity(signal["selector"], as_of)
+                contributions.setdefault(contract, []).append(signal["weight"])
+        for index, (contract, _, _, _) in enumerate(plan.opportunities):
+            product, planned_weight, price, multiplier = self.opportunity_sizing[(day, index)]
+            weight = planned_weight if weights is None else weights[product]
+            if contract in results:
+                raise WeightStrategyError("duplicate settled physical target")
+            try:
+                results[contract] = sizing.decide(
+                    index,
+                    product,
+                    contract,
+                    weight,
+                    price,
+                    multiplier,
+                    equity,
+                    contributions=tuple(contributions[contract]) if composite is not None else None,
+                )
+            except (KeyError, ValueError) as exc:
+                raise WeightStrategyError(str(exc)) from exc
+        if weights is not None and {result.product for result in results.values()} != set(weights):
+            raise WeightStrategyError("settled feedback requires one opportunity per product")
+        context = _Context(self, day, as_of, self._daily_snapshots.get(day), {}, True, results)
+        if composite is not None:
+            _, targets, _ = _prepare_composite(
+                self.builder, as_of, composite, context, self.products
+            )
+        else:
+            ordered_weights = (
+                list(weights.items())
+                if weights is not None
+                else [(result.product, result.weight) for result in results.values()]
+            )
+            targets = list(self.builder.build_targets(as_of, ordered_weights, context))
+        if len(targets) != len(results):
+            raise WeightStrategyError("a target builder must return one target per physical leg")
+        seen: set[str] = set()
+        for target in targets:
+            target_contract = getattr(target, "contract", None)
+            if (
+                not isinstance(target_contract, str)
+                or target_contract not in results
+                or target_contract in seen
+            ):
+                raise WeightStrategyError("a target's contract must be the one the host resolved")
+            seen.add(target_contract)
+            result = results[target_contract]
+            price, multiplier = (
+                context.price(target_contract, as_of),
+                context.multiplier(target_contract, as_of),
+            )
+            if price != result.price or multiplier != result.multiplier:
+                raise WeightStrategyError("settled target differs from prepared pricing")
+            quantity = getattr(target, "quantity", None)
+            if type(quantity) not in (int, float) or quantity != result.quantity:
+                raise WeightStrategyError(
+                    "a target's quantity must come from the injected allocation"
+                )
+        for index in range(len(plan.opportunities)):
+            result = sizing.result(index)
+            self.opportunity_sizing[(day, index)] = (
+                result.product,
+                result.weight,
+                result.price,
+                result.multiplier,
+            )
+
     def _opportunity(self, day: date, timestamp: datetime, managed: set[str]) -> dict[str, Bar]:
         as_of = (
             self._aware(timestamp)
-            if getattr(self.builder, "decision_timing", None) == "next_close"
+            if getattr(self.builder, "decision_timing", None) == "next_close" or self.settled_open
             else None
         )
         return {name: self._bar(day, timestamp, name, as_of) for name in sorted(managed)}
@@ -1287,6 +1494,8 @@ class WeightReplay:
     ) -> dict[str, float]:
         visible: dict[str, tuple[datetime, float]] = {}
         for row in day_rows:
+            if self.settled_open:
+                row = {**row, "availability": _field_clocks(row)}
             if self.settlement_cutoffs is not None and not isinstance(
                 row.get("availability"), Mapping
             ):
@@ -1342,7 +1551,9 @@ class WeightReplay:
         if (
             key not in self.bars
             and as_of is not None
-            and getattr(self.builder, "decision_timing", None) == "next_close"
+            and (
+                getattr(self.builder, "decision_timing", None) == "next_close" or self.settled_open
+            )
         ):
             candidates = [
                 bar.timestamp
@@ -1365,10 +1576,17 @@ class WeightReplay:
 
 
 class _InstanceAllocation:
-    def __init__(self, replay: WeightReplay) -> None:
+    def __init__(
+        self, replay: WeightReplay, settled: Mapping[str, SettledLots] | None = None
+    ) -> None:
         self._replay = replay
+        self._settled = settled
 
     def share(self, instance_count: int) -> float:
+        if self._settled is not None:
+            if instance_count != 1 or not self._settled:
+                raise WeightStrategyError("settled allocation requires one funded account")
+            return next(iter(self._settled.values())).equity
         return self._replay.allocation.share(instance_count)
 
     def target(
@@ -1379,11 +1597,23 @@ class _InstanceAllocation:
         price: float,
         multiplier: float,
     ) -> float:
+        if self._settled is not None:
+            result = self._settled.get(contract)
+            if result is None or (product, weight, price, multiplier) != (
+                result.product,
+                result.weight,
+                result.price,
+                result.multiplier,
+            ):
+                raise WeightStrategyError("settled allocation inputs differ from Portfolio result")
+            return result.quantity
         return self._replay.allocation.target(
             product, contract, weight, price, multiplier, instance=self._replay.instance
         )
 
     def episode_share(self, product: str, instance: str | None = None) -> float:
+        if self._settled is not None:
+            return self.share(1)
         return self._replay.allocation.episode_share(
             product, instance if instance is not None else self._replay.instance
         )
@@ -1399,6 +1629,8 @@ class _Context:
     _snapshot: DailySnapshot | None = None
 
     _visible_products: dict[tuple[str, datetime], str] | None = None
+    _settled_sizing: bool = False
+    _settled_results: Mapping[str, SettledLots] | None = None
 
     def _require_cutoff(self, as_of: datetime) -> None:
         if (
@@ -1408,10 +1640,71 @@ class _Context:
         ):
             raise WeightStrategyError("TargetContext requires the host's decision cutoff")
 
+    def snapshot_for_target(self, product: str, contract: str, as_of: datetime) -> DailySnapshot:
+        """Bind a physical target to its unique same-day selection evidence."""
+        from joseph_mini.daily_futures import _physical_matches_product
+
+        self._require_cutoff(as_of)
+        matches = [
+            (selector, snapshot)
+            for (day, selector), snapshot in self._replay._selector_snapshots.items()
+            if day == self._day and snapshot.contract == contract
+        ]
+        if len(matches) != 1:
+            raise WeightStrategyError(f"missing or ambiguous selection evidence for {contract}")
+        selector, snapshot = matches[0]
+        if (
+            selector != snapshot.selector
+            or snapshot.day != self._day
+            or (
+                self._snapshot is not None
+                and (
+                    snapshot.previous_day != self._snapshot.previous_day
+                    or snapshot.cutoff != self._snapshot.cutoff
+                )
+            )
+        ):
+            raise WeightStrategyError(f"selection evidence has invalid session for {contract}")
+        if snapshot.selector == contract and snapshot.receipt is None:
+            if snapshot.cutoff > as_of or not _physical_matches_product(contract, product):
+                raise WeightStrategyError(f"invalid fixed contract evidence for {contract}")
+        else:
+            resolved, resolved_product = self.composite_identity(snapshot.selector, as_of)
+            if resolved != contract or (
+                resolved_product != product and snapshot.selector != product
+            ):
+                raise WeightStrategyError(f"selection evidence conflicts with target {contract}")
+        return snapshot
+
     def main(self, product: str, as_of: datetime) -> str | None:
         self._require_cutoff(as_of)
         if self._replay.products.count(product) > 1:
             raise WeightStrategyError(f"ambiguous product {product} requires explicit selectors")
+        if self._replay.settled_open and self._replay._selector_snapshots:
+            from joseph_mini.daily_futures import _physical_matches_product
+
+            matches = set()
+            for (day, selector), snapshot in self._replay._selector_snapshots.items():
+                if day != self._day or snapshot.contract is None:
+                    continue
+                if selector == snapshot.contract and snapshot.receipt is None:
+                    if snapshot.cutoff > as_of:
+                        raise WeightStrategyError("fixed contract is not yet available")
+                    if product in self._replay.products and _physical_matches_product(
+                        selector, product
+                    ):
+                        matches.add(selector)
+                else:
+                    contract, resolved_product = self.composite_identity(selector, as_of)
+                    if resolved_product == product or selector == product:
+                        matches.add(contract)
+            if len(matches) > 1:
+                raise WeightStrategyError(
+                    f"ambiguous product {product} requires explicit selectors"
+                )
+            if matches:
+                return next(iter(matches))
+            return None
         if self._snapshot is not None:
             selector = self._snapshot.selector
             instrument = selector.rsplit(".", 1)[-1]
@@ -1553,7 +1846,7 @@ class _Context:
 
     @property
     def allocation(self) -> _InstanceAllocation:
-        return _InstanceAllocation(self._replay)
+        return _InstanceAllocation(self._replay, self._settled_results)
 
 
 def _ordered_weight_days(

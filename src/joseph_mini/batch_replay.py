@@ -10,11 +10,12 @@ from typing import Any, Protocol, cast
 
 import joseph_trading_gw
 
-from joseph_mini.batch_config import AccountConfig, BatchConfig
+from joseph_mini.batch_config import AccountConfig, BatchConfig, GatewayConfig
 from joseph_mini.batch_progress import ReplayProgress
 from joseph_mini.trading.day_engine import (
     CostInputs,
     DayResult,
+    SettledAccount,
     TargetCallback,
     TradingDayEngine,
 )
@@ -79,7 +80,10 @@ class Engine(Protocol):
         funded: bool = False,
         security_actions: Mapping[str, Mapping[str, Any]] | None = None,
         decision_bars_to_feed: bool = True,
+        admission_day: date | None = None,
+        remaining_margin_rate: Callable[[str], MarginRate] | None = None,
         post_settlement_decision_times: Sequence[datetime] | None = None,
+        on_settled: Callable[[SettledAccount], None] | None = None,
         post_settlement_margin_rates: Mapping[str, MarginRate] | None = None,
         contract_bars: Sequence[Mapping[str, Bar]] | None = None,
         economic_updates: Mapping[datetime, Mapping[str, float]] | None = None,
@@ -117,7 +121,10 @@ class EngineDay:
     resize_target: ResizeTarget | None = None
     post_settlement_resize_target: PostSettlementResizeTarget | None = None
     funding_timestamp: datetime | None = None
+    admission_day: date | None = None
+    remaining_margin_rate: Callable[[str], MarginRate] | None = None
     post_settlement_decision_times: Sequence[datetime] | None = None
+    on_settled: Callable[[SettledAccount], None] | None = None
     post_settlement_margin_rates: Mapping[str, MarginRate] | None = None
     contract_bars: Sequence[Mapping[str, Bar]] | None = None
     margin_rates_update: Mapping[str, MarginRate] | None = None
@@ -138,23 +145,38 @@ def gateway_execution_params(
         raise BatchError("trading gateway execution validation unavailable")
     try:
         params = dict(config.trading_gateway.params)
-        if bar_class is not None and "fill_timing" in params:
-            from joseph_mini.trading.execution_capability import validate_execution_capability
+        opening = bar_class == "opening_point"
+        if required and not set(required) <= set(config.dal.sources):
+            raise ValueError("missing execution inputs")
+        if opening:
+            from joseph_mini.capabilities import EXECUTION_TERMS, FUTURES_OPEN
 
-            factory = joseph_trading_gw.discover_gateways().get(config.gateway)
-            if factory is not None:
-                return validate_execution_capability(
-                    factory,
-                    params,
-                    bar_class=bar_class,
-                    declared_capabilities=config.dal.sources if required else (),
-                    required_capabilities=required,
-                )
-        return cast(
-            dict[str, Any],
-            validate(config.gateway, dict(config.trading_gateway.params), bar_class=bar_class),
+            if not config.dal.sources.get(FUTURES_OPEN) or not config.dal.sources.get(
+                EXECUTION_TERMS
+            ):
+                raise ValueError("missing opening inputs")
+        effective: dict[str, Any] = {}
+        factory = (
+            joseph_trading_gw.discover_gateways().get(config.gateway)
+            if bar_class is not None and "fill_timing" in params
+            else None
         )
+        if bar_class is not None and factory is not None:
+            from joseph_mini.trading.execution_capability import resolve_execution
+
+            resolved, effective = resolve_execution(
+                factory, params, "daily" if opening else bar_class, "open" if opening else None
+            )
+        elif opening:
+            raise ValueError("missing opening gateway")
+        else:
+            resolved = validate(config.gateway, params, bar_class=bar_class)
+        if isinstance(config.trading_gateway, GatewayConfig):
+            config.trading_gateway.record_execution(opening, effective)
+        return resolved
     except Exception:  # noqa: BLE001 - untrusted plugin boundary
+        if bar_class == "opening_point":
+            raise BatchError("gateway requires explicit opening capacity support") from None
         raise BatchError("invalid trading gateway execution") from None
 
 
@@ -223,6 +245,7 @@ def create_replay_engine(
         if config.order_owner != "mini-reference" or not review:
             raise BatchError("sell_then_buy requires order-owner integration and purchase review")
     engine = TradingDayEngine(
+        account_id=getattr(account, "id", None),
         initial_capital=initial_capital,
         multiplier=multiplier,
         margin_rate=margin_rates,
@@ -316,7 +339,10 @@ class ReplayScheduler:
                 funded=day.funded,
                 security_actions=plan.security_actions or None,
                 decision_bars_to_feed=day.decision_bars_to_feed,
+                admission_day=day.admission_day,
+                remaining_margin_rate=day.remaining_margin_rate,
                 post_settlement_decision_times=day.post_settlement_decision_times,
+                on_settled=day.on_settled,
                 post_settlement_margin_rates=day.post_settlement_margin_rates,
                 economic_updates=plan.economic_updates,
                 portfolio_transfer=day.portfolio_transfer,

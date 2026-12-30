@@ -8,7 +8,7 @@ from typing import Any
 
 from joseph_api.execution import ExecutionReport
 
-from joseph_mini.oms import OrderOwnerError
+from joseph_mini.oms import BatchRiskMark, OrderOwnerError
 from joseph_mini.trading.accounting import FuturesFillAccounting
 from joseph_mini.trading.economics import AccountMarginBasis
 from joseph_mini.trading.ledger import LedgerStore
@@ -87,10 +87,13 @@ class MiniDayContext:
     finalizing: bool = False
     decision_order_ids: set[str] = field(default_factory=set)
     fills: list[Fill] = field(default_factory=list)
+    fill_visible_at: dict[str, datetime] = field(default_factory=dict)
     snapshots: list[OrderSnapshot] = field(default_factory=list)
     allocations: list[AllocationRequest] = field(default_factory=list)
     actions: list[OrderAction] = field(default_factory=list)
     latest_bars: dict[str, Bar] = field(default_factory=dict)
+    intraday_marks: dict[str, tuple[BatchRiskMark, datetime]] = field(default_factory=dict)
+    checked_costs: dict[str, Any] | None = None
     published: set[str] = field(default_factory=set)
     reports: list[ExecutionReport] = field(default_factory=list)
     report_cursor: int = 0
@@ -107,6 +110,9 @@ class MiniDayContext:
     # The day's first own timeline stamp: a wake-up carried from an earlier day waits for it,
     # so it replans after that stamp's bars and targets instead of before any visible bar.
     wake_from: datetime | None = None
+    # Set after settlement for orders targeting the following physical session.
+    admission_day: date | None = None
+    admission_symbols: frozenset[str] | None = None
 
     def check_multiplier(self, symbol: str, trading_day: date, multiplier: float) -> None:
         if trading_day != self.trading_date:
@@ -119,10 +125,17 @@ class MiniDayContext:
             )
 
     def cost(self, symbol: str, at: datetime) -> Any:
-        record = self.cost_inputs.cost(symbol, self.trading_date, at)
-        if record is None or record.symbol != symbol or record.trading_date != self.trading_date:
+        terms_day = self.admission_day or self.trading_date
+        if self.checked_costs is not None:
+            if self.admission_day is not None:
+                raise ValueError("frozen session costs cannot price next-session admission")
+            record = self.checked_costs.get(symbol)
+        else:
+            record = self.cost_inputs.cost(symbol, terms_day, at)
+        if record is None or record.symbol != symbol or record.trading_date != terms_day:
             raise ValueError("missing or mismatched cost input")
         self.check_multiplier(symbol, self.trading_date, record.multiplier)
+        # Gateway estimators use the record's date to look up the same terms again.
         return record
 
     def collateral(self, long_margin: float, short_margin: float) -> float:

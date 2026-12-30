@@ -1542,7 +1542,13 @@ def read_results(path: Path) -> PublishedBatch:
             manifest.format_version != "v3"
             or not isinstance(run, dict)
             or not isinstance(run.get("configuration"), dict)
-            or run["configuration"].get("decision_path") != "composed"
+            or (
+                run["configuration"].get("decision_path") != "composed"
+                and not (
+                    isinstance(run["configuration"].get("tick_replay"), dict)
+                    and run["configuration"]["tick_replay"].get("mode") == "tick"
+                )
+            )
         ):
             raise ValueError(f"missing decision timing for {instance_id}")
         if instance.look_ahead_sensitive != (

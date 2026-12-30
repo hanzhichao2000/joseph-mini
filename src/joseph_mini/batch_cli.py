@@ -6,6 +6,7 @@ import logging
 import os
 import sys
 from contextlib import redirect_stdout
+from datetime import date
 from pathlib import Path
 
 import yaml
@@ -14,6 +15,7 @@ from joseph_dal import ProviderDiscoveryError
 from joseph_mini.batch import BatchError, run_batch, runtime_context
 from joseph_mini.batch_config import ConfigError, read_config, validate_batch_config
 from joseph_mini.batch_progress import progress_text
+from joseph_mini.batch_tick_checkpoint import TickCheckpoint
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -23,14 +25,29 @@ def main(argv: list[str] | None = None) -> int:
     batch.add_argument("--path-config", required=True, type=Path)
     batch.add_argument("--dir-output", type=Path)
     batch.add_argument("--prepare-only", action="store_true")
+    cut = batch.add_mutually_exclusive_group()
+    cut.add_argument("--checkpoint-after", type=date.fromisoformat, metavar="YYYY-MM-DD")
+    cut.add_argument("--checkpoint-after-ticks", type=int, metavar="N")
+    batch.add_argument("--checkpoint-file", type=Path)
+    batch.add_argument("--resume-from", type=Path)
     batch.add_argument("--start")
     batch.add_argument("--end")
     batch.add_argument("--no-progress", action="store_true")
     batch.add_argument("--progress-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.checkpoint_after_ticks is not None and args.checkpoint_after_ticks <= 0:
+        batch.error("--checkpoint-after-ticks must be positive")
+    if (args.checkpoint_file is None) != (
+        args.checkpoint_after is None and args.checkpoint_after_ticks is None
+    ):
+        batch.error("supply --checkpoint-file with one checkpoint boundary")
+    if args.checkpoint_file and (args.resume_from or args.dir_output or args.prepare_only):
+        batch.error("checkpoint capture cannot be combined with resume, output or preparation")
+    if args.resume_from and args.prepare_only:
+        batch.error("resume cannot be combined with preparation")
     if args.prepare_only and args.dir_output is not None:
         batch.error("--dir-output cannot be combined with --prepare-only")
-    if not args.prepare_only and args.dir_output is None:
+    if not args.prepare_only and not args.checkpoint_file and args.dir_output is None:
         batch.error("--dir-output is required unless --prepare-only is set")
     log = logging.getLogger("joseph_mini")
     handler = None if log.hasHandlers() else logging.StreamHandler()
@@ -120,8 +137,18 @@ def _run(args: argparse.Namespace) -> int:
                 print(f"joseph batch: {payload['error']}", file=sys.stderr)
             succeeded = ok
             return 0 if ok else 1
+        checkpoint = None
+        if args.checkpoint_file:
+            checkpoint = TickCheckpoint(
+                args.checkpoint_file,
+                after=args.checkpoint_after,
+                after_ticks=args.checkpoint_after_ticks,
+            )
+        elif args.resume_from:
+            checkpoint = TickCheckpoint(args.resume_from)
         run_batch(
             config,
+            tick_checkpoint=checkpoint,
             base_dir=args.path_config.absolute().parent,
             output=args.dir_output,
             date_source="cli" if args.start is not None else "config",
@@ -146,5 +173,7 @@ def _run(args: argparse.Namespace) -> int:
         if display is not None:
             display.stop()
             if succeeded:
-                display.console.print("Batch complete")
+                display.console.print(
+                    "Checkpoint saved" if args.checkpoint_file else "Batch complete"
+                )
     return 0

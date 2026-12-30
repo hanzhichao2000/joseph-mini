@@ -598,6 +598,21 @@ def test_daily_close_changes_do_not_change_open_fill():
     assert left["open"] == 3010.0 and left["volume"] == 2.0
 
 
+def test_opening_point_excludes_later_settlement():
+    from joseph_mini.daily_futures import execution_points
+
+    day, daily, obs = _opening_inputs()
+    published = shanghai("2025-01-03", "15:30")
+    daily.update(known_at=daily["timestamp"], settle=2990.0, availability={"settle": published})
+    opening, closing = execution_points(
+        day, daily["symbol"], [daily], [(datetime.fromisoformat(daily["start"]), obs)]
+    )
+    assert "settle" not in opening and "availability" not in opening
+    assert closing["close"] == 3000.0
+    assert closing["settle"] == 2990.0
+    assert closing["availability"]["settle"] == published
+
+
 def test_backdated_opening_observation_is_rejected():
     from joseph_mini.daily_futures import execution_points
 
@@ -2457,7 +2472,8 @@ def test_execution_capability_changes_only_decoder_not_open_points(monkeypatch, 
         decoded.append(admitted)
         yield timestamp, dict(opening if admitted == daily_futures.OPEN_CAPABILITY else daily)
 
-    def points(session, instrument, rows, opens):
+    def points(session, instrument, rows, opens, *, settled_open):
+        assert not settled_open
         seen.append((session, instrument, rows, opens))
         return [
             {"symbol": instrument, "timestamp": timestamp.isoformat(), "open": opens[0][1]["open"]}

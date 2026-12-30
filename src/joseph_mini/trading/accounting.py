@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
+from fractions import Fraction
 
 from joseph_mini.trading.economics import AccountMarginBasis, account_collateral_margin
 from joseph_mini.trading.ledger import EntryType, LedgerStore
@@ -29,6 +30,8 @@ class FuturesFillAccounting:
         margin_basis: AccountMarginBasis = "gross",
     ) -> None:
         account_collateral_margin(position_manager.get_all_positions(), margin_basis=margin_basis)
+        if ledger.checked_precision:
+            position_manager.enable_checked_precision()
         self._funded = funded
         self._ledger = ledger
         self._position_manager = position_manager
@@ -69,8 +72,30 @@ class FuturesFillAccounting:
             ) + proceeds < Decimal(str(commission)):
                 raise ValueError("insufficient funds for fill")
         realized_before = self._position_manager.daily_realized_pnl
+        exact_realized: Fraction | None = None
+        if self._ledger.checked_precision and not self._funded and fill.offset != "OPEN":
+            direction = "SHORT" if fill.side == "BUY" else "LONG"
+            previous_position = next(
+                (
+                    p
+                    for p in self._position_manager.get_all_positions()
+                    if p.symbol == fill.symbol and p.direction == direction
+                ),
+                None,
+            )
+            if previous_position is not None:
+                diff = Fraction(str(fill.fill_price)) - self._position_manager.checked_price(
+                    previous_position
+                )
+                if direction == "SHORT":
+                    diff = -diff
+                exact_realized = (
+                    diff * Fraction(str(multiplier)) * Fraction(str(fill.fill_quantity))
+                )
         position = self._position_manager.update(fill, multiplier, commission, margin_rate)
         realized = self._position_manager.daily_realized_pnl - realized_before
+        if exact_realized is not None:
+            realized = float(exact_realized)
         positions = tuple(self._position_manager.get_all_positions())
         if self._funded:
             self._ledger.append(
@@ -87,10 +112,10 @@ class FuturesFillAccounting:
             symbol=fill.symbol,
             timestamp=fill.timestamp,
         )
-        if realized != 0 and not self._funded:
+        if (exact_realized if exact_realized is not None else realized) != 0 and not self._funded:
             self._ledger.append(
                 EntryType.FILL_PNL,
-                realized,
+                exact_realized if exact_realized is not None else realized,
                 source_id=fill.fill_id,
                 symbol=fill.symbol,
                 timestamp=fill.timestamp,

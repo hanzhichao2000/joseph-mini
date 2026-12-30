@@ -129,3 +129,32 @@ def test_invalid_multiplier_never_reaches_sizer_or_populates_cache():
         policy.target("AU", "AU2506", 0.5, 4000, 0)
     assert calls == []
     assert policy.sizings == {}
+
+
+@pytest.mark.parametrize("weight", [0.35, -0.35])
+@pytest.mark.parametrize(
+    "equity, magnitude", [(89_999_999, 34), (90_000_000, 35), (90_000_001, 35)]
+)
+def test_settled_sizing_uses_decimal_lot_boundary(weight, equity, magnitude):
+    from dataclasses import FrozenInstanceError
+
+    from joseph_mini.portfolio import SettledSizing
+
+    sizing = SettledSizing()
+    result = sizing.decide(0, "IF", "CFFEX.IF2502", weight, 3000, 300, equity)
+    assert result.quantity == (magnitude if weight > 0 else -magnitude)
+    assert sizing.result(0) is result
+    with pytest.raises(FrozenInstanceError):
+        result.quantity = 0
+    with pytest.raises(ValueError, match="already sized"):
+        sizing.decide(0, "IF", "CFFEX.IF2502", weight, 3000, 300, equity)
+
+
+def test_settled_sizing_uses_each_already_funded_subaccount():
+    from joseph_mini.portfolio import SettledSizing
+
+    results = [
+        SettledSizing().decide(0, "IF", "CFFEX.IF2502", 0.36, 3000, 300, 45_000_000)
+        for _ in range(2)
+    ]
+    assert [result.quantity for result in results] == [18, 18]

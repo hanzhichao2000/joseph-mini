@@ -229,11 +229,11 @@ def test_unsupported_paths_before_acquisition(tmp_path, monkeypatch, mode):
     assert not calls
 
 
-def test_daily_decision_clock_refused_before_acquisition(tmp_path, monkeypatch):
+def test_daily_decision_clock_requires_explicit_clocks_before_acquisition(tmp_path, monkeypatch):
     monkeypatch.setattr(weight_stub.WeightStub, "clock", BAR)
     monkeypatch.setattr(weight_stub.WeightStub, "decision_timing", "next_open")
     path, calls = configure(tmp_path, monkeypatch)
-    with pytest.raises(BatchError, match="intraday decision clock"):
+    with pytest.raises(BatchError, match="requires explicit clocks"):
         _prepare(tmp_path, path)
     assert not calls
 
@@ -1780,3 +1780,29 @@ def test_research_prepare_roll_admits_held_contract_market_inputs(
         assert (("daily-signal", roll, old) in market_cells) is research
         if missing_capability != "daily-signal" or not research:
             assert ((OPEN_CAPABILITY, roll, old) in market_cells) is research
+
+
+def test_daily_v2_accepts_four_fixed_products_and_rejects_same_close():
+    from types import SimpleNamespace
+
+    from joseph_mini.batch_futures_v2 import validate_strategy
+
+    day = date(2025, 1, 2)
+    config = SimpleNamespace(
+        dal=SimpleNamespace(
+            sources={TERMS: ["terms"], "futures_open": ["open"]}, future_bar_roles=None
+        ),
+        decision_cutoffs={day: datetime.fromisoformat(shanghai(day.isoformat(), "16:00"))},
+        settlement_cutoffs={day: datetime.fromisoformat(shanghai(day.isoformat(), "16:00"))},
+        session_close={day: datetime.fromisoformat(shanghai(day.isoformat(), "15:00"))},
+    )
+    strategy = SimpleNamespace(
+        primary_instrument="CFFEX.IF2502",
+        additional_instruments=("CFFEX.IH2502", "CFFEX.IC2502", "CFFEX.IM2502"),
+        decide_composite=lambda _: None,
+        build_composite_targets=lambda *args: [],
+    )
+    declaration = SimpleNamespace(clock=BAR)
+    validate_strategy(config, strategy, declaration, "next_open")
+    with pytest.raises(BatchError):
+        validate_strategy(config, strategy, declaration, "same_close")

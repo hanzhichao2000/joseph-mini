@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -128,3 +128,43 @@ def test_explicit_cutoff_is_an_upper_bound_not_a_decision_clock(monkeypatch, tmp
     assert replay._prepare_clock_cutoffs([instance], State(), work_dir=tmp_path, cache=None) == {
         0: {day: observed}
     }
+
+
+def test_v2_daily_open_requires_complete_ordered_clocks_and_open_source(monkeypatch):
+    from types import SimpleNamespace
+
+    import joseph_mini.batch_replay as replay
+    from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
+    from joseph_mini.batch_providers import BatchError
+    from joseph_mini.daily_futures import plan_execution_inputs
+
+    day = date(2025, 1, 3)
+    zone = ZoneInfo("Asia/Shanghai")
+    close = datetime(2025, 1, 3, 15, tzinfo=zone)
+    config = SimpleNamespace(
+        gateway=DEFAULT_BAR_GATEWAY,
+        trading_gateway=SimpleNamespace(params={"participation": 1, "fill_timing": "next_open"}),
+        dal=SimpleNamespace(sources={"execution-terms": ["terms"], "futures_open": ["open"]}),
+        session_close={day: close},
+        settlement_cutoffs={day: close + timedelta(hours=1)},
+        decision_cutoffs={day: close + timedelta(hours=1)},
+    )
+    strategy = SimpleNamespace(
+        primary_instrument="CFFEX.IF2502", additional_instruments=(), decision_timing="next_open"
+    )
+    monkeypatch.setattr(
+        replay, "gateway_execution_params", lambda *a, **k: {"fill_timing": "next_open"}
+    )
+    demands = {}
+    plan_execution_inputs(config, strategy, ("CFFEX.IF",), (day,), False, demands)
+    assert CoverageCell("futures_open", day, "CFFEX.IF2502") in demands["futures_open"]
+    config.decision_cutoffs = {}
+    with pytest.raises(BatchError, match="explicit clocks"):
+        plan_execution_inputs(config, strategy, ("CFFEX.IF",), (day,), False, {})
+    config.decision_cutoffs = {day: close - timedelta(minutes=1)}
+    with pytest.raises(BatchError, match="clock order"):
+        plan_execution_inputs(config, strategy, ("CFFEX.IF",), (day,), False, {})
+    config.decision_cutoffs = {day: close + timedelta(hours=1)}
+    del config.dal.sources["futures_open"]
+    with pytest.raises(BatchError, match="futures_open"):
+        plan_execution_inputs(config, strategy, ("CFFEX.IF",), (day,), False, {})
