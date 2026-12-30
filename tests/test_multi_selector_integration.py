@@ -68,7 +68,7 @@ def test_snapshot_set_is_rolled_back_if_second_resolution_fails():
     planner.provenance = []
     planner.current_snapshots = {}
 
-    def resolve_one(day, previous_day, cutoff, selector, catalogs):
+    def resolve_one(day, previous_day, cutoff, selector, catalogs, prepared):
         if selector.endswith("%2"):
             replay.prepare_snapshot(
                 day,

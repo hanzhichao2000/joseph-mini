@@ -226,3 +226,74 @@ def test_research_warmup_uses_first_decision_only():
         _research_selector_cutoff(warmup, (first, second), (), clocks)
     with pytest.raises(SelectorPrepareError):
         _research_selector_cutoff(second, (first, second), (warmup,), {first: first_clock})
+
+
+def test_fixed_selector_clock_window_keeps_sessions_and_instances_separate(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from joseph_dal import CoverageCell
+
+    from joseph_mini import batch
+    from joseph_mini.batch_admission import AdmissionState
+    from joseph_mini.batch_weight_replay import SelectorPrepareError, _prepare_clock_cutoffs
+
+    clock = "spot-bar-minute"
+    days = (date(2025, 1, 2), date(2025, 1, 3), date(2025, 1, 6))
+    warmup = date(2024, 12, 31)
+    config = DalConfig(
+        sources={clock: ["local"]},
+        manifest={"path": "bundle.json", "sha256": DIGEST},
+        research_inputs=declaration(),
+        research_futures_catalog=True,
+    )
+    state = AdmissionState(SimpleNamespace(dal=config), {}, tmp_path, None, {})
+    calls, reads = [], []
+
+    def plan(symbol):
+        return SimpleNamespace(
+            strategy=SimpleNamespace(sessions=days, warmup_dates=(warmup,)),
+            uses_selector=True,
+            declaration=SimpleNamespace(clock=clock),
+            strategy_cells={clock: {CoverageCell(clock, d, symbol, 5) for d in (warmup, *days)}},
+            security=None,
+            daily_clock=False,
+            settings=SimpleNamespace(timing="next_open"),
+        )
+
+    def admit(capability, cells, work_dir, *, context, cache_dir):
+        assert capability == clock and context.cutoff is None
+        assert context.session_days == {warmup, *days}
+        calls.append(cells)
+        return "local", cells
+
+    def stamp(day, symbol):
+        return datetime(day.year, day.month, day.day, 9, 35, tzinfo=UTC) + timedelta(
+            minutes=days.index(day) + (5 if symbol == "B" else 0)
+        )
+
+    def events(capability, admitted, cells):
+        assert cells <= admitted
+        (cell,) = cells
+        reads.append((cell.day, cell.symbol))
+        yield stamp(cell.day, cell.symbol), {"day": cell.day}
+        raise AssertionError("cutoff preparation read past the first session event")
+
+    monkeypatch.setattr(state, "admit_single", admit)
+    monkeypatch.setattr(batch, "_merged_events", events)
+    instances = [plan("A"), plan("B")]
+    # The planning pass has already admitted each instance's exact clock, including warmup.
+    for instance in instances:
+        cells = instance.strategy_cells[clock]
+        state.admit_cached(clock, cells, work_dir=tmp_path, context=state.bar_context(cells, days))
+    assert _prepare_clock_cutoffs(instances, state, work_dir=tmp_path, cache=None) == {
+        i: {d: stamp(d, symbol) for d in days} for i, symbol in enumerate(("A", "B"))
+    }
+    assert reads == [(d, symbol) for symbol in ("A", "B") for d in days]
+    assert len(calls) == 2
+
+    def changed(capability, admitted, cells):
+        raise ValueError("revision changed")
+
+    monkeypatch.setattr(batch, "_merged_events", changed)
+    with pytest.raises(SelectorPrepareError, match="clock stream decoding failed on 2025-01-02"):
+        _prepare_clock_cutoffs(instances, state, work_dir=tmp_path, cache=None)

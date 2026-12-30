@@ -287,7 +287,92 @@ LAKE_DAYS = {
 }
 
 
-def publish_lake(root, cap, contracts, days, minute_spec=None):
+def _research_rows(cells, days, contracts, fetched, *, continuous):
+    """A complete empty roster before listing, followed by a contract change."""
+    rows, members, evidence, proof = [], {}, {}, {}
+    for cell in cells:
+        symbols = contracts
+        if cell.symbol == "CFFEX.IH":
+            symbols = (
+                ()
+                if cell.day == days[0]
+                else ("CFFEX.IH2502" if cell.day == days[1] else "CFFEX.IH2503",)
+            )
+            if continuous:
+                symbols = ("CFFEX.IH2502",)
+        if cell.symbol == "CFFEX.IC":
+            symbols = ()
+        members[cell] = tuple(sorted(symbols))
+        evidence[cell] = sample_row(CAT, cell.day)[1]
+        proof[cell] = {
+            "source": "sample",
+            "receipt_sha256": "0" * 64,
+            "contracts": members[cell],
+            "fetched_at": fetched,
+            "availability_convention": "sample",
+        }
+        for symbol in symbols:
+            row, stamp = sample_row(CAT, cell.day, symbol)
+            if cell.symbol == "CFFEX.IH":
+                row.update(product=cell.symbol, listing_date=days[0 if continuous else 1])
+            stamped(row, cell.day, symbol, cell.symbol, stamp)
+            row["day"] = cell.day
+            rows.append(row)
+    return RowFetchResult(
+        rows,
+        covered_empty=frozenset(cell for cell in cells if not members[cell]),
+        completeness=evidence,
+        catalog_members=members,
+        research_mode=True,
+        catalog_evidence=proof,
+    )
+
+
+def _research_export(root, providers, calendar, source, days, subjects):
+    """Pin both calendar and catalog revisions for a strict local research export."""
+    from datetime import timedelta
+
+    from joseph_dal import AdmissionRequest
+
+    cal = "trading-calendar"
+    demands = {
+        cal: frozenset(
+            CoverageCell(cal, days[0] + timedelta(days=i), None)
+            for i in range((days[-1] - days[0]).days + 1)
+        ),
+        CAT: frozenset(CoverageCell(CAT, day, product) for day in days for product in subjects),
+    }
+    sources = {cal: [calendar.provider_id], CAT: [source.provider_id]}
+    revisions = {}
+    for capability, cells in demands.items():
+        target = root / "batch" / capability
+        target.mkdir(parents=True)
+        provider = providers[sources[capability][0]].provider()
+        revisions[capability] = []
+        # Match the export's annual chunks, including each revision's empty cells.
+        for year in sorted({cell.day.year for cell in cells}):
+            chunk = frozenset(cell for cell in cells if cell.day.year == year)
+            revisions[capability].extend(provider.acquire(chunk, target_dir=target))
+    return AdmissionRequest(
+        demands=demands,
+        sources=sources,
+        providers=providers,
+        work_dir=root / "export",
+        revisions=revisions,
+        read_policy="strict_local",
+        research_catalog_cutoff=datetime.fromisoformat("2025-01-07T00:00:00+00:00"),
+    )
+
+
+def _snapshot_subjects(subject, second_product, cap):
+    if second_product == "continuous" and cap == CAT:
+        return [subject, "CFFEX.IH", "CFFEX.IC"]
+    if subject and (second_product == "continuous" or (second_product and cap == CAT)):
+        return [subject, subject.replace("IF", "IH")]
+    return [subject]
+
+
+def publish_lake(root, cap, contracts, days, minute_spec=None, *, second_product=False):
     """Export sample rows through DAL and publish one immutable snapshot."""
     from joseph_dal.contract_binding import ContractBinding
     from joseph_dal.export import export_window
@@ -302,11 +387,23 @@ def publish_lake(root, cap, contracts, days, minute_spec=None):
         "future-bar-minute": "CFFEX.IF2502",
     }[cap]
 
+    research = second_product and cap == CAT
+    continuous = second_product == "continuous"
+    subjects = _snapshot_subjects(subject, second_product, cap)
+    fetched = datetime.fromisoformat("2025-01-04T00:00:00+00:00")
+
     def fetch(cells):
+        if research:
+            return _research_rows(cells, days, contracts, fetched, continuous=continuous)
         output, evidence = [], {}
         for cell in cells:
-            for symbol in contracts:
+            symbols = contracts
+            if continuous:
+                symbols = ("CFFEX.IF2502", "CFFEX.IH2502") if cap == TERMS else (cell.symbol,)
+            for symbol in symbols:
                 row, stamp = sample_row(cap, cell.day, symbol)
+                if continuous and cap == BAR:
+                    row["product"] = symbol[:-4]
                 output.append(stamped(row, cell.day, symbol, cell.symbol, stamp))
             if cap == CAT:
                 evidence[cell] = sample_row(cap, cell.day)[1]
@@ -340,23 +437,34 @@ def publish_lake(root, cap, contracts, days, minute_spec=None):
         for spec in (calendar, source)
     }
     root.mkdir()
+    request = (
+        _research_export(root, providers, calendar, source, days, subjects) if research else None
+    )
     doc = export_window(
         source.provider_id,
         cap,
         start=days[0],
         end=days[-1],
         providers=providers,
-        symbols=[subject] if subject else None,
+        symbols=subjects if subject else None,
         interval=5 if minute_spec else None,
         sources={"trading-calendar": [calendar.provider_id]},
         lake_dir=root / "batch",
+        research_request=request,
         contract_binding=(
-            ContractBinding({("CFFEX.IF", day): tuple(contracts) for day in days})
+            ContractBinding(
+                {
+                    (product, day): (product + "2502",)
+                    for day in days
+                    for product in ("CFFEX.IF", "CFFEX.IH")
+                }
+                if continuous
+                else {("CFFEX.IF", day): tuple(contracts) for day in days}
+            )
             if cap == TERMS
             else None
         ),
     )
-    fetched = datetime.fromisoformat("2025-01-04T00:00:00+00:00")
     times = {r["record"]["revision_id"]: fetched for c in doc["chunks"] for r in c["revisions"]}
     return publish_snapshot(
         root,
@@ -371,11 +479,16 @@ def publish_lake(root, cap, contracts, days, minute_spec=None):
                 session_open="09:30" if minute_spec else None,
             )
         ],
-        [CoverageCell(cap, day, subject, 5 if minute_spec else None) for day in days],
+        [
+            CoverageCell(cap, day, subject, 5 if minute_spec else None)
+            for day in days
+            for subject in subjects
+        ],
         cutover=Cutover(
             "CFFEX", cap, 5 if minute_spec else None, days[-1], source.provider_id, "unused"
         ),
         parent=None,
+        research_catalog_cutoff=request.research_catalog_cutoff if request else None,
     )
 
 
@@ -468,6 +581,7 @@ def configure_bundle(
     days=None,
     label="bundle",
     minute_snapshot=False,
+    second_product=False,
     **kwargs,
 ):
     """Pin fixed-contract data to snapshot roles and other capabilities to local receipts."""
@@ -603,6 +717,7 @@ def configure_bundle(
             selected_contracts.get(cap, ()),
             cap_days,
             minute_spec if cap == fbm else None,
+            second_product=second_product,
         )
         reader = snap_reader(cap)
         weight_stub.DAL_PROVIDERS[reader.provider_id] = reader
@@ -613,10 +728,11 @@ def configure_bundle(
                 {
                     "capability_id": cap,
                     "day": day.isoformat(),
-                    "symbol": subject,
+                    "symbol": scope_symbol,
                     **({"interval": 5} if cap == fbm else {}),
                 }
                 for day in cap_days
+                for scope_symbol in _snapshot_subjects(subject, second_product, cap)
             ],
         }
         pins[cap] = pin
@@ -1546,7 +1662,7 @@ def test_research_selector_defers_terms_until_members_are_selected(tmp_path, mon
     )
 
 
-def _research_three_session_bundle(tmp_path, monkeypatch, *, selector):
+def _research_three_session_bundle(tmp_path, monkeypatch, *, selector, second_product=False):
     """Build an isolated bundle with three formal sessions and one warm-up session."""
     import sys
 
@@ -1558,6 +1674,9 @@ def _research_three_session_bundle(tmp_path, monkeypatch, *, selector):
 
     def three_session_rows():
         data = original_rows()
+        if second_product == "continuous":
+            for row in data["example-bars"]:
+                row["known_at"] = row["timestamp"]
         for capability in ("example-bars", "future-bar-minute"):
             data[capability] += [
                 json.loads(json.dumps(row).replace("2025-01-03", "2025-01-06"))
@@ -1589,6 +1708,8 @@ def _research_three_session_bundle(tmp_path, monkeypatch, *, selector):
         tmp_path,
         monkeypatch,
         minute_snapshot=True,
+        second_product=second_product,
+        contracts={CAT: ("CFFEX.IF2502",)} if second_product == "continuous" else None,
         days={capability: days for capability in (BAR, CAT, TERMS, "future-bar-minute")},
     )
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -1606,6 +1727,17 @@ def _research_three_session_bundle(tmp_path, monkeypatch, *, selector):
             "symbols": [{"symbol": "CFFEX.IF@1"}],
             "filters": {"futures": {"min_volume": 0}},
         }
+        if second_product:
+            doc["universe"]["symbols"].append({"symbol": "CFFEX.IH@1"})
+            from joseph_alpha import WeightStrategy
+
+            class PlanningChild(weight_stub.WeightStub, WeightStrategy):
+                def publish(self, as_of, view, *, strategy_id):
+                    raise AssertionError("planning must not publish signals")
+
+            monkeypatch.setitem(weight_stub.STRATEGIES, "PlanningChild", PlanningChild)
+            doc["strategies"][0]["klass"] = "PlanningChild"
+            doc["portfolios"][0]["klass"] = "joseph_alpha.components.EqualWeight"
         monkeypatch.setattr(
             weight_stub.WeightStub,
             "demands",
@@ -1806,3 +1938,188 @@ def test_daily_v2_accepts_four_fixed_products_and_rejects_same_close():
     validate_strategy(config, strategy, declaration, "next_open")
     with pytest.raises(BatchError):
         validate_strategy(config, strategy, declaration, "same_close")
+
+
+def test_selector_plans_one_catalog_admission_per_day(tmp_path, monkeypatch):
+    import joseph_dal
+
+    import joseph_mini.batch as batch_module
+    from joseph_mini.batch_admission import AdmissionState
+
+    path, batch = _research_three_session_bundle(
+        tmp_path, monkeypatch, selector=True, second_product=True
+    )
+    products = ("CFFEX.IF", "CFFEX.IH")
+    days = (date(2024, 12, 31), date(2025, 1, 2), date(2025, 1, 3), date(2025, 1, 6))
+    admit = joseph_dal.admit_capabilities
+    plan = batch_module._PlannedStrategy
+    catalog = AdmissionState.catalog_roster
+    requests, states, planned = [], [], []
+
+    def capture(request):
+        if CAT in request.demands:
+            requests.append((set(request.demands[CAT]), request.research_catalog_cutoff))
+        return admit(request)
+
+    def roster(self, *args, **kwargs):
+        states.append(self)
+        return catalog(self, *args, **kwargs)
+
+    def stop_after_planning(*args):
+        planned.append(plan(*args))
+        raise BatchError("captured framework demands")
+
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", capture)
+    monkeypatch.setattr(AdmissionState, "catalog_roster", roster)
+    monkeypatch.setattr(batch_module, "_PlannedStrategy", stop_after_planning)
+    with pytest.raises(BatchError, match="captured framework demands"):
+        batch(tmp_path, path)
+
+    assert requests == [
+        (
+            {CoverageCell(CAT, day, product) for product in products},
+            datetime.fromisoformat(shanghai(max(day, days[1]).isoformat(), "09:35")),
+        )
+        for day in days
+    ]
+    assert len(states) == len(days)
+    assert planned[0].demands[BAR] == {
+        *(CoverageCell(BAR, day, symbol) for day in days for symbol in CONTRACTS),
+        CoverageCell(BAR, days[1], "CFFEX.IH2502"),
+        CoverageCell(BAR, days[2], "CFFEX.IH2503"),
+        CoverageCell(BAR, days[3], "CFFEX.IH2503"),
+    }
+
+    def retry(clock, requested=products):
+        return states[0].catalog_roster(
+            days[1],
+            requested,
+            work_dir=tmp_path / "retry",
+            cutoff=datetime.fromisoformat(shanghai(days[1].isoformat(), clock)),
+        )
+
+    assert retry("09:35") == {products[0]: set(CONTRACTS), products[1]: {"CFFEX.IH2502"}}
+    assert len(requests) == len(days)
+    with pytest.raises(BatchError, match="late"):
+        retry("08:59")
+    assert len(requests) == len(days) + 1
+    with pytest.raises(BatchError, match="scope"):
+        retry("09:35", (*products, "CFFEX.IC"))
+
+
+@pytest.mark.parametrize("unlisted", [False, True])
+def test_research_replay_scopes_daily_window_at_each_cutoff(tmp_path, monkeypatch, unlisted):
+    from dataclasses import replace
+
+    import joseph_dal
+    from joseph_alpha.signals import StrategyIntent, StrategySnapshot
+    from joseph_dal.futures_universe import FuturesUniverseFilter
+
+    from joseph_mini.batch_admission import AdmissionState
+
+    path, batch = _research_three_session_bundle(
+        tmp_path, monkeypatch, selector=True, second_product="continuous"
+    )
+
+    if unlisted:
+        doc = yaml.safe_load(path.read_text())
+        doc["universe"]["symbols"].append({"symbol": "CFFEX.IC@1"})
+        path.write_text(yaml.safe_dump(doc))
+
+    child = weight_stub.STRATEGIES["PlanningChild"]
+
+    def publish(self, as_of, view, *, strategy_id):
+        return StrategySnapshot(
+            strategy_id,
+            as_of,
+            tuple(
+                StrategyIntent(strategy_id, symbol, rank, 1, 1, as_of)
+                for rank, symbol in enumerate(
+                    (self.primary_instrument, *self.additional_instruments), 1
+                )
+            ),
+        )
+
+    monkeypatch.setattr(child, "publish", publish)
+    monkeypatch.setattr(child, "describe", lambda self: {}, raising=False)
+    admit = joseph_dal.admit_capabilities
+    resolve = FuturesUniverseFilter.resolve
+    requests, resolved, reads = [], [], []
+    original = AdmissionState.selector_daily
+
+    def daily(state, instance, cells, context):
+        result = original(state, instance, cells, context)
+        assert result is not None
+        assert {c for rev in result[1].revisions for c in rev.scope} == cells
+        if not reads:
+            assert original(state, instance + "-other", cells, context) is None
+            assert (
+                original(state, instance, cells, replace(context, session_days=frozenset())) is None
+            )
+            plan, window = state.selector_windows[instance]
+            state.selector_windows[instance] = (
+                plan.model_copy(update={"sha256": "0" * 64}),
+                window,
+            )
+            assert original(state, instance, cells, context) is None
+            state.selector_windows[instance] = (plan, window)
+            previous = next(iter(cells)).day
+            unknown = CoverageCell(BAR, previous, "CFFEX.IC2502")
+            assert original(state, instance, cells | {unknown}, context) is None
+            early = datetime.fromisoformat(shanghai(previous.isoformat(), "14:59"))
+            assert original(state, instance, cells, replace(context, cutoff=early)) is None
+        reads.append((cells, context.cutoff))
+        return result
+
+    monkeypatch.setattr(AdmissionState, "selector_daily", daily)
+
+    def capture(request):
+        requests.append(request)
+        return admit(request)
+
+    def check(self, day, previous, inputs, selector, instance, options):
+        product = selector.split("@")[0]
+        cells = {cell for rev in inputs["catalog"].revisions for cell in rev.scope}
+        assert cells == {CoverageCell(CAT, previous, product)}
+        result = resolve(self, day, previous, inputs, selector, instance, options)
+        if product == "CFFEX.IC":
+            from joseph_dal.universe_filter import NormalNull
+
+            assert "daily_bars" not in inputs
+            assert isinstance(result, NormalNull)
+        else:
+            assert result.contract == product + "2502"
+        resolved.append((day, selector))
+        return result
+
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", capture)
+    monkeypatch.setattr(FuturesUniverseFilter, "resolve", check)
+    days = (date(2024, 12, 31), date(2025, 1, 2), date(2025, 1, 3), date(2025, 1, 6))
+    products = ("CFFEX.IF", "CFFEX.IH")
+    if unlisted:
+        # No listing budget was declared. The missing leg must still fail closed.
+        with pytest.raises(BatchError, match="missing composite instrument resolution"):
+            batch(tmp_path, path)
+        assert resolved == [(days[1], p + "@1") for p in (*products, "CFFEX.IC")]
+        assert reads == [
+            (
+                {CoverageCell(BAR, days[0], product + "2502") for product in products},
+                datetime.fromisoformat(shanghai(days[1].isoformat(), "09:35")),
+            )
+        ]
+        return
+
+    batch(tmp_path, path)
+    assert resolved == [(d, p + "@1") for d in days[1:] for p in products]
+    assert sum(BAR in request.demands for request in requests) == 1
+    catalogs = [request for request in requests if CAT in request.demands]
+    assert len(catalogs) == 7
+    for request, read, previous, day in zip(catalogs[-3:], reads, days[:-1], days[1:], strict=True):
+        assert set(request.demands[CAT]) == {CoverageCell(CAT, previous, p) for p in products}
+        cutoff = datetime.fromisoformat(shanghai(day.isoformat(), "09:35"))
+        assert request.context.cutoff == cutoff
+        assert read == ({CoverageCell(BAR, previous, p + "2502") for p in products}, cutoff)
+    minutes = [r.demands["future-bar-minute"] for r in requests if "future-bar-minute" in r.demands]
+    assert len(minutes) == 3
+    assert all({c.interval for c in cells} == {5} for cells in minutes)
+    assert sum(TERMS in r.demands for r in requests) == 3

@@ -36,6 +36,7 @@ from joseph_dal.streaming import ScopedRevision
 
 from joseph_mini.batch_config import (
     BatchConfig,
+    ManifestConfig,
     canonical_physical_product,
     is_canonical_product_symbol,
 )
@@ -301,6 +302,7 @@ class AdmissionState:
     windows: dict[str, Any] = field(default_factory=dict)
     window_mode: bool = False
     single: dict[tuple[Any, ...], tuple[str, PreflightResult]] = field(default_factory=dict)
+    selector_windows: dict[str, tuple[ManifestConfig, AdmittedWindow]] = field(default_factory=dict)
     receipts: dict[str, _WindowReceipt] = field(default_factory=dict)
     declared: dict[str, Any] = field(default_factory=dict)
     admitted_results: list[tuple[str, str, PreflightResult]] = field(default_factory=list)
@@ -770,6 +772,7 @@ class AdmissionState:
         *,
         cache_dir: Any = _UNSET,
         context: AdmissionContext | None = None,
+        selector_instance: str | None = None,
     ) -> tuple[str, PreflightResult]:
         """Admit one capability's exact demand through the DAL generic entry."""
         if capability not in self.config.dal.sources:
@@ -789,6 +792,14 @@ class AdmissionState:
                 raise BatchError(_describe_gap(capability, gap)) from exc
             raise BatchError(f"data access failed for {capability}: {_safe_message(exc)}") from exc
         window = result.window(capability)
+        if (
+            selector_instance is not None
+            and self.config.dal.manifest is not None
+            and window.lake_snapshot
+            and window.mode == "revision"
+            and len(window.candidates) == 1
+        ):
+            self.selector_windows[selector_instance] = (self.config.dal.manifest, window)
         return window.provider_id, window.result
 
     def pinned_one(
@@ -859,6 +870,15 @@ class AdmissionState:
     def scope_window(self, capability: str, cells: Any) -> tuple[str, PreflightResult]:
         return self._scope_window(capability, self.windows[capability], cells)
 
+    def _can_plan_selector_daily(self, capability: str, cells: frozenset[CoverageCell]) -> bool:
+        """Only plan physical futures cells of a fixed research bundle."""
+        return (
+            capability == FUTURE_BAR
+            and self.config.dal.research_futures_catalog
+            and self.config.dal.manifest is not None
+            and all(canonical_physical_product(cell.symbol) is not None for cell in cells)
+        )
+
     def admit_cached(
         self,
         capability: str,
@@ -868,6 +888,7 @@ class AdmissionState:
         cache_dir: Any = _UNSET,
         allow_manifest_subset: bool = False,
         context: AdmissionContext | None = None,
+        selector_instance: str | None = None,
     ) -> tuple[str, PreflightResult]:
         """Serve a demand from its pinned/window admission or admit and cache it once."""
         requested = frozenset(cells)
@@ -897,6 +918,17 @@ class AdmissionState:
                     f"{len(missing)} missing cells"
                 )
             requested = manifest_cells
+        options: dict[str, Any] = {}
+        if (
+            selector_instance is not None
+            and context is not None
+            and context.cutoff is not None
+            and context.instrument_kind is None
+            and self._can_plan_selector_daily(capability, requested)
+        ):
+            # The framework consumes these physical cells only as futures.
+            context = replace(context, instrument_kind="futures")
+            options["selector_instance"] = selector_instance
         key = (capability, requested, _context_key(context))
         if key in self.single:
             return self.single[key]
@@ -906,9 +938,59 @@ class AdmissionState:
             work_dir,
             cache_dir=cache_dir,
             context=context,
+            **options,
         )
         self.single[key] = admitted
         return admitted
+
+    def selector_daily(
+        self, instance_id: str, cells: set[CoverageCell], context: AdmissionContext
+    ) -> tuple[str, PreflightResult] | None:
+        """Narrow the instance's fixed daily snapshot after today's catalog admission."""
+        from joseph_mini.as_of import _instant
+        from joseph_mini.daily_futures import physical_bar_cell
+
+        plan = self.selector_windows.get(instance_id)
+        if plan is None:
+            return None
+        manifest, window = plan
+        cutoff = context.cutoff
+        if (
+            not self.config.dal.research_futures_catalog
+            or self.config.dal.manifest != manifest
+            or self.config.dal.sources.get(FUTURE_BAR) != [window.provider_id]
+            or not cells <= window.demand
+            or len({cell.day for cell in cells}) != 1
+            or cutoff is None
+            or window.context is None
+            or window.context.cutoff is None
+            or cutoff > window.context.cutoff
+            or replace(window.context, cutoff=cutoff) != context
+        ):
+            return None
+
+        # scoped() narrows coverage, not availability. Require DAL to validate the
+        # actual consumer cutoff first. A snapshot admission also checks clocks
+        # beyond schema fields. Defer unusual or incomplete rows to exact admission.
+        visible: set[CoverageCell] = set()
+        try:
+            with closing(window.open_stream(cells, cutoff=cutoff)) as stream:
+                while (stamp := stream.peek()) is not None:
+                    row = stream.next()
+                    cell = physical_bar_cell(row)
+                    if stamp > cutoff or cell not in cells or cell in visible:
+                        return None
+                    for key in ("field_known_at", "availability"):
+                        for value in row.get(key, {}).values():
+                            clock = _instant(value)
+                            if clock is None or clock > cutoff:
+                                return None
+                    visible.add(cell)
+        except (ValueError, TypeError):
+            return None
+        if visible != cells:
+            return None
+        return window.scoped(cells)
 
     def receive(self, record: Any) -> _WindowReceipt:
         key = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)

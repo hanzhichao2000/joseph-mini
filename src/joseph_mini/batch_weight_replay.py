@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from copy import deepcopy
 from dataclasses import replace
@@ -78,9 +78,34 @@ from joseph_mini.weights import (
     WeightStrategyError,
 )
 
+_SelectorInputs = tuple[Any, dict[str, Any], dict[str, Any], Any]
 
-def _admit_selector_inputs(
-    selector: str,
+
+def _admit_selector_inputs(selector: str, **kwargs: Any) -> _SelectorInputs:
+    return _admit_group((selector,), **kwargs)[0]
+
+
+def _selector_inputs(selectors: Sequence[str], **kwargs: Any) -> Iterator[_SelectorInputs]:
+    """Batch only the built-in filter on a fixed research bundle at one decision clock."""
+    from joseph_dal.futures_universe import FuturesUniverseFilter
+
+    plugins = kwargs["universe_plugins"]
+    dal = getattr(kwargs["config"], "dal", None)
+    if (
+        len(selectors) > 1
+        and getattr(dal, "research_futures_catalog", False)
+        and getattr(dal, "manifest", None) is not None
+        and len(plugins) == 1
+        and type(next(iter(plugins.values()))) is FuturesUniverseFilter
+    ):
+        yield from _admit_group(selectors, **kwargs)
+    else:
+        for selector in selectors:
+            yield _admit_selector_inputs(selector, **kwargs)
+
+
+def _admit_group(
+    selectors: Sequence[str],
     *,
     day: date,
     previous_day: date,
@@ -95,17 +120,22 @@ def _admit_selector_inputs(
     calendar: Sequence[date],
     expiry_schedule: Mapping[date, tuple[bool, datetime | None]],
     provenance: list[dict[str, Any]],
-) -> tuple[Any, dict[str, Any], dict[str, Any], Any]:
-    """Admit one selector's T-1 catalog and physical daily-bar inputs at the cutoff."""
+) -> list[_SelectorInputs]:
+    """Share DAL dispatch while keeping the catalog and observations local to each leg."""
     from inspect import signature
 
     from joseph_dal.daily_selection import DailyBars
+    from joseph_dal.futures_universe import FuturesUniverseFilter
     from joseph_dal.universe_filter import DataDemand, require_filter
 
     from joseph_mini import batch as batch_module
 
     try:
+        selector = selectors[0]
         plugin = require_filter(dict(universe_plugins), selector)
+        for selector in selectors[1:]:
+            if require_filter(dict(universe_plugins), selector) is not plugin:
+                raise ValueError("incompatible selector filters")
     except ValueError as exc:
         raise BatchError(
             f"invalid or unregistered Universe selector {selector!r} for {instance_id}"
@@ -113,93 +143,118 @@ def _admit_selector_inputs(
     try:
         name = next(key for key, value in universe_plugins.items() if value is plugin)
         options = config.filters.filters.get(name, {}) if config.filters else {}
-        catalog_demand = plugin.expand([selector], [previous_day], options)
+        legs = {s: plugin.expand([s], [previous_day], options).items for s in selectors}
+        grouped = len(selectors) > 1
         capability = FUTURE_CONTRACT_CATALOG
         provider, catalog = admission_cache.admit_cached(
             capability,
-            catalog_demand.items,
+            frozenset().union(*legs.values()),
             work_dir=work_dir / day.isoformat() / "catalog",
             cache_dir=cache,
             allow_manifest_subset=True,
             context=admission_cache.context_for(calendar, cutoff=cutoff, instrument_kind="futures"),
         )
+        if grouped and catalog.gaps:
+            raise BatchError(f"incomplete {capability} for {instance_id} on {day}")
         provenance.append(
             batch_module._read_provenance(capability, provider, catalog, admission_cache)
         )
-        visible_catalog = (
-            _selector_manifest_scope(capability, provider, catalog, catalog_demand.items)
-            if capability in manifests
-            else catalog
-        )
-        admitted_inputs: dict[str, Any] = {
-            "catalog": visible_catalog,
-            "calendar": (
-                batch_module._expiry_calendar(
-                    day,
-                    cutoff,
-                    options["min_sessions_before_expiry"],
-                    expiry_schedule,
-                )
-                if "min_sessions_before_expiry" in options
-                else calendar
-            ),
-        }
-        extra_params = signature(plugin.observation_demand).parameters
-        demand = plugin.observation_demand(
-            day,
-            previous_day,
-            visible_catalog,
-            cutoff,
-            selector,
-            **({"config": options} if "config" in extra_params else {}),
-        )
+        inputs = []
+        demands = []
         by_capability: dict[str, set[CoverageCell]] = {}
-        for cell in demand.items:
-            by_capability.setdefault(cell.capability_id, set()).add(cell)
-        for input_capability, items in sorted(by_capability.items()):
+        for selector in selectors:
+            visible_catalog = (
+                _selector_manifest_scope(capability, provider, catalog, legs[selector])
+                if grouped or capability in manifests
+                else catalog
+            )
+            admitted_inputs: dict[str, Any] = {
+                "catalog": visible_catalog,
+                "calendar": (
+                    batch_module._expiry_calendar(
+                        day,
+                        cutoff,
+                        options["min_sessions_before_expiry"],
+                        expiry_schedule,
+                    )
+                    if "min_sessions_before_expiry" in options
+                    else calendar
+                ),
+            }
+            extra_params = signature(plugin.observation_demand).parameters
+            demand = plugin.observation_demand(
+                day,
+                previous_day,
+                visible_catalog,
+                cutoff,
+                selector,
+                **({"config": options} if "config" in extra_params else {}),
+            )
+            demands.append(demand.items)
+            for cell in demand.items:
+                by_capability.setdefault(cell.capability_id, set()).add(cell)
+            inputs.append(admitted_inputs)
+
+        for input_capability, all_items in sorted(by_capability.items()):
             context = admission_cache.context_for(
                 calendar, cutoff=cutoff, instrument_kind="futures"
             )
-            provider, bars_result = admission_cache.admit_cached(
-                input_capability,
-                items,
-                work_dir=work_dir / day.isoformat() / input_capability,
-                cache_dir=cache,
-                allow_manifest_subset=True,
-                context=context,
+            daily = (
+                admission_cache.selector_daily(instance_id, all_items, context)
+                if input_capability == FUTURE_BAR
+                and type(plugin) is FuturesUniverseFilter
+                and getattr(admission_cache, "selector_windows", None)
+                else None
             )
+            if daily is not None:
+                provider, bars_result = daily
+            else:
+                provider, bars_result = admission_cache.admit_cached(
+                    input_capability,
+                    all_items,
+                    work_dir=work_dir / day.isoformat() / input_capability,
+                    cache_dir=cache,
+                    allow_manifest_subset=True,
+                    context=context,
+                )
+            if grouped and bars_result.gaps:
+                raise BatchError(f"incomplete {input_capability} for {instance_id} on {day}")
             provenance.append(
                 batch_module._read_provenance(
                     input_capability, provider, bars_result, admission_cache
                 )
             )
-            scoped_result = (
-                _selector_manifest_scope(input_capability, provider, bars_result, items)
-                if input_capability in manifests
-                else bars_result
-            )
-            if input_capability == FUTURE_BAR:
-                cat_cell = CoverageCell(
-                    FUTURE_CONTRACT_CATALOG, previous_day, parse_selector(selector)[0]
+            for selector, admitted_inputs, cells in zip(selectors, inputs, demands, strict=True):
+                items = {cell for cell in cells if cell.capability_id == input_capability}
+                if not items:
+                    continue
+                scoped_result = (
+                    _selector_manifest_scope(input_capability, provider, bars_result, items)
+                    if grouped or input_capability in manifests
+                    else bars_result
                 )
-                source = bars_result.revisions[0].revision.record.source
-                daily_bars = DailyBars(catalog, cat_cell, cutoff, source)
-                daily_bars.prepare(
-                    DataDemand(frozenset(items)),
-                    _admit_from_result(scoped_result),
-                    cutoff=cutoff,
-                )
-                admitted_inputs["daily_bars"] = daily_bars
-            else:
-                admitted_inputs["observations"] = scoped_result
+                if input_capability == FUTURE_BAR:
+                    cat_cell = CoverageCell(
+                        FUTURE_CONTRACT_CATALOG, previous_day, parse_selector(selector)[0]
+                    )
+                    source = scoped_result.revisions[0].revision.record.source
+                    daily_bars = DailyBars(admitted_inputs["catalog"], cat_cell, cutoff, source)
+                    daily_bars.prepare(
+                        DataDemand(frozenset(items)),
+                        _admit_from_result(scoped_result),
+                        cutoff=cutoff,
+                    )
+                    admitted_inputs["daily_bars"] = daily_bars
+                else:
+                    admitted_inputs["observations"] = scoped_result
     except BatchError:
         raise
     except Exception as exc:
         raise BatchError(
             f"Universe catalog or daily input admission failed for "
-            f"{instance_id} on {day} ({selector})"
+            f"{instance_id} on {day} ({', '.join(selectors)})"
         ) from exc
-    return plugin, admitted_inputs, options, catalog_demand.items
+    return [(plugin, values, options, legs[s]) for s, values in zip(selectors, inputs, strict=True)]
 
 
 def _admit_from_result(result: Any) -> Callable[[frozenset[CoverageCell]], Any]:
@@ -293,9 +348,29 @@ def _prepare_clock_cutoffs(
         clock_cells = tuple(instance.strategy_cells.get(clock, ()))
         daily_open = bool(instance.daily_clock and instance.settings.timing == "next_open")
         daily_close = instance.settings.timing == "next_close"
+        by_day: dict[date, set[CoverageCell]] = {}
+        for cell in clock_cells:
+            if cell.day is not None:
+                by_day.setdefault(cell.day, set()).add(cell)
+        # A fixed selector's signal clock is declared before replay. Match its
+        # full planning scope (including warmup), but open only today's cells.
+        # Physical bars and daily clocks can require a session-specific cutoff.
+        window_clock = (
+            getattr(instance, "uses_selector", False)
+            and admission_cache.config.dal.manifest is not None
+            and not instance.daily_clock
+            and not daily_close
+            # Physical prices depend on contract selection.
+            and clock != FUTURE_BAR
+            and clock != CONTRACT_BARS
+            # Membership and terms have their own authorization clocks.
+            and clock != FUTURE_CONTRACT_CATALOG
+            and clock != EXECUTION_TERMS
+        )
+        window_admitted = None
         per_day: dict[date, datetime | None] = {}
         for day in days:
-            day_clock_cells = {cell for cell in clock_cells if cell.day == day}
+            day_clock_cells = by_day.get(day, set())
             cutoff: datetime | None = None
             settled_open = (
                 daily_open
@@ -325,17 +400,23 @@ def _prepare_clock_cutoffs(
                     )
             if day_clock_cells:
                 try:
-                    context = admission_cache.bar_context(day_clock_cells, calendar)
-                    if explicit is not None:
-                        context = replace(context, cutoff=explicit)
-                    _, clock_admitted = admission_cache.admit_cached(
-                        clock,
-                        day_clock_cells,
-                        work_dir=work_dir / str(index) / day.isoformat(),
-                        cache_dir=cache,
-                        allow_manifest_subset=True,
-                        context=context,
-                    )
+                    if window_admitted is None:
+                        requested = clock_cells if window_clock else day_clock_cells
+                        context = admission_cache.bar_context(requested, calendar)
+                        if explicit is not None:
+                            context = replace(context, cutoff=explicit)
+                        _, clock_admitted = admission_cache.admit_cached(
+                            clock,
+                            requested,
+                            work_dir=work_dir / str(index) / day.isoformat(),
+                            cache_dir=cache,
+                            allow_manifest_subset=True,
+                            context=context,
+                        )
+                        if window_clock:
+                            window_admitted = clock_admitted
+                    else:
+                        clock_admitted = window_admitted
                     with closing(stream := _merged_events(clock, clock_admitted, day_clock_cells)):
                         for stamp, row in stream:
                             if isinstance(row, Mapping):
@@ -664,6 +745,28 @@ class WeightReplayPlanner:
             )
         return list(gathered.items())
 
+    def _prepare_selectors(
+        self, day: date, previous_day: date, cutoff: datetime, selectors: Sequence[str]
+    ) -> Iterator[_SelectorInputs]:
+        if not selectors:
+            return
+        yield from _selector_inputs(
+            selectors,
+            day=day,
+            previous_day=previous_day,
+            cutoff=cutoff,
+            config=self.config,
+            instance_id=self.instance_id,
+            universe_plugins=self.universe_plugins,
+            admission_cache=self.admission_cache,
+            work_dir=self.work_dir,
+            cache=self.cache,
+            manifests=self.manifests,
+            calendar=self.calendar,
+            expiry_schedule=self.expiry_schedule,
+            provenance=self.provenance,
+        )
+
     def _resolve_one(
         self,
         day: date,
@@ -671,27 +774,13 @@ class WeightReplayPlanner:
         cutoff: datetime,
         selector: str,
         catalogs: dict[str, Any],
+        prepared: Iterator[_SelectorInputs],
     ) -> DailySnapshot:
         plugin = None
         admitted_inputs: dict[str, Any] = {}
         options: dict[str, Any] = {}
         if _is_selector(selector):
-            plugin, admitted_inputs, options, catalog_items = _admit_selector_inputs(
-                selector,
-                day=day,
-                previous_day=previous_day,
-                cutoff=cutoff,
-                config=self.config,
-                instance_id=self.instance_id,
-                universe_plugins=self.universe_plugins,
-                admission_cache=self.admission_cache,
-                work_dir=self.work_dir,
-                cache=self.cache,
-                manifests=self.manifests,
-                calendar=self.calendar,
-                expiry_schedule=self.expiry_schedule,
-                provenance=self.provenance,
-            )
+            plugin, admitted_inputs, options, catalog_items = next(prepared)
             catalogs[selector] = (admitted_inputs["catalog"], catalog_items)
         if not _is_selector(selector) and callable(
             getattr(self.strategy, "decide_composite", None)
@@ -724,8 +813,11 @@ class WeightReplayPlanner:
         provenance_checkpoint = len(self.provenance)
         catalogs: dict[str, Any] = {}
         try:
+            prepared = self._prepare_selectors(
+                day, previous_day, cutoff, tuple(s for s in instruments if _is_selector(s))
+            )
             resolved = tuple(
-                self._resolve_one(day, previous_day, cutoff, selector, catalogs)
+                self._resolve_one(day, previous_day, cutoff, selector, catalogs, prepared)
                 for selector in instruments
             )
             if isinstance(self.strategy, FuturesHost) and self.strategy.has_listing_budget:
@@ -1195,23 +1287,25 @@ def prepare_selector_coverage(
             stamp: datetime, day: date = day, previous_day: date = previous_day
         ) -> dict[str, str | None]:
             result_by_selector: dict[str, str | None] = {}
-            for selector in selectors:
-                plugin, admitted_inputs, options, _ = _admit_selector_inputs(
-                    selector,
-                    day=day,
-                    previous_day=previous_day,
-                    cutoff=stamp,
-                    config=config,
-                    instance_id=instance_id,
-                    universe_plugins=universe_plugins,
-                    admission_cache=admission_cache,
-                    work_dir=work_root,
-                    cache=cache,
-                    manifests=admission_cache.manifests,
-                    calendar=calendar,
-                    expiry_schedule=instance.expiry_schedule,
-                    provenance=local_provenance,
-                )
+            prepared = _selector_inputs(
+                selectors,
+                day=day,
+                previous_day=previous_day,
+                cutoff=stamp,
+                config=config,
+                instance_id=instance_id,
+                universe_plugins=universe_plugins,
+                admission_cache=admission_cache,
+                work_dir=work_root,
+                cache=cache,
+                manifests=admission_cache.manifests,
+                calendar=calendar,
+                expiry_schedule=instance.expiry_schedule,
+                provenance=local_provenance,
+            )
+            for selector, (plugin, admitted_inputs, options, _) in zip(
+                selectors, prepared, strict=True
+            ):
                 snapshot = _resolve_snapshot(
                     local_replay,
                     day,

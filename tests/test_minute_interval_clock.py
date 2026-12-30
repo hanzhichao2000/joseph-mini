@@ -128,7 +128,13 @@ def codes(result, instance):
     return [item["code"] for item in result.instances[instance].summary["warnings"]]
 
 
-def test_one_minute_clock_runs_one_minute_execution_bars(tmp_path, build, capsys):
+def test_one_minute_clock_runs_one_minute_execution_bars(tmp_path, build, capsys, monkeypatch):
+    import joseph_mini.batch_weight_replay as replay_module
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a fixed physical contract must not trigger selector admission")
+
+    monkeypatch.setattr(replay_module, "_admit_group", unexpected)
     result = run(tmp_path, build(dataset(minute_rows(1))))
     assert minute_intervals(result, "strategy-1") == [1]
     assert "minute_interval_mismatch" not in codes(result, "strategy-1")

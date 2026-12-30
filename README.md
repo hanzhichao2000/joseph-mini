@@ -1541,7 +1541,18 @@ catalog cutoffs and member proofs. The default is `false` and retains strict cat
 admission. Each execution session needs its own timezone-aware decision clock; a
 missing clock fails preparation instead of borrowing another session's clock. Only
 explicit warm-up dates before the first execution session may use the first decision
-clock. During selector preparation, market input coverage includes admitted prior
+clock. When planning selector history from a fixed bundle, Mini requests all
+products of one strategy instance together for each day. Each product contributes
+only its listed contracts for that day. A complete empty roster contributes no
+contracts. Missing coverage still fails admission.
+
+For a fixed bundle, selector preparation can reuse the declared intraday
+signal clock across the window, including its warm-up coverage. Each session
+still reads its own first clock event. The window admission does not expose
+later signals to a decision or replace the daily cutoffs for contract
+selection and execution terms.
+
+During selector preparation, market input coverage includes admitted prior
 contracts that may still be held after a roll. Research membership is validated through
 member proofs and does not establish historical availability; the low-quality warning
 remains attached to the run.
@@ -1575,6 +1586,10 @@ preparation. Execution applies the same cutoff even when the gateway reports
 the fill at bar close. Intraday `next_open` requires a timezone-aware `timestamp`.
 When supplied, `bar_timestamp` must identify the same instant. Delayed bars
 are unsupported because their arrival time cannot establish the market open.
+For selectors in a fixed bundle, the opening check can reuse the execution
+bar admission when the physical cells and admission context match within
+the run. Each leg still needs an opening bar visible by the decision time,
+and execution terms are admitted separately.
 Missing or late required fields fail
 without falling back to older daily fields or futures `execution-costs`.
 
@@ -1636,6 +1651,21 @@ inputs at each session's cutoff and calls DAL's filter resolution entry. It
 never requests `contract-observation` in this path. `NormalNull` adds no
 selected-contract demand; `DataError` fails without substitution. A
 maturity-only selector requests no daily-bar input when its filter needs none.
+
+For a fixed research bundle using the built-in futures filter, selectors in
+one strategy at the same decision time share a T-1 catalog request and a
+request for the union of required physical daily bars. Each selector resolves
+against its own scoped inputs. Provenance records the shared admission.
+Different cutoffs stay separate, including planning and replay clocks.
+Execution terms retain their independent checks.
+
+When the framework already holds an admitted physical daily snapshot, it
+can scope that window to the current instance's requested T-1 contracts.
+DAL validates each read at the actual decision cutoff before the filter
+receives daily bars. A window's end time never establishes historical
+visibility. A different source, calendar, or authorization context, or
+insufficient evidence, requires the ordinary daily admission path. This
+reuse does not prepare future selections or execution bars.
 
 `--prepare-only` uses the same admission and account parameters as a normal run.
 Fixed contracts explicitly enumerate whole-window physical minute-bar and

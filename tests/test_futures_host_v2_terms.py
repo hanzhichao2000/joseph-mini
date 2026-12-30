@@ -309,3 +309,78 @@ def test_host_term_groups_use_each_session_actual_earliest_cutoff(tmp_path, monk
             "CFFEX.IC",
             "CFFEX.IM",
         }
+
+
+def test_member_opening_reuses_exact_execution_admission_and_rechecks_decision(
+    tmp_path, monkeypatch
+):
+    from joseph_dal import FUTURE_BAR_MINUTE
+
+    from joseph_mini import batch
+    from joseph_mini.batch_admission import AdmissionState
+    from joseph_mini.batch_config import DalConfig
+    from joseph_mini.batch_weight_replay import WeightReplayPlanner
+
+    planned = _planned()
+    second = DAY + timedelta(days=1)
+    warmup = DAY - timedelta(days=1)
+    planned.strategy.plan([DAY, second], [warmup])
+    config = SimpleNamespace(
+        dal=DalConfig(
+            sources={FUTURE_BAR_MINUTE: ["bars"]},
+            manifest={"path": "bundle.json", "sha256": "a" * 64},
+        )
+    )
+    state = AdmissionState(config, {}, tmp_path, None, {})
+    calls = []
+
+    def admit(capability, cells, work_dir, *, cache_dir, context):
+        assert capability == FUTURE_BAR_MINUTE
+        calls.append((cells, context.session_days))
+        return "bars", cells
+
+    def events(capability, admitted, cells):
+        assert admitted == cells
+        for cell in cells:
+            stamp = datetime.fromisoformat(shanghai(cell.day.isoformat(), "09:35"))
+            yield _bar_row(cell.day, cell.symbol, stamp)
+
+    monkeypatch.setattr(state, "admit_single", admit)
+    monkeypatch.setattr(state, "read_provenance", lambda *args: {})
+    monkeypatch.setattr(batch, "_merged_events", events)
+    planner = SimpleNamespace(
+        strategy=planned.strategy,
+        calendar=(warmup, DAY, second),
+        inputs=SimpleNamespace(windows={}, cells={}, minute_interval=5),
+        config=config,
+        admission_cache=state,
+        work_dir=tmp_path,
+        cache=None,
+        manifests={},
+        provenance=[],
+    )
+
+    def openings(day, symbols, decision):
+        return _host_opening_cutoffs(
+            planned, state, tmp_path, None, {day}, {day: symbols}, decisions={day: decision}
+        )
+
+    for day in (DAY, second):
+        decision = datetime.fromisoformat(shanghai(day.isoformat(), "09:35"))
+        WeightReplayPlanner.execution_bars(planner, day, set(SYMBOLS), [], market_loaded=False)
+        assert openings(day, set(SYMBOLS), decision) == {
+            (day, symbol): decision - timedelta(minutes=5) for symbol in SYMBOLS
+        }
+        with pytest.raises(BatchError, match="missing opening bar"):
+            openings(day, set(SYMBOLS), decision - timedelta(seconds=1))
+
+    assert len(calls) == 2
+    assert all(days == set(planner.calendar) for _, days in calls)
+    openings(second, {SYMBOLS[0]}, decision)
+    assert len(calls) == 3
+
+    # A different strategy calendar cannot share the original context.
+    planned.strategy.plan([second], [DAY])
+    openings(second, set(SYMBOLS), decision)
+    assert len(calls) == 4
+    assert calls[-1][1] == {DAY, second}

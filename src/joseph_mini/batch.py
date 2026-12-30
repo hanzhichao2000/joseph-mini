@@ -2109,6 +2109,7 @@ def _run_batch(
                         and config.dal.manifest is not None
                     ):
                         clock_cells = strategy_cells[declaration.clock]
+                        research_sessions = frozenset(sessions)
                         _, clock_result = admission_cache.admit_cached(
                             declaration.clock,
                             clock_cells,
@@ -2122,7 +2123,7 @@ def _run_batch(
                             for stamp, row in stream:
                                 if isinstance(row, Mapping):
                                     day = _record_date(row.get("day"))
-                                    if day in sessions and stamp.utcoffset() is not None:
+                                    if day in research_sessions and stamp.utcoffset() is not None:
                                         research_clocks[day] = min(
                                             research_clocks.get(day, stamp), stamp
                                         )
@@ -2159,63 +2160,61 @@ def _run_batch(
                         # replay can verify the first resolved contract's product.
                         first = history.index(sessions[0]) if sessions else len(history)
                         framework_history = history[max(0, first - 1) :]
-                    for product in products:
-                        for cell in _framework_cells(
-                            framework_history,
-                            ()
-                            if uses_selector
-                            or daily_clock
-                            or security is not None
-                            or settings.timing == "next_close"
-                            else sessions,
-                            product,
-                            minute_interval,
-                        ):
-                            if (
-                                security is None
-                                and EXECUTION_TERMS in config.dal.sources
-                                and not uses_selector
-                                and (
-                                    cell.capability_id == CONTRACT_DAY
-                                    or (
-                                        config.dal.manifest is not None
-                                        and cell.capability_id == FUTURE_BAR_MINUTE
-                                    )
-                                )
-                            ):
-                                for symbol in _instruments(strategy):
-                                    physical = CoverageCell(
-                                        cell.capability_id, cell.day, symbol, cell.interval
-                                    )
-                                    demands.setdefault(cell.capability_id, set()).add(physical)
-                                    if physical.interval is not None:
-                                        framework_minutes.append(physical)
-                                continue
-                            if (
-                                uses_selector
-                                and config.dal.manifest is not None
-                                and cell.capability_id == CONTRACT_DAY
-                                and cell.day is not None
-                            ):
-                                roster = admission_cache.catalog_roster(
-                                    cell.day,
-                                    (product,),
-                                    work_dir=Path(temp) / "plan-catalog" / cell.day.isoformat(),
-                                    cache_dir=cache,
-                                    cutoff=_research_roster_cutoff(
-                                        research_clocks,
-                                        cell.day,
-                                        config.dal.research_futures_catalog,
-                                    ),
-                                ).get(product, set())
-                                for symbol in sorted(roster):
+                    if uses_selector and config.dal.manifest is not None:
+                        # Selector framework history needs only daily physical bars.
+                        # All products in this instance share the day's admission context.
+                        roster_products = tuple(dict.fromkeys(products))
+                        for day in framework_history:
+                            roster = admission_cache.catalog_roster(
+                                day,
+                                roster_products,
+                                work_dir=Path(temp) / "plan-catalog" / day.isoformat(),
+                                cache_dir=cache,
+                                cutoff=_research_roster_cutoff(
+                                    research_clocks, day, config.dal.research_futures_catalog
+                                ),
+                            )
+                            for product in roster_products:
+                                for symbol in sorted(roster[product]):
                                     demands.setdefault(CONTRACT_DAY, set()).add(
-                                        CoverageCell(CONTRACT_DAY, cell.day, symbol)
+                                        CoverageCell(CONTRACT_DAY, day, symbol)
                                     )
-                                continue
-                            demands.setdefault(cell.capability_id, set()).add(cell)
-                            if cell.interval is not None:
-                                framework_minutes.append(cell)
+                    else:
+                        for product in products:
+                            for cell in _framework_cells(
+                                framework_history,
+                                ()
+                                if uses_selector
+                                or daily_clock
+                                or security is not None
+                                or settings.timing == "next_close"
+                                else sessions,
+                                product,
+                                minute_interval,
+                            ):
+                                if (
+                                    security is None
+                                    and EXECUTION_TERMS in config.dal.sources
+                                    and not uses_selector
+                                    and (
+                                        cell.capability_id == CONTRACT_DAY
+                                        or (
+                                            config.dal.manifest is not None
+                                            and cell.capability_id == FUTURE_BAR_MINUTE
+                                        )
+                                    )
+                                ):
+                                    for symbol in _instruments(strategy):
+                                        physical = CoverageCell(
+                                            cell.capability_id, cell.day, symbol, cell.interval
+                                        )
+                                        demands.setdefault(cell.capability_id, set()).add(physical)
+                                        if physical.interval is not None:
+                                            framework_minutes.append(physical)
+                                    continue
+                                demands.setdefault(cell.capability_id, set()).add(cell)
+                                if cell.interval is not None:
+                                    framework_minutes.append(cell)
                     if mismatch := minute_interval_warning(
                         declaration.clock, strategy_cells, framework_minutes, klass
                     ):
@@ -2392,6 +2391,11 @@ def _run_batch(
                     cache_dir=cache,
                     allow_manifest_subset=instance.uses_selector,
                     context=demand_context,
+                    selector_instance=(
+                        instance_id
+                        if instance.uses_selector and capability not in instance.strategy_cells
+                        else None
+                    ),
                 )
                 if (
                     instance.security is not None

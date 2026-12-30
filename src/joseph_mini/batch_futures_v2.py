@@ -130,13 +130,23 @@ def _host_opening_cutoffs(
         )
     if not cells:
         raise BatchError("missing execution bars for futures host")
+    # Resolved selector legs use the same planned calendar as execution_bars.
+    # Only the exact physical cells are requested. Check each decision below
+    # even when the run's admission cache already holds these bars.
+    sessions = (
+        getattr(planned.strategy, "sessions", ())
+        if physical is not None and selector_products
+        else days
+    )
     _, admitted = state.admit_cached(
         FUTURE_BAR_MINUTE,
         cells,
         work_dir=work_dir / "opening-bars",
         cache_dir=cache_dir,
         allow_manifest_subset=True,
-        context=state.bar_context(cells, (*getattr(planned.strategy, "warmup_dates", ()), *days)),
+        context=state.bar_context(
+            cells, (*getattr(planned.strategy, "warmup_dates", ()), *sessions)
+        ),
     )
     opens: dict[Any, datetime] = {}
     seen: set[CoverageCell] = set()
