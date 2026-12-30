@@ -5,11 +5,16 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
+import test_batch_futures_v2 as futures
+import weight_stub
+import yaml
 from joseph_dal import CapabilityDeclaration, CoverageCell, admit_memory
 from test_batch_futures_v2 import BAR, CAT, TERMS, sample_row, stamped
 
-from joseph_mini.batch_config import BatchConfig
+from joseph_mini.batch import run_batch
+from joseph_mini.batch_config import BatchConfig, load_config
 from joseph_mini.batch_providers import BatchError, has_uncached_source
+from joseph_mini.batch_results import read_results
 from joseph_mini.daily_futures import contract_day_execution_events, plan_execution_inputs
 from joseph_mini.trading.session_clock import PhysicalSession
 
@@ -56,7 +61,8 @@ def test_confirmation_is_opt_in_and_inclusive():
         assert stamp == datetime.fromisoformat(row["timestamp"]) == at
         assert datetime.fromisoformat(row["physical_close"]) == CLOSE
         assert row["source_timestamp"] == row["known_at"] == PUBLICATION
-        assert row["availability"] == source["availability"]
+        assert row["availability"] == source["field_known_at"]
+        assert source["availability"] == {"close": PUBLICATION}
         assert row["close"] == source["close"] != source["settle"]
     assert list(result.events()) == [(PUBLICATION, source)]
 
@@ -116,6 +122,7 @@ def test_late_row_or_execution_field_fails_closed(field):
         row[field] = LATE
     else:
         row["availability"][field] = LATE
+        row["field_known_at"][field] = LATE
     with pytest.raises(BatchError, match="unavailable at confirmation"):
         list(contract_day_execution_events(admission(row), {CELL}, confirmation=PUBLICATION))
 
@@ -245,6 +252,7 @@ def test_missing_contract_in_requested_scope_fails_before_yield():
 def test_strict_close_blocks_late_fields(field):
     row = daily_row(CLOSE)
     row["availability"] = {field: LATE}
+    row["field_known_at"][field] = LATE
     with pytest.raises(BatchError, match="unavailable at close"):
         list(contract_day_execution_events(admission(row, arrival=CLOSE), {CELL}))
 
@@ -309,3 +317,184 @@ def test_observation_only_contract_cannot_create_an_extra_decision(options):
         plan_execution_inputs(
             config(**options), strategy, ("CFFEX.IF",), (DAY,), False, {BAR: {CELL, other}}
         )
+
+
+@pytest.fixture
+def daily_batch(tmp_path, monkeypatch):
+    days = ("2025-01-02", "2025-01-03")
+    observed = []
+
+    class DailyStrategy(weight_stub.WeightStub):
+        clock = BAR
+        decision_timing = "next_close"
+
+        def demands(self, start, end):
+            return [CoverageCell(BAR, day, SYMBOL) for day in self.sessions]
+
+        def decide(self, as_of, view):
+            [bar] = view.rows(self.clock)
+            observed.append((as_of, bar["close"], bar["settle"]))
+            stamp = as_of.astimezone(weight_stub.ZONE).replace(tzinfo=None)
+            day = stamp.date()
+            weight = self.weight if day == DAY else 0.0
+            self.decisions.append(
+                {
+                    "decision_id": f"{day}#0",
+                    "trading_date": day,
+                    "timestamp": stamp,
+                    "symbol": "IF",
+                    "weight": weight,
+                    "inputs": {},
+                }
+            )
+            return [("IF", weight)]
+
+    def sample(cap, day):
+        row, at = sample_row(cap, day)
+        if cap == BAR:
+            row["close"] = 3001.0
+            return row, at + timedelta(hours=2)
+        # Catalog and terms must already be known when the order is submitted.
+        return row, at - timedelta(days=1)
+
+    monkeypatch.setitem(weight_stub.STRATEGIES, "WeightStub", DailyStrategy)
+    monkeypatch.setattr(futures, "sample_row", sample)
+    path, _ = futures.configure(tmp_path, monkeypatch)
+    doc = yaml.safe_load(path.read_text())
+    doc["accounts"][0]["fractional_diagnostic"] = False
+    doc["trading_sessions"] = {
+        "timezone": "Asia/Shanghai",
+        "windows": [{"start": "09:30", "end": "11:30"}, {"start": "13:00", "end": "15:00"}],
+    }
+    doc["close_confirmation_cutoffs"] = {d: futures.shanghai(d, "17:00") for d in days}
+    dal = doc["dal"]
+    dal["sources"] = {cap: dal["sources"][cap] for cap in (CAT, TERMS, BAR, "trading-calendar")}
+
+    def run(*, cached=False, change=None, decision_cutoffs=None, post_close="17:00"):
+        class Source:
+            provider_id = "memory-bars"
+            availability = "assumed_publication"
+            declaration = CapabilityDeclaration(
+                capability_id=BAR, source=provider_id, schema_version="2", history_mode="by_date"
+            )
+
+            def rows(self, demand):
+                for cell in sorted(demand, key=lambda c: c.day):
+                    row, at = sample(BAR, cell.day)
+                    stamped(row, cell.day, SYMBOL, SYMBOL, at)
+                    if change and cell.day == DAY + timedelta(days=1):
+                        change(row, at)
+                    yield cell, at, row
+
+        class MemoryBars:
+            memory_batch = True
+            provider_id = Source.provider_id
+            cache_default = False
+            transports = ("live",)
+            replay_policy = "idempotent_refetch"
+            capabilities = (Source.declaration,)
+
+            def memory_sources(self, capability, settings):
+                return Source()
+
+        if not cached:
+            monkeypatch.setitem(weight_stub.DAL_PROVIDERS, Source.provider_id, MemoryBars)
+            dal.pop("cache_dir", None)
+            dal.update(memory_future_bars=True, providers={Source.provider_id: {"cache": False}})
+            dal["sources"][BAR] = [Source.provider_id]
+        doc["trading_gateway"]["params"].update(
+            bar_class="daily", participation=1, post_close_time=post_close
+        )
+        doc["decision_cutoffs"] = (
+            decision_cutoffs
+            if decision_cutoffs is not None
+            else doc["close_confirmation_cutoffs"].copy()
+        )
+        path.write_text(yaml.safe_dump(doc))
+        cfg = load_config(path, start=days[0], end=days[1])
+        output = tmp_path / "out" if cached else None
+        result = run_batch(cfg, base_dir=tmp_path, date_source="cli", output=output)
+        if cached:
+            result = read_results(output)
+        return result.instances["strategy-1"].tables
+
+    return run, observed
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["memory", "cached"])
+def test_batch_next_close_confirmation(daily_batch, cached):
+    run, observed = daily_batch
+    tables = run(cached=cached)
+    assert observed == [(PUBLICATION + timedelta(days=i), 3001.0, 3000.0) for i in range(2)]
+    [fill] = tables["fills"].to_pylist()
+    assert fill["submitted_at"] == "2025-01-02T17:00:00"
+    assert fill["filled_at"] == "2025-01-03T17:00:00"
+    assert fill["fill_price"] == 3001.0
+    [settlement] = [r for r in tables["ledger"].to_pylist() if r["entry_type"] == "SETTLEMENT"]
+    assert settlement["timestamp"] == fill["filled_at"]
+    assert settlement["amount"] == -300.0
+
+
+@pytest.mark.parametrize("field", ["close", "settle"])
+@pytest.mark.parametrize("delta", [0.0, -1.0])
+def test_batch_rejects_late_v2_field_before_decision(daily_batch, field, delta):
+    run, observed = daily_batch
+
+    def change(row, at):
+        row["field_known_at"][field] = at + timedelta(seconds=1)
+        row[field] += delta
+
+    with pytest.raises(BatchError):
+        run(change=change)
+    assert all(at == PUBLICATION for at, _, _ in observed)
+
+
+def test_batch_rejects_conflicting_field_clocks(daily_batch):
+    run, _ = daily_batch
+
+    def change(row, at):
+        row["availability"] = {"close": at - timedelta(seconds=1)}
+
+    with pytest.raises(BatchError):
+        run(change=change)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {
+            "decision_cutoffs": {
+                "2025-01-02": PUBLICATION.isoformat(),
+                "2025-01-03": futures.shanghai("2025-01-03", "16:00"),
+            }
+        },
+        {"decision_cutoffs": {"2025-01-02": PUBLICATION.isoformat()}},
+        {"post_close": "15:00"},
+    ],
+    ids=["decision-time", "decision-coverage", "gateway-time"],
+)
+def test_batch_rejects_mismatched_confirmation_clocks(daily_batch, options):
+    run, _ = daily_batch
+    with pytest.raises(BatchError):
+        run(**options)
+
+
+@pytest.mark.parametrize("source", ["field_known_at", "availability"])
+@pytest.mark.parametrize("problem", ["missing", "naive"])
+def test_reject_incomplete_or_naive_field_clocks(source, problem):
+    row = daily_row()
+    clocks = row.pop("field_known_at")
+    if problem == "missing":
+        clocks.pop("close")
+    else:
+        clocks["close"] = PUBLICATION.replace(tzinfo=None)
+    row[source] = clocks
+    with pytest.raises(BatchError, match="daily field clock"):
+        list(contract_day_execution_events(admission(row), {CELL}, confirmation=PUBLICATION))
+
+
+def test_confirmation_requires_settlement():
+    row = daily_row()
+    row.pop("settle")
+    with pytest.raises(BatchError, match="settlement unavailable"):
+        list(contract_day_execution_events(admission(row), {CELL}, confirmation=PUBLICATION))

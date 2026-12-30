@@ -318,7 +318,7 @@ def _merged_events(
 
     if result.manifest.get("mode") == "memory":
         # Rows stay in this process; the source's ordered events replace revision streams.
-        from joseph_mini.daily_futures import physical_bar_cell
+        from joseph_mini.daily_futures import memory_daily_row, physical_bar_cell
 
         physical = (
             cells is not None
@@ -328,6 +328,8 @@ def _merged_events(
         for event in cast(Any, result).events():
             if physical and cells is not None and physical_bar_cell(event[1]) not in cells:
                 continue
+            if capability == FUTURE_BAR:
+                event = event[0], memory_daily_row(event[1])
             yield validate_event(event)
         return
     with ExitStack() as stack:

@@ -1194,8 +1194,10 @@ For one fixed physical contract you can explicitly confirm the close after the
 physical session ends. Supply `close_confirmation_cutoffs` as a date-to-instant
 map covering every replay session, for example
 `{"2025-01-02": "2025-01-02T17:00:00+08:00"}` for a one-day replay.
-Use the same instant for the daily source timestamp, settlement, decision and gateway
-`post_close_time`. Separate `session_close` and `settlement_cutoffs` are unsupported here. A prior
+Use the same instant for the daily source timestamp, settlement and decision.
+If supplied, `decision_cutoffs` must match the entire confirmation map and
+`post_close_time` must match each confirmation in the strategy timezone.
+Separate `session_close` and `settlement_cutoffs` are unsupported here. A prior
 session's order can use the next session's published close. The fill timestamp
 is the time of modeled confirmation. The observation retains the physical
 close and source timestamp. No order decided at confirmation can use that
@@ -1211,7 +1213,12 @@ revision rules. The market rows and result tables stay in memory. Use
 `run_batch(config, base_dir=...)` without an output directory. This path
 does not support cache preparation, bundles, pinned revisions, selectors or
 a cache directory. The provider must supply an exact physical symbol and day
-per event. Keep origin and availability assumptions with the input receipt.
+per event. Mini merges the in-memory provider's `field_known_at` with
+`availability` for strategy views, execution and settlement. When both maps
+name the same field, their timezone-aware instants must agree. With field
+clocks supplied, cover all OHLC fields, volume, open interest and settlement.
+An unavailable execution or settlement field stops the replay. Keep origin
+and availability assumptions with the input receipt.
 
 A selector-based snapshot strategy supplies its selector-to-contract mappings through
 `selection_evidence(as_of, view)` after publishing. The hook receives the same decision view;

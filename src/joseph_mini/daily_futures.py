@@ -164,6 +164,35 @@ def _stamped_events(
         raise ValueError("missing admitted daily futures bar")
 
 
+def memory_daily_row(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Give the decision, execution and settlement paths the same field clocks."""
+    from joseph_mini.batch_providers import BatchError
+
+    if "field_known_at" not in row and "availability" not in row:
+        return row
+    fields = row.get("field_known_at", {})
+    availability = row.get("availability", {})
+    if not isinstance(fields, Mapping) or not isinstance(availability, Mapping):
+        raise BatchError("invalid daily field clocks")
+    merged = dict(availability)
+    for key, value in fields.items():
+        if key in merged and _instant(merged[key]) != _instant(value):
+            raise BatchError(f"conflicting daily field clocks for {key}")
+        merged[key] = value
+    if any(not isinstance(key, str) or _instant(value) is None for key, value in merged.items()):
+        raise BatchError("invalid daily field clock")
+    required = {"open", "high", "low", "close", "volume", "open_interest", "settle"}
+    if (required & row.keys()) - merged.keys():
+        raise BatchError("incomplete daily field clocks")
+    normalized = dict(row)
+    normalized["availability"] = merged
+    # A physical cell is keyed by symbol. The optional product-level subject
+    # on selector rows has different semantics and must not be synthesized.
+    if normalized.get("subject") == normalized.get("symbol"):
+        normalized.pop("subject", None)
+    return normalized
+
+
 def physical_bar_cell(row: Mapping[str, Any]) -> CoverageCell:
     from joseph_mini.batch_providers import BatchError
 
@@ -273,7 +302,15 @@ def contract_day_execution_events(
                 continue
             if cell in found:
                 raise BatchError(f"duplicate {FUTURE_BAR} for {cell.symbol} on {cell.day}")
-            found[cell] = point(row, cell, stamp)
+            normalized = memory_daily_row(row)
+            event = point(normalized, cell, stamp)
+            if confirmation is not None or "settle" in normalized:
+                visible = _visible_row(normalized, event[0], True)
+                if visible is None or visible.get("settle") is None:
+                    raise BatchError(
+                        f"settlement unavailable at execution for {cell.symbol} on {cell.day}"
+                    )
+            found[cell] = event
         if set(found) != cells:
             raise BatchError("missing future-bar memory observation")
         yield from sorted(found.values(), key=lambda event: (event[0], event[1]["symbol"]))
@@ -879,8 +916,19 @@ def plan_execution_inputs(
             config.settlement_cutoffs is not None or config.session_close is not None
         ):
             raise BatchError("close confirmation uses daily settlement without separate cutoffs")
-        if confirmations is not None and set(confirmations) != set(sessions):
-            raise BatchError("expected one close confirmation per session")
+        if confirmations is not None:
+            if set(confirmations) != set(sessions):
+                raise BatchError("expected one close confirmation per session")
+            if config.decision_cutoffs is not None and config.decision_cutoffs != confirmations:
+                raise BatchError("decision_cutoffs must match close_confirmation_cutoffs")
+            gateway_time = config.trading_gateway.params.get("post_close_time")
+            if gateway_time is not None:
+                zone = ZoneInfo(getattr(strategy, "timezone", "Asia/Shanghai"))
+                if any(
+                    stamp.astimezone(zone).time() != time.fromisoformat(gateway_time)
+                    for stamp in confirmations.values()
+                ):
+                    raise BatchError("post_close_time must match close_confirmation_cutoffs")
     if config.gateway != DEFAULT_BAR_GATEWAY:
         raise BatchError(f"daily {timing} requires {DEFAULT_BAR_GATEWAY}")
 
