@@ -1,5 +1,6 @@
 """Synthetic fixed futures observations with distinct close and publication clocks."""
 
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -16,6 +17,7 @@ from joseph_mini.batch_config import BatchConfig, load_config
 from joseph_mini.batch_providers import BatchError, has_uncached_source
 from joseph_mini.batch_results import read_results
 from joseph_mini.daily_futures import contract_day_execution_events, plan_execution_inputs
+from joseph_mini.trading.oms import OrderManager
 from joseph_mini.trading.session_clock import PhysicalSession
 
 DAY = date(2025, 1, 2)
@@ -438,6 +440,87 @@ def daily_batch(tmp_path, monkeypatch):
         return result.instances["strategy-1"].tables
 
     return run, observed
+
+
+@pytest.fixture
+def physical_batch(daily_batch, monkeypatch):
+    # Key by symbol so DAL can admit a row with an absent or inconsistent subject.
+    provider = weight_stub.DAL_PROVIDERS["sample-" + BAR]
+
+    def key(row):
+        return CoverageCell(BAR, date.fromisoformat(str(row["day"])), row["symbol"])
+
+    monkeypatch.setitem(
+        weight_stub.DAL_PROVIDERS, provider.provider_id, replace(provider, cell_key=key)
+    )
+    fills = []
+    apply_fill = OrderManager.apply_fill
+
+    def record_fill(manager, fill):
+        fills.append(fill.fill_price)
+        return apply_fill(manager, fill)
+
+    monkeypatch.setattr(OrderManager, "apply_fill", record_fill)
+    return *daily_batch, fills
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["memory", "cached"])
+@pytest.mark.parametrize("subject", [True, False])
+def test_fixed_field_known_at_only_accepts_published_identity(physical_batch, cached, subject):
+    run, observed, fills = physical_batch
+
+    def change(row, at):
+        if subject:
+            row["field_known_at"]["subject"] = at
+        else:
+            del row["subject"]
+
+    run(cached=cached, change=change)
+    assert len(observed) == 2
+    assert fills == [3001.0]
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["memory", "cached"])
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "product",
+        "no-subject-product",
+        "subject",
+        "symbol",
+        "day",
+        "late",
+        "naive",
+        "null",
+        "malformed",
+    ],
+)
+def test_fixed_field_known_at_only_rejects_before_decision_and_fill(
+    physical_batch, cached, problem
+):
+    run, observed, fills = physical_batch
+
+    def change(row, at):
+        if problem in ("product", "no-subject-product"):
+            row["product"] = "CFFEX.IH"
+            if problem == "no-subject-product":
+                del row["subject"]
+        elif problem == "day":
+            row["day"] = DAY.isoformat()
+        elif problem in ("subject", "symbol"):
+            row[problem] = "CFFEX.IF2503"
+        else:
+            row["field_known_at"]["subject"] = {
+                "late": at + timedelta(seconds=1),
+                "naive": at.replace(tzinfo=None),
+                "null": None,
+                "malformed": "not-a-time",
+            }[problem]
+
+    with pytest.raises(BatchError):
+        run(cached=cached, change=change)
+    assert all(at == PUBLICATION for at, _, _ in observed)
+    assert not fills
 
 
 @pytest.mark.parametrize("cached", [False, True], ids=["memory", "cached"])

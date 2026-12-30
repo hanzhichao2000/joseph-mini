@@ -226,16 +226,23 @@ def _weight_view(
             with closing(stream := batch_module._weight_events(inputs, capability, selected)):
                 events[capability] = list(stream)
             for index, (arrival, row) in enumerate(events[capability]):
-                if "availability" in row and "subject" in row:
+                if (
+                    capability == CONTRACT_DAY
+                    and inputs.fixed_daily_symbols
+                    and ("field_known_at" in row or "availability" in row)
+                ):
+                    from joseph_mini.daily_futures import fixed_decision_row, physical_bar_cell
+
+                    cell = physical_bar_cell(row)
+                    if cell not in selected or cell.symbol not in inputs.fixed_daily_symbols:
+                        raise BatchError("physical future-bar does not match an admitted contract")
+                    events[capability][index] = arrival, fixed_decision_row(row, arrival)
+                elif "availability" in row and "subject" in row:
                     row_day = _trading_day(row.get("day"), capability)
                     if not any(
                         cell.day == row_day and cell.symbol == row["subject"] for cell in selected
                     ):
                         raise ValueError("subject does not match an admitted cell")
-                    if capability == CONTRACT_DAY and row["subject"] in inputs.fixed_daily_symbols:
-                        from joseph_mini.daily_futures import fixed_decision_row
-
-                        events[capability][index] = arrival, fixed_decision_row(row, arrival)
         cache[day] = _ParsedWindow(events, window)
     return batch_module._decision_view(
         cache[day].view_at(stamp, dated_capabilities={CONTRACT_DAY}, verified_clock=verified_clock)

@@ -410,7 +410,7 @@ def fixed_decision_row(row: Mapping[str, Any], arrival: datetime) -> dict[str, A
     """Project an admitted physical subject into a view where subjects denote products."""
     from joseph_mini.batch_providers import BatchError
 
-    if row.get("symbol") != row["subject"]:
+    if "subject" in row and row["symbol"] != row["subject"]:
         raise BatchError("physical future-bar subject does not match symbol")
     product = row.get("product")
     if not isinstance(product, str) or not _physical_matches_product(row["symbol"], product):
