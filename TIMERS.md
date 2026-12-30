@@ -11,3 +11,16 @@ that gap. Missing input fails by default; `on_missing_input="skip"` skips the bo
 futures target produced at 13:01 is eligible for the next futures bar opening at or after
 that time, subject to the normal execution rules. Spot data availability depends on the
 chosen provider; a five-minute feed does not establish one-minute coverage.
+
+## Event clock callbacks
+
+`RunClockQueue` defaults to Python datetime's microsecond precision. A caller selecting
+another precision is refused at construction, before it reads events. A host requiring
+nanoseconds must reject this queue in its complete admission check rather than rounding.
+
+For a complete watermarked bucket, `drain` accepts `before_event` to reconcile reports
+already visible before each decision and `after_ticks` once after the last tick at a clock,
+before any bar or timer there. These callbacks do not themselves schedule work; `on_step`
+remains the single end-of-clock scheduling callback. A host owns report visibility,
+deduplication, accounting and session matching. A failed callback stops the queue. The
+callbacks do not establish an installed execution or account integration on their own.
