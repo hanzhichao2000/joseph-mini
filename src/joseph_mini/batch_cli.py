@@ -7,6 +7,7 @@ import os
 import sys
 from contextlib import redirect_stdout
 from datetime import date
+from importlib.metadata import entry_points
 from pathlib import Path
 
 import yaml
@@ -19,8 +20,12 @@ from joseph_mini.batch_tick_checkpoint import TickCheckpoint
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "ray":
+        return _ray_main(argv[1:])
     parser = argparse.ArgumentParser(prog="joseph")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("ray", help="run the optional Ray extension")
     batch = commands.add_parser("batch", help="replay strategies from a JSON or YAML configuration")
     batch.add_argument("--path-config", required=True, type=Path)
     batch.add_argument("--dir-output", type=Path)
@@ -62,6 +67,30 @@ def main(argv: list[str] | None = None) -> int:
         if handler:
             log.removeHandler(handler)
             handler.close()
+
+
+def _ray_main(argv: list[str]) -> int:
+    try:
+        plugins = list(entry_points(group="joseph.ray", name="cli"))
+        if not plugins:
+            print(
+                "joseph ray: install the optional Ray extension to use this command",
+                file=sys.stderr,
+            )
+            return 1
+        if len(plugins) != 1:
+            print("joseph ray: multiple CLI extensions are installed", file=sys.stderr)
+            return 1
+        main = plugins[0].load()
+        if not callable(main):
+            raise TypeError("extension entry point is not callable")
+        result = main(argv)
+        if type(result) is not int:
+            raise TypeError("extension must return an integer")
+        return result
+    except Exception:  # noqa: BLE001
+        print("joseph ray: extension failed to load or run", file=sys.stderr)
+        return 1
 
 
 def _run(args: argparse.Namespace) -> int:

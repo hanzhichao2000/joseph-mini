@@ -38,6 +38,12 @@ configuration's dates are used. The output directory must be new or empty. See t
 batch invocation and result contract in the public documentation repository at
 `packages/joseph-mini/contracts/batch-results.md`.
 
+`joseph ray` delegates to an optional installed extension. Install a compatible
+extension to use it; Mini discovers exactly one `joseph.ray` entry point named
+`cli`. That entry point must load a callable `main(argv: list[str]) -> int`;
+it receives the arguments after `ray` and supplies the command's exit status.
+Missing, duplicate, or failing extensions produce an error without running a batch.
+
 JSON and YAML use the same model. Supply inclusive dates, optional plugin import
 names, named `portfolios`, `accounts` and ordered `strategies`. A strategy
 references one portfolio ID and explicitly lists one account ID, for example
