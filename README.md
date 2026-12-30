@@ -1784,8 +1784,8 @@ The standard host binds the admitted input to one checked session and clock queu
 reconciles visible reports before each decision, and publishes only after the
 whole window succeeds. This initial path supports one account and one strategy;
 prepare-only, ownership audit, mixed inputs and timer subscriptions are rejected.
-Explicit execution algorithms and `settlement_cutoffs`, `decision_cutoffs` or
-`session_close` are rejected: this path uses physical intents and the admitted
+Explicit execution algorithms and `settlement_cutoffs`, `decision_cutoffs`,
+`close_confirmation_cutoffs` or `session_close` are rejected: this path uses physical intents and the admitted
 calendar sessions. A capability flag alone does not supply the required bindings.
 
 A Tick strategy callback uses `on_tick(context: TickDecisionContext)` and returns
