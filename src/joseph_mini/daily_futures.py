@@ -186,10 +186,6 @@ def memory_daily_row(row: Mapping[str, Any]) -> Mapping[str, Any]:
         raise BatchError("incomplete daily field clocks")
     normalized = dict(row)
     normalized["availability"] = merged
-    # A physical cell is keyed by symbol. The optional product-level subject
-    # on selector rows has different semantics and must not be synthesized.
-    if normalized.get("subject") == normalized.get("symbol"):
-        normalized.pop("subject", None)
     return normalized
 
 
@@ -408,6 +404,29 @@ def validate_fixed_contract(symbol: str, product: str) -> None:
     variety, month = extract_variety_and_date(exchange_symbol)
     if not 1 <= int(month[-2:]) <= 12 or product not in (variety, f"{exchange.value}.{variety}"):
         raise ValueError("daily next_open requires a physical contract of the declared product")
+
+
+def fixed_decision_row(row: Mapping[str, Any], arrival: datetime) -> dict[str, Any]:
+    """Project an admitted physical subject into a view where subjects denote products."""
+    from joseph_mini.batch_providers import BatchError
+
+    if row.get("symbol") != row["subject"]:
+        raise BatchError("physical future-bar subject does not match symbol")
+    product = row.get("product")
+    if not isinstance(product, str) or not _physical_matches_product(row["symbol"], product):
+        raise BatchError("invalid physical future-bar product")
+    # Subject is a coverage key, outside the price fields checked by DAL.
+    known = None
+    for name in ("availability", "field_known_at"):
+        clocks = row.get(name, {})
+        if not isinstance(clocks, Mapping):
+            raise BatchError("invalid physical future-bar field clocks")
+        if "subject" in clocks:
+            at = _instant(clocks["subject"])
+            if at is None or at > arrival or (known is not None and known != at):
+                raise BatchError("invalid physical future-bar subject clock")
+            known = at
+    return {key: value for key, value in row.items() if key != "subject"}
 
 
 def _physical_matches_product(symbol: str, product: str) -> bool:

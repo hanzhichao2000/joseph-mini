@@ -69,6 +69,7 @@ def test_null_availability_hides_values(parsed):
         ("CFFEX.IF2502", "CFFEX.IF", "CFFEX.IF", True),
         ("CFFEX.IF2502", "IH", "IH", False),
         ("CFFEX.IF2502", "IF", "IH", False),
+        ("CFFEX.IF2502", "CFFEX.IF", "CFFEX.IF2502", False),
         ("CFFEX.IF", "IF", "IF", False),
         ("INVALID.IF2502", "IF", "IF", False),
         ("CFFEX.IF2502", " ", " ", False),

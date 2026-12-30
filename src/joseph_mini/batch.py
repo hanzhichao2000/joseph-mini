@@ -2111,6 +2111,14 @@ def _run_batch(
                         events.get(CONTRACT_DAY, ()),
                         admission_cache.windows,
                         provenance,
+                        fixed_daily_symbols=(
+                            frozenset(_instruments(strategy))
+                            if instance.security is None
+                            and not instance.uses_selector
+                            and instance.settings.timing == "next_close"
+                            and declaration.clock == FUTURE_BAR
+                            else frozenset()
+                        ),
                         daily_clock=instance.daily_clock,
                         security=instance.security,
                         minute_interval=instance.minute_interval,

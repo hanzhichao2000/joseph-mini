@@ -46,6 +46,7 @@ class _WeightInputs:
     daily_clock: bool = False
     security: SecurityMarket | None = None
     minute_interval: int = FUTURE_BAR_MINUTE_INTERVAL
+    fixed_daily_symbols: frozenset[str] = frozenset()
 
 
 def _window_days(day: date, calendar: tuple[date, ...], lookback: int) -> tuple[date, ...]:
@@ -224,13 +225,17 @@ def _weight_view(
             selected = _cells_on(cells, window)
             with closing(stream := batch_module._weight_events(inputs, capability, selected)):
                 events[capability] = list(stream)
-            for _, row in events[capability]:
+            for index, (arrival, row) in enumerate(events[capability]):
                 if "availability" in row and "subject" in row:
                     row_day = _trading_day(row.get("day"), capability)
                     if not any(
                         cell.day == row_day and cell.symbol == row["subject"] for cell in selected
                     ):
                         raise ValueError("subject does not match an admitted cell")
+                    if capability == CONTRACT_DAY and row["subject"] in inputs.fixed_daily_symbols:
+                        from joseph_mini.daily_futures import fixed_decision_row
+
+                        events[capability][index] = arrival, fixed_decision_row(row, arrival)
         cache[day] = _ParsedWindow(events, window)
     return batch_module._decision_view(
         cache[day].view_at(stamp, dated_capabilities={CONTRACT_DAY}, verified_clock=verified_clock)

@@ -381,9 +381,7 @@ def daily_batch(tmp_path, monkeypatch):
             def rows(self, demand):
                 for cell in sorted(demand, key=lambda c: c.day):
                     row, at = sample(BAR, cell.day)
-                    stamped(row, cell.day, SYMBOL, SYMBOL, at)
-                    if change and cell.day == DAY + timedelta(days=1):
-                        change(row, at)
+                    stamp_bar(row, cell.day, SYMBOL, SYMBOL, at)
                     yield cell, at, row
 
         class MemoryBars:
@@ -396,6 +394,14 @@ def daily_batch(tmp_path, monkeypatch):
 
             def memory_sources(self, capability, settings):
                 return Source()
+
+        def stamp_bar(row, day, symbol, subject, stamp):
+            stamped(row, day, symbol, subject, stamp)
+            if change and "close" in row and day == DAY + timedelta(days=1):
+                change(row, stamp)
+            return row
+
+        monkeypatch.setattr(futures, "stamped", stamp_bar)
 
         if not cached:
             monkeypatch.setitem(weight_stub.DAL_PROVIDERS, Source.provider_id, MemoryBars)
@@ -422,9 +428,14 @@ def daily_batch(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("cached", [False, True], ids=["memory", "cached"])
-def test_batch_next_close_confirmation(daily_batch, cached):
+@pytest.mark.parametrize("dual", [False, True])
+def test_batch_next_close_confirmation(daily_batch, cached, dual):
     run, observed = daily_batch
-    tables = run(cached=cached)
+
+    def both_clocks(row, at):
+        row["availability"] = row["field_known_at"].copy()
+
+    tables = run(cached=cached, change=both_clocks if dual else None)
     assert observed == [(PUBLICATION + timedelta(days=i), 3001.0, 3000.0) for i in range(2)]
     [fill] = tables["fills"].to_pylist()
     assert fill["submitted_at"] == "2025-01-02T17:00:00"
@@ -433,6 +444,48 @@ def test_batch_next_close_confirmation(daily_batch, cached):
     [settlement] = [r for r in tables["ledger"].to_pylist() if r["entry_type"] == "SETTLEMENT"]
     assert settlement["timestamp"] == fill["filled_at"]
     assert settlement["amount"] == -300.0
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["memory", "cached"])
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "subject",
+        "product",
+        "symbol",
+        "late",
+        "conflict",
+        "late-subject",
+        "subject-conflict",
+        "missing-product",
+        "late-settle",
+    ],
+)
+def test_batch_rejects_invalid_physical_bar(daily_batch, cached, problem):
+    run, observed = daily_batch
+
+    def change(row, at):
+        row["availability"] = row["field_known_at"].copy()
+        if problem == "subject":
+            row["subject"] = "CFFEX.IF2503"
+        elif problem == "missing-product":
+            del row["product"]
+        elif problem == "product":
+            row["product"] = "CFFEX.IH"
+        elif problem == "symbol":
+            row["symbol"] = "CFFEX.IF2503"
+        elif problem == "conflict":
+            row["availability"]["close"] = at - timedelta(seconds=1)
+        elif problem == "subject-conflict":
+            row["availability"]["subject"] = at
+            row["field_known_at"]["subject"] = at - timedelta(seconds=1)
+        else:
+            field = {"late-subject": "subject", "late-settle": "settle", "late": "close"}[problem]
+            row["availability"][field] = row["field_known_at"][field] = at + timedelta(seconds=1)
+
+    with pytest.raises(BatchError):
+        run(cached=cached, change=change)
+    assert all(at == PUBLICATION for at, _, _ in observed)
 
 
 @pytest.mark.parametrize("field", ["close", "settle"])

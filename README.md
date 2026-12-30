@@ -1205,6 +1205,14 @@ day's close. The bar and execution fields must be visible at confirmation,
 which must follow physical close on the same trading date. Without this map
 the physical close remains the cutoff.
 
+In fixed-contract daily `next_close` replay, cached and in-memory `future-bar`
+rows may carry both `availability` and `field_known_at` with matching clocks.
+A physical `subject` must match the admitted day and contract key, equal
+`symbol`, and identify the contract's declared `product`. Any explicit subject
+clock must be visible at arrival. Mini omits this redundant key from the
+decision view after validation and keeps the source row intact. Product and
+selector views retain their existing product identity checks.
+
 For in-process fixed daily replay set `dal.memory_future_bars: true` and set
 `cache: false` on the `future-bar` provider alone. Use separate cacheable
 trading calendar, contract catalog and execution terms sources. Mini admits
