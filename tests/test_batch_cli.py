@@ -11,6 +11,54 @@ from joseph_mini.batch_cli import main
 from joseph_mini.batch_config import ConfigError, load_config
 
 
+def test_ray_delegates_arguments_and_status(monkeypatch):
+    seen = []
+
+    def discover(**kwargs):
+        assert kwargs == {"group": "joseph.ray", "name": "cli"}
+        return [SimpleNamespace(load=lambda: lambda argv: seen.append(argv) or 7)]
+
+    monkeypatch.setattr("joseph_mini.batch_cli.entry_points", discover)
+    assert main(["ray", "--help", "value"]) == 7
+    assert seen == [["--help", "value"]]
+
+
+@pytest.mark.parametrize("plugins, message", [([], "install"), ([None, None], "multiple")])
+def test_ray_missing_or_duplicate(monkeypatch, capsys, plugins, message):
+    monkeypatch.setattr("joseph_mini.batch_cli.entry_points", lambda **kwargs: plugins)
+    assert main(["ray"]) == 1
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("plugin", [None, lambda argv: None, lambda argv: 1 / 0])
+def test_ray_invalid_extension(monkeypatch, capsys, plugin):
+    monkeypatch.setattr(
+        "joseph_mini.batch_cli.entry_points",
+        lambda **kwargs: [SimpleNamespace(load=lambda: plugin)],
+    )
+    assert main(["ray"]) == 1
+    assert "extension failed" in capsys.readouterr().err
+
+
+def test_ray_load_failure(monkeypatch, capsys):
+    def fail_load():
+        raise ImportError("private detail")
+
+    monkeypatch.setattr(
+        "joseph_mini.batch_cli.entry_points",
+        lambda **kwargs: [SimpleNamespace(load=fail_load)],
+    )
+    assert main(["ray"]) == 1
+    assert "extension failed" in capsys.readouterr().err
+
+
+def test_batch_does_not_discover_ray(monkeypatch):
+    monkeypatch.setattr("joseph_mini.batch_cli.entry_points", lambda **kwargs: pytest.fail())
+    with pytest.raises(SystemExit) as error:
+        main(["batch", "--help"])
+    assert error.value.code == 0
+
+
 @pytest.fixture
 def config():
     return {
