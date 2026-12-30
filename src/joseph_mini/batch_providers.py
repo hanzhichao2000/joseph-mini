@@ -16,7 +16,15 @@ from joseph_dal.verify import AdmittedRevision
 
 from joseph_mini.batch_config import BatchConfig
 from joseph_mini.batch_signals import _demand_cells
-from joseph_mini.capabilities import EXECUTION_COSTS, provider_declarations, provider_policy_flags
+from joseph_mini.capabilities import (
+    EXECUTION_COSTS,
+    EXECUTION_TERMS,
+    FUTURE_BAR,
+    FUTURE_CONTRACT_CATALOG,
+    TRADING_CALENDAR,
+    provider_declarations,
+    provider_policy_flags,
+)
 
 
 class BatchError(ValueError):
@@ -219,9 +227,28 @@ def has_uncached_source(config: BatchConfig, providers: dict[str, Any]) -> bool:
                     raise BatchError(f"provider {name!r} serves data in memory only")
                 if not policy.effective and flags.enabled("requires_published_revision"):
                     raise BatchError(f"source {name!r} requires a published {capability} revision")
+                if dal.memory_future_bars and policy.effective == (capability == FUTURE_BAR):
+                    raise BatchError("only future-bar must be uncached with memory_future_bars")
                 modes.add(policy.effective)
     except (DalHostError, ValueError) as exc:
         raise BatchError(str(exc)) from None
+    if dal.memory_future_bars:
+        if (
+            not dal.sources.get(FUTURE_BAR)
+            or not dal.sources.get(TRADING_CALENDAR)
+            or not dal.sources.get(FUTURE_CONTRACT_CATALOG)
+            or not dal.sources.get(EXECUTION_TERMS)
+            or len(dal.sources) != 4
+            or dal.revisions
+            or dal.replay_manifests
+            or dal.manifest
+            or dal.future_bar_roles
+            or dal.expected_records
+            or dal.cache_dir is not None
+            or config.universe is not None
+        ):
+            raise BatchError("memory_future_bars requires separate unpinned fixed futures inputs")
+        return True
     if len(modes) > 1:
         raise BatchError("cannot mix cached and uncached sources in one batch")
     if False in modes and dal.cache_dir is not None:

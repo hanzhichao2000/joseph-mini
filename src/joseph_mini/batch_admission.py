@@ -553,6 +553,16 @@ class AdmissionState:
                 for c, v in all_sources.items()
                 if c in keep or (c == FUTURE_CONTRACT_CATALOG and needs_binding)
             }
+        if getattr(self.config.dal, "memory_future_bars", False):
+            # Keep published terms/catalog in a different DAL admission. Only
+            # reference inputs may use the per-request temporary revision store.
+            if FUTURE_BAR in demands:
+                if len(demands) != 1 or set(sources) != {FUTURE_BAR}:
+                    raise AdmissionError("memory future-bar requires isolated physical demands")
+                cache_dir = None
+            else:
+                sources = {k: v for k, v in sources.items() if k != FUTURE_BAR}
+                cache_dir = Path(work_dir) / "reference-cache"
         read_policy: Literal["local_first", "strict_local"] = (
             "strict_local" if bundle is not None else "local_first"
         )

@@ -1190,6 +1190,45 @@ they do not require a separate decision-clock source. Use whole lots, `NaiveBarG
 explicit participation in (0, 1]. Execution uses each physical contract's admitted `future-bar`
 row; no independent opening observation is needed.
 
+For one fixed physical contract you can explicitly confirm the close after the
+physical session ends. Supply `close_confirmation_cutoffs` as a date-to-instant
+map covering every replay session, for example
+`{"2025-01-02": "2025-01-02T17:00:00+08:00"}` for a one-day replay.
+Use the same instant for the daily source timestamp, settlement and decision.
+If supplied, `decision_cutoffs` must match the entire confirmation map and
+`post_close_time` must match each confirmation in the strategy timezone.
+Separate `session_close` and `settlement_cutoffs` are unsupported here. A prior
+session's order can use the next session's published close. The fill timestamp
+is the time of modeled confirmation. The observation retains the physical
+close and source timestamp. No order decided at confirmation can use that
+day's close. The bar and execution fields must be visible at confirmation,
+which must follow physical close on the same trading date. Without this map
+the physical close remains the cutoff.
+
+In fixed-contract daily `next_close` replay, cached and in-memory `future-bar`
+rows may carry `field_known_at` alone or alongside matching `availability`
+clocks. Mini checks the admitted day, physical `symbol` and corresponding
+`product` even when `subject` is absent. If present, `subject` must equal
+`symbol`. Any explicit subject clock must be timezone-aware and visible at
+arrival. Mini omits this redundant key from the decision view after
+validation and keeps the source row intact. Product and selector views
+retain their existing product identity checks.
+
+For in-process fixed daily replay set `dal.memory_future_bars: true` and set
+`cache: false` on the `future-bar` provider alone. Use separate cacheable
+trading calendar, contract catalog and execution terms sources. Mini admits
+these reference inputs separately in temporary storage under their regular
+revision rules. The market rows and result tables stay in memory. Use
+`run_batch(config, base_dir=...)` without an output directory. This path
+does not support cache preparation, bundles, pinned revisions, selectors or
+a cache directory. The provider must supply an exact physical symbol and day
+per event. Mini merges the in-memory provider's `field_known_at` with
+`availability` for strategy views, execution and settlement. When both maps
+name the same field, their timezone-aware instants must agree. With field
+clocks supplied, cover all OHLC fields, volume, open interest and settlement.
+An unavailable execution or settlement field stops the replay. Keep origin
+and availability assumptions with the input receipt.
+
 A selector-based snapshot strategy supplies its selector-to-contract mappings through
 `selection_evidence(as_of, view)` after publishing. The hook receives the same decision view;
 Mini checks selector identity, declared product, and physical contract shape before ordering.
@@ -1391,6 +1430,11 @@ strategy with one fixed physical contract such as `CFFEX.IF2502` per instance.
   speculative or hedging class. These are trading inputs. Price reads alone
   do not request them. Securities retain their existing commission or
   `execution-costs` inputs.
+
+For fixed single-contract daily weight execution at `next_close`, Batch checks for
+an `execution-terms` source after calendar planning and before requesting daily
+bars. A missing source fails execution-cost admission. Preparation retains the
+completed calendar evidence and leaves unattempted stages unresolved.
 
 For next-open execution, every requested member must have a complete bar by the
 first admitted decision of the session. A later bar cannot replace that input.

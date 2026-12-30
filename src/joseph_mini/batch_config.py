@@ -706,6 +706,7 @@ class ResearchInputsConfig(BaseModel):
 
 
 class DalConfig(BaseModel):
+    memory_future_bars: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     model_config = ConfigDict(extra="forbid")
 
     manifest: ManifestConfig | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -865,6 +866,7 @@ class BatchConfig(BaseModel):
     execution_params: dict[str, Any] = Field(default_factory=dict)
     order_owner: str = "mini-reference"
     required_execution_features: tuple[str, ...] = ()
+    close_confirmation_cutoffs: dict[date, datetime] | None = Field(default=None, exclude_if=_unset)
     decision_cutoffs: dict[date, datetime] | None = Field(default=None, exclude_if=_unset)
     settlement_cutoffs: dict[date, datetime] | None = None
     session_close: dict[date, datetime] | None = None
@@ -908,7 +910,9 @@ class BatchConfig(BaseModel):
         finally:
             _DECLARED_CAPABILITIES.reset(token)
 
-    @field_validator("decision_cutoffs", "settlement_cutoffs", "session_close")
+    @field_validator(
+        "close_confirmation_cutoffs", "decision_cutoffs", "settlement_cutoffs", "session_close"
+    )
     @classmethod
     def check_settlement_cutoffs(
         cls, value: dict[date, datetime] | None

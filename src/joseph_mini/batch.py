@@ -67,6 +67,7 @@ from joseph_mini.batch_config import (
     BatchConfig,
     ConfigError,
     bind_universe_symbols,
+    canonical_physical_product,
     open_configured_execution,
     universe_filter_plugins,
     validate_execution_config,
@@ -317,7 +318,18 @@ def _merged_events(
 
     if result.manifest.get("mode") == "memory":
         # Rows stay in this process; the source's ordered events replace revision streams.
+        from joseph_mini.daily_futures import memory_daily_row, physical_bar_cell
+
+        physical = (
+            cells is not None
+            and capability == FUTURE_BAR
+            and all(canonical_physical_product(cell.symbol) is not None for cell in cells)
+        )
         for event in cast(Any, result).events():
+            if physical and cells is not None and physical_bar_cell(event[1]) not in cells:
+                continue
+            if capability == FUTURE_BAR:
+                event = event[0], memory_daily_row(event[1])
             yield validate_event(event)
         return
     with ExitStack() as stack:
@@ -1735,6 +1747,21 @@ def _run_batch(
                         "weight strategies sharing an account require the same trading sessions"
                     )
 
+        # Fixed daily weights need terms to bind framework days to physical bars.
+        # Diagnose the missing source before admitting product-keyed fallback demands.
+        if EXECUTION_TERMS not in config.dal.sources and any(
+            instance.security is None
+            and instance.declaration is not None
+            and instance.declaration.clock == FUTURE_BAR
+            and instance.settings.timing == "next_close"
+            and not instance.uses_selector
+            and len(_instruments(instance.strategy)) == 1
+            for instance in instances
+        ):
+            if prepare_only and _tracker is not None:
+                _tracker["current"] = "execution-cost-admission"
+            raise BatchError(FUTURES_COSTS_MIGRATION_ERROR)
+
         report(progress, "admission", 0, len(instances))
         if authority is not None:
             _enter_replay_verification(replay_scope, [authority.revision])
@@ -2099,6 +2126,14 @@ def _run_batch(
                         events.get(CONTRACT_DAY, ()),
                         admission_cache.windows,
                         provenance,
+                        fixed_daily_symbols=(
+                            frozenset(_instruments(strategy))
+                            if instance.security is None
+                            and not instance.uses_selector
+                            and instance.settings.timing == "next_close"
+                            and declaration.clock == FUTURE_BAR
+                            else frozenset()
+                        ),
                         daily_clock=instance.daily_clock,
                         security=instance.security,
                         minute_interval=instance.minute_interval,
