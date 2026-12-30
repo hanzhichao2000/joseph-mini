@@ -108,6 +108,7 @@ from joseph_mini.batch_results import (
     write_results,
 )
 from joseph_mini.batch_signals import _demand_cells
+from joseph_mini.batch_tick_checkpoint import TickCheckpoint
 from joseph_mini.batch_timers import (
     TIMER_BARS,
     EffectiveTimers,
@@ -1459,6 +1460,7 @@ def run_batch(
     runtime: RuntimeContext | None = None,
     progress: Progress | None = None,
     prepare_only: Literal[False] = False,
+    tick_checkpoint: TickCheckpoint | None = None,
     ownership_audit: bool = False,
     ownership_receipt: Callable[[str], None] | None = None,
 ) -> PublishedBatch | None: ...
@@ -1474,6 +1476,7 @@ def run_batch(
     runtime: RuntimeContext | None = None,
     progress: Progress | None = None,
     prepare_only: Literal[True],
+    tick_checkpoint: TickCheckpoint | None = None,
     ownership_audit: bool = False,
     ownership_receipt: Callable[[str], None] | None = None,
 ) -> dict[str, Any]: ...
@@ -1488,10 +1491,21 @@ def run_batch(
     runtime: RuntimeContext | None = None,
     progress: Progress | None = None,
     prepare_only: bool = False,
+    tick_checkpoint: TickCheckpoint | None = None,
     ownership_audit: bool = False,
     ownership_receipt: Callable[[str], None] | None = None,
 ) -> PublishedBatch | dict[str, Any] | None:
     """Replay and publish a batch, or admit its pre-replay demands and report preparation."""
+    if tick_checkpoint is not None:
+        if (
+            type(tick_checkpoint) is not TickCheckpoint
+            or config.tick_replay is None
+            or prepare_only
+            or ownership_audit
+        ):
+            raise BatchError("checkpoint requires a Tick replay")
+        if tick_checkpoint.after is not None and output is not None:
+            raise BatchError("checkpoint capture cannot publish results")
     if ownership_audit and prepare_only:
         raise BatchError("ownership audit requires replay")
     if ownership_receipt is not None and not ownership_audit:
@@ -1505,6 +1519,7 @@ def run_batch(
             runtime=runtime,
             progress=progress,
             prepare_only=False,
+            tick_checkpoint=tick_checkpoint,
             ownership_audit=ownership_audit,
             ownership_receipt=ownership_receipt,
         )
@@ -1571,6 +1586,7 @@ def _run_batch(
     progress: Progress | None = None,
     prepare_only: bool = False,
     _tracker: dict[str, Any] | None = None,
+    tick_checkpoint: TickCheckpoint | None = None,
     ownership_audit: bool = False,
     ownership_receipt: Callable[[str], None] | None = None,
 ) -> PublishedBatch | dict[str, Any] | None:
@@ -1594,7 +1610,10 @@ def _run_batch(
                 config,
                 base_dir=base_dir,
                 prepared=prepared_tick,
+                checkpoint=tick_checkpoint,
             )
+            if tick_instance is None:
+                return None
         except Exception as exc:
             reason = (
                 "unsupported snapshot payload"
