@@ -318,7 +318,8 @@ def admit_published_tick_window(
             raise ValueError("published tick sequence has gaps")
         ticks = []
         for seq in ordered:
-            _, row = by_day[plan.day][seq]
+            # Release each validated raw row as its immutable Tick replaces it.
+            _, row = by_day[plan.day].pop(seq)
             event, received, available = (
                 row[k] for k in ("event_at", "received_at", "available_at")
             )

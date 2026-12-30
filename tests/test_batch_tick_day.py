@@ -71,7 +71,14 @@ def test_prefix_intents_submitted_only_after_group_reconcile_and_single_step():
         return ["order-" + event.payload]
 
     drive_tick_day(
-        queue, port=port, start=T, end=T, final_window=True, mark_for=mark, decide=decide
+        queue,
+        port=port,
+        start=T,
+        end=T,
+        final_window=True,
+        mark_for=mark,
+        decide=decide,
+        after_step=lambda at: port.trace.append(("checkpoint", at)),
     )
     assert seen == [("A", ()), ("B", ())]
     assert port.trace == [
@@ -87,6 +94,7 @@ def test_prefix_intents_submitted_only_after_group_reconcile_and_single_step():
         ("submit", "order-B", T, ("old-fill",)),
         ("reconcile", T, ("old-fill",)),
         ("step", T),
+        ("checkpoint", T),
         ("finish", T),
     ]
 

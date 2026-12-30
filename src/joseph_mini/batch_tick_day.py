@@ -21,6 +21,7 @@ def _drive_tick_day(
     final_window: bool,
     mark_for: Callable[[Any], tuple[str, float, datetime] | None],
     decide: Callable[[Any], Iterable[Any]],
+    after_step: Callable[[datetime], None] | None,
 ) -> None:
     """Process complete Tick groups and the admitted day-end boundary.
 
@@ -115,6 +116,8 @@ def _drive_tick_day(
         intents.clear()
         invoke(port.step, at)
         last_step = at
+        if after_step is not None:
+            invoke(after_step, at)
 
     drain(on_event, on_step, until=end, before_event=before_event, after_ticks=after_ticks)
     if last_step != end:
@@ -136,6 +139,7 @@ def drive_tick_day(
     final_window: bool,
     mark_for: Callable[[Any], tuple[str, float, datetime] | None],
     decide: Callable[[Any], Iterable[Any]],
+    after_step: Callable[[datetime], None] | None = None,
 ) -> None:
     """Drive a day and invalidate an owned input on any failure, including its boundary."""
     try:
@@ -147,6 +151,7 @@ def drive_tick_day(
             final_window=final_window,
             mark_for=mark_for,
             decide=decide,
+            after_step=after_step,
         )
     except BaseException:
         if isinstance(queue, _OwnedQueue):

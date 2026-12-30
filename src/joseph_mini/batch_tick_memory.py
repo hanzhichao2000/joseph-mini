@@ -225,6 +225,19 @@ class AdmittedTickMemory:
             self._reservation = None
             return _Cursor(self)
 
+    def checkpoint_clock(self, count: int) -> datetime:
+        """Locate a complete visible clock with a later Tick still in the input."""
+        self._check()
+        total = 0
+        for left, right in pairwise(self._groups):
+            total += len(left.ticks)
+            at = left.ticks[0].visible_at
+            if total == count and at < right.ticks[0].visible_at:
+                return cast(datetime, at)
+            if total >= count:
+                break
+        raise ValueError("tick checkpoint must end a non-final visibility group")
+
     def schedule(self, queue: Any = None) -> _OwnedQueue:
         """Build privately and publish only a complete, exclusively owned queue."""
         with self._access_lock:

@@ -825,12 +825,19 @@ def _admit_bound_published_ticks(
 class _TickDecisionBinding:
     """Build decisions only from the active day port's pre-advance snapshot."""
 
-    def __init__(self, callback: Callable[..., Any], *, contracts: tuple[str, ...]) -> None:
+    def __init__(
+        self,
+        callback: Callable[..., Any],
+        *,
+        contracts: tuple[str, ...],
+        history_limit: int | None = None,
+    ) -> None:
         from joseph_mini.tick_strategy import TickIntentValidator
 
-        self._validator = TickIntentValidator(callback, contracts=contracts)
+        self._validator = TickIntentValidator(
+            callback, contracts=contracts, history_limit=history_limit
+        )
         self._port: Any = None
-        self._observations: tuple[Any, ...] = ()
 
     def begin_day(self, day: date, port: Any) -> None:
         from joseph_mini.trading.intraday_driver import IntradayReplayPort
@@ -839,7 +846,6 @@ class _TickDecisionBinding:
             raise ValueError("tick decision requires an actual intraday host port")
         self._validator.begin_day(day)
         self._port = port
-        self._observations = ()
 
     def decide(self, event: Any) -> tuple[Any, ...]:
         from joseph_mini.tick_strategy import (
@@ -901,14 +907,12 @@ class _TickDecisionBinding:
             )
             for fill in snapshot.fills
         )
-        observations = (*self._observations, observation)
+        observations = self._validator.observations_with(observation)
         account = TickAccountFacts(
             event.clock, snapshot.account.cash_balance, tuple(positions), fills
         )
         context = TickDecisionContext(event.clock, observation, observations, account)
-        result = self._validator.decide(context)
-        self._observations = observations
-        return result
+        return self._validator.decide(context)
 
 
 def _validate_tick_host(config: BatchConfig, *, offline: dict[str, Any] | None = None) -> Any:
@@ -1504,7 +1508,7 @@ def run_batch(
             or ownership_audit
         ):
             raise BatchError("checkpoint requires a Tick replay")
-        if tick_checkpoint.after is not None and output is not None:
+        if tick_checkpoint.capturing and output is not None:
             raise BatchError("checkpoint capture cannot publish results")
     if ownership_audit and prepare_only:
         raise BatchError("ownership audit requires replay")

@@ -218,3 +218,49 @@ def test_callback_cannot_mutate_recorded_observation():
 
     with pytest.raises(ValueError, match="modified its detached context"):
         validator(corrupt).decide(context())
+
+
+@pytest.mark.parametrize("limit", [1, 2, 5, None])
+def test_daily_history_limit_never_drops_a_callback_or_reuses_an_id(limit):
+    seen = []
+
+    def observe(ctx):
+        seen.append([x.sequence for x in ctx.observations])
+        return (intent(as_of=ctx.as_of),) if ctx.current.sequence == 0 else ()
+
+    v = TickIntentValidator(observe, contracts=(A,), history_limit=limit)
+    v.begin_day(AT.date())
+
+    def feed(i, at):
+        tick = TickObservation(A, at, at, at, at, i, b"tick")
+        account = TickAccountFacts(at, 1000, (), ())
+        return v.decide(TickDecisionContext(at, tick, v.observations_with(tick), account))
+
+    for i in range(20):
+        feed(i, AT + timedelta(milliseconds=i // 2))
+        assert seen[-1] == list(range(max(0, i + 1 - (limit or 20)), i + 1))
+    assert len(seen) == 20
+    with pytest.raises(ValueError):
+        feed(0, AT + timedelta(seconds=1))
+    with pytest.raises(ValueError):
+        feed(18, AT + timedelta(milliseconds=9))
+    assert len(seen) == 20
+    tomorrow = AT + timedelta(days=1)
+    v.begin_day(tomorrow.date())
+    with pytest.raises(ValueError, match="unsupported tick order"):
+        feed(0, tomorrow)
+    assert seen[-1] == [0]
+
+
+@pytest.mark.parametrize("limit", [True, False, 0, -1, 1.0, "2"])
+def test_invalid_history_limits(limit):
+    with pytest.raises(ValueError, match="history limit"):
+        TickIntentValidator(lambda _: (), contracts=(A,), history_limit=limit)
+
+
+def test_single_observation_window_still_enforces_same_clock_order():
+    v = TickIntentValidator(lambda _: (), contracts=(A,), history_limit=1)
+    v.begin_day(AT.date())
+    v.decide(context(sequence=2))
+    with pytest.raises(ValueError, match="prefix or clock"):
+        v.decide(context(sequence=1))
