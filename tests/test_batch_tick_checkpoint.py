@@ -40,9 +40,10 @@ class Strategy:
         )
 
     def checkpoint_state(self):
-        return {"count": self.count}
+        return {"last": self.count - 1, "count": self.count}
 
     def restore_state(self, state):
+        assert list(state) == ["last", "count"]
         self.count = state["count"]
 
 
@@ -179,3 +180,46 @@ def test_checkpoint_is_tick_only_and_save_cannot_publish(tmp_path):
             tick_checkpoint=checkpoint,
         )
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("source", ["strategy", "provider"])
+def test_checkpoint_rejects_ambiguous_params_before_strategy_or_publication(
+    tmp_path, monkeypatch, source
+):
+    import yaml
+    from test_tick_batch_entry import complete_tick_config
+
+    from joseph_mini.batch_config import StrategyConfig
+
+    config = complete_tick_config()
+    params = yaml.safe_load("cut: 2025-01-01")
+    quoted = yaml.safe_load('cut: "2025-01-01"')
+    assert params != quoted
+
+    def strategy(values):
+        return StrategyConfig(id="s", portfolio="p", accounts=["main"], klass="S", params=values)
+
+    assert strategy(params).model_dump(mode="json") == strategy(quoted).model_dump(mode="json")
+    if source == "strategy":
+        config.strategies = [strategy(params)]
+    else:
+        config.dal.providers = {"ticks": params}
+    calls = []
+
+    def construct(**kwargs):
+        calls.append(kwargs)
+        return Strategy()
+
+    prepared = SimpleNamespace(factory=construct)
+    monkeypatch.setattr("joseph_mini.batch._validate_tick_host", lambda *a, **kw: prepared)
+    output = tmp_path / "results"
+    with pytest.raises(BatchError) as caught:
+        run_batch(
+            config,
+            base_dir=tmp_path,
+            output=output,
+            tick_checkpoint=TickCheckpoint(tmp_path / "cut"),
+        )
+    assert not calls
+    assert "JSON" in str(caught.value.__cause__)
+    assert not output.exists()

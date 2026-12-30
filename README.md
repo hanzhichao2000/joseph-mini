@@ -1761,7 +1761,8 @@ Use a `pathlib.Path` and a `datetime.date`. An existing checkpoint is never over
 The strategy must implement `checkpoint_state()` returning a JSON object and
 `restore_state(state)` accepting that object. Include all continuation state such as
 counters, random generator state and model identity. Use finite numbers, string keys
-and lists. Restoring must reproduce the saved state on the next checkpoint call.
+and lists. Strategy parameters and provider settings must also use JSON types.
+Quote date-like strings in YAML. Restoring must reproduce the saved state on the next checkpoint call.
 Keep these hooks free of side effects. A stateless strategy can return an empty
 object and validate it on restore.
 

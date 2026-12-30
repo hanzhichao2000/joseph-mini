@@ -16,7 +16,12 @@ from joseph_dal import AdmissionRequest, BatchProviderRegistration, admit_capabi
 
 from joseph_mini.batch_config import BatchConfig, valid_instance_id, validate_tick_selection
 from joseph_mini.batch_results import BatchInstanceResult
-from joseph_mini.batch_tick_checkpoint import TickCheckpoint, TickJournal, implementation
+from joseph_mini.batch_tick_checkpoint import (
+    TickCheckpoint,
+    TickJournal,
+    implementation,
+    json_object,
+)
 from joseph_mini.batch_tick_costs import CheckedTickSessionFactory
 from joseph_mini.batch_tick_day import drive_tick_day
 from joseph_mini.batch_tick_terms import load_tick_terms
@@ -164,7 +169,12 @@ def assemble_tick_instance(
         _TickDecisionBinding,
     )
 
-    strategy = prepared.factory(**config.strategies[0].params)
+    params = config.strategies[0].params
+    if checkpoint is not None:
+        # Bind the actual plugin arguments before a constructor can mutate them.
+        settings = json_object({"strategy": params, "providers": config.dal.providers})
+        params = deepcopy(params)
+    strategy = prepared.factory(**params)
     callback = getattr(strategy, "on_tick", None)
     if not callable(callback):
         raise TypeError("registered tick strategy lacks on_tick")
@@ -259,6 +269,7 @@ def assemble_tick_instance(
                 days=binding.days,
                 identity=(
                     config.model_dump(mode="json"),
+                    settings,
                     expected,
                     ticks.window(profile.capability).expected_record,
                     implementation(prepared.modules, config.checked_gateway_id, config.order_owner),

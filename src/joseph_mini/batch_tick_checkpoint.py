@@ -32,16 +32,17 @@ class TickCheckpoint:
             raise ValueError("invalid tick checkpoint request")
 
 
-def _json(value: Any) -> bytes:
-    return json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+def _json(value: Any, *, sort_keys: bool = False) -> bytes:
+    return json.dumps(value, sort_keys=sort_keys, allow_nan=False, separators=(",", ":")).encode()
 
 
 def _digest(value: Any) -> str:
-    return sha256(_json(to_jsonable_python(value, bytes_mode="base64"))).hexdigest()
+    return sha256(_json(to_jsonable_python(value, bytes_mode="base64"), sort_keys=True)).hexdigest()
 
 
-def _state(value: Any) -> bytes:
-    # Reject implicit conversions such as tuple -> list and int keys -> str.
+def json_object(value: Any) -> bytes:
+    """Keep key order, rejecting implicit conversions such as tuple to list or date to str."""
+
     def validate(item: Any) -> None:
         if type(item) is dict:
             for key, child in item.items():
@@ -178,15 +179,15 @@ class TickJournal:
                     "day": day.isoformat(),
                     "orders": self.orders,
                     "trace": self.trace.hexdigest(),
-                    "state": json.loads(_state(self.strategy.checkpoint_state())),
+                    "state": json.loads(json_object(self.strategy.checkpoint_state())),
                 },
             )
             return True
         if self.orders or self.trace.hexdigest() != self.saved["trace"]:
             raise ValueError("tick checkpoint replay diverged")
-        state = _state(self.saved["state"])
+        state = json_object(self.saved["state"])
         self.strategy.restore_state(json.loads(state))
-        if _state(self.strategy.checkpoint_state()) != state:
+        if json_object(self.strategy.checkpoint_state()) != state:
             raise ValueError("strategy failed to restore checkpoint")
         self.saved = None
         self.restored = True
