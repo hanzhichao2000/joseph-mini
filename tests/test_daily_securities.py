@@ -386,9 +386,19 @@ def test_suspended_balance_is_replaced_from_actual_holdings(batch, tmp_path):
     assert tables["positions"].to_pylist()[-1]["quantity"] == 100
 
 
-def test_partial_buy_stops_without_publishing(batch, tmp_path):
-    assert batch(change={"volume": 20}) == 1
-    assert not (tmp_path / "out/manifest.json").exists()
+def test_partial_buy_keeps_its_fill_and_reissues_the_shortfall(batch, tmp_path):
+    # Twenty of fifty shares fill at the close and the balance is cancelled; the
+    # next decision plans the shortfall to its full target as a new order.
+    assert batch(change={"volume": 20}) == 0
+    tables = read_results(tmp_path / "out").instances["strategy-1"].tables
+    orders = [
+        (o["quantity"], o["status"], o["filled_quantity"], o["reason"])
+        for o in tables["orders"].to_pylist()
+    ]
+    assert orders == [(50, "CANCELLED", 20, "participation"), (80, "FILLED", 80, None)]
+    fills = [(f["fill_price"], f["fill_quantity"]) for f in tables["fills"].to_pylist()]
+    assert fills == [(10, 20), (10, 80)]
+    assert [p["quantity"] for p in tables["positions"].to_pylist()] == [20, 100, 100]
 
 
 def test_decimal_price_uses_whole_share_budget(batch, tmp_path):
@@ -571,14 +581,40 @@ def test_multi_daily_funded_rotation(tmp_path, monkeypatch, hold):
         plugins=["batch_fixture"],
         universe=[{"symbol": s, "name": s} for s in symbols],
         accounts=[{"id": "main", "initial_capital": 1000}],
-        trading_gateway={"klass": "NaiveBarGateway", "params": {"participation": 1.0}},
+        trading_gateway={
+            "klass": "NaiveBarGateway",
+            "params": {"participation": 1.0, "fill_timing": "next_close", "bar_class": "daily"},
+        },
     )
     config["strategies"][0].update(klass="Rotation", params={"weight": 1})
     config["portfolios"][0]["klass"] = "EqualNotional"
     path.write_text(yaml.safe_dump(config))
-    # A partial sale must stop before the replacement buy is submitted.
-    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 1
-    assert not (tmp_path / "out/manifest.json").exists()
+    # Forty of ninety-nine units sell at the thin bar and the balance is cancelled;
+    # the next decision re-issues the fifty-nine unsold units and the rotation goes on.
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 0
+    assert (tmp_path / "out/manifest.json").exists()
+    tables = read_results(tmp_path / "out").instances["strategy-1"].tables
+    orders = [
+        (
+            str(o["trading_date"]),
+            o["symbol"],
+            o["side"],
+            o["quantity"],
+            o["status"],
+            o["filled_quantity"],
+            o["reason"],
+        )
+        for o in tables["orders"].to_pylist()
+    ]
+    assert orders[:3] == [
+        ("2024-12-19", symbols[0], "BUY", 99, "FILLED", 99, None),
+        ("2024-12-20", symbols[0], "SELL", 99, "CANCELLED", 40, "participation"),
+        ("2024-12-23", symbols[0], "SELL", 59, "FILLED", 59, None),
+    ]
+    # Every later leg either fills or is refused for cash at its own execution.
+    assert all(o[4] == "FILLED" or o[6] == "insufficient cash at execution" for o in orders[3:])
+    last = orders[-1]
+    assert last[1:3] == (symbols[1], "SELL") and last[4] == "FILLED" and last[3] == last[5]
 
 
 def test_funded_equity_decimal_preserves_full_position(batch, tmp_path):
@@ -1111,9 +1147,7 @@ def test_conversion_records_the_holding_before_the_split(basket, split, round_up
     assert [o.status for o in captured[2][1].orders] == []
 
 
-@pytest.mark.parametrize("side,offset", [("BUY", "OPEN"), ("SELL", "CLOSE")])
-@pytest.mark.parametrize("cancelled", [False, True])
-def test_delayed_partial_target_books_once_then_stops(side, offset, cancelled):
+def _partial_target_owner(side, offset, terminal, repeats=1):
     from datetime import datetime
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -1145,13 +1179,15 @@ def test_delayed_partial_target_books_once_then_stops(side, offset, cancelled):
         quantity=4.0,
         fee=0.0,
     )
-    cancel = SimpleNamespace(
-        kind=ExecutionReportKind.CANCEL,
+    closing = SimpleNamespace(
+        kind=ExecutionReportKind.CANCEL if terminal == "cancel" else ExecutionReportKind.REJECT,
         order_id=order.order_id,
         venue_clock=stamp,
-        reason="participation",
+        reason="participation" if terminal == "cancel" else "rejected by the venue",
     )
-    session = SimpleNamespace(reports=lambda: [fill, fill, *([cancel] if cancelled else [])])
+    session = SimpleNamespace(
+        reports=lambda: [fill, fill, *([closing] * repeats if terminal else [])]
+    )
     owner = MiniReferenceOrderOwner(session=session, hard_risk=DefaultHardRiskPolicy())
     owner._oms.submit(order)
     owner._oms.accept(order.order_id)
@@ -1175,10 +1211,41 @@ def test_delayed_partial_target_books_once_then_stops(side, offset, cancelled):
         published=set(),
         snapshots=[],
     )
-    with pytest.raises(ValueError, match="partial target order"):
-        owner.drain()
+    return owner, order, accounting
+
+
+@pytest.mark.parametrize("side,offset", [("BUY", "OPEN"), ("SELL", "CLOSE")])
+@pytest.mark.parametrize("terminal", [None, "cancel", "reject"])
+def test_delayed_partial_target_books_once_and_stops_only_while_live(side, offset, terminal):
+    owner, order, accounting = _partial_target_owner(side, offset, terminal)
+    if terminal:
+        # A cancelled or rejected balance releases the target; the day continues.
+        assert owner.drain() is True
+        assert order.order_id not in owner._funded_target_orders
+        status = "CANCELLED" if terminal == "cancel" else "REJECTED"
+        assert [s.status for s in owner._day.snapshots] == [status]
+    else:
+        with pytest.raises(ValueError, match="partial target order"):
+            owner.drain()
     assert owner._oms.snapshot(order.order_id).filled_quantity == 4
     assert len(owner._day.fills) == 1
+    accounting.apply.assert_called_once()
+
+
+@pytest.mark.parametrize("side,offset", [("BUY", "OPEN"), ("SELL", "CLOSE")])
+@pytest.mark.parametrize("terminal", ["cancel", "reject"])
+def test_duplicate_terminal_reports_stay_idempotent(side, offset, terminal):
+    # The same terminal report delivered twice books one fill, publishes one
+    # snapshot and releases the target once; a repeat reject is not a conflict.
+    owner, order, accounting = _partial_target_owner(side, offset, terminal, repeats=2)
+    assert owner.drain() is True
+    assert owner._oms.snapshot(order.order_id).filled_quantity == 4
+    assert len(owner._day.fills) == 1
+    assert [s.status for s in owner._day.snapshots] == [
+        "CANCELLED" if terminal == "cancel" else "REJECTED"
+    ]
+    assert order.order_id not in owner._funded_target_orders
+    assert owner._held_orders == {} and owner._cash_holds == {}
     accounting.apply.assert_called_once()
 
 
@@ -2372,6 +2439,65 @@ def test_composed_daily_decisions_follow_gateway_submission(tmp_path, monkeypatc
         assert fill["timestamp"] == "2025-01-07T14:30:00"
         assert fill["fill_quantity"] == order["quantity"] == 5000.0
         assert order["status"] == "FILLED"
+
+
+def test_plain_daily_weights_submit_once_and_fill_at_next_open_or_next_close(tmp_path, monkeypatch):
+    from joseph_trading_gw_bar import BarGateway
+
+    # One controlled manifest per timing: the same account, strategy and funding
+    # policy, with only the gateway's fill timing switched.
+    submissions, outcomes = {}, {}
+    submit = BarGateway.submit
+    commands = []
+
+    def record(self, command):
+        commands.append((command.order_id, command.symbol, command.quantity, command.as_of))
+        return submit(self, command)
+
+    monkeypatch.setattr(BarGateway, "submit", record)
+    for fill_timing in ("next_open", "next_close"):
+        root = tmp_path / fill_timing
+        root.mkdir()
+        path, _, _ = _build_controlled_manifest(root, monkeypatch, open_offset=-0.05)
+        cfg = yaml.safe_load(path.read_text())
+        cfg["trading_gateway"]["params"]["fill_timing"] = fill_timing
+        cfg["accounts"][0]["funding_policy"] = "sell_and_buy"
+        cfg["trading_sessions"] = {
+            "timezone": "America/New_York",
+            "windows": [{"start": "09:30", "end": "16:00"}],
+        }
+        if fill_timing == "next_open":
+            # Daily next_open fills at the raw opening point and refuses a
+            # participation cap that would need trustworthy opening volume.
+            cfg["trading_gateway"]["params"].pop("participation")
+        path.write_text(yaml.safe_dump(cfg))
+        seen = len(commands)
+        out = root / "out"
+        assert main(["batch", "--path-config", str(path), "--dir-output", str(out)]) == 0
+        submissions[fill_timing] = commands[seen:]
+        tables = read_results(out).instances["strategy-1"].tables
+        orders = {row["order_id"]: row for row in tables["orders"].to_pylist()}
+        fills = {row["order_id"]: row for row in tables["fills"].to_pylist()}
+        outcomes[fill_timing] = (orders, fills)
+    # The decision, its quantity and its single submission do not depend on the
+    # execution timing; the first decision is submitted once at its own close.
+    first_open, first_close = submissions["next_open"][0], submissions["next_close"][0]
+    assert first_open == first_close
+    # The decision at the first session's close sizes the whole account at 10.
+    assert first_open[1:] == (MS_SYMS[0], 10_000, datetime(2025, 1, 6, 16))
+    assert sum(1 for c in submissions["next_open"] if c[3] == first_open[3]) == 1
+    assert sum(1 for c in submissions["next_close"] if c[3] == first_close[3]) == 1
+    order = outcomes["next_close"][0][first_close[0]]
+    assert order["submitted_at"] == first_close[3].isoformat()
+    assert order["quantity"] == order["filled_quantity"] == 10_000
+    # The same order fills at the next session's raw open or at its close.
+    opening = outcomes["next_open"][1][first_open[0]]
+    closing = outcomes["next_close"][1][first_close[0]]
+    assert opening["fill_price"] == pytest.approx(9.95)
+    assert closing["fill_price"] == pytest.approx(10.0)
+    assert opening["timestamp"] == "2025-01-07T09:30:00"
+    assert closing["timestamp"] == "2025-01-07T16:00:00"
+    assert (opening["fill_quantity"], closing["fill_quantity"]) == (10_000, 10_000)
 
 
 def test_daily_opening_point_uses_raw_open_and_skips_halt():

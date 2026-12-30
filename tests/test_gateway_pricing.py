@@ -911,22 +911,41 @@ def test_funded_execution_day_fees_apply_to_that_days_trade():
     assert result.available_cash == result.capital == 90
 
 
-def test_funded_partial_sale_retains_confirmed_fill_and_stops_before_replanning():
-    from joseph_mini.trading.reference_owner import PartialTargetError
-
+def test_funded_partial_sale_keeps_confirmed_fill_and_replans_from_holdings():
     host = funded_engine(100)
     funded_day(host, 2, 10, 1.0)
-    with pytest.raises(PartialTargetError) as error:
-        funded_day(host, 3, 10, 0.0, volume=4)
-    failure = error.value
-    assert [(f.side, f.fill_quantity, f.fill_price) for f in failure.fills] == [("SELL", 4, 10)]
-    assert failure.order.status == "CANCELLED"
-    assert failure.order.quantity - failure.order.filled_quantity == 6
-    assert failure.reserved_cash == 0
-    calls = host._session_counter.calls
-    with pytest.raises(ValueError, match="open a new engine"):
-        funded_day(host, 4, 12, 0.0, finalize=True)
-    assert host._session_counter.calls == calls
+    # Four units fill at the close and the gateway cancels the balance: the six
+    # unsold units stay held, nothing stays reserved and the engine stays usable.
+    partial = funded_day(host, 3, 10, 0.0, volume=4)
+    assert [(o.status, o.filled_quantity, o.reason) for o in partial.orders] == [
+        ("CANCELLED", 4, "participation")
+    ]
+    assert [(f.side, f.fill_quantity, f.fill_price) for f in partial.fills] == [("SELL", 4, 10)]
+    assert partial.positions[0].quantity == 6
+    assert partial.available_cash == partial.cash == 40
+    assert host.order_owner.reserved_cash() == 0
+    # The exit is planned again from the six units actually held.
+    final = funded_day(host, 4, 12, 0.0, finalize=True)
+    assert [(o.status, o.filled_quantity) for o in final.orders] == [("FILLED", 6)]
+    assert not final.positions and final.available_cash == final.cash == 112
+
+
+def test_funded_partial_buy_keeps_its_units_and_replans_the_shortfall():
+    host = funded_engine(100)
+    # Four of ten units fill at the close and the gateway cancels the balance:
+    # the four units stay bought, the hold on the other six is released and the
+    # next decision buys the shortfall from actual holdings.
+    partial = funded_day(host, 2, 10, 1.0, volume=4)
+    assert [(o.status, o.filled_quantity, o.reason) for o in partial.orders] == [
+        ("CANCELLED", 4, "participation")
+    ]
+    assert [(f.side, f.fill_quantity, f.fill_price) for f in partial.fills] == [("BUY", 4, 10)]
+    assert partial.positions[0].quantity == 4
+    assert partial.available_cash == partial.cash == 60
+    assert host.order_owner.reserved_cash() == 0
+    full = funded_day(host, 3, 10, 1.0)
+    assert [(o.status, o.filled_quantity) for o in full.orders] == [("FILLED", 6)]
+    assert full.positions[0].quantity == 10 and full.cash == 0
 
 
 def test_funded_targets_require_a_sizer_and_a_declared_unit_before_any_order():

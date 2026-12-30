@@ -108,7 +108,7 @@ def test_lost_sale_fill_fails_even_when_buy_uses_independent_cash(monkeypatch, s
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_observed_partial_sale_never_publishes_a_success(monkeypatch, reverse):
+def test_partial_sale_without_its_cancel_never_publishes_a_success(monkeypatch, reverse):
     import test_next_close_permutation as cases
 
     original_factory = cases.funded_engine
@@ -117,9 +117,24 @@ def test_observed_partial_sale_never_publishes_a_success(monkeypatch, reverse):
     def factory(*args, **kwargs):
         host = original_factory(*args, **kwargs)
         captured["host"] = host
+        session = host._session_counter._session
+        original = session.reports
+
+        def reports():
+            for report in original():
+                if (
+                    report.kind is ExecutionReportKind.CANCEL
+                    and report.order_id == "target-2025-01-04-0-0"
+                ):
+                    continue
+                yield report
+
+        session.reports = reports
         return host
 
     monkeypatch.setattr(cases, "funded_engine", factory)
+    # Two of five units sell and the balance's cancel is lost: the live remainder
+    # cannot be replanned, so the day rolls back and publishes no success.
     with pytest.raises(PartialTargetError):
         cases.replay(20, reverse, sale_volume=2)
     host = captured["host"]
@@ -129,7 +144,7 @@ def test_observed_partial_sale_never_publishes_a_success(monkeypatch, reverse):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_partial_earlier_target_stops_later_purchase_and_rolls_back(monkeypatch, reverse):
+def test_partial_earlier_target_without_its_cancel_stops_later_purchase(monkeypatch, reverse):
     host = funded_engine(90, fill_timing="next_close", commission_bp=0)
     day(host, 2, 10, [A, B], [A, B])
     entries = tuple(host._ledger.entries())
@@ -141,6 +156,8 @@ def test_partial_earlier_target_stops_later_purchase_and_rolls_back(monkeypatch,
         for report in original():
             if report.kind is ExecutionReportKind.FILL:
                 fills.append((report.order_id, report.quantity))
+            if report.kind is ExecutionReportKind.CANCEL and report.order_id.endswith("0-0"):
+                continue
             yield report
 
     monkeypatch.setattr(session, "reports", reports)
