@@ -930,7 +930,15 @@ their cash reservations. Older gateways retain the existing close-price review.
 The gateway must deliver each reviewed order's terminal report before reviewing the
 next purchase. After a partial fill it must cancel the remaining quantity and deliver
 the terminal report first; interleaving another purchase review with an unfinished
-partial order is not supported.
+partial order is not supported. A partial fill whose balance is cancelled or rejected
+keeps its confirmed units booked, releases the hold on the unfilled balance and lets
+the day continue; the next decision plans the shortfall from actual holdings as a new
+order. This holds for every funded execution clock in which a participation cap can
+produce a partial fill, namely same-close and next-close fills; the daily next-open
+opening-point path refuses a participation cap and so cannot produce one. A partial
+target whose terminal report never arrives still stops the day. A terminal report
+delivered twice with the same content is idempotent, while a cancel followed by a
+reject, or a reject with a different reason, fails the day.
 
 The former `joseph_mini.trading.hard_risk` module and
 `joseph_mini.trading.day_engine.SimpleMarginChecker` export are retired. Import

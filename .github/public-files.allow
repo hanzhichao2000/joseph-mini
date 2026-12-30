@@ -219,6 +219,7 @@ tests/test_named_accounts.py
 tests/test_next_close_cash_review.py
 tests/test_next_close_close_allocation.py
 tests/test_next_close_missing_reports.py
+tests/test_next_close_partial_fills.py
 tests/test_next_close_permutation.py
 tests/test_next_close_priority_boundaries.py
 tests/test_notebook.py

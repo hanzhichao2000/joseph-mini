@@ -62,6 +62,8 @@ from joseph_mini.trading.position import (
 if TYPE_CHECKING:
     from joseph_mini.experimental.hard_risk import HardRiskPolicy
 
+_TERMINAL = frozenset({"FILLED", "CANCELLED", "REJECTED"})
+
 
 class PartialTargetError(ValueError):
     """Keep confirmed reports available after a failed day rolls back."""
@@ -307,7 +309,7 @@ class MiniReferenceOrderOwner:
             key
             for key, order in self._known_orders.items()
             if (order.symbol, order.side, order.offset) == (symbol, side, offset)
-            and self._oms.snapshot(key).status not in ("FILLED", "CANCELLED", "REJECTED")
+            and self._oms.snapshot(key).status not in _TERMINAL
             and (
                 (
                     key in self._held_orders
@@ -336,7 +338,7 @@ class MiniReferenceOrderOwner:
         """Find live orders offered an execution bar without a terminal report."""
         pending: list[str] = []
         for key, (order, _, (decision_day, _)) in self._held_orders.items():
-            if self._oms.snapshot(key).status in ("FILLED", "CANCELLED", "REJECTED"):
+            if self._oms.snapshot(key).status in _TERMINAL:
                 continue
             if day.trading_date <= decision_day:
                 continue
@@ -365,8 +367,11 @@ class MiniReferenceOrderOwner:
                 if key == order_id:
                     break
                 state = self._oms.snapshot(key)
+                # A cancelled balance has already released its hold; only a live
+                # remainder leaves the earlier purchase's cash commitment open.
                 if (
                     key in self._funded_target_orders
+                    and state.status not in _TERMINAL
                     and 0 < state.filled_quantity < self._known_orders[key].quantity
                 ):
                     raise PartialTargetError(state, tuple(day.fills), self.reserved_cash())
@@ -493,7 +498,7 @@ class MiniReferenceOrderOwner:
         return tuple(
             state
             for key in sorted(self._held_orders)
-            if (state := self._oms.snapshot(key)).status not in {"FILLED", "CANCELLED", "REJECTED"}
+            if (state := self._oms.snapshot(key)).status not in _TERMINAL
         )
 
     def pending_cancellations(self) -> tuple[str, ...]:
@@ -911,7 +916,7 @@ class MiniReferenceOrderOwner:
             if offset != "CLOSE" and order.offset not in ("CLOSE", offset):
                 continue
             state = self._oms.snapshot(order.order_id)
-            if state.status not in {"FILLED", "CANCELLED", "REJECTED"}:
+            if state.status not in _TERMINAL:
                 reserved += state.quantity - state.filled_quantity
         return max(0.0, held - reserved)
 
@@ -1165,15 +1170,28 @@ class MiniReferenceOrderOwner:
                         raise OrderOwnerError(
                             "next_close terminal after placement lacks fill evidence"
                         )
-                if report.kind is ExecutionReportKind.REJECT:
-                    self._oms.reject(report.order_id, report.reason or "rejected")
-                elif self._oms.snapshot(report.order_id).status in ("ACCEPTED", "PARTIAL"):
-                    self._oms.cancel(
-                        report.order_id, self._cancel_reasons.get(report.order_id, report.reason)
-                    )
+                # An identical terminal report may be delivered twice and stays
+                # idempotent. A cancel confirming after a fill or a reject is a
+                # settled race; a reject after a fill or a cancel, or with a new
+                # reason, contradicts the recorded outcome. A cancel's reason is
+                # the owner's, so only a reject is compared by its text.
+                state = self._oms.snapshot(report.order_id)
+                rejected = report.kind is ExecutionReportKind.REJECT
+                if state.status not in _TERMINAL:
+                    if rejected:
+                        self._oms.reject(report.order_id, report.reason or "rejected")
+                    elif state.status in ("ACCEPTED", "PARTIAL"):
+                        self._oms.cancel(
+                            report.order_id,
+                            self._cancel_reasons.get(report.order_id, report.reason),
+                        )
+                elif rejected and (
+                    state.status != "REJECTED" or state.reason != (report.reason or "rejected")
+                ):
+                    raise OrderOwnerError("conflicting terminal report for a finished order")
             else:
                 self._oms.reject(report.order_id, report.reason or "rejected")
-            if self._oms.snapshot(report.order_id).status in ("FILLED", "CANCELLED", "REJECTED"):
+            if self._oms.snapshot(report.order_id).status in _TERMINAL:
                 if day.partial_close_id == report.order_id:
                     day.partial_close_id = None
                 ended.append(report.order_id)
@@ -1196,7 +1214,13 @@ class MiniReferenceOrderOwner:
             self._linked_ids = None
         for order_id in sorted(filled_targets):
             state = self._oms.snapshot(order_id)
-            if 0 < state.filled_quantity < self._known_orders[order_id].quantity:
+            # The gateway cancels an unfilled balance after a partial fill and the
+            # terminal report above released its hold; only a live remainder
+            # without a terminal report cannot be replanned safely.
+            if (
+                state.status not in _TERMINAL
+                and 0 < state.filled_quantity < self._known_orders[order_id].quantity
+            ):
                 raise PartialTargetError(state, tuple(day.fills), self.reserved_cash())
         close_allocation = getattr(day, "close_allocation", None)
         if close_allocation is not None:
@@ -1275,7 +1299,7 @@ class MiniReferenceOrderOwner:
                 row[f"estimated_{side}"] += position.quantity
             for order, _, _ in self._held_orders.values():
                 state = self._oms.snapshot(order.order_id)
-                if state.status in {"FILLED", "CANCELLED", "REJECTED"}:
+                if state.status in _TERMINAL:
                     continue
                 row = rows.setdefault(
                     order.symbol,
@@ -1538,7 +1562,15 @@ class MiniReferenceOrderOwner:
             if record is not None:
                 self._reserved_margins[order.order_id] = record
                 self.refresh_margins(order.as_of)
-        if day.has_target and 0 < state.filled_quantity < quantity and state.status != "FILLED":
+        # On a funded day a cancelled balance has released its cash hold, so the
+        # partial fill is booked and the next plan sizes from actual holdings.
+        released_partial = day.funded and state.status in ("CANCELLED", "REJECTED")
+        if (
+            day.has_target
+            and 0 < state.filled_quantity < quantity
+            and state.status != "FILLED"
+            and not released_partial
+        ):
             raise ValueError("partial target order cannot be safely replanned")
         return AdmissionResult(admitted=(order,))
 
@@ -2107,7 +2139,7 @@ class MiniReferenceOrderOwner:
         symbols.update(
             order.symbol
             for order_id, order in self._known_orders.items()
-            if self._oms.snapshot(order_id).status not in {"FILLED", "CANCELLED", "REJECTED"}
+            if self._oms.snapshot(order_id).status not in _TERMINAL
         )
         return frozenset(symbols)
 
