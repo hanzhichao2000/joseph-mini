@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime
@@ -63,6 +64,14 @@ if TYPE_CHECKING:
     from joseph_mini.experimental.hard_risk import HardRiskPolicy
 
 _TERMINAL = frozenset({"FILLED", "CANCELLED", "REJECTED"})
+
+
+@dataclass(frozen=True)
+class _CashBasket:
+    sells: frozenset[str]
+    buys: frozenset[str]
+    sale_ids: tuple[str, ...] = ()
+    buy_ids: tuple[str, ...] = ()
 
 
 class PartialTargetError(ValueError):
@@ -267,6 +276,8 @@ class MiniReferenceOrderOwner:
         self._reserved_margins: dict[str, OpeningMargin] = {}
         self._cash_holds: dict[str, float] = {}
         self._linked_account: str | None = None
+        self._resize_cash_buys = False
+        self._basket: _CashBasket | None = None
         self._pair: tuple[str, str] | None = None
         self._staged_sell: PhysicalOrder | None = None
         self._linked_ids: tuple[str, str] | None = None
@@ -349,36 +360,35 @@ class MiniReferenceOrderOwner:
                 pending.append(key)
         return pending
 
-    def review_purchase(
-        self, *, order_id: str, at: datetime, price: float, quantity: float, fee: float
-    ) -> str | None:
+    @property
+    def requires_purchase_budget(self) -> bool:
+        return self._resize_cash_buys or self._basket is not None
+
+    def enable_cash_resize(self) -> None:
+        self._resize_cash_buys = True
+
+    def purchase_budget(self, *, order_id: str, at: datetime) -> tuple[Decimal, int] | None:
         day = self._day
-        if day is None or not day.funded:
+        if (
+            not (self._resize_cash_buys or (self._basket and order_id in self._basket.buy_ids))
+            or day is None
+            or not day.funded
+            or order_id not in self._funded_target_orders
+            or (self._linked_ids and order_id == self._linked_ids[1])
+        ):
             return None
+        cash = self._purchase_cash(day, order_id, at)
+        if not isfinite(cash):
+            raise OrderOwnerError("non-finite purchase budget")
+        return Decimal(str(max(0.0, cash))), day.lot_size or 1
+
+    def _purchase_cash(self, day: MiniDayContext, order_id: str, at: datetime) -> float:
         order = self._known_orders[order_id]
-        if getattr(day, "next_close", False):
-            close_allocation = getattr(day, "close_allocation", None)
-            if close_allocation is not None:
-                close_allocation.require_close_confirmed()
-            if self._pending_purchase_fills:
-                raise OrderOwnerError("earlier next_close purchase fill is unconfirmed")
-            unconfirmed = set(self._next_close_unconfirmed(day, at=at))
-            for key in self._held_orders:
-                if key == order_id:
-                    break
-                state = self._oms.snapshot(key)
-                # A cancelled balance has already released its hold; only a live
-                # remainder leaves the earlier purchase's cash commitment open.
-                if (
-                    key in self._funded_target_orders
-                    and state.status not in _TERMINAL
-                    and 0 < state.filled_quantity < self._known_orders[key].quantity
-                ):
-                    raise PartialTargetError(state, tuple(day.fills), self.reserved_cash())
-                if self._known_orders[key].side != "BUY":
-                    continue
-                if key in unconfirmed:
-                    raise OrderOwnerError("earlier next_close execution is unconfirmed")
+        if self._basket and order_id in self._basket.buy_ids:
+            # Only confirmed sales enter the ledger. All basket buys share a reservation.
+            return day.ledger.balance() - fsum(
+                value for key, value in self._cash_holds.items() if key not in self._basket.buy_ids
+            )
         opening = getattr(day, "next_open", False) or getattr(
             getattr(day, "latest_bars", {}).get(order.symbol), "is_opening_point", False
         )
@@ -420,9 +430,8 @@ class MiniReferenceOrderOwner:
             if key != order_id and key not in competing
         )
         if self._linked_ids and order_id == self._linked_ids[1]:
-            if self._oms.snapshot(self._linked_ids[0]).status != "FILLED":
-                return "dependency unfilled"
-        elif independent_batch and batch is None:
+            return cash
+        if independent_batch and batch is None:
             # A carried independent buy without its original budget cannot consume sale cash.
             cash = 0.0
         elif independent_batch and batch is not None:
@@ -440,6 +449,50 @@ class MiniReferenceOrderOwner:
                     self._cash_batches[batch] - self._cash_batch_spent[batch] - other_batch_holds,
                 ),
             )
+        return cash
+
+    def review_purchase(
+        self, *, order_id: str, at: datetime, price: float, quantity: float, fee: float
+    ) -> str | None:
+        day = self._day
+        if day is None or not day.funded:
+            return None
+        order = self._known_orders[order_id]
+        if getattr(day, "next_close", False):
+            close_allocation = getattr(day, "close_allocation", None)
+            if close_allocation is not None:
+                close_allocation.require_close_confirmed()
+            if self._pending_purchase_fills:
+                raise OrderOwnerError("earlier next_close purchase fill is unconfirmed")
+            unconfirmed = set(self._next_close_unconfirmed(day, at=at))
+            for key in self._held_orders:
+                if key == order_id:
+                    break
+                state = self._oms.snapshot(key)
+                # A cancelled balance has already released its hold; only a live
+                # remainder leaves the earlier purchase's cash commitment open.
+                if (
+                    key in self._funded_target_orders
+                    and state.status not in _TERMINAL
+                    and 0 < state.filled_quantity < self._known_orders[key].quantity
+                ):
+                    raise PartialTargetError(state, tuple(day.fills), self.reserved_cash())
+                if self._known_orders[key].side != "BUY":
+                    continue
+                if key in unconfirmed:
+                    raise OrderOwnerError("earlier next_close execution is unconfirmed")
+        if (
+            self._linked_ids
+            and order_id == self._linked_ids[1]
+            and self._oms.snapshot(self._linked_ids[0]).status != "FILLED"
+        ):
+            return "dependency unfilled"
+        if self._basket and order_id in self._basket.buy_ids:
+            for key in self._basket.sale_ids:
+                sale = self._oms.snapshot(key)
+                if sale.status != "FILLED" or sale.filled_at != at:
+                    return "dependency unfilled"
+        cash = self._purchase_cash(day, order_id, at)
         review = self._hard_risk.review_execution(
             order.model_copy(deep=True),
             funded=True,
@@ -724,26 +777,41 @@ class MiniReferenceOrderOwner:
                 raise OrderOwnerError("hard-risk admission exceeds the requested target")
         return admitted
 
-    def enable_linked_open(self, account_id: str) -> None:
+    def enable_linked_cash(self, account_id: str) -> None:
         self.bind_account(account_id)
         self._linked_account = account_id
 
-    def prepare_linked_open(self, requests: list[WeightTarget], held: Mapping[str, float]) -> None:
+    def prepare_linked_cash(self, requests: list[WeightTarget], held: Mapping[str, float]) -> None:
         if self._linked_account is None:
             return
         sells = [r.symbol for r in requests if r.quantity < held.get(r.symbol, 0)]
         buys = [r.symbol for r in requests if r.quantity > held.get(r.symbol, 0)]
         if not sells or not buys:
             return
-        if len(sells) != 1 or len(buys) != 1 or sells == buys or self.open_symbols():
-            raise OrderOwnerError("linked opening requires one available sale and one purchase")
-        self._pair = (sells[0], buys[0])
+        if len(set(sells + buys)) != len(sells) + len(buys) or self.open_symbols():
+            raise OrderOwnerError("linked rotation requires distinct available instruments")
+        if len(sells) == len(buys) == 1 and not getattr(self._day, "next_close", False):
+            self._pair = (sells[0], buys[0])
+        else:
+            supports = getattr(self.session, "supports_purchase_budget", None)
+            if not callable(supports) or supports() is not True:
+                raise OrderOwnerError("cash basket requires gateway purchase budget support")
+            self._basket = _CashBasket(frozenset(sells), frozenset(buys))
 
     def check_linked_submission(self) -> None:
         if self._pair is not None:
             raise OrderOwnerError("incomplete linked submission")
 
     def finish_open(self, at: datetime) -> bool:
+        if self._basket:
+            ids = self._basket.sale_ids + self._basket.buy_ids
+            if ids and self._known_orders[ids[0]].timestamp.date() >= at.date():
+                return False
+            pending = [key for key in ids if key in self._held_orders]
+            for key in pending:
+                self.cancel_order(key, reason="cash basket unavailable", at=at)
+            self._basket = None
+            return bool(pending)
         if (
             self._linked_ids is None
             or self._known_orders[self._linked_ids[0]].timestamp.date() >= at.date()
@@ -761,6 +829,8 @@ class MiniReferenceOrderOwner:
     ) -> tuple[WeightAdmission, ...]:
         waiting = self.open_symbols()
         conditions: dict[str, Any] = {"conditional_buy": self._pair[1]} if self._pair else {}
+        if self._basket:
+            conditions["conditional_buy"] = self._basket.buys
         admitted = self._validated_admissions(
             targets,
             self._hard_risk.admit_targets(
@@ -786,6 +856,12 @@ class MiniReferenceOrderOwner:
     def sized_targets(self) -> Mapping[str, float]:
         """The last sized request per symbol; a holding below it still needs sizing."""
         return dict(self._sized)
+
+    def cash_basket_order(self) -> tuple[str, ...]:
+        """Match dependent buys in submission order, after all sales in the basket."""
+        if not self._basket:
+            return ()
+        return tuple(self._known_orders[key].symbol for key in self._basket.buy_ids)
 
     def pending_funded_buy_symbols(self) -> tuple[str, ...]:
         """Return outstanding buy symbols in their original submission order."""
@@ -1181,6 +1257,22 @@ class MiniReferenceOrderOwner:
                     if rejected:
                         self._oms.reject(report.order_id, report.reason or "rejected")
                     elif state.status in ("ACCEPTED", "PARTIAL"):
+                        if (
+                            day.funded
+                            and order.side == "BUY"
+                            and (self._resize_cash_buys or self._linked_account is not None)
+                        ):
+                            logging.getLogger(__name__).warning(
+                                "cash buy warning account=%s time=%s order=%s symbol=%s "
+                                "requested=%s filled=%s reason=%s",
+                                self._account_id,
+                                report.venue_clock,
+                                report.order_id,
+                                order.symbol,
+                                state.quantity,
+                                state.filled_quantity,
+                                self._cancel_reasons.get(report.order_id, report.reason),
+                            )
                         self._oms.cancel(
                             report.order_id,
                             self._cancel_reasons.get(report.order_id, report.reason),
@@ -1479,13 +1571,15 @@ class MiniReferenceOrderOwner:
         record = None
         purchase = None
         linked = self._pair is not None and order.symbol in self._pair
+        basket = self._basket
+        basket_buy = basket is not None and order.symbol in basket.buys and order.side == "BUY"
         if (day.integer_lots or day.funded) and not float(quantity).is_integer():
             reason = "whole lots required"
         elif day.funded and (order.side, order.offset) not in (("BUY", "OPEN"), ("SELL", "CLOSE")):
             reason = "funded orders must buy to open or sell to close"
         elif day.funded and order.offset == "OPEN":
             purchase = self._purchase_cost(day, order.symbol, mark, quantity, order.as_of)
-            if linked:
+            if linked or basket_buy:
                 purchase = max(0.0, day.ledger.balance() - self.reserved_cash())
             elif purchase > day.ledger.balance() - self.reserved_cash():
                 reason = "insufficient cash"
@@ -1511,7 +1605,7 @@ class MiniReferenceOrderOwner:
         if self._account_id is not None:
             self._identities.register(self._account_id, order)
         self._known_orders[order.order_id] = mini
-        if day.funded and purchase is not None and not linked:
+        if day.funded and purchase is not None and not linked and not basket_buy:
             batch = order.as_of
             if batch not in self._cash_batches:
                 self._cash_batches[batch] = max(0.0, day.ledger.balance() - self.reserved_cash())
@@ -1542,7 +1636,17 @@ class MiniReferenceOrderOwner:
                 self._pair = None
                 self._staged_sell = None
         else:
-            self.session.submit(order.as_command())
+            command = order.as_command()
+            if basket and order.side == "SELL" and order.symbol in basket.sells:
+                self._basket = replace(basket, sale_ids=(*basket.sale_ids, order.order_id))
+            elif basket and basket_buy:
+                if len(basket.sale_ids) != len(basket.sells) or any(
+                    self._known_orders[key].timestamp != order.as_of for key in basket.sale_ids
+                ):
+                    raise OrderOwnerError("incomplete cash basket sales")
+                command = command.model_copy(update={"after": (*command.after, *basket.sale_ids)})
+                self._basket = replace(basket, buy_ids=(*basket.buy_ids, order.order_id))
+            self.session.submit(command)
         if self.drain() and self.recheck(order.as_of):
             self.drain()
         state = self._oms.snapshot(order.order_id)
@@ -2163,6 +2267,7 @@ class MiniReferenceOrderOwner:
             self._cash_batches.copy(),
             self._cash_batch_spent.copy(),
             self._cash_order_batches.copy(),
+            self._basket,
             self._pair,
             self._staged_sell,
             self._linked_ids,
@@ -2197,6 +2302,7 @@ class MiniReferenceOrderOwner:
             cash_batches,
             cash_batch_spent,
             cash_order_batches,
+            self._basket,
             self._pair,
             self._staged_sell,
             self._linked_ids,
@@ -2229,6 +2335,7 @@ class MiniReferenceOrderOwner:
                 dict[datetime, float],
                 dict[datetime, float],
                 dict[str, datetime],
+                _CashBasket | None,
                 tuple[str, str] | None,
                 PhysicalOrder | None,
                 tuple[str, str] | None,

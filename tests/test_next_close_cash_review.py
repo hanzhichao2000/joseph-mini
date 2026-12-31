@@ -68,7 +68,8 @@ def test_probe(price):
 
 
 @pytest.mark.parametrize("price", [5, 20, 100.4])
-def test_eight_account_batch(batch_basket, monkeypatch, price):
+@pytest.mark.parametrize("resize", [None, False])
+def test_eight_account_batch(batch_basket, monkeypatch, price, resize):
     import copy
 
     import yaml
@@ -88,6 +89,8 @@ def test_eight_account_batch(batch_basket, monkeypatch, price):
             for i in range(8):
                 account = copy.deepcopy(document["accounts"][0])
                 account["id"] = f"account-{i}"
+                if resize is False:
+                    account["resize_cash_buys"] = False
                 strategy = copy.deepcopy(document["strategies"][0])
                 strategy["id"] = f"strategy-{i}"
                 strategy["accounts"] = [account["id"]]
@@ -132,7 +135,7 @@ def test_eight_account_batch(batch_basket, monkeypatch, price):
             for i in range(len(fills))
             for row in ledger[1 + 2 * i : 3 + 2 * i]
         )
-        if price in (20, 100.4):
+        if price in (20, 100.4) and resize is False:
             assert (
                 buy["status"] == "CANCELLED" and buy["reason"] == "insufficient cash at execution"
             )
@@ -141,10 +144,17 @@ def test_eight_account_batch(batch_basket, monkeypatch, price):
                 assert 995 * price < 99910 < 995 * price * 1.0005
             assert ledger[-1]["balance_after"] == 99910
         else:
-            assert buy["status"] == "FILLED" and buy["filled_quantity"] == 995
+            expected_quantity = {5: 995, 20: 497, 100.4: 99}[price]
+            assert buy["filled_quantity"] == expected_quantity
+            assert buy["status"] == ("FILLED" if price == 5 else "CANCELLED")
+            assert buy["reason"] == (None if price == 5 else "unaffordable remainder")
             assert buy["filled_at"] == sale["filled_at"] and len(fills) == 3
             assert fills[2]["order_id"] == buy["order_id"]
-            fee = round(995 * price * 0.0005, 2)
+            fee = round(expected_quantity * price * 0.0005, 2)
             assert fills[2]["fee"] == pytest.approx(fee)
-            assert [x["amount"] for x in ledger[5:]] == pytest.approx([-995 * price, -fee])
-            assert ledger[-1]["balance_after"] == pytest.approx(99910 - 995 * price - fee)
+            assert [x["amount"] for x in ledger[5:]] == pytest.approx(
+                [-expected_quantity * price, -fee]
+            )
+            assert ledger[-1]["balance_after"] == pytest.approx(
+                99910 - expected_quantity * price - fee
+            )

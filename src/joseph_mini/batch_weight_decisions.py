@@ -49,6 +49,7 @@ class _WeightInputs:
     minute_interval: int = FUTURE_BAR_MINUTE_INTERVAL
     fixed_daily_symbols: frozenset[str] = frozenset()
     settled_open: bool = False
+    admission_state: Any = None
 
 
 def _window_days(day: date, calendar: tuple[date, ...], lookback: int) -> tuple[date, ...]:

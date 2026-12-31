@@ -1424,9 +1424,14 @@ def test_bundle_calendar_only_trims_estimated_prefix(tmp_path, monkeypatch, omit
     if omit is None:
         assert report["status"] == "prepared", report.get("error")
     elif omit == "2024-12-31":
+        assert report["status"] == "failed"
         assert "0 of 1 warm-up sessions" in str(report["error"])
     else:
-        assert "fixed scope mismatch" in str(report["error"])
+        assert report["status"] == "failed"
+        error = str(report["error"])
+        assert "fixed scope mismatch" in error or (
+            f"insufficient coverage for trading-calendar: 1 missing cells on {omit}" in error
+        )
 
 
 @pytest.mark.parametrize("missing", [None, "signal", "prior"])
@@ -1456,8 +1461,14 @@ def test_fixed_minute_bundle_distinguishes_signal_and_execution_history(
     if missing is None:
         assert report["status"] == "prepared", report.get("error")
     else:
-        assert "fixed scope mismatch" in str(report["error"])
-        assert (minute if missing == "signal" else BAR) in str(report["error"])
+        assert report["status"] == ("failed" if missing == "signal" else "partial")
+        error = str(report["error"])
+        capability, day = (minute, "2024-12-30") if missing == "signal" else (BAR, "2024-12-31")
+        assert capability in error
+        assert "fixed scope mismatch" in error or (
+            f"insufficient coverage for {capability}: 1 missing cells on {day}" in error
+            and "CFFEX.IF2502" in error
+        )
 
 
 def test_research_fixed_terms_use_member_admission_at_day_clock(tmp_path, monkeypatch):

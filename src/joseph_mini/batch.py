@@ -158,7 +158,9 @@ from joseph_mini.batch_weight_replay import (
     _prepare_clock_cutoffs,
     _replay_weights,
     admitted_execution_binding,
+    collect_prepared_execution_inputs,
     prepare_selector_coverage,
+    validate_prepared_daily_execution,
 )
 from joseph_mini.capabilities import (
     EXECUTION_COSTS,
@@ -2360,6 +2362,7 @@ def _run_batch(
         timer_hosts: dict[int, WeightTimers] = {}
         # Each instance is budgeted within its own account.
         prepare_minutes: list[_WeightInputs] = []
+        prepare_daily: list[_WeightInputs] = []
         prepared = []
         for index, instance in enumerate(instances, start=1):
             strategy = instance.strategy
@@ -2399,11 +2402,10 @@ def _run_batch(
                     and capability == declaration.clock
                 ):
                     source = _provenance(capability, provider, admitted)
+                    admitted_inputs[capability] = admitted
                     if not prepare_only or instance.security.manifest_mode:
                         with closing(stream := _merged_events(capability, admitted)):
                             events[capability] = daily_at_close_rows(stream)
-                        if not prepare_only:
-                            admitted_inputs[capability] = admitted
                         if prepare_only:
                             instance.security.load(strategy, events, capability)
                 elif declaration is None:
@@ -2417,22 +2419,9 @@ def _run_batch(
                     source = _read_provenance(capability, provider, admitted, admission_cache)
                     admitted_inputs[capability] = admitted
                 provenance.append(source)
-            if (
-                prepare_only
-                and declaration is not None
-                and instance.security is None
-                and not instance.daily_clock
-                and instance.settings.timing != "next_close"
-            ):
-                prepare_minutes.append(
-                    _WeightInputs(
-                        admitted_inputs,
-                        instance.strategy_cells,
-                        instance.demands,
-                        (),
-                        admission_cache.windows,
-                        minute_interval=instance.minute_interval,
-                    )
+            if prepare_only:
+                collect_prepared_execution_inputs(
+                    instance, admitted_inputs, admission_cache, prepare_daily, prepare_minutes
                 )
             if not prepare_only:
                 cost_inputs = _execution_cost_inputs(
@@ -2617,6 +2606,7 @@ def _run_batch(
                 stage_statuses["execution-cost-admission"] = "completed"
             if _tracker is not None:
                 _tracker["in_admission"] = False
+            validate_prepared_daily_execution(config, prepare_daily)
             for inputs in prepare_minutes:
                 bar_class, _ = admitted_execution_binding(inputs, FUTURE_BAR_MINUTE, "minute")
                 gateway_execution_params(config, bar_class, required=(FUTURE_BAR_MINUTE,))
@@ -2669,6 +2659,7 @@ def _run_batch(
                         events.get(CONTRACT_DAY, ()),
                         admission_cache.windows,
                         provenance,
+                        admission_state=admission_cache,
                         fixed_daily_symbols=(
                             frozenset(_instruments(strategy))
                             if instance.security is None
@@ -2813,14 +2804,20 @@ def _run_batch(
             if config.dal.research_inputs is not None:
                 instance.warnings.append(config.dal.research_inputs.warning())
             fields = result_fields(strategy, instance.security)
-            if (
-                instance.security is not None
-                and config.trading_gateway.params.get("fill_timing") == "next_open"
-            ):
+            execution_time = config.trading_gateway.params.get("fill_timing")
+            if instance.security is not None and execution_time in ("next_open", "next_close"):
+                default_policy = (
+                    "sell_then_buy" if execution_time == "next_open" else "sell_and_buy"
+                )
+                policy = account.funding_policy or default_policy
                 fields["identity"] = {
                     **fields["identity"],
-                    "funding_policy": account.funding_policy or "sell_then_buy",
-                    "same_open_net_sale_reuse_assumed": account.funding_policy != "sell_and_buy",
+                    "funding_policy": policy,
+                    "resize_cash_buys": account.resize_cash_buys,
+                    "same_open_net_sale_reuse_assumed": execution_time == "next_open"
+                    and policy == "sell_then_buy",
+                    "same_close_net_sale_reuse_assumed": execution_time == "next_close"
+                    and policy == "sell_then_buy",
                 }
             published.append(
                 BatchInstanceResult(

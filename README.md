@@ -54,16 +54,35 @@ and account commission fields are rejected. A strategy must explicitly provide
 `account: simulation` or omitted account binding with that list; both old forms
 are rejected.
 
-Daily cash accounts using `next_open` default to `sell_then_buy`. A rotation
-requires exactly one sale and one purchase submitted together before the open.
-A rotation with multiple sales or purchases is rejected. Only a full sale
-allows the purchase to use the same account’s free cash plus confirmed net
-proceeds. This same-open reuse is a research assumption. The run records
-`funding_policy` and `same_open_net_sale_reuse_assumed` in strategy identity.
-A missing or partial sale cancels the purchase. A gap can reduce the purchase
-to affordable whole lots including fees, or cancel it. Linked execution
-requires gateway and order-owner support before replay. This does not change
-two-phase `same_close`.
+Daily cash accounts now resize target buys by default at both `next_open`
+and `next_close`. The Bar gateway fills the largest affordable whole-lot
+quantity, including execution fees, and cancels the remainder. If less than
+one lot fits it cancels the order. A cancelled order can have a nonzero
+`filled_quantity`. The order table records the reason and the warning log
+includes the account, order, symbol, requested quantity and filled quantity.
+Set `resize_cash_buys: false` to restore whole-order cancellation for
+independent purchases, including an initial buy without a sale. Linked
+rotation buys always use a capped quantity.
+
+Daily `next_open` defaults to `sell_then_buy`. Daily `next_close` defaults
+to `sell_and_buy`. Both accept either funding policy.
+
+- With `sell_then_buy`, a rotation may sell and buy multiple distinct
+  instruments. Each sale must fill in full at the same execution time.
+  Missing or partial sales cancel the dependent purchases. The account
+  combines confirmed net proceeds and free cash once, then allocates that
+  budget to buys in submission order. Same-event reuse of sale proceeds is
+  a simulation assumption. The run records the funding policy, resizing
+  option and whether same-open or same-close reuse was assumed.
+- With `sell_and_buy`, purchases share the cash available at submission
+  after reservations. Same-event sales cannot increase that budget.
+  Independent close purchases compete in submission order when their bars
+  arrive at the same time. Missing bars and pending cancellations keep their
+  reservations until confirmed. Concurrent timed releases and interleaved
+  symbols are unsupported when multiple close purchases compete.
+
+For example, to reuse sale proceeds at the following daily close, set the
+gateway's `fill_timing` to `next_close` and configure the account as follows.
 
 ```yaml
 accounts:
@@ -73,26 +92,12 @@ accounts:
     funding_policy: sell_then_buy
 ```
 
-To migrate an older daily next-open configuration and retain independent
-admission, set `funding_policy: sell_and_buy`. Purchases share the original
-available cash after reservations. An unaffordable opening purchase cancels
-in full even if a sale has just filled. Only these two values are valid.
-
-For funded daily `next_close` purchases, the gateway must support purchase
-review. Purchases share the cash available at submission after reservations.
-A sale at the same close cannot increase that budget. Purchases compete in
-submission order at the same timestamp, even if bars arrive in reverse order.
-The review includes execution fees and cancels an unaffordable purchase
-without resizing it. Concurrent timed releases and interleaved purchase
-symbols are unsupported when multiple buy symbols compete.
-Later buys in the same batch compete only when their execution bars reach
-the gateway at that time. Other batches, conditional orders, pending
-cancellations and orders without a matching bar keep their reservations.
-Reservations stay recorded until confirmation. If cash cannot cover the
-remaining reservations after processing reports, replay rolls back the day.
+Resizing requires gateway budget and purchase review support. Two-phase
+`same_close` is unchanged. If remaining reservations exceed cash after
+report processing, replay rolls back the day.
 
 Report checks for funded `next_close` cover ordinary fixed-quantity orders
-on the locked native GW/Bar 0.1.7 (`NaiveBarGateway`). The gateway must
+on the locked GW/Bar 0.1.10 (`NaiveBarGateway`). The gateway must
 invoke the bound callbacks. An approved purchase or a uniquely matched
 sell allocation requires a corresponding fill report. Ambiguous allocations
 and missing confirmations fail the day. Only confirmed fills enter the ledger.
@@ -335,7 +340,9 @@ How orders travel:
   `warnings` list identifies retained positions with `window_end_open_positions`. Legacy direct
   strategies also report `execution_source_continuity_unverified`: their inputs do not establish
   a trusted trading-source binding, so an underlying source switch may go undetected. Gateway
-  execution validation uses the trading input class, independently of the strategy signal clock;
+  execution validation uses the trading input class, independently of the strategy signal clock.
+  A legacy daily record establishes that class only through its configured, registered adapter
+  and an independent expected record matching the admitted revision and full requested coverage;
   an unsupported or unconfirmed `next_close` fails without a normal result summary. For minute
   futures weight execution, `--prepare-only` also validates gateway settings against admitted
   execution inputs before reporting success, even when `bar_class` is omitted. A replay
@@ -919,10 +926,10 @@ owner = open_order_owner(
 
 The policy computes decisions without receiving the mutable owner, ledger, execution algorithm,
 or gateway session. The owner retains all account, reservation, order, cancellation, stop, and
-publication authority. Default admission and review behavior is unchanged: funded targets trim
-to affordable whole units; an unaffordable pending buy is cancelled in full with
-`insufficient cash at execution`; affordable siblings remain; margin, leverage, lot, recheck,
-and suspended-basket semantics keep their existing rules.
+publication authority. Funded targets trim to affordable whole units.
+Without execution-time resizing, an unaffordable pending buy is cancelled in
+full with `insufficient cash at execution`. Affordable siblings remain.
+Margin, leverage, lot and suspended-basket checks still apply.
 
 When the gateway explicitly supports purchase review, funded buy orders are reviewed
 at execution using the actual price, quantity and fee, while other active orders retain
@@ -1116,13 +1123,10 @@ configured window. Opening fees contribute to `total_fees` once and are not char
 first window day. Execution-cost admission includes these actual pre-window review dates.
 Direct `DailySecurity` strategies with `next_close` are unsupported and rejected
 before replay. The owner reserves cash including estimated fees.
-Admission trims each target to affordable whole units. If an execution-day recheck finds a
-submitted buy order unaffordable at the latest execution price and fees, the owner cancels that
-whole order with reason `insufficient cash at execution`; it does not re-trim the order or cancel
-other affordable orders. Suspended or non-tradable members still skip the whole basket, separately
-from that cash cancellation; see the suspended-basket result note below.
-A gap that makes the outstanding purchase unaffordable cancels it before
-matching. A fresh decision uses actual holdings. Suspended sessions have no
+Admission trims each target to affordable whole units. At execution the daily
+cash policy above determines whether an unaffordable target buy is reduced or
+cancelled in full. Suspended or non-tradable members still skip the whole basket.
+A fresh decision uses actual holdings. Suspended sessions have no
 capacity. Fills debit or credit trade value and debit the reported fee once.
 The ledger shows cash, daily equity includes marked shares, and account
 availability excludes open buy reservations. There is no futures margin or

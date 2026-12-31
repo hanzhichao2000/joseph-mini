@@ -156,6 +156,7 @@ class FillAllocation:
         self._confirmed_count = 0
         self.available: dict[tuple[str, Direction], tuple[float, float]] = {}
         self.purchase_reviewer = None
+        self.purchase_budget: Callable[..., Any] | None = None
 
         self.close_order_resolver: Callable[[str, str, str, date], str | None] | None = None
         self.close_pending: tuple[str, str, str, str, Fraction] | None = None

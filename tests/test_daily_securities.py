@@ -481,7 +481,8 @@ def test_late_delivery_cannot_match_at_an_earlier_close(batch, tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("hold", [None, "daily", "sparse", "gap"])
-def test_multi_daily_funded_rotation(tmp_path, monkeypatch, hold):
+@pytest.mark.parametrize("resize", [None, False])
+def test_multi_daily_funded_rotation(tmp_path, monkeypatch, hold, resize):
     from test_batch_weights import trading_days
 
     build = env_builder(tmp_path, monkeypatch)
@@ -586,6 +587,8 @@ def test_multi_daily_funded_rotation(tmp_path, monkeypatch, hold):
             "params": {"participation": 1.0, "fill_timing": "next_close", "bar_class": "daily"},
         },
     )
+    if resize is False:
+        config["accounts"][0]["resize_cash_buys"] = False
     config["strategies"][0].update(klass="Rotation", params={"weight": 1})
     config["portfolios"][0]["klass"] = "EqualNotional"
     path.write_text(yaml.safe_dump(config))
@@ -611,8 +614,16 @@ def test_multi_daily_funded_rotation(tmp_path, monkeypatch, hold):
         ("2024-12-20", symbols[0], "SELL", 99, "CANCELLED", 40, "participation"),
         ("2024-12-23", symbols[0], "SELL", 59, "FILLED", 59, None),
     ]
-    # Every later leg either fills or is refused for cash at its own execution.
-    assert all(o[4] == "FILLED" or o[6] == "insufficient cash at execution" for o in orders[3:])
+    # Default sizing keeps affordable units; explicitly disabled retains the whole-order refusal.
+    if gap and resize is None:
+        partial = [o for o in orders[3:] if o[6] == "unaffordable remainder"]
+        assert partial == [
+            ("2024-12-24", symbols[1], "BUY", 58, "CANCELLED", 56, "unaffordable remainder")
+        ]
+        assert all(o[4] == "FILLED" or o in partial for o in orders[3:])
+    else:
+        assert all(o[4] == "FILLED" or o[6] == "insufficient cash at execution" for o in orders[3:])
+    assert min(row["balance_after"] for row in tables["ledger"].to_pylist()) >= 0
     last = orders[-1]
     assert last[1:3] == (symbols[1], "SELL") and last[4] == "FILLED" and last[3] == last[5]
 
@@ -1745,6 +1756,7 @@ def _build_controlled_manifest(
     status_error: str | None = None,
     open_offset: float = 0.0,
     daily_volume: float = 1_000_000.0,
+    extra_symbols: tuple[str, ...] = (),
 ):
     """Persist four controlled fixture roles through real DAL receipts and a pinned bundle.
 
@@ -1774,7 +1786,11 @@ def _build_controlled_manifest(
         "tradable",
     )
     spot_rows = []
-    for symbol, book in ((MS_SYMS[0], prices_a), (MS_SYMS[1], prices_b)):
+    for symbol, book in (
+        (MS_SYMS[0], prices_a),
+        (MS_SYMS[1], prices_b),
+        *((symbol, prices_a) for symbol in extra_symbols),
+    ):
         for day, close in book.items():
             ts = _ts(day.isoformat())
             row = {
