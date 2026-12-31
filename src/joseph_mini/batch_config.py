@@ -579,6 +579,7 @@ class AccountConfig(BaseModel):
     )
     leverage_limit: float | None = Field(default=None, gt=0, strict=True)
     lot_size: int | None = Field(default=None, gt=0, strict=True, exclude_if=_unset)
+    resize_cash_buys: bool = Field(default=True, strict=True, exclude_if=lambda v: v is True)
     funding_policy: Literal["sell_and_buy", "sell_then_buy"] | None = Field(
         default=None, exclude_if=_unset
     )

@@ -50,6 +50,8 @@ from joseph_mini.capabilities import (
     EXECUTION_TERMS,
     FUTURE_BAR,
     FUTURE_CONTRACT_CATALOG,
+    SPOT_BAR,
+    capability_descriptor,
     future_bar_minute_cell,
 )
 from joseph_mini.daily_securities import (
@@ -1414,6 +1416,96 @@ def _execution_input_binding(planner: Any) -> tuple[Any, ...]:
     return admitted_execution_binding(planner.inputs, capability, bar_class)
 
 
+def _verified_legacy_binding(
+    inputs: _WeightInputs, capability: str, bar_class: str, scoped: Any, admitted: Any
+) -> bool:
+    """Accept only the registered adapter and its independently pinned admitted record."""
+    from joseph_dal import resolve_expected_record
+
+    state = inputs.admission_state
+    source = getattr(scoped, "provider", None)
+    registration = getattr(source, "registration", None)
+    revision = getattr(scoped, "revision", None)
+    record = getattr(revision, "record", None)
+    if (
+        state is None
+        or source is None
+        or registration is None
+        or record is None
+        or bar_class != "daily"
+    ):
+        return False
+    try:
+        if (
+            capability_descriptor(capability).policy.receipt_role(record.capability_id)
+            != "legacy_daily"
+        ):
+            return False
+        provider_id = registration.provider_id
+        provider = registration.provider
+        configured = state.config.dal.sources[capability]
+        expected_path = state.config.dal.expected_records[capability]
+        pins = state.config.dal.revisions[capability]
+        marker = getattr(provider, "legacy_adapter", None)
+        if (
+            state.providers.get(provider_id) is not registration
+            or provider_id not in configured
+            or getattr(source, "offline", None) is not provider
+            or not isinstance(marker, dict)
+            or not isinstance(marker.get("id"), str)
+            or not marker["id"]
+            or marker != admitted.manifest.get("legacy_adapter")
+            or getattr(provider, "capability_id", None) != capability
+            or getattr(provider, "legacy_capability_id", None) != record.capability_id
+            or not source.compatible(revision)
+        ):
+            return False
+        expected = resolve_expected_record(
+            capability, expected_path, pins, configured, state.providers, base_dir=state.base_dir
+        )
+        return bool(record == expected)
+    except Exception:  # noqa: BLE001 - incomplete identity evidence fails closed
+        return False
+
+
+def collect_prepared_execution_inputs(
+    instance: Any,
+    admitted: Any,
+    state: AdmissionState,
+    daily: list[_WeightInputs],
+    minute: list[_WeightInputs],
+) -> None:
+    """Collect execution inputs needed to check a prepare-only report."""
+    declaration = instance.declaration
+    if declaration is None:
+        return
+    daily_security = instance.security is not None and declaration.clock == SPOT_BAR
+    minute_futures = (
+        instance.security is None
+        and not instance.daily_clock
+        and instance.settings.timing != "next_close"
+    )
+    if not daily_security and not minute_futures:
+        return
+    inputs = _WeightInputs(
+        admitted,
+        instance.strategy_cells,
+        instance.demands,
+        (),
+        state.windows,
+        minute_interval=instance.minute_interval,
+        admission_state=state,
+    )
+    (daily if daily_security else minute).append(inputs)
+
+
+def validate_prepared_daily_execution(config: Any, inputs: list[_WeightInputs]) -> None:
+    """Validate admitted security bars before reporting preparation complete."""
+    for item in inputs:
+        bar_class, _ = admitted_execution_binding(item, SPOT_BAR, "daily")
+        gateway_execution_params(config, bar_class, required=(SPOT_BAR,))
+
+
 def admitted_execution_binding(
     inputs: _WeightInputs, capability: str, bar_class: str
 ) -> tuple[str | None, int | None]:
@@ -1431,12 +1523,19 @@ def admitted_execution_binding(
     if admitted is None or getattr(admitted, "gaps", None):
         return None, None
     revisions = getattr(admitted, "revisions", ())
+    records = [getattr(getattr(item, "revision", item), "record", None) for item in revisions]
+    if any(getattr(record, "capability_id", None) != capability for record in records) and any(
+        record != records[0] for record in records[1:]
+    ):
+        return None, None
     covered = set()
     for scoped in revisions:
         revision = getattr(scoped, "revision", scoped)
         record = getattr(revision, "record", None)
         scope = getattr(scoped, "scope", ())
-        if getattr(record, "capability_id", None) != capability:
+        if getattr(record, "capability_id", None) != capability and not _verified_legacy_binding(
+            inputs, capability, bar_class, scoped, admitted
+        ):
             return None, None
         for cell in scope:
             if (

@@ -1171,6 +1171,8 @@ def replay_day(
                                 observe(bar)
             due = _gateway.due(batch_stamp) if _submissions is not None or _owner_wakeups else []
             moment_bars = list(moment.values())
+            basket_order = getattr(owner, "cash_basket_order", None)
+            purchases = basket_order() if _funded and callable(basket_order) else ()
             if _funded and _next_close:
                 pending = getattr(owner, "pending_funded_buy_symbols", None)
                 if not callable(pending):
@@ -1186,6 +1188,10 @@ def replay_day(
                             "cash next_close cannot order interleaved purchase symbols"
                         )
                     moment_bars.sort(key=lambda bar: buy_priority.get(bar.symbol, len(submitted)))
+            if purchases:
+                # All sales must settle before purchases draw on this rotation's budget.
+                ranks = {symbol: i for i, symbol in enumerate(purchases)}
+                moment_bars.sort(key=lambda bar: ranks.get(bar.symbol, -1))
             steps: list[Bar | OrderCommand] = list(moment_bars)
             if due:
                 # A released order sees only the bars that opened before its submission;
@@ -1458,7 +1464,7 @@ def replay_day(
                     held_at_close = {
                         row.symbol: float(row.current_long) for row in owner.snapshot().positions
                     }
-                    prepare = getattr(owner, "prepare_linked_open", None)
+                    prepare = getattr(owner, "prepare_linked_cash", None)
                     if prepare is not None:
                         prepare(requests, held_at_close)
                     admitted = admit(
@@ -1719,9 +1725,12 @@ def replay_day(
             )
         ):
             raise ValueError("opening points require bound purchase review capability")
+        if _funded and getattr(owner, "requires_purchase_budget", False) and not enabled:
+            raise ValueError("cash resizing requires a bound purchase reviewer")
         context.purchase_review_enabled = enabled
         if enabled:
             allocation.purchase_reviewer = reviewer
+            allocation.purchase_budget = getattr(owner, "purchase_budget", None)
         if getattr(owner, "coherent_risk", False):
             if bind_batch_account is None:
                 raise ValueError("coherent risk requires an account binding")

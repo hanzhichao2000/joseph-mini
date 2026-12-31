@@ -480,6 +480,12 @@ class _CountingSession:
         bind = getattr(self._session, "bind_fill_economics", None)
         return bool(bind and bind(resolver))
 
+    def supports_purchase_budget(self) -> bool:
+        if self._risk_owner is not None:
+            self._check_thread()
+        check = getattr(self._session, "supports_purchase_budget", None)
+        return bool(callable(check) and check() is True)
+
     def supports_purchase_review(self) -> bool:
         if self._risk_owner is not None:
             self._check_thread()

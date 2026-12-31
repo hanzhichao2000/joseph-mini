@@ -205,11 +205,27 @@ def create_replay_engine(
 
         raise BatchError("sell_then_buy requires a verified daily execution class")
     is_daily_open = cash_next_open and execution_bar_class == "daily"
-    if policy == "sell_then_buy" and not is_daily_open:
+    is_daily_close = (
+        funded_security
+        and execution_bar_class == "daily"
+        and params.get("fill_timing") == "next_close"
+    )
+    daily_cash = is_daily_open or is_daily_close
+    if policy == "sell_then_buy" and not daily_cash:
         from joseph_mini.batch_providers import BatchError
 
-        raise BatchError("sell_then_buy requires daily next_open cash execution")
+        raise BatchError("sell_then_buy requires daily next_open or next_close cash execution")
     linked_open = is_daily_open and policy != "sell_and_buy"
+    linked_close = is_daily_close and policy == "sell_then_buy"
+    resize = daily_cash and account.resize_cash_buys
+    if (
+        not daily_cash
+        and "resize_cash_buys" in getattr(account, "model_fields_set", ())
+        and account.resize_cash_buys
+    ):
+        from joseph_mini.batch_providers import BatchError
+
+        raise BatchError("resize_cash_buys requires daily next_open or next_close cash execution")
     resolve_sessions = None
     if session_admission and config.trading_sessions is not None:
         from joseph_mini.batch_providers import BatchError
@@ -244,6 +260,21 @@ def create_replay_engine(
             raise BatchError("sell_then_buy requires linked-open gateway support")
         if config.order_owner != "mini-reference" or not review:
             raise BatchError("sell_then_buy requires order-owner integration and purchase review")
+    if resize or linked_close:
+        from joseph_mini.batch_providers import BatchError
+
+        supports_budget = getattr(session, "supports_purchase_budget", None)
+        supports_review = getattr(session, "supports_purchase_review", None)
+        if not (
+            config.order_owner == "mini-reference"
+            and callable(supports_budget)
+            and supports_budget() is True
+            and callable(supports_review)
+            and supports_review() is True
+        ):
+            raise BatchError(
+                "daily cash resizing requires gateway purchase budget and review support"
+            )
     engine = TradingDayEngine(
         account_id=getattr(account, "id", None),
         initial_capital=initial_capital,
@@ -263,11 +294,18 @@ def create_replay_engine(
     bind_account = getattr(getattr(engine, "order_owner", None), "bind_account", None)
     if callable(bind_account):
         bind_account(account.id)
-    if linked_open:
-        configure = getattr(engine.order_owner, "enable_linked_open", None)
+    if linked_open or linked_close:
+        configure = getattr(engine.order_owner, "enable_linked_cash", None)
         if not callable(configure):
             raise BatchError("sell_then_buy requires a linked order owner")
         configure(account.id)
+    if resize:
+        resize_buys = getattr(engine.order_owner, "enable_cash_resize", None)
+        if not callable(resize_buys):
+            from joseph_mini.batch_providers import BatchError
+
+            raise BatchError("resize_cash_buys requires purchase budget support")
+        resize_buys()
     return engine, multiplier, margin_rates
 
 

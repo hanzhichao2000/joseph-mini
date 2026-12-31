@@ -206,7 +206,10 @@ def test_same_close_and_explicit_historical_do_not_require_linked_capability(mon
     monkeypatch.setattr(replay, "TradingDayEngine", lambda **kw: kw)
     for timing, policy in (("same_close", None), ("next_open", "sell_and_buy")):
         account = AccountConfig(
-            id="demo", initial_capital=100000, **({"funding_policy": policy} if policy else {})
+            id="demo",
+            initial_capital=100000,
+            resize_cash_buys=False,
+            **({"funding_policy": policy} if policy else {}),
         )
         monkeypatch.setattr(
             replay,
@@ -261,6 +264,8 @@ STRATEGIES["Rotate"] = Rotate
     config["accounts"][0]["lot_size"] = 1
     if policy is not None:
         config["accounts"][0]["funding_policy"] = policy
+    if policy == "sell_and_buy":
+        config["accounts"][0]["resize_cash_buys"] = False
     config.update(
         portfolios=[{"id": "p", "klass": "Equal", "params": {"gross": gross}}],
         strategies=[strategy(klass="Rotate", params={}, signals=[], instruments=list(MS_SYMS))],
@@ -303,3 +308,209 @@ STRATEGIES["Rotate"] = Rotate
     for fill in tables["fills"].to_pylist():
         assert fill["fee"] == pytest.approx(fill["fill_price"] * fill["fill_quantity"] * 0.001)
     assert min(row["balance_after"] for row in tables["ledger"].to_pylist()) >= 0
+
+
+@pytest.mark.parametrize("timing", ["next_open", "next_close"])
+@pytest.mark.parametrize("blocked_sale", [False, True])
+def test_open_rotation_one_sale_funds_three_buys_once(
+    tmp_path, monkeypatch, caplog, timing, blocked_sale
+):
+    """A real batch may split one sale across purchases without spending it repeatedly."""
+    import sys
+
+    import test_daily_securities as fixtures
+    import yaml
+    from test_composed_decision import ROLES_MODULE, document, strategy
+
+    from joseph_mini.batch_cli import main
+    from joseph_mini.batch_results import read_results
+
+    symbols = ("NYSE_ARCA.A", "NYSE_ARCA.B", "NYSE_ARCA.C", "NYSE_ARCA.D")
+    # Extend the existing pinned DAL fixture with two additional securities.
+    monkeypatch.setattr(fixtures, "MS_SYMS", symbols)
+    path, _, _ = fixtures._build_controlled_manifest(
+        tmp_path,
+        monkeypatch,
+        open_offset=-0.05,
+        last_price=15.0,
+        extra_symbols=symbols[2:],
+    )
+    config = yaml.safe_load(path.read_text())
+    if blocked_sale:
+        # Simulate an exchange refusing the sale while retaining the real linked-order path.
+        from joseph_trading_gw_bar import BarGateway
+
+        original_match = BarGateway._match
+
+        def refuse_sale(self, command, bar):
+            if (
+                command.symbol == symbols[0]
+                and str(command.side) == "SELL"
+                and str(bar.trading_date) == "2025-01-09"
+            ):
+                yield self._cancel(command, self._match_clock(bar), "sale unavailable")
+            else:
+                yield from original_match(self, command, bar)
+
+        monkeypatch.setattr(BarGateway, "_match", refuse_sale)
+    module = (
+        ROLES_MODULE
+        + """
+class RotateMany(TestSelectAll):
+    def publish(self, signal, *, universe, strategy_id, granularity=None, as_of=None):
+        selected = universe[:1] if as_of.day < 8 else universe[1:]
+        return super().publish(signal, universe=selected, strategy_id=strategy_id, as_of=as_of)
+STRATEGIES["RotateMany"] = RotateMany
+"""
+    )
+    (tmp_path / "rotation_many_roles.py").write_text(module)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delattr(sys.modules["controlled_sec_manifest_plugin"], "FACTORS")
+    config["plugins"].append("rotation_many_roles")
+    doc = document()
+    config.update({key: doc[key] for key in ("decision_path", "mode", "timezone")})
+    config["accounts"][0].update(lot_size=100, funding_policy="sell_then_buy")
+    config.update(
+        portfolios=[{"id": "p", "klass": "Equal", "params": {"gross": 1.0}}],
+        strategies=[strategy(klass="RotateMany", params={}, signals=[], instruments=list(symbols))],
+        factors=[],
+        signal_generators=[],
+        trading_sessions={
+            "timezone": "America/New_York",
+            "windows": [{"start": "09:30", "end": "16:00"}],
+        },
+    )
+    config["trading_gateway"]["params"] = {
+        "fill_timing": timing,
+        "bar_class": "daily",
+        "commission_bp": 10,
+        "round_fees": False,
+    }
+    if timing == "next_close":
+        config["trading_gateway"]["params"]["participation"] = 1.0
+    path.write_text(yaml.safe_dump(config))
+    out = tmp_path / "out-many"
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(out)]) == 0
+    result = read_results(out)
+    tables = result.instances["decision"].tables
+    orders = tables["orders"].to_pylist()
+    fills = tables["fills"].to_pylist()
+    rotation = [r for r in orders if str(r["submitted_at"]).startswith("2025-01-08")]
+    sells = [r for r in rotation if r["side"] == "SELL"]
+    buys = [r for r in rotation if r["side"] == "BUY"]
+    assert len(sells) == 1 and len(buys) == 3
+    assert (sells[0]["filled_quantity"] == 0) if blocked_sale else (sells[0]["filled_quantity"] > 0)
+    assert all(r["filled_quantity"] % 100 == 0 for r in buys)
+    if blocked_sale:
+        assert all(r["filled_quantity"] == 0 for r in buys)
+        assert all(r["reason"] == "dependency unfilled" for r in buys)
+    else:
+        assert any(r["filled_quantity"] > 0 for r in buys)
+    assert any(r["filled_quantity"] < r["quantity"] for r in buys)
+    assert all(
+        f["fee"] == pytest.approx(f["fill_price"] * f["fill_quantity"] * 0.001) for f in fills
+    )
+    assert min(row["balance_after"] for row in tables["ledger"].to_pylist()) >= -1e-8
+    # The ledger, rather than each order's individual limit, proves combined affordability.
+    sale_fill = next((f for f in fills if f["order_id"] == sells[0]["order_id"]), None)
+    buy_fills = [f for f in fills if f["order_id"] in {b["order_id"] for b in buys}]
+    sale_net = (
+        (sale_fill["fill_price"] * sale_fill["fill_quantity"] - sale_fill["fee"])
+        if sale_fill
+        else 0.0
+    )
+    ledger = tables["ledger"].to_pylist()
+    if sale_fill:
+        sale_index = next(
+            i
+            for i, r in enumerate(ledger)
+            if r["source_id"] == sale_fill["fill_id"] and r["entry_type"] == "TRADE_VALUE"
+        )
+        assert sale_index > 0
+        cash_before = ledger[sale_index - 1]["balance_after"]
+    else:
+        # No sale proceeds exist; only the cash at the prior close can fund these orders.
+        cash_before = next(
+            r["cash"] for r in tables["daily"].to_pylist() if str(r["trading_date"]) == "2025-01-08"
+        )
+    assert (
+        sum(f["fill_price"] * f["fill_quantity"] + f["fee"] for f in buy_fills)
+        <= cash_before + sale_net + 1e-8
+    )
+    assert any(b.get("reason") or b["status"] == "CANCELLED" for b in buys)
+    assert any(
+        r.levelname in ("WARNING", "ERROR")
+        and any(
+            word in r.getMessage().lower()
+            for word in ("cash", "resiz", "reduc", "cancel", "budget")
+        )
+        for r in caplog.records
+    ), "cash-constrained resize or cancellation must be visible in logs"
+
+
+@pytest.mark.parametrize("resize", [None, False, True])
+def test_next_close_cash_resize_default_and_explicit_override(tmp_path, monkeypatch, resize):
+    import sys
+
+    import yaml
+    from test_composed_decision import ROLES_MODULE, document, strategy
+    from test_daily_securities import MS_SYMS, _build_controlled_manifest
+
+    from joseph_mini.batch_cli import main
+    from joseph_mini.batch_results import read_results
+
+    path, _, _ = _build_controlled_manifest(tmp_path, monkeypatch, last_price=15.0)
+    config = yaml.safe_load(path.read_text())
+    (tmp_path / "close_rotation_roles.py").write_text(
+        ROLES_MODULE
+        + """
+class RotateClose(TestSelectAll):
+    def publish(self, signal, *, universe, strategy_id, granularity=None, as_of=None):
+        selected = universe[0 if as_of.day < 8 else 1]
+        return super().publish(signal, universe=[selected], strategy_id=strategy_id, as_of=as_of)
+STRATEGIES["RotateClose"] = RotateClose
+"""
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delattr(sys.modules["controlled_sec_manifest_plugin"], "FACTORS")
+    config["plugins"].append("close_rotation_roles")
+    doc = document()
+    config.update({key: doc[key] for key in ("decision_path", "mode", "timezone")})
+    config["accounts"][0]["lot_size"] = 100
+    if resize is not None:
+        config["accounts"][0]["resize_cash_buys"] = resize
+    config.update(
+        portfolios=[{"id": "p", "klass": "Equal", "params": {"gross": 0.97}}],
+        strategies=[
+            strategy(klass="RotateClose", params={}, signals=[], instruments=list(MS_SYMS))
+        ],
+        factors=[],
+        signal_generators=[],
+        trading_sessions={
+            "timezone": "America/New_York",
+            "windows": [{"start": "09:30", "end": "16:00"}],
+        },
+    )
+    config["trading_gateway"]["params"] = {
+        "fill_timing": "next_close",
+        "bar_class": "daily",
+        "participation": 1.0,
+        "commission_bp": 10,
+        "round_fees": False,
+    }
+    path.write_text(yaml.safe_dump(config))
+    out = tmp_path / "out-close"
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(out)]) == 0
+    result = read_results(out)
+    assert result.run["strategies"][0]["identity"]["funding_policy"] == "sell_and_buy"
+    tables = result.instances["decision"].tables
+    orders = tables["orders"].to_pylist()
+    buy = next(o for o in orders if o["symbol"] == MS_SYMS[1] and o["side"] == "BUY")
+    if resize is not False:
+        assert 0 < buy["filled_quantity"] < buy["quantity"]
+        assert buy["filled_quantity"] % 100 == 0
+    else:
+        assert buy["filled_quantity"] == 0
+    assert min(row["balance_after"] for row in tables["ledger"].to_pylist()) >= -1e-8
+    for fill in tables["fills"].to_pylist():
+        assert fill["fee"] == pytest.approx(fill["fill_price"] * fill["fill_quantity"] * 0.001)
