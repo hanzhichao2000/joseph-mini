@@ -390,7 +390,7 @@ def test_execute_is_injected_and_markdown_shows_the_executed_instance(tmp_path: 
     bundle_path = tmp_path / "bundle.json"
     bundle_path.write_text(json.dumps(BUNDLE), encoding="utf-8")
     runner = rg.Runner(rg.load_spec(spec_dir), BUNDLE, "futures", registry=rg.default_registry())
-    for chapter in runner.plan_.chapters:
+    for chapter in runner.plan.chapters:
         runner.show(chapter.id, [runner.metric(m) for m in chapter.metrics])
     instance = runner.instance()
     source = report_emit.notebook(runner, spec_dir=str(spec_dir), bundle_path=str(bundle_path))
@@ -423,11 +423,11 @@ def test_execute_is_injected_and_markdown_shows_the_executed_instance(tmp_path: 
 
 def test_regenerate_reports_table_diff_and_definition_change(tmp_path: Path) -> None:
     first = _runner(tmp_path)
-    for chapter in first.plan_.chapters:
+    for chapter in first.plan.chapters:
         first.show(chapter.id, [first.metric(m) for m in chapter.metrics])
     before = first.instance()
     same = _runner(tmp_path / "same")
-    for chapter in same.plan_.chapters:
+    for chapter in same.plan.chapters:
         same.show(chapter.id, [same.metric(m) for m in chapter.metrics])
     record = rg.regenerate(
         before, same.instance(), previous_spec=first.spec, current_spec=same.spec
@@ -436,7 +436,7 @@ def test_regenerate_reports_table_diff_and_definition_change(tmp_path: Path) -> 
     changed_spec = rg.load_spec(_spec(tmp_path / "changed", dictionary_version="0.2.0"))
     changed_spec["metric_dictionary"]["cagr"]["annualization"] = "trading-day years"
     after = rg.Runner(changed_spec, BUNDLE, "futures", registry=rg.default_registry())
-    for chapter in after.plan_.chapters:
+    for chapter in after.plan.chapters:
         after.show(chapter.id, [after.metric(m) for m in chapter.metrics])
     record = rg.regenerate(
         before, after.instance(), previous_spec=first.spec, current_spec=changed_spec
@@ -456,7 +456,7 @@ def test_regenerate_reports_table_diff_and_definition_change(tmp_path: Path) -> 
         "futures",
         registry=rg.default_registry(),
     )
-    for chapter in moved.plan_.chapters:
+    for chapter in moved.plan.chapters:
         moved.show(chapter.id, [moved.metric(m) for m in chapter.metrics])
     record = rg.regenerate(
         before, moved.instance(), previous_spec=first.spec, current_spec=first.spec
@@ -465,3 +465,88 @@ def test_regenerate_reports_table_diff_and_definition_change(tmp_path: Path) -> 
         "overview": {"added": [], "removed": [], "changed": ["cagr", "total_return"]}
     }
     assert record["definition_change"] is None
+
+
+def test_non_finite_values_become_null_with_nan_rule_and_compare_equal(tmp_path: Path) -> None:
+    flat = {**BUNDLE, "layers": {"charged": {"2020-01-01": 1.0, "2020-01-02": 1.0}}}
+    runner = rg.Runner(
+        rg.load_spec(_spec(tmp_path)), flat, "futures", registry=rg.default_registry()
+    )
+    spec = runner.spec
+    spec["metric_dictionary"]["sharpe"] = {
+        **spec["metric_dictionary"]["cagr"],
+        "nan_rule": "NaN when vol <= 1e-12",
+        "source": {
+            "package": "joseph_mini.experimental",
+            "component": "strategy_evaluation.evaluate_nav",
+            "field": "sharpe",
+        },
+    }
+    row = runner.metric("sharpe")
+    assert (
+        row["status"] == "ok"
+        and row["value"] is None
+        and row["nan_rule"] == "NaN when vol <= 1e-12"
+    )
+    runner.show("overview", [row])
+    again = rg.Runner(spec, flat, "futures", registry=rg.default_registry())
+    again.show("overview", [again.metric("sharpe")])
+    record = rg.regenerate(
+        runner.instance(), again.instance(), previous_spec=spec, current_spec=spec
+    )
+    assert record["tables_equal"] and record["table_diff"] == {}
+    json.dumps(runner.instance(), allow_nan=False)  # strict JSON: no bare NaN
+    nan_bundle = {**BUNDLE, "layers": {"charged": {"2020-01-01": float("nan")}}}
+    with pytest.raises(ValueError, match="strict JSON"):
+        rg.Runner(spec, nan_bundle, "futures", registry={})
+
+
+def test_missing_layer_and_duplicate_chapters_are_named(tmp_path: Path) -> None:
+    spec = rg.load_spec(_spec(tmp_path))
+    runner = rg.Runner(spec, {**BUNDLE, "layers": {}}, "futures", registry=rg.default_registry())
+    with pytest.raises(ValueError, match="no 'charged' layer for metric 'cagr'"):
+        runner.metric("cagr")
+    duplicated = rg.load_spec(_spec(tmp_path / "dup"))
+    duplicated["chapters"].append(dict(duplicated["chapters"][0]))
+    with pytest.raises(ValueError, match="more than once"):
+        rg.plan(duplicated, "futures")
+
+
+def test_check_cells_rejects_reshaping_and_non_literal_arguments() -> None:
+    bad = [
+        'RUN.show("a", [r for r in rows])',
+        'RUN.show("a", {r["metric"]: r for r in rows})',
+        "x = []",
+        'RUN.show("a", other)',
+        "RUN.metric(name)",
+        'RUN.show("a", rows, extra=True)',
+        'rows.append(RUN.metric("cagr"))\nRUN.show("a", rows)\nRUN.show("a", rows)',
+    ][:6]
+    for cell in bad:
+        assert rg.check_cells([cell], kind="chapter") != [], cell
+    assert rg.check_cells(['rows = []\nRUN.show("a", rows)'], kind="chapter") == []
+
+
+def test_instance_from_executed_reads_execute_result_and_skips_bad_json() -> None:
+    instance = {"kind": "report_instance", "tables": {}}
+    executed = {
+        "cells": [
+            {
+                "cell_type": "code",
+                "outputs": [
+                    {
+                        "output_type": "stream",
+                        "name": "stdout",
+                        "text": ['{"kind": "report_instance", '],
+                    },
+                    {
+                        "output_type": "execute_result",
+                        "data": {"text/plain": [json.dumps(instance)]},
+                    },
+                ],
+            }
+        ]
+    }
+    assert report_emit.instance_from_executed(executed) == instance
+    with pytest.raises(ValueError, match="does not carry"):
+        report_emit.instance_from_executed({"cells": [{"cell_type": "code", "outputs": []}]})

@@ -14,13 +14,15 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ._canonical import canonical_json, value_for_json
+
 GENERATOR_VERSION = "0.1.0"
-LAYERS = ("factor", "ideal", "scenario", "charged", "meta")
 DATA_PACKAGES = ("run_bundle", "spec")
 PREDECLARATIONS = ("splits", "variants", "benchmarks", "scenarios", "stop_conditions")
 INPUT_CLASSES = ("real_public", "real_private")
@@ -30,14 +32,16 @@ Component = Callable[..., Mapping[str, Any]]
 Registry = Mapping[str, Component]
 
 
-def canonical_json(value: Any) -> str:
-    return json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
-    )
-
-
 def digest(value: Any) -> str:
+    """SHA-256 over the experimental canonical JSON (strict: non-finite floats are refused)."""
     return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def _finite(value: Any) -> Any:
+    """Map non-finite floats to None so rows compare equal and stay valid JSON."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
 
 
 @dataclass(frozen=True)
@@ -115,6 +119,10 @@ def _check_planning_needs(spec: Mapping[str, Any], profile_id: str) -> None:
             raise ValueError(f"spec lacks '{key}'")
     if profile_id not in spec["profiles"]:
         raise ValueError(f"unknown profile '{profile_id}'")
+    chapter_ids = [str(c["id"]) for c in spec["chapters"]]
+    duplicates = sorted({c for c in chapter_ids if chapter_ids.count(c) > 1})
+    if duplicates:
+        raise ValueError(f"spec declares chapters more than once: {duplicates}")
     visibility = spec["visibility"]
     if visibility not in ("private", "public"):
         raise ValueError(f"unknown visibility '{visibility}'")
@@ -185,6 +193,10 @@ def check_bundle(bundle: Mapping[str, Any]) -> None:
         raise ValueError(
             f"run bundle input_class must be one of {INPUT_CLASSES}; got {input_class!r}"
         )
+    try:
+        value_for_json(bundle)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"run bundle is not strict JSON: {error}") from None
 
 
 def default_registry() -> dict[str, Component]:
@@ -224,14 +236,14 @@ class Runner:
     bundle: Mapping[str, Any]
     profile_id: str
     registry: Registry
-    plan_: Plan = field(init=False)
+    plan: Plan = field(init=False)
     tables: dict[str, list[dict[str, Any]]] = field(init=False, default_factory=dict)
     gaps: list[dict[str, str]] = field(init=False, default_factory=list)
 
     def __post_init__(self) -> None:
         check_bundle(self.bundle)
-        self.plan_ = plan(self.spec, self.profile_id)
-        for chapter_id, reason in self.plan_.na.items():
+        self.plan = plan(self.spec, self.profile_id)
+        for chapter_id, reason in self.plan.na.items():
             self.gaps.append({"kind": "na", "item": chapter_id, "reason": reason})
 
     def metric(self, name: str) -> dict[str, Any]:
@@ -261,15 +273,20 @@ class Runner:
                 raise ValueError(f"no component registered for {package}.{component}")
             layer = entry["layer"]
             nav = (self.bundle.get("layers") or {}).get(layer)
+            if nav is None:
+                raise ValueError(f"run bundle carries no '{layer}' layer for metric '{name}'")
             value = fn(nav=nav)[field_name]
-        return {**base, "status": "ok", "value": value, "unit": entry["unit"]}
+        row = {**base, "status": "ok", "value": _finite(value), "unit": entry["unit"]}
+        if isinstance(value, float) and not math.isfinite(value):
+            row["nan_rule"] = str(entry.get("nan_rule", ""))
+        return row
 
     def show(self, chapter_id: str, rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         self.tables[chapter_id] = [dict(r) for r in rows]
         return self.tables[chapter_id]
 
     def na(self, chapter_id: str) -> dict[str, str]:
-        reason = self.plan_.na.get(chapter_id)
+        reason = self.plan.na.get(chapter_id)
         if reason is None:
             raise ValueError(f"chapter '{chapter_id}' is not N/A for profile '{self.profile_id}'")
         return {"chapter": chapter_id, "reason": reason}
@@ -302,17 +319,17 @@ class Runner:
             "kind": "report_instance",
             "stamps": self.stamps(),
             "profile": {
-                "id": self.plan_.profile.id,
-                "title": self.plan_.profile.title,
-                "instrument": self.plan_.profile.instrument,
-                "fee_model": dict(self.plan_.profile.fee_model),
-                "settlement": self.plan_.profile.settlement,
-                "t_plus_n": self.plan_.profile.t_plus_n,
-                "benchmark": dict(self.plan_.profile.benchmark),
-                "roll_method": self.plan_.profile.roll_method,
+                "id": self.plan.profile.id,
+                "title": self.plan.profile.title,
+                "instrument": self.plan.profile.instrument,
+                "fee_model": dict(self.plan.profile.fee_model),
+                "settlement": self.plan.profile.settlement,
+                "t_plus_n": self.plan.profile.t_plus_n,
+                "benchmark": dict(self.plan.profile.benchmark),
+                "roll_method": self.plan.profile.roll_method,
             },
             "chapters": [
-                {"id": c.id, "title": c.title, "layer": c.layer} for c in self.plan_.chapters
+                {"id": c.id, "title": c.title, "layer": c.layer} for c in self.plan.chapters
             ],
             "tables": {k: list(v) for k, v in self.tables.items()},
             "gaps": list(self.gaps),
@@ -331,6 +348,10 @@ FORMULA_NODES = (
     ast.BoolOp,
     ast.IfExp,
     ast.Lambda,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
 )
 
 
@@ -372,12 +393,51 @@ def _run_call(stmt: ast.stmt) -> ast.Call | None:
     return None
 
 
+def _name_arg(call: ast.Call, index: int, name: str) -> bool:
+    arg = call.args[index] if len(call.args) > index else None
+    return isinstance(arg, ast.Name) and arg.id == name
+
+
+def _literal_arg(call: ast.Call, index: int) -> bool:
+    arg = call.args[index] if len(call.args) > index else None
+    return isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+
+
+def _well_formed(call: ast.Call) -> bool:
+    """``RUN.metric("<name>")``, ``RUN.na("<id>")`` or ``RUN.show("<id>", rows)`` with no keywords."""
+    func = call.func
+    if not (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "RUN"
+    ):
+        return False
+    if call.keywords:
+        return False
+    if func.attr in ("metric", "na"):
+        return len(call.args) == 1 and _literal_arg(call, 0)
+    if func.attr == "show":
+        return len(call.args) == 2 and _literal_arg(call, 0) and _name_arg(call, 1, "rows")
+    return False
+
+
 def _allowed_statement(stmt: ast.stmt, allowed_calls: Sequence[str]) -> list[str]:
-    if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.List) and not stmt.value.elts:
+    if (
+        isinstance(stmt, ast.Assign)
+        and isinstance(stmt.value, ast.List)
+        and not stmt.value.elts
+        and isinstance(stmt.targets[0], ast.Name)
+        and stmt.targets[0].id == "rows"
+    ):
         return []
     call = _run_call(stmt)
     func = call.func if call else None
-    if isinstance(func, ast.Attribute) and func.attr in allowed_calls:
+    if (
+        call is not None
+        and isinstance(func, ast.Attribute)
+        and func.attr in allowed_calls
+        and _well_formed(call)
+    ):
         return []
     return [f"statement {type(stmt).__name__} at line {stmt.lineno} is not a component call"]
 
@@ -430,7 +490,7 @@ def instance_cell() -> str:
 def chapter_cells(runner: Runner) -> list[str]:
     """One cell per planned chapter: an empty rows list, one ``RUN.metric`` call per metric, one ``RUN.show``."""
     cells: list[str] = []
-    for chapter in runner.plan_.chapters:
+    for chapter in runner.plan.chapters:
         lines = ["rows = []"]
         lines.extend(f'rows.append(RUN.metric("{name}"))' for name in chapter.metrics)
         lines.append(f'RUN.show("{chapter.id}", rows)')
