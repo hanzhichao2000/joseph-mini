@@ -56,8 +56,9 @@ from joseph_mini.as_of import (
 from joseph_mini.as_of import (
     validate_decision_rows as _validate_decision_rows,  # noqa: F401
 )
-from joseph_mini.batch_admission import (
+from joseph_mini.batch_admission import (  # noqa: F401 - re-export the report counter helper
     AdmissionState,
+    _merge_source_counters,
     resolve_authority_context,
 )
 from joseph_mini.batch_admission import (
@@ -84,7 +85,6 @@ from joseph_mini.batch_config import (
 from joseph_mini.batch_pin import _provenance
 from joseph_mini.batch_prepare import (
     _build_prepare_report,
-    _merge_source_counters,  # noqa: F401
     _pit_availability_summary,  # noqa: F401
 )
 from joseph_mini.batch_progress import Progress, ReplayProgress, report

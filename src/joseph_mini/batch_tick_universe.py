@@ -212,7 +212,7 @@ def admit_tick_universe(
     from joseph_dal import parse_selector
 
     from joseph_mini.batch import _merged_events, _read_provenance
-    from joseph_mini.batch_weight_replay import _admit_selector_inputs
+    from joseph_mini.batch_weight_replay import admit_selector_inputs
 
     profile = config.tick_replay
     assert profile is not None and profile.window_start is not None
@@ -339,7 +339,7 @@ def admit_tick_universe(
             sorted(d for d, row in calendar.items() if row.trading and previous <= d <= day)
         )
         schedule = {d: (row.trading, row.available_at) for d, row in calendar.items()}
-        plugin, inputs, settings, _ = _admit_selector_inputs(
+        plugin, inputs, settings, _ = admit_selector_inputs(
             prepared.selector,
             day=day,
             previous_day=previous,
