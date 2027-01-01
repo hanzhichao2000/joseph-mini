@@ -86,6 +86,10 @@ class _CountingSession:
         self._terminal_orders: set[str] = set()
         self._booked_prefix: tuple[tuple[str, str], ...] = ()
         self._booked_fills: set[str] = set()
+        self._reported_fills: set[str] = set()
+        self._booked_fill_order: tuple[str, ...] = ()
+        self._validated_owner_fills: tuple[str, ...] | None = None
+        self._validated_owner_prefix: tuple[tuple[str, str], ...] | None = None
         self._progress_known = False
         self.session_id = uuid4().hex
         self._checked_tick = False
@@ -95,6 +99,9 @@ class _CountingSession:
         self._risk_terms: Mapping[str, Any] | None = None
         self._fee_binding: FrozenFeeBinding | None = None
         self._checked_gateway_id: str | None = None
+        self._cancel_intent: tuple[str, datetime] | None = None
+        self._cancel_intent_sent = False
+        self._cancel_intent_attempted = False
         self._intent_command: OrderCommand | None = None
         self._intent_at: datetime | None = None
         self._intent_attempted = False
@@ -104,9 +111,36 @@ class _CountingSession:
         self._report_scope = False
         self._active_report_token: object | None = None
 
+    def begin_checked_cancel(self, order_id: str, at: datetime) -> None:
+        self._check_thread()
+        if (
+            not self._checked_tick
+            or self._risk_failed
+            or self._cancel_intent is not None
+            or self._intent_command is not None
+            or self._clock != at
+            or self._advanced_clock != at
+        ):
+            raise ValueError("checked cancellation intent is unavailable")
+        self._cancel_intent = (order_id, at)
+        self._cancel_intent_sent = False
+        self._cancel_intent_attempted = False
+
+    def end_checked_cancel(self) -> bool:
+        sent = self._cancel_intent_sent
+        self._cancel_intent = None
+        self._cancel_intent_sent = False
+        self._cancel_intent_attempted = False
+        return sent
+
     def begin_checked_intent(self, command: OrderCommand, at: datetime) -> None:
         self._check_thread()
-        if not self._checked_tick or self._intent_command is not None or self._risk_failed:
+        if (
+            not self._checked_tick
+            or self._intent_command is not None
+            or self._cancel_intent is not None
+            or self._risk_failed
+        ):
             raise ValueError("checked physical intent is unavailable")
         if command.order_id in self._used_checked_intents:
             self._risk_failed = True
@@ -202,13 +236,26 @@ class _CountingSession:
             not self._progress_known
             or not isinstance(prefix, tuple)
             or not isinstance(fills, tuple)
-            or len(set(fills)) != len(fills)
-            or prefix != tuple(self._delivered)
+            or len(self._delivered) != len(self._booked_prefix)
+            or not self._prefix_matches(prefix, self._booked_prefix)
         ):
             raise ValueError("owner report progress is not synchronized")
-        if tuple(prefix) != self._booked_prefix or set(fills) != self._booked_fills:
+        if not self._fills_match(fills, self._booked_fills):
             raise ValueError("host report progress is not synchronized")
         return self._booked_prefix
+
+    def _fills_match(self, reported: tuple[str, ...], booked: set[str]) -> bool:
+        if reported is self._validated_owner_fills and booked is self._booked_fills:
+            return True
+        identities = set(reported)
+        return len(identities) == len(reported) and identities == booked
+
+    def _prefix_matches(
+        self, reported: tuple[tuple[str, str], ...], delivered: tuple[tuple[str, str], ...]
+    ) -> bool:
+        return (
+            reported is self._validated_owner_prefix and delivered is self._booked_prefix
+        ) or reported == delivered
 
     def _owner_progress(self) -> Any:
         if self._reconciling:
@@ -223,7 +270,7 @@ class _CountingSession:
         if (
             self._risk_failed
             or not self._progress_known
-            or tuple(self._delivered) != self._booked_prefix
+            or len(self._delivered) != len(self._booked_prefix)
         ):
             return None
         return self._booked_prefix
@@ -235,7 +282,7 @@ class _CountingSession:
                 session_id=self.session_id,
                 thread_id=self._risk_thread,
                 checked_tick=self._checked_tick,
-                booked_fill_ids=tuple(sorted(self._booked_fills)),
+                booked_fill_ids=self._booked_fill_order,
                 watermark=self.projection_watermark(),
                 fee_revision=fee.revision if fee is not None else None,
                 fee_window_start=fee.window_start if fee is not None else None,
@@ -334,26 +381,41 @@ class _CountingSession:
             raise ValueError("checked gateway session has failed")
         self._check_thread()
         prefix, applied = self._owner_progress()
-        delivered = tuple(self._delivered)
+        # The delivery list only appends. A previously acknowledged prefix stays
+        # valid until the next delivery, even across a day's account rebinding.
+        delivered = (
+            self._booked_prefix
+            if len(self._delivered) == len(self._booked_prefix)
+            else tuple(self._delivered)
+        )
         if (
             not isinstance(prefix, tuple)
             or not isinstance(applied, tuple)
-            or len(set(applied)) != len(applied)
-            or prefix != delivered
+            or not self._prefix_matches(prefix, delivered)
         ):
             raise ValueError("owner report progress is not synchronized")
         if any(self._reports_by_id.get(report.report_id) != report for report in fills):
             raise ValueError("owner returned an undelivered or conflicting fill")
-        booked = self._booked_fills | {report.report_id for report in fills}
-        reported_fills = {r.report_id for r in self._reports_by_id.values() if r.kind == "fill"}
-        if booked != reported_fills or set(applied) != booked:
+        booked = self._booked_fills
+        if fills:
+            booked = booked | {report.report_id for report in fills}
+        if (
+            (not self._progress_known or bool(fills)) and booked != self._reported_fills
+        ) or not self._fills_match(applied, booked):
             raise ValueError("owner and host fill identities differ")
+        if booked is not self._booked_fills:
+            self._booked_fill_order = tuple(sorted(booked))
         self._booked_fills = booked
+        self._validated_owner_fills = applied if type(applied) is tuple else None
         self._booked_prefix = delivered
+        self._validated_owner_prefix = prefix if type(prefix) is tuple else None
         self._progress_known = True
         self._refresh_projection()
 
     def submit(self, command: OrderCommand) -> None:
+        if self._cancel_intent is not None:
+            self._risk_failed = True
+            raise ValueError("submission during checked cancellation")
         if self._risk_failed:
             raise ValueError("checked gateway session has failed")
         if (self._risk_required or self._checked_tick) and self._risk_owner is None:
@@ -391,6 +453,11 @@ class _CountingSession:
         submit_pair(sell, buy, **kwargs)
 
     def cancel(self, order_id: str) -> None:
+        if self._cancel_intent is not None:
+            if self._cancel_intent != (order_id, self._clock) or self._cancel_intent_attempted:
+                self._risk_failed = True
+                raise ValueError("cancellation does not match checked intent")
+            self._cancel_intent_attempted = True
         if self._checked_tick and self._risk_owner is None:
             raise ValueError("coherent risk binding is inactive")
         if self._risk_owner is not None:
@@ -429,6 +496,8 @@ class _CountingSession:
                             raise ValueError("reentrant gateway cancellation")
                     finally:
                         self._sending = False
+            if self._cancel_intent is not None:
+                self._cancel_intent_sent = True
             if self._risk_required:
                 self._cancel_requested.add(order_id)
         except BaseException:
@@ -612,6 +681,8 @@ class _CountingSession:
                             raise ValueError("conflicting terminal report")
                     if previous is None and report.kind in ("cancel", "reject"):
                         self._terminal_orders.add(report.order_id)
+                    if previous is None and report.kind == "fill":
+                        self._reported_fills.add(report.report_id)
                     self._reports_by_id[report.report_id] = report
                     self._delivered.append(report_prefix_entry(report))
                     self._progress_known = False
@@ -637,6 +708,22 @@ class _CountingSession:
             raise
         self._advanced_clock = at
         self._clock = at
+
+    def advance_before_checked(self, before: datetime) -> None:
+        """Release strictly earlier gateway events before the next Tick decision."""
+        if not self._checked_tick or self._checked_finished:
+            raise ValueError("checked tick session is not active")
+        self._check_thread()
+        try:
+            self.verify_checked_fees(before)
+            advance_before = getattr(self._session, "advance_before", None)
+            if not callable(advance_before):
+                raise TypeError("checked session lacks advance_before")
+            advance_before(before=before)
+            self.verify_checked_fees(before)
+        except BaseException:
+            self._risk_failed = True
+            raise
 
     def finish_checked(self, at: datetime) -> None:
         if not self._checked_tick or self._checked_finished or self._advanced_clock != at:

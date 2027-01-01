@@ -53,6 +53,24 @@ _PUBLIC_EXECUTION_PARAMS = frozenset(
 )
 _ABSOLUTE_PATH = re.compile(r"""(?<![\w/])/[^\s"'<>|,;\][{}()]+""")
 _SCHEMAS = {
+    "tick_decisions": pa.schema(
+        [
+            pa.field("trading_date", pa.date32(), nullable=False),
+            pa.field("symbol", pa.string(), nullable=False),
+            pa.field("sequence", pa.int64(), nullable=False),
+            pa.field("event_ns", pa.int64(), nullable=False),
+            pa.field("received_ns", pa.int64(), nullable=False),
+            pa.field("available_ns", pa.int64(), nullable=False),
+            pa.field("visible_ns", pa.int64(), nullable=False),
+            pa.field("model_identity", pa.string()),
+            pa.field("prediction", pa.float64()),
+            pa.field("reason", pa.string(), nullable=False),
+            pa.field("order_ids", pa.list_(pa.string()), nullable=False),
+            pa.field("risk_funds_exact", pa.string(), nullable=False),
+            pa.field("margin_max_exact", pa.string(), nullable=False),
+            pa.field("risk_level", pa.string()),
+        ]
+    ),
     "daily": pa.schema(
         [
             pa.field("trading_date", pa.date32(), nullable=False),
@@ -208,6 +226,41 @@ _SPLIT_SCHEMAS = {
     ),
 }
 
+_CLOCK_COLUMNS = frozenset({"timestamp", "submitted_at", "placed_at", "filled_at"})
+
+
+def _nanosecond_schema(schema: pa.Schema) -> pa.Schema:
+    return pa.schema(
+        [
+            pa.field(field.name, pa.int64(), nullable=field.nullable, metadata=field.metadata)
+            if field.name in _CLOCK_COLUMNS
+            else field
+            for field in schema
+        ],
+        metadata=schema.metadata,
+    )
+
+
+def _nanosecond_rows(rows: list[dict[str, Any]], schema: pa.Schema) -> None:
+    from importlib import import_module
+
+    exact = None
+    for row in rows:
+        for column in schema:
+            if column.name in _CLOCK_COLUMNS and row[column.name] is not None:
+                value = row[column.name]
+                if (
+                    not isinstance(value, str)
+                    or re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}\+00:00", value) is None
+                ):
+                    raise ValueError("nanosecond result is missing exact clock precision")
+                if exact is None:
+                    try:
+                        exact = import_module("joseph_api.clock").EpochNanosecond
+                    except ImportError:
+                        raise ValueError("nanosecond API clock support is unavailable") from None
+                row[column.name] = exact.parse(value).epoch_ns
+
 
 @dataclass(frozen=True)
 class BatchInstanceResult:
@@ -235,6 +288,7 @@ class BatchInstanceResult:
     warnings: list[dict[str, Any]] = field(default_factory=list)
     timers: list[dict[str, Any]] = field(default_factory=list)
     source: ReplaySource | None = field(default=None, repr=False, compare=False)
+    tick_decisions: list[dict[str, Any]] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -284,6 +338,9 @@ class _Manifest(BaseModel):
     run: str | None = None
     runtime: dict[str, str] | None = None
     clock_admission: Literal["verified", "skipped"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    clock_format: Literal["epoch_ns_v1"] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
 
@@ -495,7 +552,11 @@ def _corporate_actions_json(day: date, actions: Any) -> str | None:
 
 
 def _files(
-    instance_id: str, trace: bool, split_trace: bool = False, sizing: bool = False
+    instance_id: str,
+    trace: bool,
+    split_trace: bool = False,
+    sizing: bool = False,
+    tick_decisions: bool = False,
 ) -> dict[str, str]:
     return {
         "summary": f"{instance_id}/summary.json",
@@ -505,6 +566,7 @@ def _files(
             + (_TRACE_TABLES if trace else ())
             + (tuple(_SPLIT_SCHEMAS) if split_trace else ())
             + (("sizing",) if sizing else ())
+            + (("tick_decisions",) if tick_decisions else ())
         },
     }
 
@@ -627,6 +689,8 @@ def _instance_rows(instance: BatchInstanceResult, trace: bool) -> dict[str, list
     rows: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
     if trace:
         rows["sizing"] = []
+    if trace and instance.tick_decisions is not None:
+        rows["tick_decisions"] = instance.tick_decisions
     if instance.split_trace:
         rows["logical_orders"] = [asdict(item) for item in instance.logical_orders]
         rows["remainders"] = [asdict(item) for item in instance.remainders]
@@ -1177,6 +1241,16 @@ def _compose_results(
         raise ValueError("invalid batch result interval")
     trace = date_source is not None
     format_version: Literal["v1", "v3"] = "v3" if trace else "v1"
+    profile = (
+        configuration.get("tick_replay")
+        if isinstance(configuration, Mapping)
+        else getattr(configuration, "tick_replay", None)
+    )
+    resolution = (
+        profile.get("resolution")
+        if isinstance(profile, Mapping)
+        else getattr(profile, "resolution", None)
+    )
     manifest = _Manifest(
         format_version=format_version,
         status="complete",
@@ -1185,6 +1259,7 @@ def _compose_results(
         date_source=date_source if trace else None,
         run=_RUN if trace else None,
         runtime=runtime_config,
+        clock_format="epoch_ns_v1" if resolution == "nanosecond" else None,
         clock_admission=(
             None
             if (
@@ -1207,6 +1282,7 @@ def _compose_results(
                         trace,
                         instance.split_trace,
                         trace and _has_sizing(instance),
+                        trace and instance.tick_decisions is not None,
                     ),
                     "decisions_recorded": instance.decisions_recorded if trace else None,
                 }
@@ -1320,6 +1396,9 @@ def _compose_results(
                 schema = _SPLIT_ORDERS_SCHEMA
             if name not in registration.files:
                 continue
+            if manifest.clock_format == "epoch_ns_v1":
+                _nanosecond_rows(rows[name], schema)
+                schema = _nanosecond_schema(schema)
             tables[name] = pa.Table.from_pylist(rows[name], schema=schema)
         if instance.source is not None:
             expected_tables = tables.copy()
@@ -1532,9 +1611,14 @@ def read_results(path: Path) -> PublishedBatch:
             raise ValueError("invalid legacy batch instance ID")
         split_trace = "logical_orders" in instance.files or "remainders" in instance.files
         sizing = "sizing" in instance.files
+        tick_decisions = "tick_decisions" in instance.files
         if sizing and not trace:
             raise ValueError("sizing trace requires format_version v2 or v3")
-        if instance.files != _files(instance_id, trace, split_trace, sizing):
+        if tick_decisions and (
+            manifest.format_version != "v3" or manifest.clock_format != "epoch_ns_v1"
+        ):
+            raise ValueError("tick decisions require the nanosecond result format")
+        if instance.files != _files(instance_id, trace, split_trace, sizing, tick_decisions):
             raise ValueError("invalid batch instance ID or result paths")
         if (path / instance_id).is_symlink():
             raise ValueError(f"invalid batch instance directory: {instance_id}")
@@ -1566,6 +1650,8 @@ def read_results(path: Path) -> PublishedBatch:
                 schema = _SPLIT_ORDERS_SCHEMA
             if name not in instance.files:
                 continue
+            if manifest.clock_format == "epoch_ns_v1":
+                schema = _nanosecond_schema(schema)
             with pq.ParquetFile(_required_file(path / instance.files[name])) as file:
                 table = file.read()
             if not table.schema.equals(schema):

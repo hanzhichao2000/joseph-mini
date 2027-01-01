@@ -30,6 +30,11 @@ class IntradayVisibleFill:
 class IntradayVisibleSnapshot:
     account: BatchRiskProjection
     fills: tuple[IntradayVisibleFill, ...]
+    refusals: tuple[tuple[str, str], ...] = ()
+    active_orders: tuple[tuple[Any, ...], ...] = ()
+    cancellation_refusals: tuple[tuple[str, str], ...] = ()
+    active_orders_available: bool = False
+    margin_usage: Any = None
 
 
 class IntradayReplayPort:
@@ -48,6 +53,15 @@ class IntradayReplayPort:
         step: Callable[[datetime], None],
         finish: Callable[[datetime], None],
         snapshot: Callable[[datetime], IntradayVisibleSnapshot],
+        cancel: Callable[[str, datetime], None] | None = None,
+        advance_before: Callable[[datetime], None] | None = None,
+        update_mark_exact: Callable[[str, float, datetime, datetime, str | None], None]
+        | None = None,
+        plan_auto: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        classify_auto_refusal: Callable[[str], str] | None = None,
+        record_auto_refusal: Callable[[str, str], None] | None = None,
+        reject_physical: Callable[[PhysicalOrder, str], AdmissionResult] | None = None,
+        trading_day: date | None = None,
     ) -> None:
         self._start = start
         self._end = end
@@ -59,6 +73,14 @@ class IntradayReplayPort:
         self._step = step
         self._finish = finish
         self._snapshot = snapshot
+        self._cancel = cancel
+        self._advance_before = advance_before
+        self._plan_auto = plan_auto
+        self._classify_auto_refusal = classify_auto_refusal
+        self._record_auto_refusal = record_auto_refusal
+        self._reject_physical = reject_physical
+        self._trading_day = trading_day
+        self._update_mark_exact = update_mark_exact
         self._clock: datetime | None = None
         self._stepped: datetime | None = None
         self._advanced = False
@@ -110,8 +132,21 @@ class IntradayReplayPort:
         self._invoke(self._advance, until)
         self._advanced = True
 
+    def advance_before(self, before: datetime) -> None:
+        """Advance the gateway strictly before a newly opened clock group."""
+        self._check(before, before_step=True)
+        if self._advanced or self._event_ready or self._advance_before is None:
+            self._abort("intraday advance_before is unavailable")
+        self._invoke(self._advance_before, before)
+
     def update_mark(
-        self, symbol: str, price: float, *, source_time: datetime, at: datetime
+        self,
+        symbol: str,
+        price: float,
+        *,
+        source_time: datetime,
+        at: datetime,
+        exact: str | None = None,
     ) -> None:
         self._check(at, before_step=True)
         if self._advanced or not self._event_ready:
@@ -132,7 +167,12 @@ class IntradayReplayPort:
             or source_time > at
         ):
             self._abort("mark source time is after its visibility")
-        self._invoke(self._update_mark, symbol, price, source_time, at)
+        if exact is not None:
+            if self._update_mark_exact is None:
+                self._abort("exact intraday mark is unavailable")
+            self._invoke(self._update_mark_exact, symbol, price, source_time, at, exact)
+        else:
+            self._invoke(self._update_mark, symbol, price, source_time, at)
         self._event_ready = False
         self._mark_visible = True
 
@@ -142,6 +182,64 @@ class IntradayReplayPort:
         if self._advanced or not self._mark_visible:
             self._abort("intraday snapshot requires a visible event mark")
         return cast(IntradayVisibleSnapshot, self._invoke(self._snapshot, at))
+
+    def auto_trading_day(self, at: datetime) -> date:
+        self._check(at, before_step=True)
+        if (
+            not self._advanced
+            or not self._reconciled_after_advance
+            or type(self._trading_day) is not date
+        ):
+            self._abort("automatic planning requires a trusted trading day")
+        return self._trading_day
+
+    def auto_snapshot(self, at: datetime) -> IntradayVisibleSnapshot:
+        """Host-only, reconciled state used to plan an automatic intent at dispatch."""
+        self._check(at, before_step=True)
+        if not self._advanced or not self._reconciled_after_advance:
+            self._abort("automatic planning requires group-end reconciliation")
+        return cast(IntradayVisibleSnapshot, self._invoke(self._snapshot, at))
+
+    def plan_automatic_offsets(self, request: dict[str, Any], *, at: datetime) -> dict[str, Any]:
+        self._check(at, before_step=True)
+        if not self._advanced or not self._reconciled_after_advance or self._plan_auto is None:
+            self._abort("automatic offset planner is unavailable")
+        return cast(dict[str, Any], self._invoke(self._plan_auto, request))
+
+    def classify_automatic_refusal(self, reason: str, *, at: datetime) -> str:
+        self._check(at, before_step=True)
+        if (
+            not self._advanced
+            or not self._reconciled_after_advance
+            or self._classify_auto_refusal is None
+        ):
+            self._abort("automatic refusal classification is unavailable")
+        result = self._invoke(self._classify_auto_refusal, reason)
+        if result not in ("risk_capacity", "other"):
+            self._abort("invalid automatic refusal classification")
+        return cast(str, result)
+
+    def reject_physical(
+        self, order: PhysicalOrder, reason: str, *, at: datetime
+    ) -> AdmissionResult:
+        self._check(at, before_step=True)
+        if (
+            not self._advanced
+            or not self._reconciled_after_advance
+            or self._reject_physical is None
+        ):
+            self._abort("physical limit refusal reporting is unavailable")
+        return cast(AdmissionResult, self._invoke(self._reject_physical, order, reason))
+
+    def record_auto_refusal(self, order_id: str, reason: str, *, at: datetime) -> None:
+        self._check(at, before_step=True)
+        if (
+            not self._advanced
+            or not self._reconciled_after_advance
+            or self._record_auto_refusal is None
+        ):
+            self._abort("automatic refusal reporting is unavailable")
+        self._invoke(self._record_auto_refusal, order_id, reason)
 
     def checkpoint_snapshot(self, at: datetime) -> IntradayVisibleSnapshot:
         """Host-only facts at the completed step, never a strategy decision view."""
@@ -170,6 +268,13 @@ class IntradayReplayPort:
         result: AdmissionResult = self._invoke(self._submit, order, at)
         self._reconciled_after_advance = False
         return result
+
+    def cancel(self, order_id: str, *, at: datetime) -> None:
+        self._check(at, before_step=True)
+        if not self._advanced or not self._reconciled_after_advance or self._cancel is None:
+            self._abort("intraday cancellation requires group-end reconciliation and owner support")
+        self._invoke(self._cancel, order_id, at)
+        self._reconciled_after_advance = False
 
     def step(self, at: datetime) -> None:
         self._check(at, before_step=True)

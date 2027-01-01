@@ -15,6 +15,7 @@ import heapq
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from importlib import import_module
 from types import MappingProxyType
 from typing import Generic, Literal, TypeVar
 
@@ -56,8 +57,15 @@ class RunClockQueue(Generic[PayloadT]):
     """
 
     def __init__(self, *, watermarked: bool = False, precision: str = "microsecond") -> None:
-        if precision != "microsecond":
-            raise RunClockError(f"run clock supports microsecond precision, not {precision!r}")
+        if precision not in ("microsecond", "nanosecond"):
+            raise RunClockError(f"unsupported run clock precision {precision!r}")
+        self._exact_clock: type[datetime] | None = None
+        if precision == "nanosecond":
+            try:
+                EpochNanosecond = import_module("joseph_api.clock").EpochNanosecond
+            except ImportError:
+                raise RunClockError("nanosecond clock support is unavailable") from None
+            self._exact_clock = EpochNanosecond
         self._heap: list[tuple[tuple[datetime, int, int], ScheduledEvent[PayloadT]]] = []
         self._keys: set[tuple[datetime, int, int]] = set()
         self._clock: datetime | None = None
@@ -95,6 +103,8 @@ class RunClockQueue(Generic[PayloadT]):
         self._check_running()
         if not self._watermarked:
             raise RunClockError("advance_watermark requires a watermarked queue")
+        if self._exact_clock is not None and not isinstance(clock, self._exact_clock):
+            raise RunClockError("nanosecond watermark requires an exact epoch clock")
         if self._input_closed:
             raise RunClockError("input is closed")
         if self._watermark is not None and clock < self._watermark:
@@ -120,9 +130,26 @@ class RunClockQueue(Generic[PayloadT]):
         source_sequence: int,
         payload: PayloadT,
     ) -> ScheduledEvent[PayloadT]:
+        return self._push(clock, category, source_sequence, payload, host_timer=False)
+
+    def _push_host_timer(self, clock: datetime, source_sequence: int, payload: PayloadT) -> None:
+        """Schedule host-owned work without changing the closed market input."""
+        self._push(clock, "timer", source_sequence, payload, host_timer=True)
+
+    def _push(
+        self,
+        clock: datetime,
+        category: EventCategory,
+        source_sequence: int,
+        payload: PayloadT,
+        *,
+        host_timer: bool,
+    ) -> ScheduledEvent[PayloadT]:
         self._check_running()
         if not isinstance(clock, datetime):
             raise RunClockError(f"event clock must be a datetime, got {clock!r}")
+        if self._exact_clock is not None and not isinstance(clock, self._exact_clock):
+            raise RunClockError("nanosecond event requires an exact epoch clock")
         if category not in CATEGORY_RANK:
             raise RunClockError(f"unknown event category {category!r}")
         if type(source_sequence) is not int or source_sequence < 0:
@@ -154,7 +181,7 @@ class RunClockQueue(Generic[PayloadT]):
                     f"timer event at {clock.isoformat()} after input closed is not after the "
                     f"run clock {self._clock.isoformat()}"
                 )
-        elif self._watermark is not None and clock <= self._watermark:
+        elif not host_timer and self._watermark is not None and clock <= self._watermark:
             raise RunClockError(
                 f"{category} event at {clock.isoformat()} is at or before the closed watermark "
                 f"{self._watermark.isoformat()}"
@@ -182,6 +209,40 @@ class RunClockQueue(Generic[PayloadT]):
         self._clock = event.clock
         return event
 
+    def _begin_native_drain(self) -> None:
+        """Reserve this queue for the native loop until its boundary completes."""
+        self._check_running()
+        if self._draining:
+            raise RunClockError("cannot drain while draining")
+        self._draining = True
+
+    def _native_pop(self) -> ScheduledEvent[PayloadT]:
+        self._check_running()
+        if not self._draining:
+            raise RunClockError("native drain is not active")
+        head = self.peek()
+        if head is None or not self._ready(head.clock):
+            raise RunClockError("native event bucket is not closed")
+        return self._pop()
+
+    def _native_close_ticks(self, clock: datetime) -> None:
+        self._check_running()
+        if not self._draining or self._clock != clock:
+            raise RunClockError("cannot close an inactive tick group")
+        self._ticks_closed = clock
+
+    def _native_step(self, clock: datetime) -> None:
+        self._check_running()
+        if not self._draining or self._clock != clock:
+            raise RunClockError("cannot step an inactive run clock")
+        self._stepped = clock
+
+    def _end_native_drain(self, *, failed: bool) -> None:
+        if self._draining:
+            if failed:
+                self._failure = "native tick driver failed"
+            self._draining = False
+
     def drain(
         self,
         on_event: Callable[[ScheduledEvent[PayloadT]], None],
@@ -206,6 +267,12 @@ class RunClockQueue(Generic[PayloadT]):
         Nested ``drain`` and ``pop`` calls are refused; valid ``push`` calls remain allowed.
         """
         self._check_running()
+        if (
+            self._exact_clock is not None
+            and until is not None
+            and not isinstance(until, self._exact_clock)
+        ):
+            raise RunClockError("nanosecond drain requires an exact epoch clock")
         if self._draining:
             raise RunClockError("cannot drain while draining")
         self._draining = True

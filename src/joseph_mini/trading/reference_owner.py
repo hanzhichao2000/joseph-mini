@@ -247,6 +247,12 @@ class MiniReferenceOrderOwner:
     features = ("bar",)
     admitted_gateways = ("NaiveBarGateway",)
 
+    @staticmethod
+    def plan_automatic_offsets(request: dict[str, Any]) -> dict[str, Any]:
+        from joseph_mini.oms.automatic_offsets import plan_automatic_offsets
+
+        return plan_automatic_offsets(request)
+
     def __init__(
         self,
         *,

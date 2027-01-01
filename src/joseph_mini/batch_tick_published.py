@@ -3,7 +3,7 @@
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from importlib import import_module
 from inspect import signature
 from itertools import groupby, pairwise
@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 from joseph_api import RevisionRecord
 from joseph_dal import AdmissionRequest, CoverageCell, admit_capabilities, resolve_expected_record
@@ -95,6 +96,8 @@ def admit_published_tick_window(
     days: tuple[PublishedTickDay, ...],
     encode: Callable[[Mapping[str, Any]], bytes],
     trading_day_at: Callable[..., date],
+    precision: str = "microsecond",
+    research_mode: str | None = None,
 ) -> tuple[Any, AdmittedTickMemory]:
     """Run one strict-local admission against the host's trusted provider class."""
     try:
@@ -109,7 +112,11 @@ def admit_published_tick_window(
 
         if not callable(open_checked_session):
             raise ValueError("checked tick session unavailable")  # noqa: TRY004
-        queue: Any = RunClockQueue(watermarked=True)
+        queue: Any = (
+            RunClockQueue(watermarked=True)
+            if precision == "microsecond"
+            else RunClockQueue(watermarked=True, precision=precision)
+        )
         callback = lambda *args: None
         signature(queue.drain).bind(
             callback, callback, until=None, before_event=callback, after_ticks=callback
@@ -122,6 +129,8 @@ def admit_published_tick_window(
         or not callable(encode)
         or not callable(trading_day_at)
         or not isinstance(capability, str)
+        or precision not in ("microsecond", "nanosecond")
+        or research_mode not in (None, "im-b")
         or not capability
         or type(days) is not tuple
         or not days
@@ -141,6 +150,10 @@ def admit_published_tick_window(
         )
     ):
         raise ValueError("invalid published tick day plan")
+    if precision == "nanosecond":
+        exact = import_module("joseph_api.clock").EpochNanosecond
+        if any(type(clock) is not exact for plan in days for clock in (plan.start, plan.end)):
+            raise ValueError("published tick day requires exact nanosecond boundaries")
     demand = frozenset(CoverageCell(capability, p.day, s) for p in days for s in p.symbols)
     if (
         request.read_policy != "strict_local"
@@ -189,6 +202,11 @@ def admit_published_tick_window(
         or set(registration.capabilities) != {capability}
     ):
         raise ValueError("published tick provider is not the trusted registered provider")
+    if (
+        precision == "nanosecond"
+        and getattr(trusted_provider, "checked_tick_ns_v1", None) is not True
+    ):
+        raise ValueError("published tick provider lacks nanosecond support")
     declaration = registration.capabilities[capability]
     if (
         declaration.capability_id != capability
@@ -273,17 +291,43 @@ def admit_published_tick_window(
     plans = {p.day: p for p in days}
     by_day: dict[date, dict[int, tuple[datetime, Mapping[str, Any]]]] = {p.day: {} for p in days}
     seen: set[CoverageCell] = set()
+    shanghai = ZoneInfo("Asia/Shanghai")
+    day_starts = (
+        {plan.day: datetime.combine(plan.day, time.min, shanghai) for plan in days}
+        if research_mode == "im-b"
+        else {}
+    )
     for stamp, item in result.iter_events(capability):
         if type(item) is not tuple or len(item) != 2:
             raise ValueError("published tick event lacks a bound coverage cell")
         cell, row = item
-        if not isinstance(cell, CoverageCell) or cell not in demand or not isinstance(row, Mapping):
+        if (
+            not isinstance(cell, CoverageCell)
+            or type(cell.day) is not date
+            or cell not in demand
+            or not isinstance(row, Mapping)
+        ):
             raise ValueError("published tick event has an invalid coverage cell")
         row = deepcopy(dict(row))
         event, received, available = (
             row.get(k) for k in ("event_at", "received_at", "available_at")
         )
+        if precision == "nanosecond":
+            exact = import_module("joseph_api.clock").EpochNanosecond
+            if any(type(clock) is not exact for clock in (stamp, event, received, available)):
+                raise ValueError("published tick admission lost nanosecond clock precision")
         sequence = row.get("sequence")
+        # The research path retains a same-day observed receipt earlier than its
+        # exchange event, including receipts just before either session opens.
+        # The date projection does not change the exact stored UTC clock.
+        early_receipt = (
+            research_mode == "im-b"
+            and isinstance(received, datetime)
+            and received.utcoffset() == timedelta(0)
+            and day_starts[cell.day] <= received < day_starts[cell.day] + timedelta(days=1)
+            and isinstance(event, datetime)
+            and received <= event
+        )
         if (
             row.get("symbol") != cell.symbol
             or type(row.get("trading_day")) is not date
@@ -295,14 +339,18 @@ def admit_published_tick_window(
             or received != stamp
             or any(
                 trading_day_at(symbol=cell.symbol, at=clock) != cell.day
-                for clock in (event, received, available, max(event, received, available))
+                for clock in (
+                    (event, available, max(event, received, available))
+                    if early_receipt
+                    else (event, received, available, max(event, received, available))
+                )
             )
             or type(sequence) is not int
             or sequence < 0
             or sequence in by_day[cell.day]
             or any(
                 not plans[cell.day].start <= cast(Any, t) <= plans[cell.day].end
-                for t in (event, received, available)
+                for t in ((event, available) if early_receipt else (event, received, available))
             )
         ):
             raise ValueError("published tick row identity, sequence, or clock is invalid")
@@ -361,4 +409,6 @@ def admit_published_tick_window(
         )
     if any(a.ticks[0].visible_at > b.ticks[0].visible_at for a, b in pairwise(groups)):
         raise ValueError("published tick visibility order is invalid")
-    return result, AdmittedTickMemory(tuple(groups), tuple(identities), _token=_ADMITTED_TOKEN)
+    return result, AdmittedTickMemory(
+        tuple(groups), tuple(identities), _token=_ADMITTED_TOKEN, precision=precision
+    )

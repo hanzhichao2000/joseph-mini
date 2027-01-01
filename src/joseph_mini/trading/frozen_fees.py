@@ -15,7 +15,10 @@ class FrozenFeeBinding:
         revision: Any = getattr(inputs, "revision", None)
         window_start: Any = getattr(inputs, "window_start", None)
         window_end: Any = getattr(inputs, "window_end", None)
-        self._terms: dict[str, tuple[float, ...]] = {}
+        from joseph_mini.batch_tick_costs import FrozenResearchTickCosts
+
+        self._research = type(inputs) is FrozenResearchTickCosts
+        self._terms: dict[str, tuple[Any, ...]] = {}
         self._records: dict[tuple[str, date], tuple[Any, ...]] = {}
         if (
             not isinstance(revision, str)
@@ -56,6 +59,9 @@ class FrozenFeeBinding:
 
     def verify_record(self, symbol: str, trading_day: date, at: datetime, record: Any) -> None:
         self.verify(at)
+        if self._research:
+            self._verify_research_record(symbol, trading_day, at, record)
+            return
         known_at = getattr(record, "known_at", None)
         if (
             not isinstance(record, CostRecord)
@@ -98,3 +104,24 @@ class FrozenFeeBinding:
         previous_record = self._records.setdefault((symbol, trading_day), record_signature)
         if previous_record != record_signature:
             raise ValueError("frozen daily fee record changed")
+
+    def _verify_research_record(
+        self, symbol: str, trading_day: date, at: datetime, record: Any
+    ) -> None:
+        from joseph_mini.batch_tick_costs import ResearchCostRecord
+
+        if (
+            getattr(self._inputs, "research_mode", None) != "im-b"
+            or getattr(self._inputs, "research_assumption_id", None) != "im-b"
+            or getattr(self._inputs, "research_availability_validated", None) is not True
+            or type(record) is not ResearchCostRecord
+            or self._inputs._records.get((symbol, trading_day)) is not record
+            or record.symbol != symbol
+            or record.trading_date != trading_day
+            or not record.effective_from <= at < record.effective_until
+            or at < record.research_available_at
+        ):
+            raise ValueError("unverified or mismatched frozen research fee record")
+        previous = self._records.setdefault((symbol, trading_day), (record,))
+        if previous != (record,):
+            raise ValueError("frozen daily research fee record changed")

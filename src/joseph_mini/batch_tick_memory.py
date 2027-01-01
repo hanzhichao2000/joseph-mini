@@ -96,6 +96,10 @@ class _ReservedSource:
         self._owner = owner
         self._token = token
 
+    @property
+    def checked_tick_ns_v1(self) -> bool:
+        return self._owner.precision == "nanosecond"
+
     def __call__(self) -> _Cursor:
         return self._owner._open_reserved(self._token)
 
@@ -138,6 +142,25 @@ class _OwnedQueue:
     def peek(self) -> Any:
         return self._invoke(lambda: self._queue.peek())
 
+    def _begin_native_drain(self) -> None:
+        self._invoke(self._queue._begin_native_drain)
+
+    def _native_pop(self) -> Any:
+        return self._invoke(self._queue._native_pop)
+
+    def _native_close_ticks(self, clock: datetime) -> None:
+        self._invoke(self._queue._native_close_ticks, clock)
+
+    def _native_step(self, clock: datetime) -> None:
+        self._invoke(self._queue._native_step, clock)
+
+    def _end_native_drain(self, *, failed: bool) -> None:
+        # Cleanup must still run after the source has been poisoned.
+        self._queue._end_native_drain(failed=failed)
+
+    def _schedule_deadline(self, clock: datetime, sequence: int, token: object) -> None:
+        self._invoke(self._queue._push_host_timer, clock, sequence, token)
+
     def drain(
         self,
         on_event: Callable[..., Any],
@@ -177,9 +200,13 @@ class AdmittedTickMemory:
         identities: tuple[TickMemoryIdentity, ...],
         *,
         _token: object | None = None,
+        precision: str = "microsecond",
     ):
         if _token is not _ADMITTED_TOKEN:
             raise ValueError("tick input must come from admission")
+        if precision not in ("microsecond", "nanosecond"):
+            raise ValueError("unsupported admitted tick precision")
+        self.precision = precision
         self._groups = groups
         self._identities = identities
         self._opened = False
@@ -191,6 +218,10 @@ class AdmittedTickMemory:
     @property
     def identities(self) -> tuple[TickMemoryIdentity, ...]:
         return self._identities
+
+    @property
+    def checked_tick_ns_v1(self) -> bool:
+        return self.precision == "nanosecond"
 
     def _check(self) -> None:
         if self._failed:
@@ -251,7 +282,11 @@ class AdmittedTickMemory:
         try:
             from joseph_mini.oms.run_clock import RunClockQueue
 
-            staged: Any = RunClockQueue(watermarked=True)
+            staged: Any = (
+                RunClockQueue(watermarked=True)
+                if self.precision == "microsecond"
+                else RunClockQueue(watermarked=True, precision=self.precision)
+            )
             callback = lambda *args: None
             try:
                 signature(staged.drain).bind(
@@ -308,7 +343,11 @@ def combine_tick_memory(
                 if before.received_at >= after.received_at or before.visible_at >= after.visible_at:
                     raise ValueError("tick window day clocks overlap or move backwards")
             groups = tuple(group for item in inputs for group in item._groups)
-            combined = AdmittedTickMemory(groups, identities, _token=_ADMITTED_TOKEN)
+            if len({item.precision for item in inputs}) != 1:
+                raise ValueError("tick window input precision differs")
+            combined = AdmittedTickMemory(
+                groups, identities, _token=_ADMITTED_TOKEN, precision=inputs[0].precision
+            )
             for item in inputs:
                 item._failed = True
             return combined
@@ -326,10 +365,12 @@ def admit_tick_window(
     expected_days: tuple[date, ...],
     encode: Callable[[Mapping[str, Any]], bytes],
     trading_day_at: Callable[..., date],
+    precision: str = "microsecond",
 ) -> AdmittedTickMemory:
     """Admit every pinned day before publishing any queue or source cursor."""
     if (
-        not plans
+        precision not in ("microsecond", "nanosecond")
+        or not plans
         or not expected_days
         or len(plans) != len(expected_days)
         or any(type(day) is not date for day in expected_days)
@@ -349,6 +390,14 @@ def admit_tick_window(
             raise ValueError("invalid tick day window")
     if any(a.end >= b.start for a, b in pairwise(plans)):
         raise ValueError("tick day windows overlap or move backwards")
+    if precision == "nanosecond":
+        exact = import_module("joseph_api.clock").EpochNanosecond
+        if any(type(clock) is not exact for plan in plans for clock in (plan.start, plan.end)):
+            raise ValueError("tick day requires exact nanosecond boundaries")
+    if precision == "nanosecond" and any(
+        getattr(plan.source, "checked_tick_ns_v1", None) is not True for plan in plans
+    ):
+        raise ValueError("tick source lacks nanosecond support")
     try:
         open_checked_session = import_module("joseph_trading_gw.checked").open_checked_session
 
@@ -356,7 +405,11 @@ def admit_tick_window(
 
         if not callable(open_checked_session):
             raise ValueError("checked tick session is unavailable")  # noqa: TRY004
-        probe: Any = RunClockQueue(watermarked=True)
+        probe: Any = (
+            RunClockQueue(watermarked=True)
+            if precision == "microsecond"
+            else RunClockQueue(watermarked=True, precision=precision)
+        )
         callback = lambda *args: None
         signature(probe.drain).bind(
             callback, callback, until=None, before_event=callback, after_ticks=callback
@@ -367,7 +420,11 @@ def admit_tick_window(
     try:
         for plan in plans:
             day_input = admit_tick_memory(
-                plan.identity, plan.source, encode=encode, trading_day_at=trading_day_at
+                plan.identity,
+                plan.source,
+                encode=encode,
+                trading_day_at=trading_day_at,
+                precision=precision,
             )
             admitted.append(day_input)
             if any(
@@ -390,6 +447,7 @@ def admit_tick_memory(
     *,
     encode: Callable[[Mapping[str, Any]], bytes],
     trading_day_at: Callable[..., date],
+    precision: str = "microsecond",
 ) -> AdmittedTickMemory:
     """Preflight a separately pinned in-memory input; never derive the pin from admission."""
     try:
@@ -407,6 +465,10 @@ def admit_tick_memory(
         raise ValueError("tick trading day resolver is required")  # noqa: TRY004
     if not callable(encode):
         raise ValueError("tick payload encoder is required")  # noqa: TRY004
+    if precision not in ("microsecond", "nanosecond"):
+        raise ValueError("unsupported tick precision")
+    if precision == "nanosecond" and getattr(source, "checked_tick_ns_v1", None) is not True:
+        raise ValueError("tick source lacks nanosecond support")
     if not identity.symbols or any(not isinstance(x, str) or not x for x in identity.symbols):
         raise ValueError("tick coverage symbols are required")
     declaration = source.declaration
@@ -476,6 +538,15 @@ def admit_tick_memory(
         event, received, available = (
             row.get(k) for k in ("event_at", "received_at", "available_at")
         )
+        if precision == "nanosecond":
+            exact = import_module("joseph_api.clock").EpochNanosecond
+            if any(type(clock) is not exact for clock in (stamp, event, received, available)):
+                raise ValueError("tick memory admission lost nanosecond clock precision")
+        elif any(
+            type(clock).__module__ == "joseph_api.clock"
+            for clock in (stamp, event, received, available)
+        ):
+            raise ValueError("microsecond tick input cannot carry nanosecond clocks")
         if any(
             not isinstance(t, datetime) or t.utcoffset() != timedelta(0)
             for t in (event, received, available)
@@ -517,4 +588,6 @@ def admit_tick_memory(
         groups.append(TickGroup(members))
     if any(a.ticks[0].visible_at > b.ticks[0].visible_at for a, b in pairwise(groups)):
         raise ValueError("tick visibility clocks are not monotone")
-    return AdmittedTickMemory(tuple(groups), (identity,), _token=_ADMITTED_TOKEN)
+    return AdmittedTickMemory(
+        tuple(groups), (identity,), _token=_ADMITTED_TOKEN, precision=precision
+    )

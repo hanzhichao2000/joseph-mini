@@ -9,7 +9,9 @@ from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+from fractions import Fraction
 from heapq import merge
 from importlib import import_module
 from inspect import signature
@@ -19,6 +21,7 @@ from tempfile import TemporaryDirectory
 from types import ModuleType
 from typing import Any, Literal, Protocol, cast, overload, runtime_checkable
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import joseph_exec
 from joseph_api import RevisionRecord
@@ -36,12 +39,12 @@ from joseph_dal import (
     is_selector as _is_selector,
 )
 from joseph_dal.exceptions import DalHostError
-from joseph_dal.pit_availability import summarize_pit_availability
 from joseph_dal.preflight import GapError, PreflightResult
 from joseph_dal.schemas import default_registry
 from joseph_dal.streaming import ScopedRevision, Stream, open_stream
 from joseph_dal.verify import AdmittedRevision
 
+import joseph_mini.batch_prepare as _batch_prepare
 from joseph_mini.as_of import (
     AsOfView,
     _instant,
@@ -79,6 +82,11 @@ from joseph_mini.batch_config import (
     validate_tick_selection,
 )
 from joseph_mini.batch_pin import _provenance
+from joseph_mini.batch_prepare import (
+    _build_prepare_report,
+    _merge_source_counters,  # noqa: F401
+    _pit_availability_summary,  # noqa: F401
+)
 from joseph_mini.batch_progress import Progress, ReplayProgress, report
 from joseph_mini.batch_providers import BatchError as BatchError  # noqa: PLC0414
 from joseph_mini.batch_providers import (
@@ -305,6 +313,10 @@ class _PlannedStrategy:
     timers: EffectiveTimers | None = None
 
 
+# Keep runtime resolution of the moved private report annotations compatible.
+_batch_prepare._PlannedStrategy = _PlannedStrategy  # type: ignore[attr-defined]
+
+
 def _timer_record(timers: EffectiveTimers | None) -> list[dict[str, Any]]:
     # Runs without configured timers keep their run record unchanged.
     if timers is None or set(timers.sources) == {"strategy"}:
@@ -524,8 +536,12 @@ def _build_published_tick_request(
         or days[0] < config.start
         or days[-1] > config.end
         or profile.mode != "tick"
-        or profile.policy != "next_fresh_tick"
-        or profile.resolution != "microsecond"
+        or profile.policy not in ("current_book", "next_fresh_tick")
+        or profile.resolution not in ("microsecond", "nanosecond")
+        or (
+            profile.resolution == "nanosecond"
+            and getattr(trusted_provider, "checked_tick_ns_v1", None) is not True
+        )
         or type(profile.contracts) is not tuple
         or not profile.contracts
         or any(canonical_physical_product(symbol) is None for symbol in profile.contracts)
@@ -642,6 +658,13 @@ def _bind_tick_calendar(
     from joseph_mini.batch_tick_admission import reject_submicrosecond
 
     template = config.trading_sessions.template()
+    research = config.tick_replay.research_mode == "im-b"
+    if research and (
+        template.timezone != "Asia/Shanghai"
+        or tuple((item.start, item.end, item.previous_evening) for item in template.windows)
+        != ((time(9, 30), time(11, 30), False), (time(13), time(15), False))
+    ):
+        raise BatchError("IM-B requires its declared CFFEX trading sessions")
     # Resolving an evening session needs the previous trading day and every
     # intervening civil day, up to the scheduler's 31-day search bound.
     first = (
@@ -680,7 +703,7 @@ def _bind_tick_calendar(
             if (
                 not isinstance(stamp, datetime)
                 or stamp.utcoffset() is None
-                or stamp > window_start
+                or (not research and stamp > window_start)
                 or not isinstance(row, Mapping)
             ):
                 raise ValueError("invalid calendar event")
@@ -701,7 +724,19 @@ def _bind_tick_calendar(
             ):
                 raise ValueError("ambiguous calendar day")
             known = _instant(reject_submicrosecond(row.get("known_at")))
-            if known is None or known > window_start:
+            if research:
+                assumed = _instant(row.get("research_assumed_known_at"))
+                actual = _instant(row.get("published_at"))
+                before_open = datetime.combine(day, time(9), ZoneInfo(template.timezone))
+                if (
+                    known is None
+                    or known != stamp
+                    or assumed is None
+                    or assumed != max(before_open, actual or before_open)
+                    or assumed > datetime.combine(day, time(9, 30), ZoneInfo(template.timezone))
+                ):
+                    raise ValueError("calendar research source or availability is invalid")
+            elif known is None or known > window_start:
                 raise ValueError("calendar was not known by window start")
             for key in ("availability", "field_known_at"):
                 fields = row.get(key)
@@ -712,11 +747,15 @@ def _bind_tick_calendar(
                 for name in ("trade_date", "is_trading", "session_start", "session_end"):
                     if name in fields:
                         available = _instant(reject_submicrosecond(fields[name]))
-                        if available is None or available > window_start:
+                        if available is None or (not research and available > window_start):
                             raise ValueError("calendar field was not known by window start")
             if row["is_trading"] and config.start <= day <= config.end:
                 session_start = _instant(reject_submicrosecond(row.get("session_start")))
                 session_end = _instant(reject_submicrosecond(row.get("session_end")))
+                if research and session_start is None and session_end is None:
+                    zone = ZoneInfo(template.timezone)
+                    session_start = datetime.combine(day, template.windows[0].start, zone)
+                    session_end = datetime.combine(day, template.windows[-1].end, zone)
                 if session_start is None or session_end is None or session_start > session_end:
                     raise ValueError("missing or invalid calendar session bounds")
                 day_bounds[day] = (session_start, session_end)
@@ -731,18 +770,34 @@ def _bind_tick_calendar(
         from joseph_mini.trading.session_clock import physical_sessions
 
         raw_sessions = physical_sessions(template, rows, config.start, config.end)
+        assert config.tick_replay is not None
+        resolution = config.tick_replay.resolution
+
+        def session_clock(value: datetime) -> datetime:
+            if resolution == "nanosecond":
+                from importlib import import_module
+
+                return cast(
+                    datetime, import_module("joseph_api.clock").EpochNanosecond.from_datetime(value)
+                )
+            return value
+
         sessions = tuple(
             replace(
                 item,
-                start=max(
-                    item.start.astimezone(window_start.tzinfo),
-                    day_bounds[item.trading_day][0],
-                    window_start,
+                start=session_clock(
+                    max(
+                        item.start.astimezone(window_start.tzinfo),
+                        day_bounds[item.trading_day][0],
+                        window_start,
+                    )
                 ),
-                end=min(
-                    item.end.astimezone(window_start.tzinfo),
-                    day_bounds[item.trading_day][1],
-                    window_end,
+                end=session_clock(
+                    min(
+                        item.end.astimezone(window_start.tzinfo),
+                        day_bounds[item.trading_day][1],
+                        window_end,
+                    )
                 ),
             )
             for item in sorted(raw_sessions, key=lambda item: item.start)
@@ -755,7 +810,10 @@ def _bind_tick_calendar(
         binding = _TickCalendarBinding(
             actual_days, sessions, frozenset(config.tick_replay.contracts), window_start, window_end
         )
-        for endpoint, day in ((window_start, actual_days[0]), (window_end, actual_days[-1])):
+        endpoints: tuple[tuple[datetime, date], ...] = ((window_start, actual_days[0]),)
+        if not research:
+            endpoints = (*endpoints, (window_end, actual_days[-1]))
+        for endpoint, day in endpoints:
             matching = [item for item in sessions if item.start <= endpoint <= item.end]
             if len(matching) != 1 or matching[0].trading_day != day:
                 raise ValueError("tick window endpoint does not cover its boundary trading day")
@@ -781,12 +839,14 @@ def _admit_bound_published_ticks(
     base_dir: Path,
     work_dir: Path,
     encode: Callable[[Mapping[str, Any]], bytes],
+    last_prices: dict[tuple[Any, ...], tuple[float, str | None]] | None = None,
 ) -> tuple[Any, Any]:
     """Pass one request and the same calendar-derived bounds to the published adapter."""
     from joseph_mini.batch_tick_published import PublishedTickDay, admit_published_tick_window
 
     if config.tick_replay is None or binding.contracts != frozenset(config.tick_replay.contracts):
         raise BatchError("tick calendar and profile contracts differ")
+    precision = config.tick_replay.resolution
     plans = []
     for day in binding.days:
         sessions = tuple(session for session in binding.sessions if session.trading_day == day)
@@ -803,11 +863,35 @@ def _admit_bound_published_ticks(
     )
 
     def encode_checked(row: Mapping[str, Any]) -> bytes:
+        clock_type = datetime
+        if precision == "nanosecond":
+            from importlib import import_module
+
+            clock_type = import_module("joseph_api.clock").EpochNanosecond
         if any(
-            type(row.get(key)) is not datetime
+            type(row.get(key)) is not clock_type
             for key in ("event_at", "received_at", "available_at")
         ):
-            raise ValueError("tick clocks require exact microsecond datetimes")
+            raise ValueError("tick clocks do not match the selected exact resolution")
+        if last_prices is not None:
+            price = row.get("last_price")
+            if type(price) not in (int, float, Decimal):
+                raise ValueError("admitted tick lacks a numeric last_price")
+            try:
+                value = float(cast(int | float | Decimal, price))
+            except (OverflowError, ValueError):
+                raise ValueError("invalid admitted last_price") from None
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError("invalid admitted last_price")
+            key = tuple(
+                row.get(k)
+                for k in ("symbol", "event_at", "received_at", "available_at", "sequence")
+            )
+            if key in last_prices:
+                raise ValueError("duplicate admitted last_price identity")
+            exact = Fraction(cast(int | Decimal, price)) if type(price) in (int, Decimal) else None
+            exact_text = f"{exact.numerator}/{exact.denominator}" if exact is not None else None
+            last_prices[key] = value, exact_text
         return encode(row)
 
     try:
@@ -819,6 +903,8 @@ def _admit_bound_published_ticks(
             days=tuple(plans),
             encode=encode_checked,
             trading_day_at=binding.trading_day_at,
+            precision=precision,
+            research_mode=config.tick_replay.research_mode,
         )
     except Exception as exc:  # noqa: BLE001 - external published input boundary
         raise BatchError(f"tick published input admission failed: {type(exc).__name__}") from None
@@ -833,11 +919,17 @@ class _TickDecisionBinding:
         *,
         contracts: tuple[str, ...],
         history_limit: int | None = None,
+        precision: str = "microsecond",
+        allow_auto: bool = False,
     ) -> None:
         from joseph_mini.tick_strategy import TickIntentValidator
 
         self._validator = TickIntentValidator(
-            callback, contracts=contracts, history_limit=history_limit
+            callback,
+            contracts=contracts,
+            history_limit=history_limit,
+            precision=precision,
+            allow_auto=allow_auto,
         )
         self._port: Any = None
 
@@ -852,10 +944,14 @@ class _TickDecisionBinding:
     def decide(self, event: Any) -> tuple[Any, ...]:
         from joseph_mini.tick_strategy import (
             TickAccountFacts,
+            TickAccountValuation,
+            TickActiveOrder,
             TickDecisionContext,
             TickFill,
             TickObservation,
             TickPosition,
+            TickRefusal,
+            TickValuationLeg,
         )
 
         if self._port is None or event.category != "tick":
@@ -910,8 +1006,65 @@ class _TickDecisionBinding:
             for fill in snapshot.fills
         )
         observations = self._validator.observations_with(observation)
+        projection = snapshot.account
+        groups: dict[str, list[list[float]]] = {}
+        valuation_legs = []
+        for leg in projection.legs:
+            sides = groups.setdefault(leg.margin_group, [[], []])
+            sides[0 if leg.direction == "LONG" else 1].append(leg.current_margin)
+            valuation_legs.append(
+                TickValuationLeg(
+                    leg.symbol,
+                    leg.direction,
+                    leg.quantity,
+                    leg.mark,
+                    leg.mark_time,
+                    leg.booked_margin,
+                    leg.current_margin,
+                    leg.unrealized_pnl,
+                    leg.margin_group,
+                    projection.marks[leg.symbol].price_exact,
+                )
+            )
+        if projection.margin_basis == "gross":
+            margin_latest = math.fsum(
+                value for sides in groups.values() for side in sides for value in side
+            )
+        elif projection.margin_basis == "cffex_index_larger_side":
+            margin_latest = math.fsum(
+                max(math.fsum(side) for side in sides) for sides in groups.values()
+            )
+        else:
+            raise ValueError("unsupported tick margin basis")
+        valuation = TickAccountValuation(
+            projection.account_id,
+            projection.binding_generation,
+            projection.ledger_revision,
+            projection.valuation_revision,
+            projection.report_watermark,
+            projection.processed_fill_ids,
+            projection.margin_basis,
+            margin_latest,
+            tuple(valuation_legs),
+            bool(projection.economics)
+            and all(
+                getattr(item, "research_availability_validated", False) is True
+                for item in projection.economics.values()
+            ),
+        )
         account = TickAccountFacts(
-            event.clock, snapshot.account.cash_balance, tuple(positions), fills
+            event.clock,
+            snapshot.account.cash_balance,
+            tuple(positions),
+            fills,
+            tuple(TickRefusal(order_id, reason) for order_id, reason in snapshot.refusals),
+            tuple(TickActiveOrder(*row) for row in snapshot.active_orders),
+            tuple(
+                TickRefusal(order_id, reason) for order_id, reason in snapshot.cancellation_refusals
+            ),
+            snapshot.active_orders_available,
+            valuation,
+            snapshot.margin_usage,
         )
         context = TickDecisionContext(event.clock, observation, observations, account)
         return self._validator.decide(context)
@@ -928,6 +1081,8 @@ def _validate_tick_host(config: BatchConfig, *, offline: dict[str, Any] | None =
         return None
     except ConfigError as exc:
         raise BatchError(f"tick host admission failed: {exc}") from None
+    except BatchError:
+        raise
     except Exception as exc:  # noqa: BLE001 - untrusted registration boundary
         raise BatchError(f"tick host admission failed: {type(exc).__name__}") from None
 
@@ -1284,52 +1439,6 @@ def _dynamic_observation_instance(instance: _PlannedStrategy) -> bool:
     )
 
 
-def _merge_source_counters(summaries: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
-    total: dict[str, Any] = {
-        "attempts": 0,
-        "by_outcome": {"ok": 0, "failed": 0},
-        "by_endpoint": {},
-        "pages": 0,
-        "retries": 0,
-        "initial": 0,
-        "batch_sizes": {"min": 0, "max": 0, "sum": 0},
-        "live_client_constructions": 0,
-        "dispatches": 0,
-        "observed_dispatches": 0,
-        "measured": True,
-    }
-    minimums: list[int] = []
-    measured_all = True
-    for summary in summaries:
-        measured_all = measured_all and bool(summary.get("measured", True))
-        for key in (
-            "attempts",
-            "pages",
-            "retries",
-            "initial",
-            "live_client_constructions",
-            "dispatches",
-            "observed_dispatches",
-        ):
-            total[key] += int(summary.get(key, 0))
-        outcome = summary.get("by_outcome") or {}
-        total["by_outcome"]["ok"] += int(outcome.get("ok", 0))
-        total["by_outcome"]["failed"] += int(outcome.get("failed", 0))
-        for endpoint, count in (summary.get("by_endpoint") or {}).items():
-            by_endpoint = total["by_endpoint"]
-            by_endpoint[endpoint] = by_endpoint.get(endpoint, 0) + int(count)
-        sizes = summary.get("batch_sizes") or {}
-        total["batch_sizes"]["sum"] += int(sizes.get("sum", 0))
-        if int(summary.get("attempts", 0)) > 0:
-            minimums.append(int(sizes.get("min", 0)))
-        maximum = int(sizes.get("max", 0))
-        total["batch_sizes"]["max"] = max(total["batch_sizes"]["max"], maximum)
-    if minimums:
-        total["batch_sizes"]["min"] = min(minimums)
-    total["measured"] = measured_all and total["observed_dispatches"] == total["dispatches"]
-    return total
-
-
 class _RequiredMarginFieldError(BatchError):
     pass
 
@@ -1341,119 +1450,6 @@ def _missing_margin_field(row: Mapping[str, Any], name: str) -> bool:
         or (isinstance(value, float) and math.isnan(value))
         or name in (row.get("missing") or ())
     )
-
-
-def _pit_availability_summary(
-    capability: str, results: Sequence[PreflightResult]
-) -> dict[str, int] | None:
-    summary = summarize_pit_availability(capability, results)
-    return None if summary is None else summary.get("availability_convention")
-
-
-def _build_prepare_report(
-    *,
-    config: BatchConfig,
-    start: date,
-    end: date,
-    admission_cache: AdmissionState,
-    instances: Sequence[_PlannedStrategy],
-    stage_order: Sequence[str],
-    stage_statuses: Mapping[str, str],
-    current_stage: str | None,
-    error: BatchError | None = None,
-) -> dict[str, Any]:
-    cells_by_capability: dict[str, set[CoverageCell]] = {}
-    revisions_by_capability: dict[str, set[str]] = {}
-    statuses: dict[str, set[str]] = {}
-    policies: set[str] = set()
-    results_by_capability: dict[str, list[PreflightResult]] = {}
-    counters_by_capability: dict[str, list[Mapping[str, Any]]] = {}
-    all_source_counters: list[Mapping[str, Any]] = []
-    cache_provenance: dict[str, Any] | None = None
-    for capability, _, admitted in admission_cache.admitted_results:
-        cells = cells_by_capability.setdefault(capability, set())
-        for scoped in admitted.revisions:
-            cells.update(scoped.scope)
-        revisions = revisions_by_capability.setdefault(capability, set())
-        for row in admitted.manifest.get("revisions", ()):
-            revisions.add(row["record"]["revision_id"])
-        statuses.setdefault(capability, set()).add(admitted.manifest.get("status", "success"))
-        results_by_capability.setdefault(capability, []).append(admitted)
-        source_counters = admitted.manifest.get("source_counters")
-        if isinstance(source_counters, Mapping) and source_counters:
-            counters_by_capability.setdefault(capability, []).append(source_counters)
-            all_source_counters.append(source_counters)
-        policy = admitted.manifest.get("read_policy")
-        if isinstance(policy, str):
-            policies.add(policy)
-        if cache_provenance is None and "cache" in admitted.manifest:
-            cache_provenance = dict(admitted.manifest["cache"])
-    for failed_capability, summary in getattr(admission_cache, "failed_source_counters", ()):
-        if not (isinstance(summary, Mapping) and summary):
-            continue
-        all_source_counters.append(summary)
-        if isinstance(failed_capability, str):
-            counters_by_capability.setdefault(failed_capability, []).append(summary)
-
-    capabilities: dict[str, Any] = {}
-    for capability in sorted(cells_by_capability):
-        entry_status = "completed" if statuses[capability] == {"success"} else "partial"
-        entry: dict[str, Any] = {
-            "cells": len(cells_by_capability[capability]),
-            "revisions": sorted(revisions_by_capability[capability]),
-            "status": entry_status,
-        }
-        if counters_by_capability.get(capability):
-            entry["source_counters"] = _merge_source_counters(counters_by_capability[capability])
-        pit = _pit_availability_summary(capability, results_by_capability[capability])
-        if pit is not None:
-            entry["pit_availability"] = pit
-        capabilities[capability] = entry
-
-    observation_available = (
-        FUTURE_BAR in config.dal.sources
-        or FUTURE_BAR in admission_cache.pinned
-        or FUTURE_BAR in admission_cache.windows
-    )
-    deferred: list[dict[str, Any]] = []
-
-    stages: list[dict[str, str]] = []
-    for name in stage_order:
-        if name == "observation-admission":
-            status = stage_statuses.get(name, "unresolved")
-            if status == "completed" and (error is not None or not observation_available):
-                status = "unresolved"
-            if status not in {"completed", "failed", "unresolved"}:
-                status = "unresolved"
-        elif name in stage_statuses:
-            status = stage_statuses[name]
-        elif error is not None:
-            status = "failed" if name == current_stage else "unresolved"
-        else:
-            status = "skipped"
-        stages.append({"name": name, "status": status})
-
-    top_status = "prepared"
-    if error is not None or any(stage["status"] in {"failed", "unresolved"} for stage in stages):
-        has_completed = any(value == "completed" for value in stage_statuses.values())
-        top_status = "partial" if has_completed else "failed"
-    report_dict: dict[str, Any] = {
-        "status": top_status,
-        "window": {"start": start.isoformat(), "end": end.isoformat()},
-        "stages": stages,
-        "capabilities": capabilities,
-        "deferred": deferred,
-        "read_policy": next(iter(policies)) if len(policies) == 1 else None,
-    }
-    if (research := getattr(config.dal, "research_inputs", None)) is not None:
-        report_dict["warnings"] = [research.warning()]
-    if all_source_counters:
-        report_dict["source_counters"] = _merge_source_counters(all_source_counters)
-    if cache_provenance is not None:
-        report_dict["cache"] = cache_provenance
-    if error is not None:
-        report_dict["error"] = str(error)
-    return report_dict
 
 
 @overload
@@ -1601,6 +1597,16 @@ def _run_batch(
         config, offline=dict(runtime.values) if runtime is not None else None
     )
     if config.tick_replay is not None:
+        from joseph_mini.batch_tick_universe import TickUniversePreflight, run_tick_universe
+
+        if isinstance(prepared_tick, TickUniversePreflight):
+            if (
+                ownership_audit
+                or tick_checkpoint is not None
+                or (prepare_only and output is not None)
+            ):
+                raise BatchError("tick Universe preparation does not accept output or replay state")
+            return run_tick_universe(config, prepared_tick, base_dir, prepare_only)
         if prepare_only or ownership_audit:
             raise BatchError("tick batch does not support prepare-only or ownership audit")
         if output is not None and (

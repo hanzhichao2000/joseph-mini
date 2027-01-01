@@ -194,6 +194,20 @@ class BatchContractEconomics:
     opening_fee_fixed_per_lot: float
     margin_group: str | None = None
     known_at: datetime | None = None
+    multiplier_exact: str | None = None
+    margin_rate_long_exact: str | None = None
+    margin_rate_short_exact: str | None = None
+    opening_fee_rate_exact: str | None = None
+    opening_fee_fixed_per_lot_exact: str | None = None
+    opening_fee_price_ceiling_exact: str | None = None
+    research_mode: str | None = None
+    research_available_at: datetime | None = None
+    close_rate_exact: str | None = None
+    close_fixed_per_lot_exact: str | None = None
+    close_fee_price_ceiling_exact: str | None = None
+    close_today_rate_exact: str | None = None
+    close_today_fixed_per_lot_exact: str | None = None
+    close_today_fee_price_ceiling_exact: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +224,7 @@ class BatchAccountSnapshot:
 class BatchRiskMark:
     price: float
     source_time: datetime
+    price_exact: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

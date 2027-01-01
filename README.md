@@ -728,6 +728,16 @@ times, permissions and position limits; missing or incompatible terms refuse the
 affected order. The owner remains responsible for position and close reservation checks.
 For checked sessions the trusted host supplies `checked_session_factory`, which must
 construct a new session, and the owner confirms its session identity independently.
+The checked Tick driver accepts admitted non-index and mixed futures books using gross
+account margin; index-only books retain the qualified larger-side basis. Checked direct
+orders still require positive whole lots. Bar replay keeps its existing admission rules.
+Tick limit intents may specify a future UTC `deadline` within the same admitted physical
+session. The host wakes the owner at that clock even without a market event. At a shared
+Tick and deadline, visible fills are reconciled before the owner expires any remainder.
+New intents from that Tick group are submitted before the owner step, so admission cannot
+assume the expiring order's reservation has already been released.
+Deadline wakeups do not call the strategy or add market events; strategy timers remain
+unsupported on this path. Checkpoints replay saved deadlines.
 Checked Tick permissions use `OPEN`, `CLOSE_TODAY` and `CLOSE_YESTERDAY`; an ambiguous
 `CLOSE` is refused. A report conflict or ambiguous send stops that checked session even
 if a plugin catches the underlying exception. Each checked direct submission freezes
@@ -1814,26 +1824,92 @@ a clock group are unsupported.
 
 The optional `tick_replay` block records a Tick input capability, a 64-character
 content revision, a unique list of physical contract identities, `mode: tick`,
-`policy: next_fresh_tick`, and `resolution: microsecond`. The standard Batch
+`policy: current_book` or `next_fresh_tick`, and `resolution: microsecond` or `nanosecond`. The standard Batch
 host admits this profile only with a registered checked Tick gateway, compatible
 account-bound owner, pinned calendar and published Tick provider. Missing
-capabilities are rejected before reading market data. Mixed input and nanosecond
-profiles are rejected.
+capabilities are rejected before reading market data. Mixed input is rejected.
+The nanosecond profile requires `checked_tick_ns_v1 = True` independently on the
+gateway, owner and published provider, plus an API and DAL that preserve exact clocks.
+The installed Native extension must also provide the checked Tick clock driver.
+Use quoted UTC timestamp strings in YAML; Tick provider clocks must be exact
+`EpochNanosecond` values and the provider's own schema and revision remain pinned.
 A Tick configuration must explicitly name `checked_gateway_id` equal to
 `trading_gateway.klass`; a declaration or a successful isolated capability check
 does not enable replay.
-Existing Bar configurations do not need this block.
+Existing Bar configurations do not need this block. Fixed Tick replay explicitly
+sets `tick_replay.contracts`, the Tick revision and pinned terms. The host admits
+the pinned calendar, terms and ticks before constructing the strategy.
+
+Tick Universe preparation uses `joseph batch --prepare-only --path-config CONFIG`.
+Declare one futures selector in `universe.symbols` with the built-in `futures`
+filter, explicit `decision_cutoffs` for the admitted trading days, and a same-day
+`trading_sessions` template. The selector declaration excludes fixed contract,
+Tick revision and terms bindings. Supply file-only DAL inputs for
+`trading-calendar`, `future-contract-catalog` and `future-bar`, each with a fixed
+input. The host verifies the effective trading day and its immediately preceding
+session against the admitted calendar before asking DAL to resolve the selector.
+
+Strict preparation requires historical calendar availability at the decision
+cutoff. IM-B preparation requires `research_mode: im-b`,
+`dal.research_futures_catalog`, and a fixed `dal.manifest` bound to
+`dal.research_inputs`. The host uses the declared 09:00 Asia/Shanghai calendar
+assumption when no actual publication is recorded, retaining original source clocks separately. DAL verifies
+the research catalog and its declared export cutoff.
+An expiry filter that needs future trading sessions requires the admitted trading status to be visible by the decision cutoff. An earlier publication cannot override a later field clock.
+
+The host retains the DAL result and decision context for the current
+preparation, and the CLI reports the existing selection receipt when available.
+Tick execution requires a checked physical binding for the actual session
+contracts, terms and inputs. The selector route stops at this boundary before
+constructing a strategy or opening a checked Tick session.
+
+The checked Tick gateway also requires `trading_gateway.params.fill_mode` to match
+`tick_replay.policy`. For `current_book`, set a nonnegative integer
+`current_book_max_age_ns` in the same parameters; it limits the age of a usable
+book from its visibility time; zero permits a book visible at the current clock.
+The `next_fresh_tick` mode does not accept a book age. The installed checked
+gateway and TradingGW session must explicitly support the selected mode and its
+configuration; otherwise preflight rejects the combination before reading market
+data. These parameters are included in the checkpoint identity. A current book
+is an optimistic simulation, not evidence of an exchange fill.
+
+`tick_replay.research_mode: im-b` is the explicit nanosecond CFFEX IM research
+availability contract. Fixed-contract research terms use `im-b-fixed-source-bindings-v2`.
+For each contract and session, bind the effective contract catalog, execution terms,
+settlement and raw-price evidence to their pinned source revisions. The catalog verifies
+the explicitly named physical contract, its active interval and its multiplier.
+An older research binding must be rebuilt with these explicit references. Calendar and effective terms are available under the declared
+09:00 Asia/Shanghai assumption. Settlement first enters the ledger at the
+declared 17:00 availability or a later verified publication time. The original
+source clocks are retained alongside the research assumptions. Omitting
+`research_mode` selects strict admission.
 
 The bounded Tick profile also requires UTC `window_start` and `window_end`, a
 `terms_file` with an independently supplied `terms_sha256`, and a separately
 supplied `fee_revision`. The pinned `tick-terms-v1` document covers each admitted
 contract and trading day, including frozen costs, risk limits, settlement and
-its known time. A published Tick provider supplies `encode_tick(row) -> bytes`
-and `mark_tick(tick) -> float`. The host passes only the current admitted Tick
-to the mark function; day-end settlement is never used as a live mark. A complete
-profile alone does not establish the remaining host capabilities.
+its known time. A published Tick provider supplies `encode_tick(row) -> bytes`;
+each admitted row must also carry a finite, positive `last_price`. The host binds
+that value to the row identity and uses it only after the Tick is visible. Day-end
+settlement is never used as a live mark. Decision account facts expose the ledger
+and valuation revisions, held-leg booked and current margins, and current grouped
+`margin_latest`; `margin_estimated` explicitly raises `NotImplementedError`.
+These facts exclude pending reservations and do not establish available funds.
+A complete profile alone does not establish the remaining host capabilities.
+When the admitted `last_price` is an integer or decimal, its exact rational value
+is also retained in the risk mark. A floating-point source has no exact mark.
+Current margin figures are display values, not exact risk admission inputs.
+`margin_usage` requires an exact joined owner snapshot with the same account,
+ledger, valuation, cutoff, report progress and reservation revision. An admitted
+im-b account exposes exact risk funds, maximum margin and risk level in the
+`tick_decisions` table alongside source clocks, decisions and physical order IDs.
+For current-book replay the gateway must support `advance_before(before=...)`;
+the host uses it before each new Tick clock to reconcile strictly earlier reports
+without exposing that clock's group. Equal-time deadline precedence remains subject
+to the checked gateway and owner contract.
 
-The pinned terms JSON has `schema: "tick-terms-v1"`, a UTC `known_at`, a
+The pinned terms JSON has `schema: "tick-terms-v1"` for microseconds or
+`"tick-terms-v2-ns"` for nanoseconds, a UTC `known_at`, a
 `risk` object (`account_id`, `revision`, and per-contract `contracts`), and a
 `records` list. Each risk contract specifies `valid_from`, `valid_until`,
 `allowed` side/offset pairs, `max_long` and `max_short`. Each contract/day record
@@ -1841,13 +1917,22 @@ specifies `symbol`, `day`, `known_at`, `multiplier`, `rate`, `fixed_per_lot`,
 `close_rate`, `close_today_rate`, `close_fixed_per_lot`,
 `close_today_fixed_per_lot`, `margin_rate`, `settlement` and
 `settlement_known_at`. The calendar determines the effective session and must
-show that the settlement was known by its end. The provider must reject input
+show that the settlement was known by its end. A microsecond provider must reject input
 whose timestamps cannot be represented without loss at microsecond precision.
+This scalar-margin terms schema does not identify speculation or hedging or
+provide all four direction and hedge rates. Checked Tick Batch therefore refuses
+opening orders until an admitted terms and position contract can prove those
+inputs; closing orders still go through the ordinary owner checks. Existing Bar
+behavior is unchanged.
 `tick_cost_revision` computes the separately supplied revision from the frozen
 `CostRecord` values, coverage and complete run window; keep that expected value
 independent of the document being checked. The `terms_sha256` likewise comes
-from the separately pinned document identity. ISO timestamp text with more than
-six fractional digits is rejected rather than rounded.
+from the separately pinned document identity. The microsecond profile rejects ISO
+timestamp text with more than six fractional digits rather than rounding it. The
+nanosecond fee revision uses the `tick-costs-v3-ns` canonical form. Nanosecond
+checkpoints declare `epoch_ns_v1`; result manifests declare the same clock format and
+their timestamp columns contain signed integer epoch nanoseconds. Older checkpoint and
+result formats retain their existing interpretation.
 
 The standard host binds the admitted input to one checked session and clock queue,
 reconciles visible reports before each decision, and publishes only after the
@@ -1860,7 +1945,17 @@ calendar sessions. A capability flag alone does not supply the required bindings
 A Tick strategy callback uses `on_tick(context: TickDecisionContext)` and returns
 an ordered tuple of `TickOrderIntent` raw intents, or an empty tuple. The detached context
 contains only the visible Tick prefix and account and fill facts at its cutoff; it
-exposes no session or submission port. `TickIntentValidator` validates supported
+exposes no session or submission port. If the checked owner supplies active order facts, `context.account.active_orders_available`
+is true and `context.account.active_orders` contains detached order status and exact
+remaining quantity at the decision cutoff. A strategy may return `TickCancelIntent`
+for a visible order that is not already pending cancellation; the host routes it
+through the checked owner after advancing the group and reports an order that has
+since become uncancellable in `context.account.cancellation_refusals`. Cancellation
+requests do not imply confirmation: only owner-confirmed events change order state.
+`context.account.refusals` contains named
+physical admission refusals from earlier submissions in the current trading day;
+they become visible only after the submission group is reconciled and reset at the
+next trading day. `TickIntentValidator` validates supported
 raw values before conversion to physical orders and stages them without sending.
 Validation applies to values entering the intent; it cannot recover values coerced
 by earlier code. The host explicitly advances the trusted trading day, resets the
@@ -1959,3 +2054,24 @@ the verified revision bytes: the generic event interface cannot independently
 establish that semantic binding. Every row is checked against its coverage cell, clock, calendar,
 sequence and full window before a source or schedule is exposed. The standard
 Batch Tick path uses this same published input adapter.
+
+### Automatic offsets in checked Tick sessions
+
+The opt-in `oms_auto` configuration requires the full six whole-lot limits for
+the same account and physical contract. Modes are `normal`, `yesterday_first`
+and `no_close_today`. The owner plans against reconciled position buckets,
+active orders and actual opening fills. Mini checks the plan before dispatch
+and then admits each explicit physical child through the checked owner.
+A disabled or unsupported close-today fallback stays disabled. Automatic
+offset mode refuses checkpoint capture and resume until its state is bound.
+
+Checked Tick account projections expose separate optional exact `close_rate_exact`,
+`close_fixed_per_lot_exact`, `close_fee_price_ceiling_exact` and corresponding
+`close_today_*` fields. Research daily records may explicitly supply
+`close_fee_price_ceiling` and `close_today_fee_price_ceiling`; each must be a
+positive source-admitted bound for the corresponding fills, not a price inferred
+from an opening fee or a market mark. Missing fields stay unknown. Fee evidence
+and price-bound provenance remain host obligations; research availability is an
+assumption, not evidence that a term was historically known.
+
+When Tick automatic offsets are enabled, strategy order IDs must omit `#auto#`. The host uses that separator to link physical children to their parent intent and child index. Strategies may cancel a child with its full ID when it appears as cancellable in the current account view.

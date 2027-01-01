@@ -1,3 +1,4 @@
+from .automatic_offsets import plan_automatic_offsets
 from .guards import owner_package_import_violations, owner_plugin_import_violations
 from .host import (
     OrderOwnerError,
@@ -132,6 +133,7 @@ __all__ = [
     "open_order_owner",
     "owner_package_import_violations",
     "owner_plugin_import_violations",
+    "plan_automatic_offsets",
     "plan_boundaries",
     "report_prefix_entry",
     "run_owner_vectors",

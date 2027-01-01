@@ -5,6 +5,7 @@ from datetime import datetime
 from fractions import Fraction
 from hashlib import sha256
 from math import isfinite
+from typing import Any, cast
 from uuid import uuid4
 
 from joseph_mini.oms.protocols import (
@@ -16,8 +17,18 @@ from joseph_mini.oms.protocols import (
     BatchRiskProjection,
 )
 from joseph_mini.trading.day_context import MiniDayContext
-from joseph_mini.trading.ledger import checked_floor_float, checked_fraction_text
+from joseph_mini.trading.ledger import LedgerEntry, checked_floor_float, checked_fraction_text
 from joseph_mini.trading.position import leg_margin_rate
+
+
+@dataclass(frozen=True, slots=True)
+class _ResearchEconomics(BatchContractEconomics):
+    research_assumption_id: str = "im-b"
+    research_availability_validated: bool = True
+    speculative_long_exact: str = ""
+    speculative_short_exact: str = ""
+    hedge_long_exact: str = ""
+    hedge_short_exact: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +50,9 @@ class MiniBatchAccountView:
         self._binding_generation = uuid4().hex
         self._progress: _ProjectionProgress | None = None
         self._active = True
+        self._ledger_key: tuple[object, ...] | None = None
+        self._ledger_revision = ""
+        self._ledger_latest: datetime | None = None
 
     def risk_projection(
         self, at: datetime, *, symbols: tuple[str, ...] = ()
@@ -67,6 +81,8 @@ class MiniBatchAccountView:
             raise ValueError("unsupported margin basis")
         positions = context.positions.get_all_positions()
         needed = set(symbols) | {position.symbol for position in positions}
+        if self._progress is not None and self._progress.checked_tick:
+            needed.update(context.intraday_marks)
         economics: dict[str, BatchContractEconomics] = {}
         marks: dict[str, BatchRiskMark] = {}
         for symbol in sorted(needed):
@@ -105,6 +121,11 @@ class MiniBatchAccountView:
             if any(value < 0 for value in values[1:]) or any(value > 1 for value in values[1:3]):
                 raise ValueError(f"invalid economics for {symbol}")
             known_at = getattr(cost, "known_at", None)
+            research = (
+                self._progress is not None
+                and self._progress.checked_tick
+                and getattr(context.cost_inputs, "research_mode", None) == "im-b"
+            )
             if (
                 self._progress is not None
                 and self._progress.checked_tick
@@ -112,13 +133,62 @@ class MiniBatchAccountView:
                     not isinstance(known_at, datetime)
                     or known_at.utcoffset() is None
                     or known_at.tzinfo != at.tzinfo
-                    or known_at > at
+                    or (not research and known_at > at)
                 )
             ):
                 raise ValueError(f"missing or future economics timestamp for {symbol}")
-            economics[symbol] = BatchContractEconomics(
-                *values, margin_group=group, known_at=known_at
-            )
+            if research:
+                from joseph_mini.batch_tick_costs import FrozenResearchTickCosts, ResearchCostRecord
+
+                if (
+                    type(context.cost_inputs) is not FrozenResearchTickCosts
+                    or context.cost_inputs.research_availability_validated is not True
+                    or type(cost) is not ResearchCostRecord
+                    or context.cost_inputs._records.get((symbol, context.trading_date)) is not cost
+                ):
+                    raise ValueError("unverified research economics")
+                values = (
+                    cost.multiplier,
+                    float(Fraction(cost.margin_rate_long_exact)),
+                    float(Fraction(cost.margin_rate_short_exact)),
+                    cost.rate,
+                    cost.fixed_per_lot,
+                )
+                if mark.price_exact is None or float(Fraction(mark.price_exact)) != mark.price:
+                    raise ValueError("missing or inconsistent exact research mark")
+                economics[symbol] = _ResearchEconomics(
+                    *values,
+                    margin_group=group,
+                    known_at=known_at,
+                    multiplier_exact=cost.multiplier_exact,
+                    margin_rate_long_exact=cost.margin_rate_long_exact,
+                    margin_rate_short_exact=cost.margin_rate_short_exact,
+                    opening_fee_rate_exact=cost.opening_fee_rate_exact,
+                    opening_fee_fixed_per_lot_exact=cost.opening_fee_fixed_per_lot_exact,
+                    opening_fee_price_ceiling_exact=cost.opening_fee_price_ceiling_exact,
+                    close_rate_exact=getattr(cost, "close_rate_exact", None),
+                    close_fixed_per_lot_exact=getattr(cost, "close_fixed_per_lot_exact", None),
+                    close_fee_price_ceiling_exact=getattr(
+                        cost, "close_fee_price_ceiling_exact", None
+                    ),
+                    close_today_rate_exact=getattr(cost, "close_today_rate_exact", None),
+                    close_today_fixed_per_lot_exact=getattr(
+                        cost, "close_today_fixed_per_lot_exact", None
+                    ),
+                    close_today_fee_price_ceiling_exact=getattr(
+                        cost, "close_today_fee_price_ceiling_exact", None
+                    ),
+                    research_mode="im-b",
+                    research_available_at=cost.research_available_at,
+                    speculative_long_exact=cost.speculative_long_exact,
+                    speculative_short_exact=cost.speculative_short_exact,
+                    hedge_long_exact=cost.hedge_long_exact,
+                    hedge_short_exact=cost.hedge_short_exact,
+                )
+            else:
+                economics[symbol] = BatchContractEconomics(
+                    *values, margin_group=group, known_at=known_at
+                )
         legs: list[BatchRiskLeg] = []
         for position in sorted(positions, key=lambda p: (p.symbol, p.direction)):
             mark = marks[position.symbol]
@@ -129,15 +199,31 @@ class MiniBatchAccountView:
             exact_pnl_text = None
             if self._progress is not None and self._progress.checked_tick:
                 quantity = Fraction(str(position.quantity))
-                exact_multiplier = Fraction(str(item.multiplier))
-                price = Fraction(str(mark.price))
+                exact_multiplier = (
+                    Fraction(item.multiplier_exact)
+                    if item.multiplier_exact
+                    else Fraction(str(item.multiplier))
+                )
+                price = (
+                    Fraction(mark.price_exact) if mark.price_exact else Fraction(str(mark.price))
+                )
                 checked_price = getattr(context.positions, "checked_price", None)
                 if not callable(checked_price):
                     raise ValueError("checked position precision is unavailable")
                 average = checked_price(position)
                 if not isinstance(average, Fraction):
                     raise ValueError("invalid checked position precision")
-                current = float(price * quantity * exact_multiplier * Fraction(str(selected_rate)))
+                rate_exact = (
+                    item.margin_rate_long_exact
+                    if position.direction == "LONG"
+                    else item.margin_rate_short_exact
+                )
+                current = float(
+                    price
+                    * quantity
+                    * exact_multiplier
+                    * (Fraction(rate_exact) if rate_exact else Fraction(str(selected_rate)))
+                )
                 direction = -1 if position.direction == "SHORT" else 1
                 exact_pnl = (price - average) * quantity * exact_multiplier * direction
                 exact_pnl_text = checked_fraction_text(exact_pnl)
@@ -194,8 +280,6 @@ class MiniBatchAccountView:
         if not isfinite(cash):
             raise ValueError("invalid cash balance")
         entries = context.ledger.entries()
-        if any(entry.timestamp > at for entry in entries):
-            raise ValueError("ledger is newer than cutoff")
 
         def digest(value: object) -> str:
             return sha256(
@@ -204,30 +288,48 @@ class MiniBatchAccountView:
                 ).encode()
             ).hexdigest()
 
-        ledger_items: list[object] = [
-            cash,
-            [entry.model_dump(mode="json") for entry in entries],
-            [fill.fill_id for fill in context.fills],
-            [
-                (
-                    leg.symbol,
-                    leg.direction,
-                    leg.quantity,
-                    leg.today_quantity,
-                    leg.yesterday_quantity,
-                    leg.average_price,
-                    leg.booked_margin,
-                )
-                for leg in legs
-            ],
-        ]
+        def ledger_entry(entry: LedgerEntry) -> object:
+            data = entry.model_dump(mode="json")
+            stamp = entry.timestamp
+            if type(stamp).__module__ == "joseph_api.clock":
+                data["timestamp"] = {
+                    "type": "epoch_ns_v1",
+                    "epoch_ns": str(cast(Any, stamp).epoch_ns),
+                }
+            return data
+
+        fill_ids = tuple(fill.fill_id for fill in context.fills)
+        inventory = tuple(
+            (
+                leg.symbol,
+                leg.direction,
+                leg.quantity,
+                leg.today_quantity,
+                leg.yesterday_quantity,
+                leg.average_price,
+                leg.booked_margin,
+            )
+            for leg in legs
+        )
+        ledger_key = cash, exact_cash, tuple(entries), fill_ids, inventory
+        if ledger_key != self._ledger_key:
+            ledger_items: list[object] = [
+                cash,
+                [ledger_entry(entry) for entry in entries],
+                fill_ids,
+                inventory,
+            ]
+            if exact_cash is not None:
+                ledger_items.append(exact_cash)
+            self._ledger_revision = digest(ledger_items)
+            self._ledger_key = ledger_key
+            self._ledger_latest = max((entry.timestamp for entry in entries), default=None)
+        if self._ledger_latest is not None and self._ledger_latest > at:
+            raise ValueError("ledger is newer than cutoff")
         leg_values = [asdict(leg) for leg in legs]
-        if exact_cash is not None:
-            ledger_items.append(exact_cash)
-        else:
+        if exact_cash is None:
             for value in leg_values:
                 value.pop("unrealized_pnl_exact")
-        ledger_revision = digest(ledger_items)
         valuation_items: list[object] = [
             at.isoformat(),
             context.margin_basis,
@@ -259,7 +361,7 @@ class MiniBatchAccountView:
             self._progress.fee_window_end if self._progress is not None else None,
             self._binding_generation,
             at,
-            ledger_revision,
+            self._ledger_revision,
             valuation_revision,
             self._progress.booked_fill_ids
             if self._progress is not None
