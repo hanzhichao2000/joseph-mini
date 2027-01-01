@@ -132,6 +132,14 @@ class FuturesTerms:
         """Check the entire parameter set before submitting any orders."""
         return self._resolve(day, symbol, cutoff)[0]
 
+    def maturity_at_open(self, day: date, symbol: str) -> date:
+        """Use the current session's admitted terms, never tomorrow's membership."""
+        opening = self._opening_cutoffs.get((day, symbol), self._opening_cutoffs.get(day))
+        if opening is None:
+            raise ValueError(f"missing opening clock for {symbol} on {day}")
+        maturity = self.validate(day, symbol, opening)["maturity_date"]
+        return maturity if type(maturity) is date else date.fromisoformat(maturity)
+
     def cost(self, symbol: str, trading_day: date, at: datetime) -> CostRecord:
         """The gateway's naive clock is expressed in the strategy's venue zone."""
         if at.utcoffset() is None:

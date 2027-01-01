@@ -3,7 +3,8 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from joseph_alpha._composite_strategy import CompositeWeightStrategy
 
-from joseph_mini.weights import WeightStrategyError, _prepare_composite
+from joseph_mini.futures_targets import _prepare_composite
+from joseph_mini.weight_types import WeightStrategyError
 
 
 class Context:
@@ -64,10 +65,10 @@ def test_composite_rejects_before_allocating(signals):
 def test_composite_replay_allocates_with_provenance():
     from test_fixed_composite import CUTOFF, DAY, PREV, _replay, _SelectorPlugin
 
-    from joseph_mini.weights import WeightDecision
+    from joseph_mini.weight_types import WeightDecision
 
     replay = _replay()
-    replay.prepare_snapshot(
+    replay.inputs.prepare_snapshot(
         DAY, PREV, CUTOFF, "CFFEX.IF%1", _SelectorPlugin({"CFFEX.IF%1": "CFFEX.IF2502"}), {}, {}
     )
     plan = replay.plan(
@@ -97,11 +98,11 @@ def test_composite_replay_allocates_with_provenance():
 
 
 def test_context_requires_visible_unambiguous_product_evidence():
-    from types import SimpleNamespace
 
     from joseph_dal.universe_filter import Receipt
 
-    from joseph_mini.weights import DailySnapshot, _Context
+    from joseph_mini.futures_targets import TargetContext
+    from joseph_mini.weight_types import DailySnapshot
 
     day = now.date()
     proof = Receipt(
@@ -114,15 +115,13 @@ def test_context_requires_visible_unambiguous_product_evidence():
         "timestamp": (now - timedelta(hours=1)).isoformat(),
         "known_at": (now - timedelta(hours=1)).isoformat(),
     }
-    replay = SimpleNamespace(
-        products=("A",),
-        _contract_rows=[row],
-        _contract_indices={"A1": [(day, 0)]},
-        _selector_snapshots={(day, "A*1"): snapshot},
-        instance="fixture",
-        identity="fixture",
-    )
-    context = _Context(replay, day, now, snapshot)
+    from joseph_mini.futures_inputs import FuturesInputs
+
+    replay = FuturesInputs(("A",), "UTC", "fixture", instance="fixture")
+    replay.load({"future-bar": [dict(row, day=day)]}, [day])
+    row = replay._contract_rows[0]
+    replay.bind_selector(snapshot)
+    context = TargetContext(replay, day, now, snapshot)
     assert context.composite_identity("A*1", now) == ("A1", "A")
     assert context.composite_identity("A", now) == ("A1", "A")
     with pytest.raises(WeightStrategyError):

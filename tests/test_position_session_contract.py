@@ -116,7 +116,7 @@ def test_unknown_physical_obligation_is_rejected():
 
 
 def test_each_opening_obligation_uses_its_own_bar_time():
-    from joseph_mini.weights import _opening_cutoffs
+    from joseph_mini.futures_plan import _opening_cutoffs
 
     first = datetime(2025, 1, 3, 1, 35, tzinfo=UTC)
     second = datetime(2025, 1, 3, 2, 0, tzinfo=UTC)
@@ -316,13 +316,15 @@ def _selection_with_old_physical_contract(*, evidence=True):
             else {}
         ),
     )
-    replay = SimpleNamespace(_selector_snapshots={}, _daily_snapshots={})
+    from joseph_mini.futures_inputs import FuturesInputs
+
+    replay = FuturesInputs((), "UTC", "fixture")
     return previous, day, cutoff, selector, strategy, replay
 
 
 def test_old_physical_position_does_not_require_historical_selector_snapshot():
     from joseph_mini.daily_futures import selection_day_decisions
-    from joseph_mini.weights import WeightDecision
+    from joseph_mini.weight_types import WeightDecision
 
     previous, day, cutoff, selector, strategy, replay = _selection_with_old_physical_contract()
     decision = WeightDecision(cutoff, (), ({"selector": selector},))
@@ -368,7 +370,7 @@ def test_unknown_or_invalid_physical_position_rejected(contract):
 
 def test_new_target_still_requires_named_selector_evidence_with_old_position():
     from joseph_mini.daily_futures import selection_day_decisions
-    from joseph_mini.weights import WeightDecision
+    from joseph_mini.weight_types import WeightDecision
 
     previous, day, cutoff, selector, strategy, replay = _selection_with_old_physical_contract(
         evidence=False

@@ -126,14 +126,15 @@ from joseph_mini.batch_timers import (
     validate_timer_strategy,
 )
 from joseph_mini.batch_universe import (
+    bind_minute_clock,
+    framework_minute_interval,
+    minute_interval_warning,
+)
+from joseph_mini.batch_universe import (
     fixed_catalog_products as _fixed_catalog_products,
 )
 from joseph_mini.batch_universe import (
     framework_cells as _framework_cells,
-)
-from joseph_mini.batch_universe import (
-    framework_minute_interval,
-    minute_interval_warning,
 )
 from joseph_mini.batch_universe import (
     future_bar_minute_cells as _future_bar_minute_cells,
@@ -160,6 +161,9 @@ from joseph_mini.batch_weight_decisions import (
 )
 from joseph_mini.batch_weight_decisions import (
     _decision_view as _decision_view,  # noqa: PLC0414
+)
+from joseph_mini.batch_weight_decisions import (
+    _ordered_weight_days as _ordered_weight_days,  # noqa: PLC0414
 )
 from joseph_mini.batch_weight_replay import (
     SelectorPrepareError,
@@ -212,13 +216,11 @@ from joseph_mini.portfolio import (
 )
 from joseph_mini.result_ownership import ReplaySource
 from joseph_mini.runtime import RuntimeContext, bootstrap_context
+from joseph_mini.settlement_quality import enter_settlement_reads
 from joseph_mini.trading.day_engine import CostInputs, DayResult
 from joseph_mini.trading.models import Position
-from joseph_mini.weights import (
+from joseph_mini.weight_types import (
     CONTRACT_DAY,
-)
-from joseph_mini.weights import (
-    _ordered_weight_days as _ordered_weight_days,  # noqa: PLC0414
 )
 
 CALENDAR = TRADING_CALENDAR
@@ -1351,6 +1353,7 @@ def _plan(
         days = _calendar_days(
             events, expiry_schedule if last > end or session_clock else timer_calendar
         )
+    admission_cache.calendar_sessions = set(days)
     if timer_calendar is not None and (last > end or session_clock):
         timer_calendar.update(expiry_schedule)
     sessions = sorted(day for day in days if start <= day <= end)
@@ -1925,6 +1928,7 @@ def _run_batch(
         _tracker["in_admission"] = True
     report(progress, "planning")
     with TemporaryDirectory(prefix="joseph-batch-") as temp, ExitStack() as replay_scope:
+        enter_settlement_reads(replay_scope, config)
         pinned_work = Path(temp) / "pinned"
         if config.dal.revisions.get(CALENDAR):
             _prepare_pinned_calendar(
@@ -2037,6 +2041,21 @@ def _run_batch(
                             f"{', '.join(map(safe, missing))} for strategy {safe(klass)}"
                         ) from None
                     products, sessions, history = planning_scope(strategy, security, config)
+                    if uses_selector:
+                        bind_minute_clock(
+                            config,
+                            strategy,
+                            declaration,
+                            strategy_cells,
+                            demands,
+                            history,
+                            instance_id=config.strategies[len(instances)].id,
+                            state=admission_cache,
+                            universe_plugins=universe_plugins,
+                            expiry_schedule=expiry_schedule,
+                            work_dir=Path(temp) / "bind-clock" / str(len(instances)),
+                            provenance=planning,
+                        )
                     if settings.timing == "next_open":
                         _, clock_admission = admission_cache.admit_cached(
                             declaration.clock,
@@ -2156,7 +2175,12 @@ def _run_batch(
                                 continue
                             if (
                                 uses_selector
-                                and config.dal.manifest is not None
+                                and (
+                                    config.dal.manifest is not None
+                                    or admission_cache.minute_bindings.get(
+                                        config.strategies[len(instances)].id
+                                    )
+                                )
                                 and cell.capability_id == CONTRACT_DAY
                                 and cell.day is not None
                             ):
@@ -2482,6 +2506,7 @@ def _run_batch(
                     )
                     if not (daily_open or daily_close or instance.security is not None)
                     and config.dal.manifest is None
+                    and not admission_cache.minute_bindings.get(config.strategies[index].id)
                     else set()
                 )
                 if minute_cells:
@@ -2621,6 +2646,7 @@ def _run_batch(
                         admission_cache.windows,
                         provenance,
                         admission_state=admission_cache,
+                        minute_bindings=admission_cache.minute_bindings.get(instance_id, {}),
                         fixed_daily_symbols=(
                             frozenset(_instruments(strategy))
                             if instance.security is None

@@ -7,7 +7,7 @@ import pytest
 
 from joseph_mini.batch_providers import BatchError
 from joseph_mini.batch_replay import ReplayDay
-from joseph_mini.batch_weight_replay import WeightReplayPlanner
+from joseph_mini.batch_weight_replay import BatchDayPlanner
 from joseph_mini.portfolio import SettledSizing, settled_resize_callback
 
 DAY = date(2026, 1, 2)
@@ -24,13 +24,13 @@ def make_feedback(targets):
             calls.append((stamp, view, account))
             return targets
 
-    planner = object.__new__(WeightReplayPlanner)
+    planner = object.__new__(BatchDayPlanner)
     planner.strategy = Strategy()
     planner.replay = SimpleNamespace(
         opportunity_sizing={(DAY, i): (p, 0.0, 10.0, 10.0) for i, p in enumerate("ABCD")},
         context={(DAY, i): {"decision_id": f"{DAY}#{i}"} for i in range(4)},
         allocation=SimpleNamespace(at_equity=lambda equity: None, share=lambda n: 1000.0),
-        _local=lambda stamp: stamp.replace(tzinfo=None),
+        inputs=SimpleNamespace(_local=lambda stamp: stamp.replace(tzinfo=None)),
     )
     plan = ReplayDay([(p, 0.0, {p}, {}) for p in "ABCD"], {}, {}, {}, STAMP)
 
@@ -139,18 +139,18 @@ def test_settled_clock_skips_last_decision(monkeypatch):
     from zoneinfo import ZoneInfo
 
     from joseph_mini import batch_weight_decisions
-    from joseph_mini.weights import WeightDecision
+    from joseph_mini.weight_types import WeightDecision
 
     next_day = DAY + timedelta(days=1)
     next_stamp = STAMP + timedelta(days=1)
-    planner = object.__new__(WeightReplayPlanner)
+    planner = object.__new__(BatchDayPlanner)
     planner.strategy = SimpleNamespace(products=("A",), decide_after_settlement=lambda *args: ())
     planner.selection_hooks = False
     planner.timers = None
     planner.config = SimpleNamespace(decision_cutoffs={DAY: STAMP, next_day: next_stamp})
     planner.days = (DAY, next_day)
     planner.calendar = planner.days
-    planner.replay = SimpleNamespace(zone=ZoneInfo("UTC"))
+    planner.replay = SimpleNamespace(inputs=SimpleNamespace(zone=ZoneInfo("UTC")))
     planner.declaration = planner.inputs = planner.history_view = None
     calls = []
 
@@ -174,7 +174,7 @@ def test_futures_host_receives_only_verified_clock(monkeypatch):
     from joseph_mini.futures_host import FuturesHost
 
     cell = CoverageCell("future-bar", DAY, "CFFEX.IF")
-    planner = object.__new__(WeightReplayPlanner)
+    planner = object.__new__(BatchDayPlanner)
     planner.strategy = object.__new__(FuturesHost)
     planner.config = SimpleNamespace(verify_clock_grid=True)
     planner.declaration = SimpleNamespace(clock="future-bar")
@@ -208,9 +208,9 @@ def test_settled_host_passes_verified_clock_to_decision_view(monkeypatch):
 
     from joseph_mini import batch_weight_decisions
     from joseph_mini.futures_host import FuturesHost
-    from joseph_mini.weights import WeightDecision
+    from joseph_mini.weight_types import WeightDecision
 
-    planner = object.__new__(WeightReplayPlanner)
+    planner = object.__new__(BatchDayPlanner)
     planner.strategy = object.__new__(FuturesHost)
     planner.selection_hooks = False
     planner.timers = None
@@ -219,9 +219,9 @@ def test_settled_host_passes_verified_clock_to_decision_view(monkeypatch):
         decision_cutoffs={DAY: STAMP, second: STAMP + timedelta(days=1)}
     )
     planner.days = planner.calendar = (DAY, second)
-    planner.replay = SimpleNamespace(zone=ZoneInfo("UTC"))
+    planner.replay = SimpleNamespace(inputs=SimpleNamespace(zone=ZoneInfo("UTC")))
     planner.declaration = planner.inputs = planner.history_view = None
-    monkeypatch.setattr(WeightReplayPlanner, "_verified_settled_clock", lambda self: "future-bar")
+    monkeypatch.setattr(BatchDayPlanner, "_verified_settled_clock", lambda self: "future-bar")
     received = []
 
     def prepare(*args, **kwargs):

@@ -12,7 +12,14 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = ROOT / "src" / "joseph_mini"
 REPLAY_ATTRS = {"replay_batch_day", "replay_target_day"}
-PURE_ADAPTER_MODULES = {"daily_securities.py", "weights.py", "batch_weight_decisions.py"}
+PURE_ADAPTER_MODULES = {
+    "daily_securities.py",
+    "weight_types.py",
+    "futures_plan.py",
+    "futures_inputs.py",
+    "futures_targets.py",
+    "batch_weight_decisions.py",
+}
 ADAPTER_MODULES = PURE_ADAPTER_MODULES | {"batch_weight_replay.py"}
 DAY_ENGINE_MODULE = "joseph_mini.trading.day_engine"
 ALLOWED_SCHEDULER_ATTRS = {"run_day", "unfinished_contracts"}
@@ -127,7 +134,7 @@ def _driver_scheduler_violations(source: str, module: str) -> list[str]:
     for cls in (
         node
         for node in ast.walk(tree)
-        if isinstance(node, ast.ClassDef) and node.name == "WeightReplayPlanner"
+        if isinstance(node, ast.ClassDef) and node.name == "BatchDayPlanner"
     ):
         for node in ast.walk(cls):
             if isinstance(node, ast.Name) and node.id in {"scheduler", "engine"}:
@@ -148,6 +155,20 @@ def test_only_the_daily_scheduler_calls_the_engine_day_replay():
         assert not _replay_call_violations(path.read_text(), module), path
 
 
+def test_retired_weight_replay_has_no_production_entry():
+    assert not (SOURCE_ROOT / "weights.py").exists()
+    for path in SOURCE_ROOT.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.ImportFrom):
+                assert node.module not in ("joseph_mini.weights", "weights"), path
+                if node.module in ("joseph_mini", None):
+                    assert all(alias.name != "weights" for alias in node.names), path
+            elif isinstance(node, ast.Import):
+                assert all(alias.name != "joseph_mini.weights" for alias in node.names), path
+            elif isinstance(node, ast.ClassDef):
+                assert node.name != "WeightReplay", path
+
+
 def test_asset_adapters_do_not_import_or_construct_the_engine():
     for path in SOURCE_ROOT.rglob("*.py"):
         module = path.relative_to(SOURCE_ROOT).as_posix()
@@ -161,7 +182,7 @@ def test_asset_adapters_do_not_import_or_construct_the_engine():
 def test_guard_detects_a_planted_parallel_replay_path(method: str):
     source = f"def leaked(engine, day):\n    engine.{method}(trading_date=day)\n"
     assert _replay_call_violations(source, "daily_securities.py")
-    assert _replay_call_violations(source, "weights.py")
+    assert _replay_call_violations(source, "futures_plan.py")
     assert not _replay_call_violations(source, "batch_replay.py")
 
 
@@ -199,8 +220,8 @@ def test_guard_detects_engine_or_scheduler_parameters_in_adapters():
         "from joseph_mini.batch_replay import ReplayScheduler\n"
         "def leak(book: ReplayScheduler):\n    return book.run_day(None)\n"
     )
-    assert _adapter_engine_violations(typed, "weights.py")
-    assert _pure_adapter_scheduler_violations(typed, "weights.py")
+    assert _adapter_engine_violations(typed, "futures_plan.py")
+    assert _pure_adapter_scheduler_violations(typed, "futures_plan.py")
 
 
 def test_guard_detects_scheduler_engine_access_but_allows_read_only_state():
@@ -213,7 +234,7 @@ def test_guard_detects_scheduler_engine_access_but_allows_read_only_state():
     )
     assert not _driver_scheduler_violations(allowed, "batch_weight_replay.py")
     planner_leak = (
-        "class WeightReplayPlanner:\n"
+        "class BatchDayPlanner:\n"
         "    def plan(self, scheduler):\n"
         "        return scheduler.run_day(None)\n"
     )

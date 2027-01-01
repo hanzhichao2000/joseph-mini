@@ -40,6 +40,7 @@ from joseph_mini.batch_replay import (
     create_replay_engine,
     gateway_execution_params,
 )
+from joseph_mini.batch_universe import _admit_selector_inputs, bound_minute_snapshot
 from joseph_mini.batch_universe import (
     fixed_catalog_products as _fixed_catalog_products,
 )
@@ -62,6 +63,9 @@ from joseph_mini.daily_securities import (
     session_capital,
 )
 from joseph_mini.futures_host import FuturesHost
+from joseph_mini.futures_inputs import FuturesInputs
+from joseph_mini.futures_plan import FuturesDayPlanner
+from joseph_mini.futures_targets import TargetContext
 from joseph_mini.futures_terms import FuturesTerms
 from joseph_mini.portfolio import (
     EpisodeSizing,
@@ -69,147 +73,22 @@ from joseph_mini.portfolio import (
     SettledSizing,
     episode_resize_callback,
 )
-from joseph_mini.trading.day_engine import CostInputs, DayResult
+from joseph_mini.settlement_quality import SettlementQuality
+from joseph_mini.trading.day_engine import CostInputs, DayResult, ExpiryExitError
 from joseph_mini.trading.models import Bar, Position
 from joseph_mini.trading.position import MarginRate
-from joseph_mini.weights import (
+from joseph_mini.weight_types import (
     CONTRACT_BARS,
     CONTRACT_DAY,
     DailySnapshot,
-    WeightReplay,
+    ReplayEvidence,
     WeightStrategyError,
+    row_day,
 )
 
 
-def _admit_selector_inputs(
-    selector: str,
-    *,
-    day: date,
-    previous_day: date,
-    cutoff: datetime,
-    config: BatchConfig,
-    instance_id: str,
-    universe_plugins: Mapping[str, Any],
-    admission_cache: AdmissionState,
-    work_dir: Path,
-    cache: Path | None,
-    manifests: Mapping[str, Any],
-    calendar: Sequence[date],
-    expiry_schedule: Mapping[date, tuple[bool, datetime | None]],
-    provenance: list[dict[str, Any]],
-) -> tuple[Any, dict[str, Any], dict[str, Any], Any]:
-    """Admit one selector's T-1 catalog and physical daily-bar inputs at the cutoff."""
-    from inspect import signature
-
-    from joseph_dal.daily_selection import DailyBars
-    from joseph_dal.universe_filter import DataDemand, require_filter
-
-    from joseph_mini import batch as batch_module
-
-    try:
-        plugin = require_filter(dict(universe_plugins), selector)
-    except ValueError as exc:
-        raise BatchError(
-            f"invalid or unregistered Universe selector {selector!r} for {instance_id}"
-        ) from exc
-    try:
-        name = next(key for key, value in universe_plugins.items() if value is plugin)
-        options = config.filters.filters.get(name, {}) if config.filters else {}
-        catalog_demand = plugin.expand([selector], [previous_day], options)
-        capability = FUTURE_CONTRACT_CATALOG
-        provider, catalog = admission_cache.admit_cached(
-            capability,
-            catalog_demand.items,
-            work_dir=work_dir / day.isoformat() / "catalog",
-            cache_dir=cache,
-            allow_manifest_subset=True,
-            context=admission_cache.context_for(calendar, cutoff=cutoff, instrument_kind="futures"),
-        )
-        provenance.append(
-            batch_module._read_provenance(capability, provider, catalog, admission_cache)
-        )
-        visible_catalog = (
-            _selector_manifest_scope(capability, provider, catalog, catalog_demand.items)
-            if capability in manifests
-            else catalog
-        )
-        admitted_inputs: dict[str, Any] = {
-            "catalog": visible_catalog,
-            "calendar": (
-                batch_module._expiry_calendar(
-                    day,
-                    cutoff,
-                    options["min_sessions_before_expiry"],
-                    expiry_schedule,
-                )
-                if "min_sessions_before_expiry" in options
-                else calendar
-            ),
-        }
-        extra_params = signature(plugin.observation_demand).parameters
-        demand = plugin.observation_demand(
-            day,
-            previous_day,
-            visible_catalog,
-            cutoff,
-            selector,
-            **({"config": options} if "config" in extra_params else {}),
-        )
-        by_capability: dict[str, set[CoverageCell]] = {}
-        for cell in demand.items:
-            by_capability.setdefault(cell.capability_id, set()).add(cell)
-        for input_capability, items in sorted(by_capability.items()):
-            context = admission_cache.context_for(
-                calendar, cutoff=cutoff, instrument_kind="futures"
-            )
-            provider, bars_result = admission_cache.admit_cached(
-                input_capability,
-                items,
-                work_dir=work_dir / day.isoformat() / input_capability,
-                cache_dir=cache,
-                allow_manifest_subset=True,
-                context=context,
-            )
-            provenance.append(
-                batch_module._read_provenance(
-                    input_capability, provider, bars_result, admission_cache
-                )
-            )
-            scoped_result = (
-                _selector_manifest_scope(input_capability, provider, bars_result, items)
-                if input_capability in manifests
-                else bars_result
-            )
-            if input_capability == FUTURE_BAR:
-                cat_cell = CoverageCell(
-                    FUTURE_CONTRACT_CATALOG, previous_day, parse_selector(selector)[0]
-                )
-                source = bars_result.revisions[0].revision.record.source
-                daily_bars = DailyBars(catalog, cat_cell, cutoff, source)
-                daily_bars.prepare(
-                    DataDemand(frozenset(items)),
-                    _admit_from_result(scoped_result),
-                    cutoff=cutoff,
-                )
-                admitted_inputs["daily_bars"] = daily_bars
-            else:
-                admitted_inputs["observations"] = scoped_result
-    except BatchError:
-        raise
-    except Exception as exc:
-        raise BatchError(
-            f"Universe catalog or daily input admission failed for "
-            f"{instance_id} on {day} ({selector})"
-        ) from exc
-    return plugin, admitted_inputs, options, catalog_demand.items
-
-
-def _admit_from_result(result: Any) -> Callable[[frozenset[CoverageCell]], Any]:
-    return lambda _missing: result
-
-
 def _resolve_snapshot(
-    replay: WeightReplay,
+    replay: FuturesInputs,
     day: date,
     previous_day: date,
     cutoff: datetime,
@@ -379,7 +258,7 @@ def _prepare_clock_cutoffs(
     return result
 
 
-class WeightReplayPlanner:
+class BatchDayPlanner:
     """Build daily weight replay plans without touching the engine."""
 
     def __init__(
@@ -457,28 +336,32 @@ class WeightReplayPlanner:
                 raise BatchError(f"daily {decision_timing} requires whole lots")
         self.policy = EpisodeSizing(weight_capital)
         self.policy.share(1)
-        identity = ",".join(
-            str(revision.get("revision_id"))
-            for entry in provenance
-            if entry.get("capability") == CONTRACT_DAY
-            for revision in entry.get("revisions", ())
-        )
-        self.replay = WeightReplay(
-            self.security.symbols if self.security is not None else strategy.products,
-            strategy.timezone,
-            self.policy,
-            share,
-            identity,
-            strategy,
-            instance=instance_id,
-            settlement_cutoffs=config.settlement_cutoffs,
-            session_close=config.session_close,
-            bar_interval=inputs.minute_interval,
-            margin_class=account.margin_class,
-            futures_terms=cost_inputs if isinstance(cost_inputs, FuturesTerms) else None,
-            settled_open=self.settled_open,
-        )
-        self.replay.load({CONTRACT_DAY: inputs.contract_day}, self.calendar)
+        self.zone = ZoneInfo(strategy.timezone)
+        if self.security is None:
+            identity = ",".join(
+                str(revision.get("revision_id"))
+                for entry in provenance
+                if entry.get("capability") == CONTRACT_DAY
+                for revision in entry.get("revisions", ())
+            )
+            market = FuturesInputs(
+                strategy.products,
+                strategy.timezone,
+                identity,
+                decision_timing=getattr(strategy, "decision_timing", None),
+                instance=instance_id,
+                settlement_cutoffs=config.settlement_cutoffs,
+                session_close=config.session_close,
+                bar_interval=inputs.minute_interval,
+                margin_class=account.margin_class,
+                futures_terms=cost_inputs if isinstance(cost_inputs, FuturesTerms) else None,
+                settled_open=self.settled_open,
+            )
+            self.replay = FuturesDayPlanner(market, self.policy, strategy)
+            self.replay.inputs.load({CONTRACT_DAY: inputs.contract_day}, self.calendar)
+            self.evidence: ReplayEvidence = self.replay
+        else:
+            self.evidence = ReplayEvidence()
         self.current_snapshots: dict[date, tuple[DailySnapshot, ...]] = {}
         self.security_reviews: frozenset[date] = frozenset()
         self.initial_security_review: date | None = None
@@ -522,7 +405,7 @@ class WeightReplayPlanner:
             )
             if self.timers is not None:
                 self.timers.resolve = self._resolve_timer_symbol
-        self.replay._incremental_bars = True
+            self.replay.inputs._incremental_bars = True
 
     def _settled_ordered_days(self) -> Generator[Any, None, None]:
         """Plan one explicit decision clock per session, without calling feedback early."""
@@ -543,7 +426,7 @@ class WeightReplayPlanner:
             if (
                 stamp is None
                 or stamp.utcoffset() is None
-                or stamp.astimezone(self.replay.zone).date() != day
+                or stamp.astimezone(self.replay.inputs.zone).date() != day
             ):
                 raise BatchError(f"missing or invalid explicit decision cutoff on {day}")
             yield stamp
@@ -601,15 +484,16 @@ class WeightReplayPlanner:
     def _resolve_timer_symbol(self, symbol: str, invocation: Any) -> str | None:
         """The contract a timer symbol names on its day: a product or selector resolves through
         the day's admitted selection, any other symbol is a physical contract."""
-        from joseph_mini.weights import _Context
 
         day = invocation.trading_day
-        snapshot = self.replay._daily_snapshots.get(day)
+        snapshot = self.replay.inputs.snapshot(day)
         at = invocation.boundary
-        contract = _Context(self.replay, day, at, snapshot).main(symbol, at)
+        contract = TargetContext(self.replay.inputs, day, at, snapshot).main(symbol, at)
         if contract is not None:
             return contract
-        if symbol in self.replay.products or (snapshot is not None and symbol == snapshot.selector):
+        if symbol in self.replay.inputs.products or (
+            snapshot is not None and symbol == snapshot.selector
+        ):
             return None
         return symbol
 
@@ -678,6 +562,12 @@ class WeightReplayPlanner:
         selector: str,
         catalogs: dict[str, Any],
     ) -> DailySnapshot:
+        bound = bound_minute_snapshot(
+            self.admission_cache, self.instance_id, day, previous_day, selector, cutoff
+        )
+        if bound is not None:
+            self.replay.inputs.bind_minute_snapshot(bound)
+            return bound
         plugin = None
         admitted_inputs: dict[str, Any] = {}
         options: dict[str, Any] = {}
@@ -709,7 +599,7 @@ class WeightReplayPlanner:
                     f"fixed composite {FUTURE_CONTRACT_CATALOG} admission failed"
                 ) from exc
         return _resolve_snapshot(
-            self.replay,
+            self.replay.inputs,
             day,
             previous_day,
             cutoff,
@@ -725,29 +615,24 @@ class WeightReplayPlanner:
         if index == 0:
             raise BatchError("a weight strategy requires a previous trading session")
         previous_day = self.calendar[index - 1]
-        previous_snapshots = self.replay._daily_snapshots.copy()
-        previous_selector_snapshots = self.replay._selector_snapshots.copy()
         provenance_checkpoint = len(self.provenance)
         catalogs: dict[str, Any] = {}
         try:
-            resolved = tuple(
-                self._resolve_one(day, previous_day, cutoff, selector, catalogs)
-                for selector in instruments
-            )
-            if isinstance(self.strategy, FuturesHost) and self.strategy.has_listing_budget:
-                resolved_primary = cast(
-                    DailySnapshot, self.strategy.bind_members(resolved, catalogs)
+            with self.replay.inputs.snapshot_transaction():
+                resolved = tuple(
+                    self._resolve_one(day, previous_day, cutoff, selector, catalogs)
+                    for selector in instruments
                 )
-                self.replay._daily_snapshots[day] = resolved_primary
-            elif len(instruments) > 1 and any(item.contract is None for item in resolved):
-                raise BatchError("missing composite instrument resolution")
-            else:
-                resolved_primary = resolved[0]
+                if isinstance(self.strategy, FuturesHost) and self.strategy.has_listing_budget:
+                    resolved_primary = cast(
+                        DailySnapshot, self.strategy.bind_members(resolved, catalogs)
+                    )
+                    self.replay.inputs.bind_primary(day, resolved_primary)
+                elif len(instruments) > 1 and any(item.contract is None for item in resolved):
+                    raise BatchError("missing composite instrument resolution")
+                else:
+                    resolved_primary = resolved[0]
         except Exception:
-            self.replay._daily_snapshots.clear()
-            self.replay._daily_snapshots.update(previous_snapshots)
-            self.replay._selector_snapshots.clear()
-            self.replay._selector_snapshots.update(previous_selector_snapshots)
             del self.provenance[provenance_checkpoint:]
             raise
         self.current_snapshots[day] = resolved
@@ -785,6 +670,7 @@ class WeightReplayPlanner:
                 for contract in contracts
             }
             if self.config.dal.manifest is not None
+            or self.admission_cache.minute_bindings.get(self.instance_id)
             else {
                 future_bar_minute_cell(CONTRACT_BARS, day, product, self.inputs.minute_interval)
                 for product in products
@@ -822,7 +708,7 @@ class WeightReplayPlanner:
                 stream := batch_module._merged_events(CONTRACT_BARS, admitted, missing_cells)
             ):
                 stamped.extend(stream)
-        present = {row["symbol"] for _, row in stamped if WeightReplay._row_day(row) == day}
+        present = {row["symbol"] for _, row in stamped if row_day(row) == day}
         if missing := contracts - present:
             names = ", ".join(sorted(missing))
             raise BatchError(f"missing {CONTRACT_BARS} for {names} on {day}")
@@ -836,7 +722,7 @@ class WeightReplayPlanner:
         unfinished_contracts: frozenset[str],
     ) -> ReplayDay:
         try:
-            self.replay.retain_bar_window(
+            self.replay.inputs.retain_bar_window(
                 day, self.declaration.lookback_sessions, self.calendar, bar_rows
             )
             return self.replay.plan(
@@ -911,7 +797,7 @@ class WeightReplayPlanner:
                     {
                         "decision_id": decision_ids[product],
                         "trading_date": day,
-                        "timestamp": self.replay._local(stamp),
+                        "timestamp": self.replay.inputs._local(stamp),
                         "symbol": product,
                         "weight": weights[product],
                         "inputs": {},
@@ -932,7 +818,7 @@ class WeightReplayPlanner:
                         or symbol in recorded_weights
                         or record.get("decision_id") != decision_ids[symbol]
                         or record.get("trading_date") != day
-                        or record.get("timestamp") != self.replay._local(stamp)
+                        or record.get("timestamp") != self.replay.inputs._local(stamp)
                         or type(weight) not in (int, float)
                         or weight != weights[symbol]
                     ):
@@ -987,7 +873,7 @@ class WeightReplayPlanner:
             ):
                 if session_cutoff is None:
                     raise BatchError("settled feedback requires a decision cutoff")
-                view = views.get(self.replay._local(session_cutoff))
+                view = views.get(self.replay.inputs._local(session_cutoff))
                 if view is None:
                     raise BatchError("settled feedback requires its bounded decision view")
                 assert settled_sizing is not None
@@ -1014,12 +900,16 @@ class WeightReplayPlanner:
 
                 on_settled = build_fixed
         else:
-            funding_timestamp = self.replay._local(session_cutoff) if session_cutoff else None
+            funding_timestamp = (
+                self.replay.inputs._local(session_cutoff) if session_cutoff else None
+            )
             post_times = None
             post_rates = None
             post_resize = None
             resize = resize_target
-        settlement_cutoffs = self.config.settlement_cutoffs is not None
+        settlement_cutoffs = (
+            self.config.settlement_cutoffs is not None or self.replay.inputs.research
+        )
         liquidation_timestamp = (
             max(
                 (bar.timestamp for group in plan.bars for bar in group.values()),
@@ -1030,8 +920,8 @@ class WeightReplayPlanner:
         )
         liquidation_bar_visible = (
             (
-                lambda symbol, stamp, day=day: self.replay._has_price(
-                    day, stamp, symbol, self.replay._aware(stamp)
+                lambda symbol, stamp, day=day: self.replay.inputs._has_price(
+                    day, stamp, symbol, self.replay.inputs._aware(stamp)
                 )
             )
             if settlement_cutoffs
@@ -1046,16 +936,19 @@ class WeightReplayPlanner:
                     contract_bars.append(opening)
         elif self.daily_open:
             contract_bars = [group for group in plan.bars if next(iter(group.values())).volume > 0]
-        admission_day = None
+        # Expiry follows the replay calendar even when the strategy has no targets.
+        admission_day = (
+            self.calendar[self.calendar.index(day) + 1]
+            if self.settled_open and not finalize
+            else None
+        )
         remaining_rate = None
-        if self.settled_open and post_times:
-            next_day = self.calendar[self.calendar.index(day) + 1]
-            admission_day = next_day
-            cutoff = self.replay._aware(min(post_times))
+        if admission_day is not None and post_times:
+            cutoff = self.replay.inputs._aware(min(post_times))
 
             def resolve_remaining(symbol: str) -> MarginRate:
                 try:
-                    return self.replay._margin_rates(next_day, symbol, cutoff)
+                    return self.replay.inputs._margin_rates(admission_day, symbol, cutoff)
                 except WeightStrategyError as exc:
                     raise BatchError(str(exc)) from exc
 
@@ -1152,13 +1045,10 @@ def prepare_selector_coverage(
                 stage_status="unresolved",
             )
 
-    local_replay = WeightReplay(
+    local_replay = FuturesInputs(
         products,
         strategy.timezone,
-        EpisodeSizing(1.0),
-        1.0,
         instance_id,
-        strategy,
         instance=instance_id,
         settlement_cutoffs=config.settlement_cutoffs,
         session_close=config.session_close,
@@ -1202,6 +1092,13 @@ def prepare_selector_coverage(
         ) -> dict[str, str | None]:
             result_by_selector: dict[str, str | None] = {}
             for selector in selectors:
+                bound = bound_minute_snapshot(
+                    admission_cache, instance_id, day, previous_day, selector, stamp
+                )
+                if bound is not None:
+                    local_replay.bind_minute_snapshot(bound)
+                    result_by_selector[selector] = bound.contract
+                    continue
                 plugin, admitted_inputs, options, _ = _admit_selector_inputs(
                     selector,
                     day=day,
@@ -1248,7 +1145,7 @@ def prepare_selector_coverage(
                     context=admission_cache.bar_context(cells, calendar),
                 )
                 with closing(stream := _merged_events(CONTRACT_BARS, admitted, cells)):
-                    return [stamp for stamp, row in stream if WeightReplay._row_day(row) == day]
+                    return [stamp for stamp, row in stream if row_day(row) == day]
             except BatchError:
                 raise
             except Exception as exc:
@@ -1276,7 +1173,7 @@ def prepare_selector_coverage(
                 roster_cutoff = min(
                     (
                         snapshot.cutoff
-                        for (snapshot_day, _), snapshot in local_replay._selector_snapshots.items()
+                        for (snapshot_day, _), snapshot in local_replay.selector_history().items()
                         if snapshot_day == day
                     ),
                     default=None,
@@ -1322,7 +1219,7 @@ def prepare_selector_coverage(
                 needed |= futures_terms.prepare_candidates(day)
             cutoffs = [
                 snapshot.cutoff
-                for (snapshot_day, _), snapshot in local_replay._selector_snapshots.items()
+                for (snapshot_day, _), snapshot in local_replay.selector_history().items()
                 if snapshot_day == day
             ]
             if member_terms and needed and cutoffs:
@@ -1583,14 +1480,14 @@ def _replay_weights(
 ) -> Generator[
     date | datetime | SessionCapital | None,
     datetime | tuple[int, float] | None,
-    tuple[tuple[tuple[date, DayResult], ...], WeightReplay, tuple[tuple[date, DayResult], ...]],
+    tuple[tuple[tuple[date, DayResult], ...], ReplayEvidence, tuple[tuple[date, DayResult], ...]],
 ]:
     """Drive one weight strategy through the shared daily scheduler."""
     from joseph_mini import batch as batch_module
     from joseph_mini.batch_weight_decisions import _cells_on as cells_on
     from joseph_mini.batch_weight_decisions import _window_days as window_days
 
-    planner = WeightReplayPlanner(
+    planner = BatchDayPlanner(
         config,
         strategy,
         declaration,
@@ -1615,6 +1512,9 @@ def _replay_weights(
         timers=timers,
     )
     binding = _execution_input_binding(planner)
+    if planner.security is None:
+        planner.replay.inputs.research = config.dal.research_inputs is not None
+        planner.replay.inputs.quality = SettlementQuality.from_config(config, warnings)
     if binding[0] == "opening_point" and warnings is not None:
         warnings.append({"code": "execution_source_continuity_unverified"})
     if binding[0] is None and warnings is not None:
@@ -1670,12 +1570,12 @@ def _replay_weights(
                         planner.strategy,
                         planner.calendar,
                         positions,
-                        planner.replay,
+                        planner.zone,
                         finalize=False,
                         transfer=transfer,
                         next_close=next_close,
                     )
-                    planner.replay.recorded_decisions.extend(initial_records)
+                    planner.evidence.recorded_decisions.extend(initial_records)
                     guard.check(_execution_input_binding(planner))
                     initial_result = scheduler.run_day(initial_request)
                     initial_results.append((initial_review, initial_result))
@@ -1689,12 +1589,12 @@ def _replay_weights(
                     planner.strategy,
                     planner.calendar,
                     positions,
-                    planner.replay,
+                    planner.zone,
                     finalize=day == planner.days[-1],
                     transfer=transfer,
                     next_close=next_close,
                 )
-                planner.replay.recorded_decisions.extend(records)
+                planner.evidence.recorded_decisions.extend(records)
                 guard.check(_execution_input_binding(planner))
                 result = scheduler.run_day(request)
                 results.append((day, result))
@@ -1759,7 +1659,7 @@ def _replay_weights(
                 if market_loaded:
                     planner.execution_bars(day, carried, stamped, market_loaded=False)
                 cutoff = min(
-                    (stamp for stamp, row in stamped if WeightReplay._row_day(row) == day),
+                    (stamp for stamp, row in stamped if row_day(row) == day),
                     default=None,
                 )
             session_cutoff = yield cutoff
@@ -1782,7 +1682,7 @@ def _replay_weights(
                         planner.calendar,
                         session_cutoff,
                         planner.strategy,
-                        planner.replay,
+                        planner.replay.inputs,
                         early_decisions,
                         carried,
                         planner.current_snapshots,
@@ -1801,14 +1701,14 @@ def _replay_weights(
                     nonlocal market_loaded
                     planner.execution_bars(day, set(), stamped, market_loaded=False)
                     market_loaded = True
-                    return [stamp for stamp, row in stamped if WeightReplay._row_day(row) == day]
+                    return [stamp for stamp, row in stamped if row_day(row) == day]
 
                 def resolve_at(stamp: datetime, day: date = day) -> DailySnapshot:
                     return planner.before_day(day, stamp)
 
                 snapshot = resolve_with_cutoff_fallback(
                     day,
-                    planner.replay.zone,
+                    planner.zone,
                     session_cutoff,
                     uses_selector=planner.uses_selector,
                     resolve_at=resolve_at,
@@ -1860,9 +1760,7 @@ def _replay_weights(
                     else:
                         planner.execution_bars(day, required, stamped, market_loaded=market_loaded)
                     if session_cutoff is None:
-                        session_cutoff = min(
-                            stamp for stamp, row in stamped if WeightReplay._row_day(row) == day
-                        )
+                        session_cutoff = min(stamp for stamp, row in stamped if row_day(row) == day)
             admit_day = getattr(planner.cost_inputs, "admit_day", None)
             if callable(admit_day):
                 required = (
@@ -1901,14 +1799,16 @@ def _replay_weights(
                 )
             bar_arrivals = {
                 (
-                    WeightReplay._row_day(row),
+                    row_day(row),
                     datetime.fromisoformat(row["timestamp"]),
                     row["symbol"],
                 ): stamp
                 for stamp, row in stamped
             }
             try:
-                bar_rows = planner.replay.load_bars((row for _, row in stamped), bar_arrivals)
+                bar_rows = planner.replay.inputs.load_bars(
+                    (row for _, row in stamped), bar_arrivals
+                )
             except WeightStrategyError as exc:
                 raise BatchError(str(exc)) from exc
             eligible = snapshot is None or any(
@@ -1922,14 +1822,14 @@ def _replay_weights(
             assert isinstance(allocation, tuple)
             count, transfer = allocation
             if eligible:
-                planner.replay.share = planner.policy.share(count)
+                planner.policy.share(count)
             value = early_decisions if planner.selection_hooks else next(planner.ordered)
             assert isinstance(value, tuple)
             decisions, day_views = value
             views: dict[datetime, AsOfView] = {}
             try:
                 for stamp in day_views:
-                    key = planner.replay._local(stamp)
+                    key = planner.replay.inputs._local(stamp)
                     if key in views:
                         raise BatchError(f"duplicate decision view at {key}")
                     views[key] = day_views[stamp]
@@ -1945,7 +1845,10 @@ def _replay_weights(
                     finalize=day == planner.days[-1],
                 )
                 guard.check(_execution_input_binding(planner))
-                result = scheduler.run_day(request)
+                try:
+                    result = scheduler.run_day(request)
+                except ExpiryExitError as exc:
+                    raise BatchError(str(exc)) from exc
             finally:
                 views.clear()
                 day_views.clear()
@@ -1957,7 +1860,7 @@ def _replay_weights(
                     result.positions,
                     scheduler.unfinished_contracts,
                     plan.opportunities,
-                    snapshot_history=planner.replay._selector_snapshots,
+                    snapshot_history=planner.replay.inputs.selector_history(),
                     day=day,
                 )
             planner.policy._episode_shares = runtime_policy._episode_shares
@@ -1985,4 +1888,4 @@ def _replay_weights(
     initial = tuple(initial_results)
     if capture is not None:
         capture(account.id, completed, initial)
-    return completed, planner.replay, initial
+    return completed, planner.evidence, initial

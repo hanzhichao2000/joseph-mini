@@ -677,11 +677,51 @@ including closures, needs an explicit `is_trading` and a `known_at` by
 the selection cutoff. Field availability also applies. Extra calendar days
 do not extend replay or expose future bars.
 
+Batch binds product-level minute requests for a single futures selector when the
+strategy supplies an explicit `decision_cutoffs` schedule and uses a manifest or
+pinned minute revisions. The framework asks DAL Universe to resolve the previous
+session's inputs once per instance and trading day. Preparation and replay each use
+that day's result for the physical minute request and for any incremental clock
+grid. A product cell and its selected contract cannot both claim the same grid
+slot. Time, interval and required-field checks still apply. Strategies with their own
+selection evidence, listing budgets or multiple instruments retain their own paths.
+
+The internal `weights` module has been retired. `futures_inputs` indexes admitted
+data, `futures_targets` resolves target identities and `futures_plan` assembles
+engine days. Target builders receive only the cutoff-bound lookups `main`,
+`price`, `multiplier` and the sizing operation `allocation.target`. Raw market
+inputs, commission schedules and account controls stay with the host.
+Portfolio owns sizing. The shared scheduler submits plans to the
+trading engine, which owns positions, orders and accounting through its components.
+
 Weight replay uses the latest positive settlement published for that contract and trading day
 by the engine's settlement cutoff. If a required price is unavailable at that cutoff, replay
 reports a settlement gap. Settlement also requires the contract multiplier and the margin
 rates visible at that cutoff. Intraday margin uses the rates already visible at the first
 replay event of the session. Contracts the engine does not use need no settlement inputs.
+Boolean prices are invalid, including at the direct engine and ledger entry points.
+Price conflicts are checked for required contracts only. Estimate authorization
+still applies to every marked observation.
+
+With `dal.research_inputs`, futures settlement defaults to 18:00 local strategy
+time when the execution mode permits an omitted schedule. Explicit settlement
+cutoffs take precedence. A later observation cannot move the cutoff. To consume
+a research close estimate for a missing or zero settlement, include
+`dal.research_settlement: {path: <sidecar>, sha256: <digest>}` with the matching
+research manifest and a DAL installation supporting `research_close_context`.
+DAL 0.4.16 lacks this feature. Mini uses the admitted value for each required
+leg, including held positions. It never calculates a replacement from the close.
+Unverified marks fail. Affected instances record the symbol, day, estimate and
+evidence in `summary.warnings`. The account tables retain their existing schema.
+A later previous-settlement discrepancy belongs to DAL diagnostics and cannot
+rewrite a completed day.
+
+For settled rolls with an opening maturity record and a known next session,
+a position expiring before that session requires working close orders covering
+the outstanding quantity before the opening feed starts, even when the strategy
+produces no new targets. Orders pending cancellation do not count. A full order
+can still fill partially, so the engine checks the remaining position after
+execution against the maturity known at the open. A conflicting later catalog cannot extend that deadline.
 
 Margin is exact per contract, position direction and account class. Each account sets
 `margin_class: speculative` (default) or `hedging`. A speculative account reads the
@@ -1118,10 +1158,11 @@ Complete raw daily OHLC values are passed through to the execution bar; close-on
 
 Each daily bar and its fields must arrive by the close. Missing sessions fail validation. ETF
 weight reviews set targets at the decision close; the unified funded execution path sizes the
-basket from marked equity and visible prices at that same close. Daily ETF and composed
-weight strategies use the unified funded weight replay and engine chain; no separate cash/ETF
-dedicated generator, legacy module or compatibility wrapper remains, while the daily-security
-terms and normalization path above is retained. The decision records the review close
+basket from marked equity and visible prices at that same close. For both the warmup review and trading sessions,
+`daily_securities.plan_security_day` builds the funded plan from normalized rows, targets,
+positions and the strategy time zone. The daily scheduler submits that plan through the
+same engine path as other weight strategies. Shared decision and snapshot records live in
+`weight_types`. The decision records the review close
 in `trading_date`, `timestamp` and `execution_date`; the order is materialized and submitted
 there with the same `as_of` and `submitted_at`. The configured `same_close` or `next_close`
 gateway then fills at that close or the following trading session's close. The command carries

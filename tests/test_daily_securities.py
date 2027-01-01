@@ -3,6 +3,7 @@
 import json
 from datetime import date
 from typing import ClassVar
+from zoneinfo import ZoneInfo
 
 import pytest
 import yaml
@@ -10,6 +11,7 @@ from joseph_dal import CapabilityDeclaration, CoverageCell
 from test_batch_weights import env_builder, local, rows
 
 from joseph_mini import batch as joseph_batch
+from joseph_mini import daily_securities
 from joseph_mini.batch_cli import main
 from joseph_mini.batch_results import read_results
 
@@ -165,17 +167,20 @@ def batch(tmp_path, monkeypatch):
 
 
 def test_daily_raw_ohlc_reaches_funded_replay(batch, tmp_path, monkeypatch):
-    from joseph_mini.weights import WeightReplay
+    def reject_futures_inputs(*args, **kwargs):
+        pytest.fail("daily securities must not initialize futures inputs")
+
+    monkeypatch.setattr("joseph_mini.batch_weight_replay.FuturesInputs", reject_futures_inputs)
 
     observed = []
-    original = WeightReplay.plan_security_day
+    original = daily_securities.plan_security_day
 
-    def capture(self, *args, **kwargs):
-        result = original(self, *args, **kwargs)
+    def capture(*args, **kwargs):
+        result = original(*args, **kwargs)
         observed.append(result)
         return result
 
-    monkeypatch.setattr(WeightReplay, "plan_security_day", capture)
+    monkeypatch.setattr(daily_securities, "plan_security_day", capture)
     assert batch(change={"open": 9, "high": 11, "low": 8}) == 0
     bars = [bar for result in observed for group in result.bars for bar in group.values()]
     raw = next(bar for bar in bars if str(bar.trading_date) == DAYS[1])
@@ -1308,11 +1313,7 @@ def test_verified_daily_terms_reject_missing_scope_and_wrong_revision():
 
 
 def test_memory_daily_preserves_vendor_levels_and_isolates_auxiliary():
-    from zoneinfo import ZoneInfo
-
     from joseph_mini.daily_securities import index_daily_rows, normalize_daily_rows, publish_daily
-    from joseph_mini.portfolio import EpisodeSizing
-    from joseph_mini.weights import WeightReplay
 
     hurdle = "TEST.HURDLE"
     day = date.fromisoformat(DAYS[0])
@@ -1348,9 +1349,14 @@ def test_memory_daily_preserves_vendor_levels_and_isolates_auxiliary():
         frozenset({hurdle}),
         ZoneInfo("America/New_York"),
     )
-    replay = WeightReplay((SYMBOL,), "America/New_York", EpisodeSizing(1), 1, "test", None)
-    plan = replay.plan_security_day(
-        day, indexed[day].values(), None, (), lot_size=1, auxiliary={hurdle}
+    plan = daily_securities.plan_security_day(
+        day,
+        indexed[day].values(),
+        None,
+        (),
+        zone=ZoneInfo("America/New_York"),
+        lot_size=1,
+        auxiliary={hurdle},
     )
     assert set(plan.bars[0]) == {SYMBOL}
     source = DailyETF(1)
@@ -1399,9 +1405,6 @@ def test_memory_daily_rejects_missing_values_and_traded_splits(field, value):
 
 
 def test_memory_actions_exclude_auxiliary_from_engine():
-    from joseph_mini.portfolio import EpisodeSizing
-    from joseph_mini.weights import WeightReplay
-
     day = date.fromisoformat(DAYS[0])
     hurdle = "TEST.HURDLE"
     stamp = local(DAYS[0], "21:00")
@@ -1419,8 +1422,9 @@ def test_memory_actions_exclude_auxiliary_from_engine():
         dict(base, symbol=SYMBOL, dividend=0.25, split=1, payment=DAYS[0]),
         dict(base, symbol=hurdle, dividend=0.1, split=2, payment=DAYS[0]),
     ]
-    replay = WeightReplay((SYMBOL,), "America/New_York", EpisodeSizing(1), 1, "test", None)
-    plan = replay.plan_security_day(day, rows, None, (), lot_size=1, auxiliary={hurdle})
+    plan = daily_securities.plan_security_day(
+        day, rows, None, (), zone=ZoneInfo("America/New_York"), lot_size=1, auxiliary={hurdle}
+    )
     assert set(plan.security_actions) == {SYMBOL}
     assert plan.security_actions[SYMBOL]["payment"] == DAYS[0]
 
@@ -1550,8 +1554,6 @@ def test_futures_open_passes_security_admission_unchanged():
 
 
 def test_reusable_daily_preparation_matches_existing_security():
-    from zoneinfo import ZoneInfo
-
     from joseph_dal import CoverageCell
 
     from joseph_mini.daily_securities import (
@@ -1626,27 +1628,26 @@ def test_etf_uses_shared_funding_security_plans_and_engine(batch, monkeypatch):
     from joseph_mini.portfolio import SessionFunding
     from joseph_mini.trading.day_engine import TradingDayEngine
     from joseph_mini.trading.sizing import WholeLots
-    from joseph_mini.weights import WeightReplay
 
     calls = {"funding": 0, "plans": 0, "engine": []}
     allocate = SessionFunding.allocate
-    plan_security = WeightReplay.plan_security_day
+    plan_security = daily_securities.plan_security_day
     replay_day = TradingDayEngine.replay_batch_day
 
     def capture_funding(self, states):
         calls["funding"] += 1
         return allocate(self, states)
 
-    def capture_plan(self, *args, **kwargs):
+    def capture_plan(*args, **kwargs):
         calls["plans"] += 1
-        return plan_security(self, *args, **kwargs)
+        return plan_security(*args, **kwargs)
 
     def capture_engine(self, **kwargs):
         calls["engine"].append(kwargs)
         return replay_day(self, **kwargs)
 
     monkeypatch.setattr(SessionFunding, "allocate", capture_funding)
-    monkeypatch.setattr(WeightReplay, "plan_security_day", capture_plan)
+    monkeypatch.setattr(daily_securities, "plan_security_day", capture_plan)
     monkeypatch.setattr(TradingDayEngine, "replay_batch_day", capture_engine)
     assert batch() == 0
     assert calls["funding"] == calls["plans"] == len(calls["engine"]) == len(DAYS)
@@ -2519,13 +2520,16 @@ def test_plain_daily_weights_submit_once_and_fill_at_next_open_or_next_close(tmp
 def test_daily_opening_point_uses_raw_open_and_skips_halt():
     from datetime import datetime, time
     from types import SimpleNamespace
-    from zoneinfo import ZoneInfo
 
     from joseph_mini.daily_securities import SecurityMarket, plan_security_engine_day
 
     day = date(2025, 1, 2)
     zone = ZoneInfo("America/New_York")
     row = {
+        "day": day,
+        "symbol": "NYSE.A",
+        "asset_type": "ETF",
+        "known_at": datetime(2025, 1, 2, 16, tzinfo=zone),
         "open": 9.95,
         "high": 10.1,
         "low": 9.9,
@@ -2541,7 +2545,7 @@ def test_daily_opening_point_uses_raw_open_and_skips_halt():
         frozenset(),
         None,
         1,
-        rows={day: {"NYSE.A": row, "NYSE.B": {**row, "tradable": False}}},
+        rows={day: {"NYSE.A": row, "NYSE.B": {**row, "symbol": "NYSE.B", "tradable": False}}},
         opening_sessions=SimpleNamespace(
             timezone="America/New_York",
             windows=[
@@ -2550,25 +2554,15 @@ def test_daily_opening_point_uses_raw_open_and_skips_halt():
             ],
         ),
     )
-    from joseph_mini.trading.models import Bar
-
-    bar = Bar(symbol="NYSE.A", trading_date=day, open_time=row["timestamp"], **row)
-    halted = Bar(symbol="NYSE.B", trading_date=day, open_time=row["timestamp"], **row)
-    replay = SimpleNamespace(
-        plan_security_day=lambda *args, **kwargs: SimpleNamespace(
-            bars=[{"NYSE.A": bar, "NYSE.B": halted}]
-        ),
-        _local=lambda x: x,
-    )
 
     def plan():
         return plan_security_engine_day(
-            market, day, None, None, (day,), (), replay, finalize=False, transfer=0
+            market, day, None, None, (day,), (), zone, finalize=False, transfer=0
         )[0]
 
     point = plan().contract_bars[0]["NYSE.A"]
     assert set(plan().contract_bars[0]) == {"NYSE.A"}
-    assert point.timestamp == point.open_time == datetime(2025, 1, 2, 9, 30, tzinfo=zone)
+    assert point.timestamp == point.open_time == datetime(2025, 1, 2, 9, 30)
     assert point.is_opening_point is True
     assert (point.open, point.high, point.low, point.close, point.volume) == (
         9.95,
@@ -2578,6 +2572,10 @@ def test_daily_opening_point_uses_raw_open_and_skips_halt():
         0,
     )
     row.pop("high")
+    with pytest.raises(ValueError, match="invalid security OHLC"):
+        plan()
+    row.pop("open")
+    row.pop("low")
     with pytest.raises(ValueError, match="raw OHLC"):
         plan()
     market.opening_sessions = None

@@ -920,16 +920,16 @@ def test_minute_execution_next_close_fails_without_summary(
 
 
 def test_changed_execution_binding_aborts_without_summary(tmp_path, env, next_open, monkeypatch):
-    from joseph_mini.batch_weight_replay import WeightReplayPlanner
+    from joseph_mini.batch_weight_replay import BatchDayPlanner
 
-    original = WeightReplayPlanner.prepare_futures_day
+    original = BatchDayPlanner.prepare_futures_day
 
     def changed(self, *args, **kwargs):
         request = original(self, *args, **kwargs)
         self.inputs.minute_interval += 1
         return request
 
-    monkeypatch.setattr(WeightReplayPlanner, "prepare_futures_day", changed)
+    monkeypatch.setattr(BatchDayPlanner, "prepare_futures_day", changed)
     path = env(rows())
     config = yaml.safe_load(path.read_text())
     config["trading_gateway"]["params"]["fill_timing"] = "next_open"

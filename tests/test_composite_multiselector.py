@@ -5,8 +5,10 @@ from joseph_alpha._composite_strategy import CompositeWeightStrategy
 from joseph_dal.universe_filter import NormalNull, Receipt, Resolved
 from test_batch_weights import rows
 
+from joseph_mini.futures_inputs import FuturesInputs
+from joseph_mini.futures_plan import FuturesDayPlanner
 from joseph_mini.portfolio import EpisodeSizing
-from joseph_mini.weights import WeightDecision, WeightReplay, WeightStrategyError
+from joseph_mini.weight_types import WeightDecision, WeightStrategyError
 
 DAY = date(2025, 1, 2)
 PREVIOUS = date(2024, 12, 31)
@@ -29,21 +31,17 @@ class Plugin:
 
 
 def prepared(mappings, calendar=(DAY,)):
-    replay = WeightReplay(
-        ("IF",),
-        "Asia/Shanghai",
-        EpisodeSizing(3_000_000),
-        3_000_000,
-        "instance",
+    replay = FuturesDayPlanner(
+        FuturesInputs(("IF",), "Asia/Shanghai", "instance", instance="instance"),
+        EpisodeSizing(3000000),
         CompositeWeightStrategy(),
-        instance="instance",
     )
     replay.allocation.share(1)
-    bars = replay.load(rows(), calendar)
-    replay.retain_bar_window(DAY, 0, calendar, bars)
+    bars = replay.inputs.load(rows(), calendar)
+    replay.inputs.retain_bar_window(DAY, 0, calendar, bars)
     plugin = Plugin(mappings)
     for selector in mappings:
-        replay.prepare_snapshot(DAY, PREVIOUS, CUTOFF, selector, plugin, {}, {})
+        replay.inputs.prepare_snapshot(DAY, PREVIOUS, CUTOFF, selector, plugin, {}, {})
     return replay
 
 
@@ -74,7 +72,7 @@ def test_two_selectors_and_aliases_resolve_before_one_portfolio_allocation():
 def test_cached_snapshot_cutoff_must_not_change():
     r = prepared({"CFFEX.IF*1": "CFFEX.IF2502"})
     with pytest.raises(WeightStrategyError):
-        r.prepare_snapshot(
+        r.inputs.prepare_snapshot(
             DAY, PREVIOUS, CUTOFF + timedelta(minutes=1), "CFFEX.IF*1", Plugin({}), {}, {}
         )
 
@@ -84,8 +82,8 @@ def test_receipt_conflict_is_rejected_before_allocation():
 
     selector = "CFFEX.IF*1"
     r = prepared({selector: "CFFEX.IF2502"})
-    snapshot = r._selector_snapshots[(DAY, selector)]
-    r._selector_snapshots[(DAY, selector)] = replace(
+    snapshot = r.inputs._selector_snapshots[(DAY, selector)]
+    r.inputs._selector_snapshots[(DAY, selector)] = replace(
         snapshot, receipt=replace(snapshot.receipt, selector="CFFEX.IF*2")
     )
     with pytest.raises(WeightStrategyError, match="receipt"):
@@ -99,7 +97,7 @@ def test_rolling_one_selector_does_not_close_another_current_contract():
     s1, s2 = "CFFEX.IF*1", "CFFEX.IF*2"
     r = prepared({s1: "CFFEX.IF2502", s2: "CFFEX.IF2503"})
     previous_cutoff = CUTOFF - timedelta(days=1)
-    r.prepare_snapshot(
+    r.inputs.prepare_snapshot(
         PREVIOUS,
         PREVIOUS - timedelta(days=1),
         previous_cutoff,
@@ -125,11 +123,11 @@ def test_rolling_one_selector_does_not_close_another_current_contract():
 
 
 def test_an_ambiguous_product_alias_and_wrong_timestamp_fail():
-    from joseph_mini.weights import _Context
+    from joseph_mini.futures_targets import TargetContext
 
     s1, s2 = "CFFEX.IF*1", "CFFEX.IF*2"
     r = prepared({s1: "CFFEX.IF2502", s2: "CFFEX.IF2503"})
-    context = _Context(r, DAY, STAMP, r._daily_snapshots[DAY])
+    context = TargetContext(r.inputs, DAY, STAMP, r.inputs._daily_snapshots[DAY])
     with pytest.raises(WeightStrategyError):
         context.composite_identity("IF", STAMP)
     with pytest.raises(WeightStrategyError):
@@ -174,19 +172,15 @@ def test_roll_closes_old_and_opens_new_once_with_costs():
     next_cutoff = CUTOFF + timedelta(days=1)
     next_stamp = STAMP + timedelta(days=1)
     s1, s2 = "CFFEX.IF*1", "CFFEX.IF*2"
-    r = WeightReplay(
-        ("IF",),
-        "Asia/Shanghai",
-        EpisodeSizing(3_000_000),
-        3_000_000,
-        "instance",
+    r = FuturesDayPlanner(
+        FuturesInputs(("IF",), "Asia/Shanghai", "instance", instance="instance"),
+        EpisodeSizing(3000000),
         CompositeWeightStrategy(),
-        instance="instance",
     )
     r.allocation.share(1)
-    bars = r.load(rows(), [DAY, next_day])
-    r.retain_bar_window(DAY, 0, [DAY, next_day], bars)
-    r.prepare_snapshot(DAY, PREVIOUS, CUTOFF, s1, Plugin({s1: "CFFEX.IF2502"}), {}, {})
+    bars = r.inputs.load(rows(), [DAY, next_day])
+    r.inputs.retain_bar_window(DAY, 0, [DAY, next_day], bars)
+    r.inputs.prepare_snapshot(DAY, PREVIOUS, CUTOFF, s1, Plugin({s1: "CFFEX.IF2502"}), {}, {})
     first = r.plan(DAY, [WeightDecision(STAMP, (), (signal("a", s1, 0.3),))], ())
     engine = gateway_engine(
         initial_capital=3_000_000,
@@ -201,10 +195,10 @@ def test_roll_closes_old_and_opens_new_once_with_costs():
         settlement_timestamp=first.settlement_timestamp,
         margin_rates=first.margin_rates,
     )
-    bars = r.load_bars(rows()["future-bar-minute"])
-    r.retain_bar_window(next_day, 0, [DAY, next_day], bars)
+    bars = r.inputs.load_bars(rows()["future-bar-minute"])
+    r.inputs.retain_bar_window(next_day, 0, [DAY, next_day], bars)
     for selector in (s1, s2):
-        r.prepare_snapshot(
+        r.inputs.prepare_snapshot(
             next_day, DAY, next_cutoff, selector, Plugin({selector: "CFFEX.IF2503"}), {}, {}
         )
     signals = (
@@ -270,11 +264,13 @@ def test_next_open_exits_contract_filled_after_overnight_plan(replacement):
     first = run(DAY, STAMP.replace(hour=7, minute=0), ())
     assert not first.positions and not first.fills
     assert engine.unfinished_contracts == {old}
-    bars = replay.load_bars(rows()["future-bar-minute"])
-    replay.retain_bar_window(next_day, 0, calendar, bars)
+    bars = replay.inputs.load_bars(rows()["future-bar-minute"])
+    replay.inputs.retain_bar_window(next_day, 0, calendar, bars)
     plugin = Plugin(dict.fromkeys(selectors, replacement))
     for selector in selectors:
-        replay.prepare_snapshot(next_day, DAY, CUTOFF + timedelta(days=1), selector, plugin, {}, {})
+        replay.inputs.prepare_snapshot(
+            next_day, DAY, CUTOFF + timedelta(days=1), selector, plugin, {}, {}
+        )
     second = run(next_day, STAMP + timedelta(days=1) if replacement else None, first.positions)
     expected = [(old, "OPEN"), (old, "CLOSE")]
     if replacement:
@@ -306,23 +302,24 @@ def replay_two_stamps(order="ab", *, cross_product=False, close_second=False, li
                     row.update(symbol="CFFEX.IH2503", subject="IH")
                     if capability == "future-bar":
                         row["product"] = "IH"
-    replay = WeightReplay(
-        ("IF", "IH") if cross_product else ("IF",),
-        "Asia/Shanghai",
-        EpisodeSizing(3_000_000),
-        3_000_000,
-        "instance",
+    replay = FuturesDayPlanner(
+        FuturesInputs(
+            ("IF", "IH") if cross_product else ("IF",),
+            "Asia/Shanghai",
+            "instance",
+            instance="instance",
+        ),
+        EpisodeSizing(3000000),
         CompositeWeightStrategy(),
-        instance="instance",
     )
     replay.allocation.share(1)
-    bars = replay.load(events, [DAY])
-    replay.retain_bar_window(DAY, 0, [DAY], bars)
+    bars = replay.inputs.load(events, [DAY])
+    replay.inputs.retain_bar_window(DAY, 0, [DAY], bars)
     selectors = {"a": "CFFEX.IF*1", "b": "CFFEX.IH*1" if cross_product else "CFFEX.IF*2"}
     contracts = {"a": "CFFEX.IF2502", "b": "CFFEX.IH2503" if cross_product else "CFFEX.IF2503"}
     plugin = Plugin({selectors[key]: contracts[key] for key in "ab"})
     for selector in selectors.values():
-        replay.prepare_snapshot(DAY, PREVIOUS, CUTOFF, selector, plugin, {}, {})
+        replay.inputs.prepare_snapshot(DAY, PREVIOUS, CUTOFF, selector, plugin, {}, {})
 
     def decide(stamp, keys):
         signals = tuple(

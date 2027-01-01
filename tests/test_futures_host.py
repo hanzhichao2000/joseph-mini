@@ -12,8 +12,10 @@ from test_batch_weights import rows
 from test_composite_multiselector import CUTOFF, DAY, PREVIOUS, STAMP, Plugin
 
 from joseph_mini.futures_host import FuturesHost
+from joseph_mini.futures_inputs import FuturesInputs
+from joseph_mini.futures_plan import FuturesDayPlanner
 from joseph_mini.portfolio import EpisodeSizing
-from joseph_mini.weights import WeightDecision, WeightReplay
+from joseph_mini.weight_types import WeightDecision
 
 
 @pytest.fixture(autouse=True)
@@ -460,21 +462,17 @@ def test_shared_portfolio_sizes_both_legs_once_and_releases_the_short(policy, we
                 row.update(symbol="CFFEX.IH2503", subject="IH")
                 if capability == "future-bar":
                     row["product"] = "IH"
-    replay = WeightReplay(
-        host.products,
-        host.timezone,
-        EpisodeSizing(3_000_000),
-        3_000_000,
-        "main",
+    replay = FuturesDayPlanner(
+        FuturesInputs(host.products, host.timezone, "main", instance="main"),
+        EpisodeSizing(3000000),
         host,
-        instance="main",
     )
     replay.allocation.share(1)
-    replay.retain_bar_window(DAY, 0, [DAY], replay.load(events, [DAY]))
+    replay.inputs.retain_bar_window(DAY, 0, [DAY], replay.inputs.load(events, [DAY]))
     contracts = ["CFFEX.IF2502", "CFFEX.IH2503"]
     plugin = Plugin(dict(zip(host.universe, contracts, strict=True)))
     for selector in host.universe:
-        replay.prepare_snapshot(DAY, PREVIOUS, CUTOFF, selector, plugin, {}, {})
+        replay.inputs.prepare_snapshot(DAY, PREVIOUS, CUTOFF, selector, plugin, {}, {})
     plan = replay.plan(DAY, decisions, ())
     assert [o[0] for o in plan.opportunities] == contracts * 2
     assert [o[1] for o in plan.opportunities] == pytest.approx(
@@ -1014,7 +1012,9 @@ def test_carried_contract_alone_never_requires_a_current_mapping():
     single = SimpleNamespace(
         universe=("SHFE.ag%1",), products=("SHFE.ag",), selector_evidence={}, held_selectors=set()
     )
-    replay = SimpleNamespace(_selector_snapshots={}, _daily_snapshots={})
+    from joseph_mini.futures_inputs import FuturesInputs
+
+    replay = FuturesInputs((), "UTC", "fixture")
     # A real account position with no target and no evidence today exits without a mapping.
     assert (
         selection_day_decisions(
@@ -1058,7 +1058,7 @@ def run_contribution_roll(omit_exit_evidence=False, unfinished_exit=False, empty
     from joseph_alpha.signals import StrategyIntent, StrategySnapshot
 
     from joseph_mini.daily_futures import reconcile_held_selectors, selection_day_decisions
-    from joseph_mini.weights import WeightDecision
+    from joseph_mini.weight_types import WeightDecision
 
     first, second = "CFFEX.IF%1", "CFFEX.IF*1"
     active_days = {date(2025, 1, 2), date(2025, 1, 3)}
@@ -1111,7 +1111,9 @@ def run_contribution_roll(omit_exit_evidence=False, unfinished_exit=False, empty
         {"a": first_role, "b": second_role}, EqualWeight(gross=1), allow_duplicate_products=True
     )
     host.plan(list(all_days), [date(2024, 12, 31)])
-    replay = SimpleNamespace(_selector_snapshots={}, _daily_snapshots={})
+    from joseph_mini.futures_inputs import FuturesInputs
+
+    replay = FuturesInputs((), "UTC", "fixture")
     snapshots = {}
     calendar = (date(2024, 12, 31), *all_days)
     for day in all_days:

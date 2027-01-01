@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -34,6 +34,7 @@ from joseph_mini.portfolio import SessionCapital
 from joseph_mini.trading.day_engine import DayResult
 from joseph_mini.trading.models import Bar, Position
 from joseph_mini.trading.sizing import WholeLots
+from joseph_mini.weight_types import WeightStrategyError, aware_clock, local_time, row_day
 
 
 class OpeningPoint(Bar):
@@ -1107,6 +1108,162 @@ def security_day_stamp(security: SecurityMarket, day: date) -> datetime:
     return next(iter(stamps))
 
 
+def plan_security_day(
+    day: date,
+    rows: Iterable[Mapping[str, Any]],
+    weights: Sequence[tuple[str, float]] | None,
+    positions: Sequence[Position],
+    *,
+    zone: ZoneInfo,
+    lot_size: int,
+    auxiliary: Iterable[str] = (),
+) -> ReplayDay:
+    """Convert admitted, normalized security rows into one funded engine day.
+
+    Suspended rows must already carry their admitted valuation mark; this
+    function never manufactures a price or sizes against an unknown budget.
+    """
+
+    if type(lot_size) is not int or lot_size <= 0:
+        raise WeightStrategyError("security lot size must be a positive integer")
+    excluded = frozenset(auxiliary)
+    bars: dict[str, Bar] = {}
+    actions: dict[str, Mapping[str, Any]] = {}
+    tradable: dict[str, bool] = {}
+    stamps: set[datetime] = set()
+    seen: set[str] = set()
+    for row in rows:
+        symbol = row.get("symbol")
+        if not isinstance(symbol, str) or not symbol or symbol in seen:
+            raise WeightStrategyError("invalid or duplicate security symbol")
+        seen.add(symbol)
+        if row.get("asset_type") == "INDEX":
+            if symbol not in excluded or row.get("tradable", False) is not False:
+                raise WeightStrategyError("index cannot be a trading target")
+            continue
+        if row.get("asset_type") != "ETF":
+            raise WeightStrategyError("security observation requires an explicit ETF identity")
+        stamp = aware_clock(row.get("timestamp"))
+        known = aware_clock(row.get("known_at"))
+        price, volume = row.get("close"), row.get("volume")
+        split, dividend = row.get("split", 1.0), row.get("dividend", 0.0)
+        trading = row.get("tradable", True)
+        if any(
+            type(v) not in (int, float) or not isfinite(cast(float, v))
+            for v in (price, volume, split, dividend)
+        ):
+            raise WeightStrategyError(f"invalid security observation for {symbol} on {day}")
+        price, volume = cast(float, price), cast(float, volume)
+        split, dividend = cast(float, split), cast(float, dividend)
+        if (
+            row_day(row) != day
+            or stamp is None
+            or known is None
+            or known > stamp
+            or stamp.astimezone(zone).date() != day
+            or row.get("subject", symbol) != symbol
+            or type(trading) is not bool
+            or price <= 0
+            or volume < 0
+            or split <= 0
+            or dividend < 0
+        ):
+            raise WeightStrategyError(f"invalid security observation for {symbol} on {day}")
+        payment = row.get("payment")
+        if dividend:
+            try:
+                if not isinstance(payment, str) or date.fromisoformat(payment) < day:
+                    raise ValueError
+            except ValueError:
+                raise WeightStrategyError(f"invalid dividend for {symbol} on {day}") from None
+        if split != 1 and symbol not in excluded and type(row.get("round_up")) is not bool:
+            raise WeightStrategyError(f"missing split rounding for {symbol} on {day}")
+        local = local_time(stamp, zone)
+        stamps.add(local)
+        if symbol in excluded:
+            continue
+        ohl = (
+            tuple(row.get(field) for field in ("open", "high", "low"))
+            if trading
+            else (None, None, None)
+        )
+        if all(value is None for value in ohl):
+            opening, high, low = price, price, price
+        elif any(
+            type(value) not in (int, float)
+            or not isfinite(cast(float, value))
+            or cast(float, value) <= 0
+            for value in ohl
+        ):
+            raise WeightStrategyError(f"invalid security OHLC for {symbol} on {day}")
+        else:
+            opening, high, low = cast(tuple[float, float, float], ohl)
+            if high < max(opening, low, price) or low > min(opening, high, price):
+                raise WeightStrategyError(f"invalid security OHLC for {symbol} on {day}")
+        tradable[symbol] = trading
+        bars[symbol] = Bar(
+            symbol=symbol,
+            trading_date=day,
+            share_split=split != 1,
+            timestamp=local,
+            open_time=local,
+            open=opening,
+            high=high,
+            low=low,
+            close=price,
+            volume=volume if trading else 0,
+            limit_up=row.get("limit_up"),
+            limit_down=row.get("limit_down"),
+        )
+        if dividend or split != 1:
+            actions[symbol] = {
+                "dividend": dividend,
+                "payment": payment,
+                "split": split,
+                "round_up": row.get("round_up", False),
+            }
+    if len(stamps) != 1 or not bars:
+        raise WeightStrategyError(f"security session {day} needs aligned price observations")
+    pairs = tuple(weights) if weights is not None else ()
+    targets = dict(pairs)
+    if (
+        len(targets) != len(pairs)
+        or any(not isinstance(s, str) or not s or s in excluded for s in targets)
+        or any(type(w) not in (int, float) or not isfinite(w) or w < 0 for w in targets.values())
+        or sum(targets.values()) > 1
+    ):
+        raise WeightStrategyError("invalid funded target")
+    held = {p.symbol for p in positions if p.quantity}
+    required = held | {s for s, weight in pairs if weight > 0}
+    missing = sorted(required - bars.keys())
+    if missing:
+        raise WeightStrategyError(f"missing security price for {missing[0]} on {day}")
+    suspended = tuple(sorted(s for s in required if not tradable[s])) if weights is not None else ()
+    members = [(s, weight) for s, weight in pairs if weight > 0]
+    named = {s for s, _ in members}
+    recorded = (
+        tuple(members + [(s, 0.0) for s in bars if s not in named]) if weights is not None else ()
+    )
+    opportunities = (
+        [(s, weight, {s}, bars) for s, weight in recorded]
+        if weights is not None and not suspended
+        else []
+    )
+    local = next(iter(stamps))
+    return ReplayDay(
+        opportunities,
+        {symbol: bar.close for symbol, bar in bars.items()},
+        dict.fromkeys(bars, 0.0),
+        dict.fromkeys(bars, 1.0),
+        local,
+        [bars],
+        security_actions=actions,
+        lot_size=lot_size,
+        suspended=suspended,
+        recorded_targets=recorded,
+    )
+
+
 def plan_security_engine_day(
     security: SecurityMarket,
     day: date,
@@ -1114,7 +1271,7 @@ def plan_security_engine_day(
     strategy: Any,
     calendar: tuple[date, ...],
     positions: tuple[Position, ...],
-    replay: Any,
+    zone: ZoneInfo,
     *,
     finalize: bool,
     transfer: float,
@@ -1134,11 +1291,12 @@ def plan_security_engine_day(
         if review is not None
         else (None, {})
     )
-    plan = replay.plan_security_day(
+    plan = plan_security_day(
         day,
         security.rows[day].values(),
         tuple(targets.items()) if targets is not None else None,
         positions,
+        zone=zone,
         lot_size=security.lot_size,
         auxiliary=security.auxiliary,
     )
@@ -1147,10 +1305,10 @@ def plan_security_engine_day(
         template = security.opening_sessions
         start = min(window.start for window in template.windows if not window.previous_evening)
         opened = datetime.combine(day, start, tzinfo=ZoneInfo(template.timezone))
-        opened = replay._local(opened)
+        opened = local_time(opened, zone)
         if opened.date() != day:
             raise ValueError("opening point must be on the trading day in strategy timezone")
-        if opened >= replay._local(security_day_stamp(security, day)):
+        if opened >= local_time(security_day_stamp(security, day), zone):
             raise ValueError("opening point must precede daily close")
         points = {}
         for group in plan.bars:
@@ -1182,7 +1340,7 @@ def plan_security_engine_day(
         records = daily_decision_records(
             day,
             review,
-            replay._local(security_day_stamp(security, review)),
+            local_time(security_day_stamp(security, review), zone),
             plan.recorded_targets,
             trace,
             plan.suspended,
@@ -1190,7 +1348,7 @@ def plan_security_engine_day(
     return (
         EngineDay(
             trading_date=day,
-            plan=cast(ReplayDay, plan),
+            plan=plan,
             finalize=finalize,
             next_open=False,
             next_close=next_close,

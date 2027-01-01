@@ -21,6 +21,7 @@ from joseph_dal.verify import AdmittedRevision
 from joseph_mini.as_of import _field_clocks, _instant, _visible_row
 from joseph_mini.capabilities import EXECUTION_TERMS, FUTURE_BAR, FUTURES_OPEN
 from joseph_mini.trading.session_clock import PhysicalSession
+from joseph_mini.weight_types import DailySnapshot
 
 _MARKET_ZONE = ZoneInfo("Asia/Shanghai")
 _FUTURES_VENUES = {"CFFEX", "SHFE", "DCE", "CZCE", "INE", "GFEX"}
@@ -574,8 +575,6 @@ def prepare_selector_mappings(
     evidence: Mapping[str, Any],
 ) -> tuple[Any, ...]:
     """Validate all mappings before recording any selector snapshots."""
-    from joseph_mini.weights import DailySnapshot
-
     resolved = validate_selector_mappings(selectors, evidence)
     snapshots = tuple(
         DailySnapshot(
@@ -584,9 +583,9 @@ def prepare_selector_mappings(
         for selector, contract in resolved.items()
     )
     for snapshot in snapshots:
-        replay._selector_snapshots[(day, snapshot.selector)] = snapshot
+        replay.bind_selector(snapshot)
     if snapshots:
-        replay._daily_snapshots[day] = snapshots[0]
+        replay.bind_primary(day, snapshots[0])
     return snapshots
 
 

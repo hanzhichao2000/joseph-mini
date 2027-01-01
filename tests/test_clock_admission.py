@@ -761,7 +761,7 @@ def test_native_common_clock_calls_shared_decision_once_at_admitted_tick(monkeyp
     from joseph_mini import batch
     from joseph_mini.as_of import _WeightDecisionDeclaration
     from joseph_mini.futures_host import FuturesHost
-    from joseph_mini.weights import WeightDecision
+    from joseph_mini.weight_types import WeightDecision
 
     day = date(2025, 1, 2)
     stamp = datetime.fromisoformat("2025-01-02T09:00:00+00:00")
@@ -818,7 +818,7 @@ def test_native_decision_tick_uses_known_at_not_earlier_market_close(monkeypatch
     from joseph_mini import batch
     from joseph_mini.as_of import _WeightDecisionDeclaration
     from joseph_mini.futures_host import FuturesHost
-    from joseph_mini.weights import WeightDecision
+    from joseph_mini.weight_types import WeightDecision
 
     day = date(2025, 1, 2)
     stamp = datetime.fromisoformat("2025-01-02T09:00:00+00:00")

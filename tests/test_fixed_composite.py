@@ -14,8 +14,10 @@ from joseph_mini.batch import BatchError
 from joseph_mini.batch_admission import AdmissionState
 from joseph_mini.batch_config import DalConfig
 from joseph_mini.batch_universe import fixed_catalog_products
+from joseph_mini.futures_inputs import FuturesInputs
+from joseph_mini.futures_plan import FuturesDayPlanner
 from joseph_mini.portfolio import EpisodeSizing
-from joseph_mini.weights import WeightDecision, WeightReplay, WeightStrategyError
+from joseph_mini.weight_types import WeightDecision, WeightStrategyError
 
 CAT = "future-contract-catalog"
 DAY = date(2025, 1, 2)
@@ -134,18 +136,14 @@ class _SelectorPlugin:
 
 
 def _replay(*, products=("CFFEX.IF",), data=None):
-    replay = WeightReplay(
-        products,
-        "Asia/Shanghai",
-        EpisodeSizing(3_000_000),
-        3_000_000,
-        "s1",
+    replay = FuturesDayPlanner(
+        FuturesInputs(products, "Asia/Shanghai", "s1", instance="s1"),
+        EpisodeSizing(3000000),
         CompositeWeightStrategy(),
-        instance="s1",
     )
     replay.allocation.share(1)
-    bars = replay.load(data if data is not None else _canonical_rows(), [DAY])
-    replay.retain_bar_window(DAY, 0, [DAY], bars)
+    bars = replay.inputs.load(data if data is not None else _canonical_rows(), [DAY])
+    replay.inputs.retain_bar_window(DAY, 0, [DAY], bars)
     return replay
 
 
@@ -180,10 +178,12 @@ def _execute(plan):
 def test_fixed_and_dynamic_bind_to_admitted_catalog(tmp_path, contract, expected_count):
     catalogs = _catalogs(tmp_path)
     replay = _replay()
-    replay.prepare_snapshot(
+    replay.inputs.prepare_snapshot(
         DAY, PREV, CUTOFF, "CFFEX.IF%1", _SelectorPlugin({"CFFEX.IF%1": "CFFEX.IF2502"}), {}, {}
     )
-    replay.prepare_snapshot(DAY, PREV, CUTOFF, contract, None, {"fixed_catalogs": catalogs}, {})
+    replay.inputs.prepare_snapshot(
+        DAY, PREV, CUTOFF, contract, None, {"fixed_catalogs": catalogs}, {}
+    )
     plan = replay.plan(
         DAY,
         [WeightDecision(CUTOFF, (), _signals(("CFFEX.IF%1", 0.3), (contract, 0.2)))],
@@ -232,19 +232,19 @@ def test_fixed_requires_current_unambiguous_catalog_evidence(tmp_path, case):
     replay = _replay()
     with pytest.raises((BatchError, WeightStrategyError)):
         catalogs = _catalogs(tmp_path, mutate=mutate)
-        replay.prepare_snapshot(
+        replay.inputs.prepare_snapshot(
             DAY, PREV, CUTOFF, "CFFEX.IF2503", None, {"fixed_catalogs": catalogs}, {}
         )
-    assert not replay._selector_snapshots
+    assert not replay.inputs._selector_snapshots
 
 
 def test_fixed_primary_uses_catalog_from_explicit_additional_selector(tmp_path):
     catalogs = _catalogs(tmp_path)
     replay = _replay()
-    replay.prepare_snapshot(
+    replay.inputs.prepare_snapshot(
         DAY, PREV, CUTOFF, "CFFEX.IF2503", None, {"fixed_catalogs": catalogs}, {}
     )
-    replay.prepare_snapshot(
+    replay.inputs.prepare_snapshot(
         DAY, PREV, CUTOFF, "CFFEX.IF%1", _SelectorPlugin({"CFFEX.IF%1": "CFFEX.IF2502"}), {}, {}
     )
     replay.plan(
@@ -262,7 +262,7 @@ def test_fixed_and_resolved_contract_products_must_agree(tmp_path):
         if row["symbol"] == "CFFEX.IF2503":
             row["product"] = "OTHER"
     replay = _replay(data=data)
-    replay.prepare_snapshot(
+    replay.inputs.prepare_snapshot(
         DAY, PREV, CUTOFF, "CFFEX.IF2503", None, {"fixed_catalogs": catalogs}, {}
     )
     with pytest.raises(WeightStrategyError, match="product"):
@@ -274,7 +274,7 @@ def test_fixed_and_resolved_contract_products_must_agree(tmp_path):
 
 
 def test_fixed_requires_scoped_verified_catalog():
-    from joseph_mini.weights import _fixed_catalog_receipt
+    from joseph_mini.futures_inputs import _fixed_catalog_receipt
 
     with pytest.raises(WeightStrategyError, match="catalog"):
         _fixed_catalog_receipt(
@@ -306,10 +306,10 @@ def test_fixed_leg_uses_verified_catalog_in_fixed_input_modes(tmp_path, mode):
     )
     assert fixed_catalog_products(strategy) == ("CFFEX.IF",)
     replay = _replay()
-    replay.prepare_snapshot(
+    replay.inputs.prepare_snapshot(
         DAY, PREV, CUTOFF, "CFFEX.IF%1", _SelectorPlugin({"CFFEX.IF%1": "CFFEX.IF2502"}), {}, {}
     )
-    replay.prepare_snapshot(
+    replay.inputs.prepare_snapshot(
         DAY, PREV, CUTOFF, "CFFEX.IF2503", None, {"fixed_catalogs": catalogs}, {}
     )
     replay.plan(
@@ -338,7 +338,9 @@ def test_two_fixed_legs_with_explicit_catalog_scope_share_budget(tmp_path):
     catalogs = _catalogs(tmp_path)
     replay = _replay()
     for contract in ("CFFEX.IF2502", "CFFEX.IF2503"):
-        replay.prepare_snapshot(DAY, PREV, CUTOFF, contract, None, {"fixed_catalogs": catalogs}, {})
+        replay.inputs.prepare_snapshot(
+            DAY, PREV, CUTOFF, contract, None, {"fixed_catalogs": catalogs}, {}
+        )
     plan = replay.plan(
         DAY,
         [WeightDecision(CUTOFF, (), _signals(("CFFEX.IF2502", 0.3), ("CFFEX.IF2503", 0.2)))],
@@ -363,7 +365,7 @@ def test_fixed_only_short_scope_without_explicit_catalog_fails():
         fixed_catalog_products(strategy)
 
     replay = _replay()
-    replay.prepare_snapshot(DAY, PREV, CUTOFF, "CFFEX.IF2503", None, {}, {})
+    replay.inputs.prepare_snapshot(DAY, PREV, CUTOFF, "CFFEX.IF2503", None, {}, {})
     with pytest.raises(WeightStrategyError, match="authority receipt"):
         replay.plan(
             DAY,
@@ -384,7 +386,9 @@ def test_complete_strategy_products_provide_catalog_scope_without_extra_declarat
     catalogs = _catalogs(tmp_path)
     replay = _replay()
     for contract in ("CFFEX.IF2502", "CFFEX.IF2503"):
-        replay.prepare_snapshot(DAY, PREV, CUTOFF, contract, None, {"fixed_catalogs": catalogs}, {})
+        replay.inputs.prepare_snapshot(
+            DAY, PREV, CUTOFF, contract, None, {"fixed_catalogs": catalogs}, {}
+        )
     replay.plan(
         DAY,
         [WeightDecision(CUTOFF, (), _signals(("CFFEX.IF2502", 0.3), ("CFFEX.IF2503", 0.2)))],
@@ -416,7 +420,9 @@ def test_pure_fixed_legs_use_verified_fixed_input_catalogs(tmp_path, mode):
     catalogs = _catalogs(tmp_path, mode=mode)
     replay = _replay()
     for contract in ("CFFEX.IF2502", "CFFEX.IF2503"):
-        replay.prepare_snapshot(DAY, PREV, CUTOFF, contract, None, {"fixed_catalogs": catalogs}, {})
+        replay.inputs.prepare_snapshot(
+            DAY, PREV, CUTOFF, contract, None, {"fixed_catalogs": catalogs}, {}
+        )
     replay.plan(
         DAY,
         [WeightDecision(CUTOFF, (), _signals(("CFFEX.IF2502", 0.3), ("CFFEX.IF2503", 0.2)))],
@@ -435,7 +441,8 @@ def test_fixed_catalog_to_execution_product_correspondence_must_be_unambiguous(
     import json
     from datetime import timedelta
 
-    from joseph_mini.weights import DailySnapshot, _Context
+    from joseph_mini.futures_targets import TargetContext
+    from joseph_mini.weight_types import DailySnapshot
 
     day = date(2025, 1, 2)
     previous = date(2024, 12, 31)
@@ -466,13 +473,9 @@ def test_fixed_catalog_to_execution_product_correspondence_must_be_unambiguous(
         }
         for name, product in [("A1", "IF"), ("B1", day_other)]
     ]
-    replay = SimpleNamespace(
-        products=("IF", "OTHER"),
-        _selector_snapshots={(day, "A1"): first, (day, "B1"): second},
-        _contract_indices={"A1": [(previous, 0)], "B1": [(previous, 1)]},
-        _contract_rows=rows,
-        instance="id",
-        identity="id",
-    )
+    replay = FuturesInputs(("IF", "OTHER"), "UTC", "id", instance="id")
+    replay.bind_selector(first)
+    replay.bind_selector(second)
+    replay.load({"future-bar": [dict(row, day=previous) for row in rows]}, [previous, day])
     with pytest.raises(WeightStrategyError, match="conflicts"):
-        _Context(replay, day, cutoff, first).composite_identity("A1", cutoff)
+        TargetContext(replay, day, cutoff, first).composite_identity("A1", cutoff)
