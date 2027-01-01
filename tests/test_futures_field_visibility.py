@@ -122,6 +122,8 @@ def test_settled_open_accepts_typed_utc_observations_only_at_open(invalid):
         with pytest.raises(ValueError, match="invalid independent opening|unavailable at open"):
             execution_points(day, obs["symbol"], [daily], [(at, obs)], settled_open=True)
         return
+    with pytest.raises(ValueError, match="missing independent opening observation fields"):
+        execution_points(day, obs["symbol"], [daily], [(at, obs)])
     opening, _ = execution_points(day, obs["symbol"], [daily], [(at, obs)], settled_open=True)
     assert opening["opening_capacity"] == obs["capacity"]
     assert opening["open"] == obs["price"]

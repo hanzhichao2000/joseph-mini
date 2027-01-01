@@ -384,7 +384,9 @@ def execution_points(
 
         def opening_time(field: str) -> datetime:
             value = observation[field]
-            return value if isinstance(value, datetime) else datetime.fromisoformat(value)
+            if settled_open and isinstance(value, datetime):
+                return value
+            return datetime.fromisoformat(value)
 
         stamp = opening_time("timestamp")
         known = opening_time("known_at")
@@ -393,7 +395,10 @@ def execution_points(
         if (
             observation["symbol"] != symbol
             or observation["subject"] != symbol
-            or observation["day"] not in (day, day.isoformat())
+            or (
+                observation["day"] != day.isoformat()
+                and not (settled_open and observation["day"] == day)
+            )
             or stamp.utcoffset() != timedelta(0)
             or known.utcoffset() != timedelta(0)
             or session_open.utcoffset() != timedelta(0)

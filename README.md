@@ -1504,7 +1504,7 @@ admitted `futures_open` observation for every replay day and executable physical
 The observation contains `day`, `subject`, `symbol`, `timestamp`, `known_at`,
 `session_open`, `tradable`, `price`, and `capacity`; times are UTC and the
 opening timestamp and session boundary must match the explicitly supplied daily
-bar start. The observation accepts ISO dates and UTC timestamps or the
+bar start. Settled next-open replay accepts ISO dates and UTC timestamps or the
 corresponding typed date and UTC datetime values returned by DAL.
 Tradability and positive opening capacity must be known at that time.
 The daily high, low, close, and total volume never supply opening liquidity.

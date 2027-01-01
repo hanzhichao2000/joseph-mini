@@ -80,6 +80,7 @@ class FuturesHost:
     target_kind = "weights"
     planning = "calendar"
     session_admission = False
+    _settled_clocks: dict[tuple[date, datetime], dict[str, datetime]] | None = None
 
     def __init__(
         self, children: dict[str, Any], portfolio: Any, *, allow_duplicate_products: bool = False
@@ -148,7 +149,6 @@ class FuturesHost:
         self.selector_evidence: dict[str, Any] = {}
         self.held_selectors: set[str] = set()
         self._clock_grids: dict[str, _ClockGrid] = {}
-        self._settled_clocks: dict[tuple[date, datetime], dict[str, datetime]] = {}
 
     @property
     def has_listing_budget(self) -> bool:
@@ -172,7 +172,7 @@ class FuturesHost:
         self.selector_evidence.clear()
         self.held_selectors.clear()
         self._clock_grids.clear()
-        self._settled_clocks.clear()
+        self._settled_clocks = None
         for c in self.children.values():
             c.plan(sessions, warmup_sessions)
 
@@ -296,7 +296,7 @@ class FuturesHost:
             # Only declared cells can trigger this child. Read their current times at publication.
             subscriptions[key] = requested, by_day
             fields.update(required)
-        self._settled_clocks.clear()
+        self._settled_clocks = None
         self._clock_grids = subscriptions
         return grid, fields
 
@@ -306,7 +306,8 @@ class FuturesHost:
     def decide_composite(self, as_of: datetime, view: Any) -> list[dict[str, Any]]:
         if view.verified_clock != self.clock:
             raise ValueError("shared portfolio requires verified clock")
-        if _instant(as_of) is None:
+        instant = _instant(as_of)
+        if instant is None:
             raise ValueError("shared portfolio requires timezone-aware decision time")
         local = as_of.astimezone(ZoneInfo(self.timezone)).replace(tzinfo=None)
         sessions = getattr(self, "sessions", ())
@@ -383,7 +384,7 @@ class FuturesHost:
                 raise ValueError("verified clock rows are missing") from exc
             # A verified daily close can drive its explicit post-settlement
             # decision. Both the row and this child's subscription must match.
-            clocks = self._settled_clocks.get((day, as_of), {})
+            clocks = (self._settled_clocks or {}).get((day, as_of), {})
             visible = set()
             for row in clock_rows:
                 if not isinstance(row, Mapping):
@@ -393,7 +394,7 @@ class FuturesHost:
                 if stamp is None or not isinstance(subject, str) or not subject:
                     continue
                 if _trading_day(row.get("day"), self.clock) == day and stamp == clocks.get(
-                    subject, as_of
+                    subject, instant
                 ):
                     visible.add(subject)
             for key, child in self.children.items():
@@ -403,7 +404,7 @@ class FuturesHost:
                     symbols = {
                         cell.symbol
                         for cell in by_day.get(day, ())
-                        if clocks.get(cell.symbol or "", as_of)
+                        if clocks.get(cell.symbol or "", instant)
                         in {_instant(stamp) for stamp in requested.get(cell, ())}
                     }
                 else:

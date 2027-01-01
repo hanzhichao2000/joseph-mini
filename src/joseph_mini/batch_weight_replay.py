@@ -518,6 +518,7 @@ class BatchDayPlanner:
                 )
             proof = _admit_incremental_clock(clock, admitted, grid, fields, daily_members=members)
             if members:
+                triggers: dict[tuple[date, datetime], dict[str, datetime]] = {}
                 for cell, stamp in proof.grid:
                     if cell not in members or cell.day is None or cell.symbol is None:
                         continue
@@ -525,8 +526,8 @@ class BatchDayPlanner:
                     settlement = (self.config.settlement_cutoffs or {}).get(cell.day)
                     cutoff = (self.config.decision_cutoffs or {}).get(cell.day)
                     if close == stamp and settlement and cutoff and stamp < settlement < cutoff:
-                        clocks = self.strategy._settled_clocks.setdefault((cell.day, cutoff), {})
-                        clocks[cell.symbol] = stamp
+                        triggers.setdefault((cell.day, cutoff), {})[cell.symbol] = stamp
+                self.strategy._settled_clocks = triggers
             return proof.capability
         except (KeyError, TypeError, ValueError) as exc:
             raise BatchError(f"settled futures host clock verification failed: {exc}") from exc
