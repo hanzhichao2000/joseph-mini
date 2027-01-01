@@ -1775,7 +1775,9 @@ each session against its own explicit `decision_cutoffs` entry, including warmup
 sessions. For a shared futures host deciding after settlement for the next
 open, each product clock slot requires one visible daily bar per active
 contract in that day's admitted catalog. The decision view retains all those
-rows. Multiple contracts at the same time still trigger a single decision.
+rows. The verified session close triggers each subscribed strategy once at
+the configured decision cutoff after settlement. The bars retain their
+original timestamps.
 Duplicate, unlisted and missing contracts fail verification. Minute clocks
 and clocks without a daily catalog binding retain the single-row rule.
 With `dal.research_inputs` and the Asia/Shanghai timezone, a missing

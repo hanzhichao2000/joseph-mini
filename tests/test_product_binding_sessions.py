@@ -402,12 +402,20 @@ def test_product_daily_bar_admission_requires_visible_catalog_cutoff(tmp_path, m
 
 
 def test_settled_host_verifies_both_admitted_daily_contracts(tmp_path, monkeypatch):
+    from joseph_mini.batch_admission import _merged_events
     from joseph_mini.batch_weight_replay import BatchDayPlanner
     from joseph_mini.futures_host import FuturesHost
 
     cfg = load_config(_write_config(tmp_path, monkeypatch, make_data(), start=DAY1, end=T2))
     stamp = datetime(2025, 1, 2, 7, tzinfo=UTC)
-    cfg = cfg.model_copy(update={"decision_cutoffs": {DAY1: stamp + timedelta(hours=2)}})
+    cutoff = stamp + timedelta(hours=3)
+    cfg = cfg.model_copy(
+        update={
+            "session_close": {DAY1: stamp},
+            "settlement_cutoffs": {DAY1: stamp + timedelta(hours=2)},
+            "decision_cutoffs": {DAY1: cutoff},
+        }
+    )
     modules, _ = _load_plugins(cfg.plugins)
     providers, _ = batch_sources(cfg, modules, None)
     state = AdmissionState(cfg, providers, tmp_path, tmp_path / "cache", {})
@@ -418,15 +426,37 @@ def test_settled_host_verifies_both_admitted_daily_contracts(tmp_path, monkeypat
     assert {member.symbol for member in admitted.members[cell]} == {PRIMARY, OTHER}
     planner = object.__new__(BatchDayPlanner)
     planner.config = cfg
-    planner.strategy = object.__new__(FuturesHost)
+    calls = []
+
+    class Child(WeightStub):
+        clock = FUTURE_BAR
+        decision_timing = "next_open"
+        build_composite_targets = None
+
+        def incremental_clock_request(self):
+            return {cell: {stamp}}, {"close"}
+
+        def publish(self, as_of, view, *, strategy_id):
+            calls.append((as_of, {row["symbol"] for row in view.rows(self.clock)}))
+
+    child = Child(products=(PRODUCT,))
+    planner.strategy = FuturesHost({"child": child}, None)
+    planner.strategy.plan([DAY1], [])
     planner.declaration = SimpleNamespace(clock=FUTURE_BAR)
     planner.inputs = SimpleNamespace(
         strategy_cells={FUTURE_BAR: {cell}}, admitted={FUTURE_BAR: admitted}
     )
-    monkeypatch.setattr(
-        FuturesHost, "incremental_clock_request", lambda self: ({cell: {stamp}}, {"close"})
-    )
     assert planner._verified_settled_clock() == FUTURE_BAR
+    rows = [row for _, row in _merged_events(FUTURE_BAR, admitted, {cell})]
+    view = SimpleNamespace(verified_clock=FUTURE_BAR, session_day=DAY1, rows=lambda clock: rows)
+    planner.strategy.decide_composite(cutoff - timedelta(minutes=1), view)
+    assert not calls
+    planner.strategy.decide_composite(cutoff, view)
+    assert calls == [(cutoff, {PRIMARY, OTHER})]
+    planner.strategy.plan([DAY1], [])
+    planner.strategy.incremental_clock_request()
+    planner.strategy.decide_composite(cutoff, view)
+    assert len(calls) == 1
 
 
 def test_admit_cached_memo_key_distinguishes_catalog_products(tmp_path, monkeypatch):

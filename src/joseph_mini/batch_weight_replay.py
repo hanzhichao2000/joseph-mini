@@ -508,8 +508,7 @@ class BatchDayPlanner:
             members = admitted.members if isinstance(admitted, _DailyProductBars) else {}
             if admitted is None:
                 window = self.inputs.windows[clock]
-                if clock == FUTURE_BAR:
-                    members = _daily_members(window, cells)
+                members = _daily_members(window, cells)
                 revisions = []
                 for day in sorted({cell.day for cell in cells}, key=str):
                     _, selected = window.select({cell for cell in cells if cell.day == day})
@@ -517,9 +516,18 @@ class BatchDayPlanner:
                 admitted = PreflightResult(
                     coalesce_scoped_revisions(revisions), [], {"revisions": []}
                 )
-            return _admit_incremental_clock(
-                clock, admitted, grid, fields, daily_members=members
-            ).capability
+            proof = _admit_incremental_clock(clock, admitted, grid, fields, daily_members=members)
+            if members:
+                for cell, stamp in proof.grid:
+                    if cell not in members or cell.day is None or cell.symbol is None:
+                        continue
+                    close = (self.config.session_close or {}).get(cell.day)
+                    settlement = (self.config.settlement_cutoffs or {}).get(cell.day)
+                    cutoff = (self.config.decision_cutoffs or {}).get(cell.day)
+                    if close == stamp and settlement and cutoff and stamp < settlement < cutoff:
+                        clocks = self.strategy._settled_clocks.setdefault((cell.day, cutoff), {})
+                        clocks[cell.symbol] = stamp
+            return proof.capability
         except (KeyError, TypeError, ValueError) as exc:
             raise BatchError(f"settled futures host clock verification failed: {exc}") from exc
 
