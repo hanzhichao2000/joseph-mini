@@ -116,7 +116,7 @@ class _Admission:
 
     def prepare_report(self) -> dict[str, Any]:
         error = self._error()
-        return to_jsonable_python(
+        report = to_jsonable_python(
             {
                 "status": "failed" if error else "prepared",
                 "error": error,
@@ -147,6 +147,9 @@ class _Admission:
                 },
             }
         )
+        if not isinstance(report, dict):
+            raise BatchError("tick Universe preparation must produce an object")
+        return report
 
     def require_execution_binding(self) -> NoReturn:
         error = self._error()
@@ -272,7 +275,7 @@ def admit_tick_universe(
                 work_dir=work_dir / "calendar" / day.isoformat(),
                 cache_dir=cache,
             )
-            with closing(_merged_events(capability, admitted, frozenset({cell}))) as events:
+            with closing(_merged_events(capability, admitted, {cell})) as events:
                 (entry,) = tuple(events)
             stamp, row = entry
             if (
@@ -310,11 +313,11 @@ def admit_tick_universe(
     decisions: list[_Decision] = []
     for offset in range((config.end - config.start).days + 1):
         day = config.start + timedelta(days=offset)
-        cutoff = config.decision_cutoffs.get(day)
-        if cutoff is None:
+        if day not in config.decision_cutoffs:
             if calendar_day(day).trading:
                 raise BatchError(f"missing tick Universe decision cutoff for {day}")
             continue
+        cutoff = config.decision_cutoffs[day]
         if not visible(day, cutoff):
             raise BatchError(f"tick Universe decision is on a non-trading day: {day}")
         for offset in range(1, 32):
