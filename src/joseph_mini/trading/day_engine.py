@@ -511,6 +511,7 @@ def replay_day(
     _submissions: Sequence[tuple[datetime, datetime]] | None = None,
     _arrivals: Mapping[tuple[str, datetime], datetime] | None = None,
     _admission_day: date | None = None,
+    _expiring_symbols: frozenset[str] = frozenset(),
     _remaining_margin_rate: Callable[[str], MarginRate] | None = None,
     _post_settlement_rates: Mapping[str, MarginRate] | None = None,
     _bars: Sequence[Mapping[str, Bar]] | None = None,
@@ -637,7 +638,12 @@ def replay_day(
     else:
         raise ValueError("multiple contracts require per-symbol settlement prices")
     for symbol in symbols:
-        if symbol not in prices or not isfinite(prices[symbol]) or prices[symbol] <= 0:
+        if (
+            symbol not in prices
+            or isinstance(prices[symbol], bool)
+            or not isfinite(prices[symbol])
+            or prices[symbol] <= 0
+        ):
             raise ValueError("valid settlement price required for each contract")
         if margin_rates is None or symbol not in margin_rates:
             raise ValueError("authoritative settlement margin rate is required")
@@ -1922,6 +1928,15 @@ def replay_day(
                 continue
             if event == "settle":
                 advance(settlement_timestamp, reconcile_only=_gateway._risk_owner is not None)
+                # Opening evidence is authoritative even if tomorrow's catalog
+                # lists the contract again with a later maturity.
+                if _expiring_symbols:
+                    for position in positions.get_all_positions():
+                        if position.symbol in _expiring_symbols:
+                            raise ExpiryExitError(
+                                f"incomplete expiry exit for {position.symbol} on {trading_date} "
+                                f"before {_admission_day}: {position.quantity:g} remaining after execution"
+                            )
                 multipliers.update(final_multipliers)
                 settled_pnl = settle_day(
                     positions,
@@ -1936,7 +1951,7 @@ def replay_day(
                     positions.get_all_positions(), margin_basis=basis
                 ):
                     raise ValueError("settlement would create an account deficit")
-                if _admission_day is not None:
+                if _admission_day is not None and _decision_times:
                     context.admission_day = _admission_day
                 if _post_settlement_rates is not None:
                     fill_rates.update(_post_settlement_rates)
@@ -2362,7 +2377,7 @@ class TradingDayEngine:
             return frozenset(open_symbols())
         return frozenset(symbol for symbol in self._symbols if self._owner.has_open_order(symbol))
 
-    def _check_expiry_exits(self, day: date, next_day: date) -> None:
+    def _check_expiry_exits(self, day: date, next_day: date) -> frozenset[str]:
         """Reject an impossible exit before the opening feed can generate reports.
 
         Only the current opening proof and orders already working are visible here.
@@ -2371,10 +2386,14 @@ class TradingDayEngine:
         """
         maturity_at_open = getattr(self._cost_inputs, "maturity_at_open", None)
         if not callable(maturity_at_open):
-            return
-        for position in self._positions.get_all_positions():
+            return frozenset()
+        positions = self._positions.get_all_positions()
+        # An order carried into the opening can create a new position today.
+        symbols = self.unfinished_contracts.union(p.symbol for p in positions)
+        expiring = frozenset(s for s in sorted(symbols) if maturity_at_open(day, s) < next_day)
+        for position in positions:
             symbol = position.symbol
-            if maturity_at_open(day, symbol) >= next_day:
+            if symbol not in expiring:
                 continue
             working = getattr(self._owner, "working_orders", None)
             orders = working() if callable(working) else ()
@@ -2393,6 +2412,7 @@ class TradingDayEngine:
                 raise ExpiryExitError(
                     f"incomplete expiry exit for {symbol} on {day} before {next_day}"
                 )
+        return expiring
 
     def replay_target_day(
         self,
@@ -2510,7 +2530,7 @@ class TradingDayEngine:
         if remaining_margin_rate is not None and admission_day is None:
             raise ValueError("remaining margin rates require opening admission")
         if admission_day is not None and (
-            not next_open or not post_settlement_decision_times or admission_day <= trading_date
+            not next_open or post_settlement_decision_times is None or admission_day <= trading_date
         ):
             raise ValueError("opening admission requires a later trading day")
         if on_settled is not None and (
@@ -2636,8 +2656,11 @@ class TradingDayEngine:
                 self._settlement_timestamp is not None and funding_at <= self._settlement_timestamp
             ):
                 raise ValueError("session funding must precede trading and follow prior settlement")
-        if admission_day is not None:
+        expiring = (
             self._check_expiry_exits(trading_date, admission_day)
+            if admission_day is not None
+            else frozenset()
+        )
         positions = deepcopy(self._positions)
         positions.reset_daily_pnl()
         if self._ledger is None:
@@ -2768,6 +2791,7 @@ class TradingDayEngine:
                 _submissions=submissions,
                 _arrivals=arrivals,
                 _admission_day=admission_day,
+                _expiring_symbols=expiring,
                 _remaining_margin_rate=remaining_margin_rate,
                 _post_settlement_rates=post_settlement_margin_rates,
                 _bars=contract_bars,

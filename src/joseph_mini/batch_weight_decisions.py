@@ -24,12 +24,13 @@ from joseph_mini.as_of import (
 )
 from joseph_mini.as_of import validate_decision_rows as _validate_decision_rows
 from joseph_mini.batch_providers import BatchError
+from joseph_mini.batch_universe import bind_minute_grid
 from joseph_mini.capabilities import FUTURE_BAR_MINUTE_INTERVAL
 from joseph_mini.futures_host import (
     _read_selection_evidence,
     _record_selection_evidence,
 )
-from joseph_mini.weight_types import CONTRACT_DAY, WeightDecision
+from joseph_mini.weight_types import CONTRACT_DAY, DailySnapshot, WeightDecision
 
 if TYPE_CHECKING:
     from joseph_mini.daily_securities import SecurityMarket
@@ -50,6 +51,7 @@ class _WeightInputs:
     fixed_daily_symbols: frozenset[str] = frozenset()
     settled_open: bool = False
     admission_state: Any = None
+    minute_bindings: Mapping[date, DailySnapshot] = field(default_factory=dict)
 
 
 def _window_days(day: date, calendar: tuple[date, ...], lookback: int) -> tuple[date, ...]:
@@ -345,6 +347,8 @@ def _ordered_weight_days(
             request = clock_request()
             if request is not None:
                 grid, fields = request
+                if inputs.minute_bindings:
+                    grid = bind_minute_grid(grid, inputs.minute_bindings)
                 if set(grid) != cells:
                     raise ValueError("incremental clock grid must cover all declared clock cells")
                 if admitted is None:

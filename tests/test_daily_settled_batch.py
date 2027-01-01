@@ -16,6 +16,26 @@ DAYS = ("2025-01-02", "2025-01-03")
 CONTRACT = "CFFEX.IF2502"
 
 
+def _assert_target_view(context, as_of, contract):
+    import pytest
+
+    assert {name for name in dir(context) if not name.startswith("_")} == {
+        "main",
+        "price",
+        "multiplier",
+        "allocation",
+    }
+    assert {name for name in dir(context.allocation) if not name.startswith("_")} == {"target"}
+    later = as_of + timedelta(seconds=1)
+    for lookup, key in (
+        (context.main, "IF"),
+        (context.price, contract),
+        (context.multiplier, contract),
+    ):
+        with pytest.raises(ValueError, match="decision cutoff"):
+            lookup(key, later)
+
+
 class SettledStrategy(WeightStub):
     clock = "future-bar"
     decision_timing = "next_open"
@@ -120,7 +140,17 @@ def test_batch_daily_settled_fixed_and_callback_agree(tmp_path, monkeypatch):
         assert effective["accepts_opening_capacity"] is True
         return read_results(tmp_path / (name + "-out")).instances["strategy-1"].tables
 
+    builds = []
+    original = WeightStub.build_targets
+
+    def build(self, as_of, weights, context):
+        _assert_target_view(context, as_of, CONTRACT)
+        builds.append(context.main("IF", as_of))
+        return original(self, as_of, weights, context)
+
+    monkeypatch.setattr(SettledStrategy, "build_targets", build)
     fixed = replay("fixed")
+    assert builds == [CONTRACT]
     calls = []
 
     def decide_after_settlement(self, as_of, view, account):
@@ -131,6 +161,7 @@ def test_batch_daily_settled_fixed_and_callback_agree(tmp_path, monkeypatch):
         SettledStrategy, "decide_after_settlement", decide_after_settlement, raising=False
     )
     adaptive = replay("adaptive")
+    assert builds == [CONTRACT, CONTRACT]
     assert len(calls) == 1
     for table in ("orders", "fills", "positions"):
         assert fixed[table].to_pylist() == adaptive[table].to_pylist()
@@ -177,6 +208,7 @@ class FourProductStrategy(WeightStub):
 
         from joseph_alpha.identity import compose_targets
 
+        _assert_target_view(context, as_of, CONTRACTS[0])
         targets = []
         for combined in compose_targets(resolved):
             product = product_map[combined.contract]

@@ -1387,6 +1387,8 @@ def test_target_context_accepts_the_same_instant_in_utc(tmp_path, env, monkeypat
     original = WeightStub.build_targets
 
     def build_targets(self, as_of, weights, context):
+        assert not hasattr(context, "inputs")
+        assert not hasattr(context, "policy")
         return original(self, as_of.astimezone(UTC), weights, context)
 
     monkeypatch.setattr(WeightStub, "build_targets", build_targets)

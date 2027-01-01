@@ -90,6 +90,8 @@ def settlement_prices(
             or len(evidence) != 64
         ):
             raise WeightStrategyError(f"unauthorized settlement estimate for {symbol} on {day}")
+        if symbol not in required:
+            continue
         try:
             clocks = _field_clocks(row)
         except ValueError as exc:
@@ -109,7 +111,6 @@ def settlement_prices(
         observed = aware_clock(row.get("timestamp"))
         if (
             explicit_cutoff
-            and symbol in required
             and published is not None
             and observed is not None
             and published < observed

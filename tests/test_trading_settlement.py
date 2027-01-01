@@ -88,7 +88,8 @@ def test_zero_pnl_rolls_position_without_ledger_entry() -> None:
     assert len(ledger.entries()) == 1
 
 
-def test_nonfinite_input_does_not_mutate() -> None:
+@pytest.mark.parametrize("invalid", [True, False, float("nan"), float("inf"), 0, -1])
+def test_invalid_price_does_not_mutate(invalid: float) -> None:
     ledger = LedgerStore(10000)
     manager = PositionManager()
     manager.update(fill("open", "BUY", "OPEN", 100, 2), multiplier=10)
@@ -96,11 +97,13 @@ def test_nonfinite_input_does_not_mutate() -> None:
         settle_day(
             manager,
             ledger,
-            {"CFFEX.IF2503": float("nan")},
+            {"CFFEX.IF2503": invalid},
             {"CFFEX.IF2503": 10},
             datetime(2025, 1, 2, 15),
         )
-    assert manager.get_all_positions()[0].td_quantity == 1
+    position = manager.get_all_positions()[0]
+    assert (position.avg_price, position.td_quantity, position.yd_quantity) == (100, 1, 0)
+    assert len(ledger.entries()) == 1
     assert ledger.balance() == 10000
 
 

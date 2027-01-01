@@ -7,7 +7,12 @@ from math import isclose
 from typing import TYPE_CHECKING, Any
 
 from joseph_mini.futures_inputs import FuturesInputs
-from joseph_mini.futures_targets import TargetContext, _prepare_composite, _PreparedPhysicalTarget
+from joseph_mini.futures_targets import (
+    TargetContext,
+    _prepare_composite,
+    _PreparedPhysicalTarget,
+    _TargetView,
+)
 from joseph_mini.portfolio import Allocation, SettledLots, SettledSizing
 from joseph_mini.trading.models import Bar, Position
 from joseph_mini.trading.position import MarginRates
@@ -272,7 +277,7 @@ class FuturesDayPlanner(ReplayEvidence):
                     for product, _ in priced
                 ]
                 if deferred
-                else list(self.builder.build_targets(as_of, priced, context))
+                else list(self.builder.build_targets(as_of, priced, _TargetView(context)))
                 if priced
                 else []
             )
@@ -681,7 +686,7 @@ class FuturesDayPlanner(ReplayEvidence):
                 if weights is not None
                 else [(result.product, result.weight) for result in results.values()]
             )
-            targets = list(self.builder.build_targets(as_of, ordered_weights, context))
+            targets = list(self.builder.build_targets(as_of, ordered_weights, _TargetView(context)))
         if len(targets) != len(results):
             raise WeightStrategyError("a target builder must return one target per physical leg")
         seen: set[str] = set()

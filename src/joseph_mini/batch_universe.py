@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -291,6 +292,29 @@ def bind_minute_clock(
     provenance.extend(sources)
     strategy_cells[FUTURE_BAR_MINUTE] = physical
     demands[FUTURE_BAR_MINUTE] = (demands[FUTURE_BAR_MINUTE] - cells) | physical
+
+
+def bind_minute_grid(
+    grid: Mapping[CoverageCell, Any], bindings: Mapping[date, DailySnapshot]
+) -> dict[CoverageCell, Any]:
+    """Translate only the bound product, preserving physical keys and all clock slots."""
+    if not isinstance(grid, Mapping):
+        raise TypeError("incremental clock grid must map coverage cells to timestamps")
+    physical: dict[CoverageCell, Any] = {}
+    for cell, stamps in grid.items():
+        if not isinstance(cell, CoverageCell):
+            raise TypeError("incremental clock grid requires coverage cells")
+        snapshot = bindings.get(cell.day) if cell.day is not None else None
+        if (
+            snapshot is not None
+            and cell.capability_id == FUTURE_BAR_MINUTE
+            and cell.symbol == parse_selector(snapshot.selector)[0]
+        ):
+            cell = replace(cell, symbol=snapshot.contract)
+        if cell in physical:
+            raise ValueError("duplicate incremental clock cell after minute binding")
+        physical[cell] = stamps
+    return physical
 
 
 def bound_minute_snapshot(

@@ -92,7 +92,7 @@ def _prepare_composite(
             for item in combined
         ]
         if deferred
-        else list(build(as_of, resolved, product_map, context))
+        else list(build(as_of, resolved, product_map, _TargetView(context)))
     )
     if len(pairs) != len(combined):
         raise WeightStrategyError("invalid composite target count")
@@ -122,7 +122,7 @@ def _prepare_composite(
 
 @dataclass(frozen=True, slots=True)
 class TargetContext:
-    """Target builder inputs bound to the host's decision cutoff."""
+    """Host-side target resolution and evidence bound to one decision cutoff."""
 
     inputs: FuturesInputs
     _day: date
@@ -341,3 +341,44 @@ class TargetContext:
         if self.policy is None:
             raise WeightStrategyError("allocation policy is unavailable")
         return InstanceAllocation(self.policy, self.inputs.instance, self._settled_results)
+
+
+class _AllocationView:
+    """Expose sizing without the portfolio's account or share controls."""
+
+    __slots__ = ("_allocation",)
+
+    def __init__(self, allocation: InstanceAllocation) -> None:
+        self._allocation = allocation
+
+    def target(
+        self,
+        product: str,
+        contract: str,
+        weight: float,
+        price: float,
+        multiplier: float,
+    ) -> float:
+        return self._allocation.target(product, contract, weight, price, multiplier)
+
+
+class _TargetView:
+    """The strategy's target protocol delegates all lookups to the same cutoff."""
+
+    __slots__ = ("_context",)
+
+    def __init__(self, context: TargetContext) -> None:
+        self._context = context
+
+    def main(self, product: str, as_of: datetime) -> str | None:
+        return self._context.main(product, as_of)
+
+    def price(self, contract: str, as_of: datetime) -> float:
+        return self._context.price(contract, as_of)
+
+    def multiplier(self, contract: str, as_of: datetime) -> float:
+        return self._context.multiplier(contract, as_of)
+
+    @property
+    def allocation(self) -> _AllocationView:
+        return _AllocationView(self._context.allocation)

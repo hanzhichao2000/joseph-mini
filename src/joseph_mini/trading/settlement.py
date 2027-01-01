@@ -43,7 +43,7 @@ def settle_day(
             isfinite(value) for value in (price, multiplier, position.avg_price, position.quantity)
         ):
             raise ValueError("settlement requires finite economics")
-        if price <= 0 or multiplier <= 0:
+        if isinstance(price, bool) or price <= 0 or multiplier <= 0:
             raise ValueError("settlement price and multiplier must be positive")
         direction = 1 if position.direction == "LONG" else -1
         amount: float | Fraction

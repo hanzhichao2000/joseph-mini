@@ -681,12 +681,17 @@ Batch binds product-level minute requests for a single futures selector when the
 strategy supplies an explicit `decision_cutoffs` schedule and uses a manifest or
 pinned minute revisions. The framework asks DAL Universe to resolve the previous
 session's inputs once per instance and trading day. Preparation and replay each use
-that day's result for the physical minute request. Strategies with their own
+that day's result for the physical minute request and for any incremental clock
+grid. A product cell and its selected contract cannot both claim the same grid
+slot. Time, interval and required-field checks still apply. Strategies with their own
 selection evidence, listing budgets or multiple instruments retain their own paths.
 
 The internal `weights` module has been retired. `futures_inputs` indexes admitted
 data, `futures_targets` resolves target identities and `futures_plan` assembles
-engine days. Portfolio owns sizing. The shared scheduler submits plans to the
+engine days. Target builders receive only the cutoff-bound lookups `main`,
+`price`, `multiplier` and the sizing operation `allocation.target`. Raw market
+inputs, commission schedules and account controls stay with the host.
+Portfolio owns sizing. The shared scheduler submits plans to the
 trading engine, which owns positions, orders and accounting through its components.
 
 Weight replay uses the latest positive settlement published for that contract and trading day
@@ -694,6 +699,9 @@ by the engine's settlement cutoff. If a required price is unavailable at that cu
 reports a settlement gap. Settlement also requires the contract multiplier and the margin
 rates visible at that cutoff. Intraday margin uses the rates already visible at the first
 replay event of the session. Contracts the engine does not use need no settlement inputs.
+Boolean prices are invalid, including at the direct engine and ledger entry points.
+Price conflicts are checked for required contracts only. Estimate authorization
+still applies to every marked observation.
 
 With `dal.research_inputs`, futures settlement defaults to 18:00 local strategy
 time when the execution mode permits an omitted schedule. Explicit settlement
@@ -710,9 +718,10 @@ rewrite a completed day.
 
 For settled rolls with an opening maturity record and a known next session,
 a position expiring before that session requires working close orders covering
-the outstanding quantity before the opening feed starts. Orders pending
-cancellation do not count. A full order can still fill partially, so the engine
-also checks the remaining position after execution.
+the outstanding quantity before the opening feed starts, even when the strategy
+produces no new targets. Orders pending cancellation do not count. A full order
+can still fill partially, so the engine checks the remaining position after
+execution against the maturity known at the open. A conflicting later catalog cannot extend that deadline.
 
 Margin is exact per contract, position direction and account class. Each account sets
 `margin_class: speculative` (default) or `hedging`. A speculative account reads the

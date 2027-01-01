@@ -615,6 +615,11 @@ class FuturesInputs:
     def bind_primary(self, day: date, snapshot: DailySnapshot) -> None:
         self._daily_snapshots[day] = snapshot
 
+    def bind_minute_snapshot(self, snapshot: DailySnapshot) -> None:
+        """Keep admission and replay on the same selector and physical contract."""
+        self.bind_selector(snapshot)
+        self.bind_primary(snapshot.day, snapshot)
+
     def bind_selector(self, snapshot: DailySnapshot) -> None:
         key = (snapshot.day, snapshot.selector)
         if self._selector_snapshots.setdefault(key, snapshot) != snapshot:

@@ -562,8 +562,7 @@ class BatchDayPlanner:
             self.admission_cache, self.instance_id, day, previous_day, selector, cutoff
         )
         if bound is not None:
-            self.replay.inputs.bind_selector(bound)
-            self.replay.inputs.bind_primary(day, bound)
+            self.replay.inputs.bind_minute_snapshot(bound)
             return bound
         plugin = None
         admitted_inputs: dict[str, Any] = {}
@@ -933,16 +932,19 @@ class BatchDayPlanner:
                     contract_bars.append(opening)
         elif self.daily_open:
             contract_bars = [group for group in plan.bars if next(iter(group.values())).volume > 0]
-        admission_day = None
+        # Expiry follows the replay calendar even when the strategy has no targets.
+        admission_day = (
+            self.calendar[self.calendar.index(day) + 1]
+            if self.settled_open and not finalize
+            else None
+        )
         remaining_rate = None
-        if self.settled_open and post_times:
-            next_day = self.calendar[self.calendar.index(day) + 1]
-            admission_day = next_day
+        if admission_day is not None and post_times:
             cutoff = self.replay.inputs._aware(min(post_times))
 
             def resolve_remaining(symbol: str) -> MarginRate:
                 try:
-                    return self.replay.inputs._margin_rates(next_day, symbol, cutoff)
+                    return self.replay.inputs._margin_rates(admission_day, symbol, cutoff)
                 except WeightStrategyError as exc:
                     raise BatchError(str(exc)) from exc
 
@@ -1090,8 +1092,7 @@ def prepare_selector_coverage(
                     admission_cache, instance_id, day, previous_day, selector, stamp
                 )
                 if bound is not None:
-                    local_replay.bind_selector(bound)
-                    local_replay.bind_primary(day, bound)
+                    local_replay.bind_minute_snapshot(bound)
                     result_by_selector[selector] = bound.contract
                     continue
                 plugin, admitted_inputs, options, _ = _admit_selector_inputs(

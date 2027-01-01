@@ -2640,6 +2640,7 @@ def _run_batch(
                         admission_cache.windows,
                         provenance,
                         admission_state=admission_cache,
+                        minute_bindings=admission_cache.minute_bindings.get(instance_id, {}),
                         fixed_daily_symbols=(
                             frozenset(_instruments(strategy))
                             if instance.security is None

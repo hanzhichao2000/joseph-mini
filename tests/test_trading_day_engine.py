@@ -593,6 +593,30 @@ def test_no_event_day_settles_carried_position_and_can_close_next_day() -> None:
     assert third.entries[: len(second.entries)] == second.entries
 
 
+@pytest.mark.parametrize("invalid", [True, False, {SYMBOL: True}, {SYMBOL: False}])
+def test_boolean_settlement_cannot_reprice_carried_positions(invalid):
+    engine = TradingDayEngine(
+        initial_capital=10000, multiplier=10, margin_rate=0.1, cost_inputs=Costs(rate=0)
+    )
+    engine.replay_day(
+        trading_date=DAY,
+        events=[(order("a", "BUY", "OPEN"), bar(100))],
+        settlement_price=110,
+        settlement_timestamp=datetime(2025, 1, 2, 15),
+        margin_rates={SYMBOL: 0.1},
+    )
+    before = carried_state(engine)
+    with pytest.raises(ValueError, match="valid settlement price"):
+        engine.replay_day(
+            trading_date=date(2025, 1, 3),
+            events=[],
+            settlement_price=invalid,
+            settlement_timestamp=datetime(2025, 1, 3, 15),
+            margin_rates={SYMBOL: 0.2},
+        )
+    assert carried_state(engine) == before
+
+
 def test_failed_day_does_not_change_carried_state() -> None:
     engine = TradingDayEngine(
         initial_capital=10000,

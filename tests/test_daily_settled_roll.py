@@ -328,3 +328,36 @@ def test_receipt_binding_rejects_missing_and_ambiguous_snapshots():
     )
     with pytest.raises(WeightStrategyError, match="invalid session"):
         context.snapshot_for_target("IF", OLD, STAMP)
+
+
+def test_settlement_conflict_depends_on_the_day_of_the_roll(tmp_path, monkeypatch):
+    from joseph_mini.batch import BatchError
+    from joseph_mini.futures_inputs import FuturesInputs
+
+    monkeypatch.setattr(
+        RollingOne,
+        "demands",
+        lambda self, start, end: [CoverageCell(self.clock, day, NEW) for day in self.sessions],
+    )
+    replay = roll_fixture(tmp_path, monkeypatch, single=True)
+    baseline = replay("baseline")
+    day_rows = FuturesInputs._day_rows
+    conflict_day = MULTI_DAYS[0]
+
+    # The provider rejects duplicate daily rows. Isolate the planner after admission.
+    def with_conflict(self, day):
+        rows = list(day_rows(self, day))
+        yield from rows
+        if day.isoformat() == conflict_day:
+            new_leg = next(row for row in rows if row["symbol"] == NEW)
+            yield dict(new_leg, settle=new_leg["settle"] + 1)
+
+    monkeypatch.setattr(FuturesInputs, "_day_rows", with_conflict)
+    unused = replay("unused")
+    for table in baseline:
+        assert baseline[table].equals(unused[table]), table
+
+    conflict_day = MULTI_DAYS[1]
+    with pytest.raises(BatchError, match="conflicting settlement prices"):
+        replay("required")
+    assert not (tmp_path / "required-out" / "run.json").exists()

@@ -79,6 +79,18 @@ def test_strict_settlement_rejects_late_inputs_and_conflicting_prices():
             prices(observations, {SYMBOL})
 
 
+def test_unused_contract_conflicts_do_not_affect_required_prices():
+    row = {"symbol": SYMBOL, "timestamp": AT, "known_at": AT, "settle": 101}
+    unused = dict(row, symbol="CFFEX.IF2503")
+    rows = [row, unused, dict(unused, settle=102)]
+    for observations in (rows, rows[::-1]):
+        assert prices(observations, {SYMBOL}) == {SYMBOL: 101}
+        with pytest.raises(WeightStrategyError, match="conflicting settlement prices"):
+            prices(observations, {SYMBOL, unused["symbol"]})
+    with pytest.raises(WeightStrategyError, match="unauthorized"):
+        prices([row, dict(marked_row(), symbol=unused["symbol"])], {SYMBOL})
+
+
 @pytest.mark.parametrize("explicit", [True, False])
 def test_late_field_clock_cannot_be_hidden_by_row_timestamp(explicit):
     row = {

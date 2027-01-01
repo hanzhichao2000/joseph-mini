@@ -1,6 +1,6 @@
 """Selector clocks consume the very decision that bound the admitted minute rows."""
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +11,7 @@ from test_batch_futures_v2 import _selector_bundle
 from test_batch_weights import shanghai
 
 from joseph_mini.batch_providers import BatchError
-from joseph_mini.batch_universe import bind_minute_clock, bound_minute_snapshot
+from joseph_mini.batch_universe import bind_minute_clock, bind_minute_grid, bound_minute_snapshot
 
 MINUTE = "future-bar-minute"
 
@@ -68,8 +68,29 @@ def test_manifest_minute_binding_preserves_resolution_across_warmup_and_session(
     assert calls == list(zip(days[1:], days[:-1], strict=True))
 
 
-@pytest.mark.parametrize("mode", ["manifest", "pinned"])
-def test_product_minute_clock_uses_one_dal_decision_per_session(tmp_path, monkeypatch, mode):
+def test_minute_grid_uses_each_days_binding_and_rejects_alias_collisions():
+    from test_batch_futures_v2 import BAR, LAKE_DAYS
+
+    from joseph_mini.weight_types import DailySnapshot
+
+    warmup, first, second = LAKE_DAYS[BAR]
+    old, new = "CFFEX.IF2502", "CFFEX.IF2503"
+    bindings = {}
+    grid = {}
+    expected = {}
+    for day, prior, contract in ((first, warmup, old), (second, first, new)):
+        cutoff = datetime.fromisoformat(shanghai(day.isoformat(), "09:30"))
+        bindings[day] = DailySnapshot(day, prior, "CFFEX.IF*1", cutoff, contract)
+        stamps = {cutoff.astimezone(UTC) + timedelta(minutes=5)}
+        grid[CoverageCell(MINUTE, day, "CFFEX.IF", 5)] = stamps
+        expected[CoverageCell(MINUTE, day, contract, 5)] = stamps
+    assert bind_minute_grid(grid, bindings) == expected
+    assert bind_minute_grid(grid, {}) == grid
+    with pytest.raises(ValueError, match="duplicate incremental clock cell"):
+        bind_minute_grid(grid | expected, bindings)
+
+
+def _product_minute_clock(tmp_path, monkeypatch, mode, *, grid_symbol=None, error=None):
     import weight_stub
     import yaml
     from test_batch_futures_v2 import CAT, TERMS, configure_bundle
@@ -138,6 +159,8 @@ def test_product_minute_clock_uses_one_dal_decision_per_session(tmp_path, monkey
     seen = []
 
     def decide(self, as_of, view):
+        if grid_symbol is not None:
+            assert view.verified_clock == MINUTE
         for row in view.rows(MINUTE):
             seen.append(row["symbol"])
         from weight_stub import ZONE
@@ -159,15 +182,73 @@ def test_product_minute_clock_uses_one_dal_decision_per_session(tmp_path, monkey
     monkeypatch.setattr(weight_stub.WeightStub, "demands", demands)
     monkeypatch.setattr(weight_stub.WeightStub, "decide", decide)
     monkeypatch.setattr(FuturesUniverseFilter, "resolve", counted)
+    if grid_symbol is not None:
+        # The seed run above uses a separate example-bars clock.
+        def clock_request(self):
+            return {
+                CoverageCell(MINUTE, day, grid_symbol, 5): {
+                    datetime.fromisoformat(shanghai(day.isoformat(), clock)).astimezone(UTC)
+                    for clock in ("09:35", "15:00")
+                }
+                for day in self.sessions
+            }, {"close"}
+
+        monkeypatch.setattr(
+            weight_stub.WeightStub, "incremental_clock_request", clock_request, raising=False
+        )
     report = _prepare(tmp_path, path)
     assert report["status"] == "prepared", report.get("error")
     assert len(calls) == len(set(calls)) == 2
     calls.clear()
+    if error:
+        with pytest.raises(BatchError, match=error):
+            run(tmp_path, path)
+        assert not seen
+        assert not (tmp_path / "out/run.json").exists()
+        return
     result = run(tmp_path, path)
     assert len(calls) == len(set(calls)) == 2
     assert set(seen) == {"CFFEX.IF2502"}
     fills = result.instances["strategy-1"].tables["fills"].to_pylist()
     assert {fill["symbol"] for fill in fills} == {"CFFEX.IF2502"}
+
+
+@pytest.mark.parametrize("mode", ["manifest", "pinned"])
+def test_product_minute_clock_uses_one_dal_decision_per_session(tmp_path, monkeypatch, mode):
+    _product_minute_clock(tmp_path, monkeypatch, mode)
+
+
+@pytest.mark.parametrize("mode", ["manifest", "pinned"])
+@pytest.mark.parametrize("symbol", ["CFFEX.IF", "CFFEX.IF2502"])
+def test_incremental_minute_grid_uses_the_bound_contract(tmp_path, monkeypatch, mode, symbol):
+    _product_minute_clock(tmp_path, monkeypatch, mode, grid_symbol=symbol)
+
+
+@pytest.mark.parametrize("symbol", ["CFFEX.IC", "CFFEX.IF2503"])
+def test_incremental_minute_grid_rejects_unbound_symbols(tmp_path, monkeypatch, symbol):
+    _product_minute_clock(
+        tmp_path, monkeypatch, "manifest", grid_symbol=symbol, error="grid must cover"
+    )
+
+
+def test_product_minute_grid_rejects_late_close_before_deciding(tmp_path, monkeypatch):
+    from joseph_mini import _clock_admission
+
+    events = _clock_admission._merged_events
+
+    def late_close(*args):
+        for stamp, row in events(*args):
+            clocks = dict(row.get("field_known_at", {}), close=stamp + timedelta(seconds=1))
+            yield stamp, dict(row, field_known_at=clocks)
+
+    monkeypatch.setattr(_clock_admission, "_merged_events", late_close)
+    _product_minute_clock(
+        tmp_path,
+        monkeypatch,
+        "pinned",
+        grid_symbol="CFFEX.IF",
+        error="required signal field .*late",
+    )
 
 
 @pytest.mark.parametrize("has_old_bar", [True, False])
