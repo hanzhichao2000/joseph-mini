@@ -108,3 +108,61 @@ def _sized_requests(
             )
         )
     return [replace(r, quantity=float(q)) for r, q in zip(requests, sized, strict=True)]
+
+
+def _funded_requests(
+    sizer: PositionSizer,
+    requests: Sequence[WeightTarget],
+    *,
+    marks: Mapping[str, float],
+    at: datetime,
+    ledger: LedgerStore,
+    holdings: Sequence[Any],
+    multipliers: Mapping[str, float],
+    lot_size: int,
+    owner: Any,
+    costs: Callable[[str, datetime], Any],
+    snapshot: list[dict[str, float] | None],
+    trace: list[SizingRecord] | None = None,
+) -> list[WeightTarget]:
+    """Size a funded batch once, unless a sole held member already holds its sized units.
+
+    A cash account that holds exactly the one long member of an unchanged snapshot,
+    in the quantity the owner last sized, has nothing new to size and keeps its
+    units. A holding that fell short, because admission was cash-capped or a buy was
+    cancelled, is sized again so landed proceeds can complete it at this decision,
+    never automatically when cash arrives.
+    """
+    sized = getattr(owner, "sized_targets", None)
+    if not callable(sized):
+        raise TypeError("funded sizing requires an owner that reports its sized targets")
+    held = {row.symbol: float(row.current_long) for row in holdings if row.current_long > 0}
+    weights = {request.symbol: request.quantity for request in requests if request.quantity > 0}
+    member = next(iter(weights)) if len(weights) == 1 else None
+    if (
+        snapshot[0] == weights
+        and member is not None
+        and set(held) == {member}
+        and held[member] == sized().get(member)
+    ):
+        snapshot[0] = weights
+        return [
+            replace(request, quantity=held.get(request.symbol, 0.0) if request.quantity else 0.0)
+            for request in requests
+        ]
+    sized = _sized_requests(
+        sizer,
+        requests,
+        marks=marks,
+        at=at,
+        ledger=ledger,
+        holdings=holdings,
+        multipliers=multipliers,
+        lot_size=lot_size,
+        owner=owner,
+        costs=costs,
+        trace=trace,
+        funded=True,
+    )
+    snapshot[0] = weights
+    return sized

@@ -944,14 +944,13 @@ class _TickDecisionBinding:
     def decide(self, event: Any) -> tuple[Any, ...]:
         from joseph_mini.tick_strategy import (
             TickAccountFacts,
-            TickAccountValuation,
             TickActiveOrder,
             TickDecisionContext,
             TickFill,
             TickObservation,
             TickPosition,
             TickRefusal,
-            TickValuationLeg,
+            tick_account_valuation,
         )
 
         if self._port is None or event.category != "tick":
@@ -1007,51 +1006,7 @@ class _TickDecisionBinding:
         )
         observations = self._validator.observations_with(observation)
         projection = snapshot.account
-        groups: dict[str, list[list[float]]] = {}
-        valuation_legs = []
-        for leg in projection.legs:
-            sides = groups.setdefault(leg.margin_group, [[], []])
-            sides[0 if leg.direction == "LONG" else 1].append(leg.current_margin)
-            valuation_legs.append(
-                TickValuationLeg(
-                    leg.symbol,
-                    leg.direction,
-                    leg.quantity,
-                    leg.mark,
-                    leg.mark_time,
-                    leg.booked_margin,
-                    leg.current_margin,
-                    leg.unrealized_pnl,
-                    leg.margin_group,
-                    projection.marks[leg.symbol].price_exact,
-                )
-            )
-        if projection.margin_basis == "gross":
-            margin_latest = math.fsum(
-                value for sides in groups.values() for side in sides for value in side
-            )
-        elif projection.margin_basis == "cffex_index_larger_side":
-            margin_latest = math.fsum(
-                max(math.fsum(side) for side in sides) for sides in groups.values()
-            )
-        else:
-            raise ValueError("unsupported tick margin basis")
-        valuation = TickAccountValuation(
-            projection.account_id,
-            projection.binding_generation,
-            projection.ledger_revision,
-            projection.valuation_revision,
-            projection.report_watermark,
-            projection.processed_fill_ids,
-            projection.margin_basis,
-            margin_latest,
-            tuple(valuation_legs),
-            bool(projection.economics)
-            and all(
-                getattr(item, "research_availability_validated", False) is True
-                for item in projection.economics.values()
-            ),
-        )
+        valuation = tick_account_valuation(projection)
         account = TickAccountFacts(
             event.clock,
             snapshot.account.cash_balance,

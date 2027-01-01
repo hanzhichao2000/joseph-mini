@@ -331,3 +331,34 @@ def test_intraday_rebuild_checks_post_step_facts_before_next_callback(tmp_path):
     after = simulate(second)
     assert after[:1] == before and [o.order_id for o in after] == ["2", "4"]
     assert second.calls == [2, 3]
+
+
+def test_final_auto_refusal_is_bound_before_restore(tmp_path):
+    path = tmp_path / "auto"
+    engine = SimpleNamespace(
+        order_owner=SimpleNamespace(report_progress=lambda: ((), ())), unfinished_contracts=()
+    )
+    outcome = {
+        "parent_order_id": "parent",
+        "quantity": 4,
+        "refused_quantity": 4,
+        "reason": "limit",
+        "children": [],
+    }
+
+    def run(strategy, result, *, capture=False):
+        journal = TickJournal(
+            TickCheckpoint(path, DAYS[0] if capture else None),
+            strategy,
+            days=DAYS,
+            identity="plan",
+            research=True,
+        )
+        journal.record_auto(result)
+        journal.settled(DAYS[0], {}, engine)
+        return journal.restored
+
+    assert not run(Strategy(), outcome, capture=True)
+    with pytest.raises(ValueError, match="diverged"):
+        run(Strategy(), outcome | {"reason": "changed"})
+    assert run(Strategy(), outcome)

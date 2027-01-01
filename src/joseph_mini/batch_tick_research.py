@@ -14,8 +14,11 @@ from joseph_dal import CoverageCell
 from joseph_dal.lake_snapshot import snapshot_inputs
 
 from joseph_mini.batch_config import canonical_physical_product
+from joseph_mini.batch_tick_admission import reject_submicrosecond
 from joseph_mini.batch_tick_costs import FrozenResearchTickCosts
-from joseph_mini.batch_tick_terms import ResearchTickTerms, TickTerms, _unique
+from joseph_mini.batch_tick_terms import ResearchTickTerms, TickTerms, _unique, _utc
+from joseph_mini.capabilities import EXECUTION_TERMS, FUTURE_BAR, FUTURE_CONTRACT_CATALOG
+from joseph_mini.trading.position import MarginRate
 
 if TYPE_CHECKING:
     from joseph_mini.batch import _TickCalendarBinding
@@ -48,7 +51,15 @@ def _read(path: Path, expected: str) -> dict[str, Any]:
 def _clock(value: object) -> datetime | None:
     if value is None:
         return None
-    clock = datetime.fromisoformat(str(value))
+    if isinstance(value, datetime):
+        value = value.isoformat()
+    if not isinstance(value, str):
+        raise TypeError("research source requires a timestamp")
+    try:
+        reject_submicrosecond(value)
+    except ValueError:
+        return _utc(value, nanosecond=True)
+    clock = datetime.fromisoformat(value)
     if clock.utcoffset() is None:
         raise ValueError("research source clock has no offset")
     return clock
@@ -98,7 +109,7 @@ def bind_research_terms(
         raise ValueError("research source evidence does not match the terms scope")
 
     settlements: dict[date, dict[str, float]] = {}
-    margins: dict[date, dict[str, float]] = {}
+    margins: dict[date, dict[str, MarginRate]] = {}
     clocks: dict[date, dict[str, datetime]] = {}
     for item in terms.records:
         windows = [window for window in binding.sessions if window.trading_day == item.day]
@@ -110,7 +121,7 @@ def bind_research_terms(
         after_close = datetime.combine(item.day, time(17), SHANGHAI)
         product = canonical_physical_product(item.symbol)
         fee = one(
-            source_rows(**sources["terms"], cell=CoverageCell("execution-terms", item.day, None)),
+            source_rows(**sources["terms"], cell=CoverageCell(EXECUTION_TERMS, item.day, None)),
             item.day,
             item.symbol,
         )
@@ -120,7 +131,7 @@ def bind_research_terms(
                 raise ValueError(f"research fee ceiling is unproven for {item.day} {item.symbol}")
         settle = one(
             source_rows(
-                **sources["settlement"], cell=CoverageCell("future-bar", item.day, item.symbol)
+                **sources["settlement"], cell=CoverageCell(FUTURE_BAR, item.day, item.symbol)
             ),
             item.day,
             item.symbol,
@@ -128,7 +139,7 @@ def bind_research_terms(
         physical = one(
             source_rows(
                 **sources["contract_catalog"],
-                cell=CoverageCell("future-contract-catalog", item.day, product),
+                cell=CoverageCell(FUTURE_CONTRACT_CATALOG, item.day, product),
             ),
             item.day,
             item.symbol,
@@ -177,12 +188,7 @@ def bind_research_terms(
         if limits.to_pylist() != [item.opening_fee_price_ceiling]:
             raise ValueError(f"research opening fee ceiling differs on {item.day}")
         settlements.setdefault(item.day, {})[item.symbol] = float(item.settlement)
-        margin = (
-            item.margin_rate_long
-            if terms.hedge_class == "speculative"
-            else item.hedge_margin_rate_long
-        )
-        margins.setdefault(item.day, {})[item.symbol] = float(margin)
+        margins.setdefault(item.day, {})[item.symbol] = item.margin_rates(terms.hedge_class)
         clocks.setdefault(item.day, {})[item.symbol] = item.settlement_research_available_at
 
     risk = {

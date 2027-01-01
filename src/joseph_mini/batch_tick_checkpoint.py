@@ -144,7 +144,12 @@ def _read(path: Path) -> dict[str, Any]:
             {"binding", "after_ticks", "orders", "trace", "state", "clock_format"},
         )
         or body.get("feedback_format")
-        not in (None, "checked_order_facts_v1", "checked_research_facts_v2")
+        not in (
+            None,
+            "checked_order_facts_v1",
+            "checked_research_facts_v2",
+            "checked_research_auto_v3",
+        )
     ):
         raise ValueError("invalid tick checkpoint")
     return body
@@ -180,6 +185,7 @@ class TickJournal:
         self.saved = None
         self.include_feedback = request.capturing
         self.compact_facts = research and request.capturing
+        self.auto_outcomes = False
         self._fact_digests: dict[str, tuple[tuple[Any, ...], str]] = {}
         self.day = request.after
         self.after_ticks = request.after_ticks
@@ -190,7 +196,10 @@ class TickJournal:
             self.saved = _read(request.path)
             feedback_format = self.saved.get("feedback_format")
             self.include_feedback = feedback_format is not None
-            self.compact_facts = feedback_format == "checked_research_facts_v2"
+            self.auto_outcomes = feedback_format == "checked_research_auto_v3"
+            self.compact_facts = (
+                self.auto_outcomes or feedback_format == "checked_research_facts_v2"
+            )
             if self.compact_facts and not research:
                 raise ValueError("research checkpoint requires its original mode")
             if self.saved.get("clock_format") != (
@@ -346,6 +355,15 @@ class TickJournal:
             self.trace.update(_digest((key, trace_intents)).encode())
         return intents
 
+    def record_auto(self, outcome: dict[str, Any]) -> None:
+        """Bind actual dispatch results even when the parent is refused on the final Tick."""
+        if self.restored or not self.compact_facts:
+            return
+        if self.request.capturing:
+            self.auto_outcomes = True
+        if self.auto_outcomes:
+            self.trace.update(_digest(("auto_orders_v1", outcome)).encode())
+
     def settled(self, day: date, result: Any, engine: Any) -> bool:
         """Return true only when this process has saved its last settled day."""
         if self.restored:
@@ -398,7 +416,11 @@ class TickJournal:
                 "binding": self.binding,
                 **({"clock_format": "epoch_ns_v1"} if self.precision == "nanosecond" else {}),
                 "feedback_format": (
-                    "checked_research_facts_v2" if self.compact_facts else "checked_order_facts_v1"
+                    "checked_research_auto_v3"
+                    if self.auto_outcomes
+                    else "checked_research_facts_v2"
+                    if self.compact_facts
+                    else "checked_order_facts_v1"
                 ),
                 **boundary,
                 "orders": self.orders,

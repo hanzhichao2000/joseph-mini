@@ -140,7 +140,7 @@ def validate_tick_admission(config: TickReplayConfig, host: TickHostCapabilities
     """
     if config.mode != "tick":
         raise ValueError("mixed tick replay is not supported")
-    if config.resolution == "nanosecond" and not host.exact_clock:
+    if config.resolution == "nanosecond" and host.exact_clock is not True:
         raise ValueError("tick batch requires host exact_clock")
     # Use the same physical-contract identity rules as other Batch inputs.
     from joseph_mini.batch_config import canonical_physical_product

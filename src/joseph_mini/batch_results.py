@@ -198,6 +198,26 @@ _SCHEMAS = {
 }
 
 
+_AUTO_CHILD = pa.struct(
+    [
+        pa.field("order_id", pa.string(), nullable=False),
+        pa.field("offset", pa.string(), nullable=False),
+        pa.field("quantity", pa.int64(), nullable=False),
+        pa.field("reason", pa.string()),
+    ]
+)
+_AUTO_ORDER = pa.struct(
+    [
+        pa.field("parent_order_id", pa.string(), nullable=False),
+        pa.field("quantity", pa.int64(), nullable=False),
+        pa.field("refused_quantity", pa.int64(), nullable=False),
+        pa.field("reason", pa.string()),
+        pa.field("children", pa.list_(_AUTO_CHILD), nullable=False),
+    ]
+)
+_AUTO_TICK_SCHEMA = _SCHEMAS["tick_decisions"].append(
+    pa.field("auto_orders", pa.list_(_AUTO_ORDER), nullable=False)
+)
 _SPLIT_ORDERS_SCHEMA = _SCHEMAS["orders"].append(pa.field("logical_order_id", pa.string()))
 _SPLIT_SCHEMAS = {
     "logical_orders": pa.schema(
@@ -313,6 +333,27 @@ class _Summary(BaseModel):
     warnings: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class _TickAutoTrace:
+    """Join staged parent IDs to dispatch results after all same-clock decisions."""
+
+    def __init__(self) -> None:
+        self.pending: dict[str, dict[str, Any]] = {}
+
+    def stage(self, row: dict[str, Any], intents: tuple[Any, ...]) -> None:
+        row["auto_orders"] = []
+        for intent in intents:
+            if getattr(intent, "offset", None) == "AUTO":
+                self.pending[intent.order_id] = row
+
+    def record(self, outcome: dict[str, Any]) -> None:
+        parent = outcome["parent_order_id"]
+        row = self.pending.pop(parent)
+        ids = row["order_ids"]
+        index = ids.index(parent)
+        ids[index : index + 1] = [item["order_id"] for item in outcome["children"]]
+        row["auto_orders"].append(outcome)
+
+
 class _ManifestInstance(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
@@ -323,6 +364,9 @@ class _ManifestInstance(BaseModel):
     look_ahead_sensitive: bool | None
     files: dict[str, str]
     decisions_recorded: bool | None = None
+    tick_auto_format: Literal["auto_orders_v1"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
 
 class _Manifest(BaseModel):
@@ -1285,6 +1329,13 @@ def _compose_results(
                         trace and instance.tick_decisions is not None,
                     ),
                     "decisions_recorded": instance.decisions_recorded if trace else None,
+                    "tick_auto_format": (
+                        "auto_orders_v1"
+                        if trace
+                        and instance.tick_decisions
+                        and "auto_orders" in instance.tick_decisions[0]
+                        else None
+                    ),
                 }
             )
             for instance in instances
@@ -1394,8 +1445,15 @@ def _compose_results(
         for name, schema in schemas.items():
             if name == "orders" and instance.split_trace:
                 schema = _SPLIT_ORDERS_SCHEMA
+            if name == "tick_decisions" and registration.tick_auto_format is not None:
+                schema = _AUTO_TICK_SCHEMA
             if name not in registration.files:
                 continue
+            if name == "tick_decisions" and any(
+                ("auto_orders" in row) != (registration.tick_auto_format is not None)
+                for row in rows[name]
+            ):
+                raise ValueError("inconsistent automatic tick order trace")
             if manifest.clock_format == "epoch_ns_v1":
                 _nanosecond_rows(rows[name], schema)
                 schema = _nanosecond_schema(schema)
@@ -1612,6 +1670,8 @@ def read_results(path: Path) -> PublishedBatch:
         split_trace = "logical_orders" in instance.files or "remainders" in instance.files
         sizing = "sizing" in instance.files
         tick_decisions = "tick_decisions" in instance.files
+        if instance.tick_auto_format is not None and not tick_decisions:
+            raise ValueError("automatic order trace requires tick decisions")
         if sizing and not trace:
             raise ValueError("sizing trace requires format_version v2 or v3")
         if tick_decisions and (
@@ -1648,6 +1708,8 @@ def read_results(path: Path) -> PublishedBatch:
         for name, schema in schemas.items():
             if name == "orders" and split_trace:
                 schema = _SPLIT_ORDERS_SCHEMA
+            if name == "tick_decisions" and instance.tick_auto_format is not None:
+                schema = _AUTO_TICK_SCHEMA
             if name not in instance.files:
                 continue
             if manifest.clock_format == "epoch_ns_v1":

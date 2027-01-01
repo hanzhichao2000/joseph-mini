@@ -351,6 +351,11 @@ src/joseph_mini/batch_tick_published.py
 src/joseph_mini/batch_tick_terms.py
 tests/test_batch_tick_published.py
 tests/test_batch_tick_terms.py
+src/joseph_mini/batch_tick_auto.py
+src/joseph_mini/oms/automatic_offsets.py
+src/joseph_mini/batch_prepare.py
+src/joseph_mini/batch_tick_research.py
+src/joseph_mini/trading/batch_sizing.py
 src/joseph_mini/batch_tick_checkpoint.py
 tests/test_batch_tick_checkpoint.py
 
@@ -358,8 +363,3 @@ tests/test_legacy_execution_binding.py
 src/joseph_mini/experimental/report_emit.py
 src/joseph_mini/experimental/report_generator.py
 tests/test_experimental_report_generator.py
-src/joseph_mini/batch_tick_auto.py
-src/joseph_mini/oms/automatic_offsets.py
-src/joseph_mini/batch_prepare.py
-src/joseph_mini/batch_tick_research.py
-src/joseph_mini/trading/batch_sizing.py

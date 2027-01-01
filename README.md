@@ -1830,7 +1830,10 @@ account-bound owner, pinned calendar and published Tick provider. Missing
 capabilities are rejected before reading market data. Mixed input is rejected.
 The nanosecond profile requires `checked_tick_ns_v1 = True` independently on the
 gateway, owner and published provider, plus an API and DAL that preserve exact clocks.
-The installed Native extension must also provide the checked Tick clock driver.
+Nanoseconds, current-book matching, automatic offsets and owners with deadline
+cancellation require the checked Native Tick clock driver before physical input opens.
+Ordinary microsecond next-fresh-Tick replay without these features uses the original
+run clock queue and needs no Native scheduler.
 Use quoted UTC timestamp strings in YAML; Tick provider clocks must be exact
 `EpochNanosecond` values and the provider's own schema and revision remain pinned.
 A Tick configuration must explicitly name `checked_gateway_id` equal to
@@ -1903,6 +1906,8 @@ Current margin figures are display values, not exact risk admission inputs.
 ledger, valuation, cutoff, report progress and reservation revision. An admitted
 im-b account exposes exact risk funds, maximum margin and risk level in the
 `tick_decisions` table alongside source clocks, decisions and physical order IDs.
+When automatic offsets are enabled, `auto_orders` retains each parent ID and quantity,
+attempted physical children (including fallback), refused quantity and reasons.
 For current-book replay the gateway must support `advance_before(before=...)`;
 the host uses it before each new Tick clock to reconcile strictly earlier reports
 without exposing that clock's group. Equal-time deadline precedence remains subject

@@ -1,4 +1,4 @@
-"""Drive an admitted pure-Tick day with the native clock scheduler.
+"""Drive a pure-Tick day using the scheduler required by its profile.
 
 The host owns account state, checked input, rollback and publication. Python
 callbacks remain responsible for strategy decisions and the account port.
@@ -67,6 +67,7 @@ class _NativeTickHost:
         deadline_allowed: Callable[[datetime, datetime], bool] | None,
         deadline_supported: bool,
         oms_auto: Any,
+        record_auto: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.queue = queue
         self.native_queue = native_queue
@@ -77,6 +78,7 @@ class _NativeTickHost:
         self.deadline_allowed = deadline_allowed
         self.deadline_supported = deadline_supported
         self.oms_auto = oms_auto
+        self.record_auto = record_auto
         self.deadlines: set[datetime] = set()
         self.timer_sequence = 0
         self.end: datetime | None = None
@@ -92,7 +94,14 @@ class _NativeTickHost:
         return result
 
     def preflight(
-        self, queue: Any, start: datetime, end: datetime, final: bool, advance_before: bool
+        self,
+        queue: Any,
+        start: datetime,
+        end: datetime,
+        final: bool,
+        advance_before: bool,
+        *,
+        native: bool = True,
     ) -> None:
         if (
             queue is not self.native_queue
@@ -154,7 +163,8 @@ class _NativeTickHost:
         except (TypeError, ValueError):
             raise ValueError("tick day host port has incompatible signatures") from None
         self.end = end
-        self.invoke(self.native_queue.begin)
+        if native:
+            self.invoke(self.native_queue.begin)
 
     def begin_clock(self, at: datetime) -> None:
         self.had_tick = False
@@ -255,10 +265,25 @@ class _NativeTickHost:
             plan = self.invoke(plan_tick_auto, intent, self.port, at, self.oms_auto)
             refused = plan["refused_quantity"]
             reasons = [plan["reason"]] if refused else []
-            for index, leg in enumerate(plan["legs"]):
-                child = physical_child(intent, leg, index)
+            children = []
+
+            def submit_child(child: Any) -> Any:
                 admission = self._submit_physical(child, at)
                 self.invoke(self.port.reconcile, at)
+                if self.record_auto is not None:
+                    children.append(
+                        {
+                            "order_id": child.order_id,
+                            "offset": child.offset,
+                            "quantity": int(child.quantity),
+                            "reason": admission.refused[0].reason if admission.refused else None,
+                        }
+                    )
+                return admission
+
+            for index, leg in enumerate(plan["legs"]):
+                child = physical_child(intent, leg, index)
+                admission = submit_child(child)
                 if admission.refused:
                     reasons.extend(item.reason for item in admission.refused)
                     remainder = leg["quantity"]
@@ -287,8 +312,7 @@ class _NativeTickHost:
                                 {"offset": "CLOSE_TODAY", "quantity": eligible},
                                 len(plan["legs"]),
                             )
-                            retry = self._submit_physical(fallback, at)
-                            self.invoke(self.port.reconcile, at)
+                            retry = submit_child(fallback)
                             if retry.admitted:
                                 remainder -= eligible
                             else:
@@ -297,12 +321,24 @@ class _NativeTickHost:
                         item["quantity"] for item in plan["legs"][index + 1 :]
                     )
                     break
+            reason = "; ".join(reasons) if refused else None
             if refused:
                 self.invoke(
                     self.port.record_auto_refusal,
                     intent.order_id,
-                    f"automatic refused quantity {refused}: {'; '.join(reasons)}",
+                    f"automatic refused quantity {refused}: {reason}",
                     at=at,
+                )
+            if self.record_auto is not None:
+                self.invoke(
+                    self.record_auto,
+                    {
+                        "parent_order_id": intent.order_id,
+                        "quantity": int(intent.quantity),
+                        "refused_quantity": refused,
+                        "reason": reason,
+                        "children": children,
+                    },
                 )
             return
         self._submit_physical(intent, at)
@@ -317,6 +353,65 @@ class _NativeTickHost:
 
     def finish(self, end: datetime) -> None:
         self.invoke(self.port.finish, end)
+
+
+def native_tick_driver() -> Callable[..., None]:
+    """Require a compatible driver before opening advanced Tick input."""
+    try:
+        drive = import_module("gw_native._native").drive_tick_clocks
+        signature(drive).bind(None, None, None, None, False, False)
+    except (ImportError, AttributeError, TypeError, ValueError):
+        raise ValueError("native tick clock scheduler is unavailable or incompatible") from None
+    return cast(Callable[..., None], drive)
+
+
+def _drive_microsecond_queue(
+    host: _NativeTickHost, start: datetime, end: datetime, final: bool
+) -> None:
+    """Retain the original next-fresh-Tick path on the existing run clock."""
+    host.preflight(host.native_queue, start, end, final, False, native=False)
+    active: datetime | None = None
+    last_step: datetime | None = None
+    intents: list[Any] = []
+
+    def before(event: Any) -> None:
+        nonlocal active
+        if event.category != "tick" or not start <= event.clock <= end:
+            raise ValueError("event is outside the pure tick day")
+        if active != event.clock:
+            host.begin_clock(event.clock)
+            active = event.clock
+        host.reconcile(event.clock)
+
+    def after_ticks(at: datetime) -> None:
+        host.invoke(host.port.advance, until=at)
+        host.reconcile(at)
+
+    def step(at: datetime) -> None:
+        nonlocal last_step
+        host.validate_intents(intents, at)
+        for intent in intents:
+            host.submit_intent(intent, at)
+            host.reconcile(at)
+        intents.clear()
+        host.invoke(host.port.step, at)
+        last_step = at
+        host.after_step(at)
+
+    host.queue.drain(
+        lambda event: intents.extend(host.on_tick(event)),
+        step,
+        until=end,
+        before_event=before,
+        after_ticks=after_ticks,
+    )
+    if last_step != end:
+        host.begin_clock(end)
+        host.reconcile(end)
+        after_ticks(end)
+        host.invoke(host.port.step, end)
+    if final:
+        host.finish(end)
 
 
 def drive_tick_day(
@@ -335,6 +430,7 @@ def drive_tick_day(
     deadline_supported: bool = False,
     advance_before_tick: bool = False,
     oms_auto: Any = None,
+    record_auto: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
     """Drive an admitted day; fail closed if the native scheduler is unavailable."""
     native_queue = _NativeQueue(queue)
@@ -348,15 +444,21 @@ def drive_tick_day(
         deadline_allowed,
         deadline_supported,
         oms_auto,
+        record_auto,
     )
     try:
         if type(final_window) is not bool or type(advance_before_tick) is not bool:
             raise ValueError("invalid tick day window")
-        try:
-            drive = import_module("gw_native._native").drive_tick_clocks
-        except (ImportError, AttributeError):
-            raise ValueError("native tick clock scheduler is unavailable") from None
-        drive(native_queue, host, start, end, final_window, advance_before_tick)
+        if (
+            type(start) is datetime
+            and type(end) is datetime
+            and not advance_before_tick
+            and not deadline_supported
+            and oms_auto is None
+        ):
+            _drive_microsecond_queue(host, start, end, final_window)
+        else:
+            native_tick_driver()(native_queue, host, start, end, final_window, advance_before_tick)
     except BaseException:
         native_queue.abort()
         raise

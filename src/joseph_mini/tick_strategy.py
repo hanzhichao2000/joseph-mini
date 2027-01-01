@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta
 from fractions import Fraction
 from importlib import import_module
 from inspect import signature
-from math import isfinite
+from math import fsum, isfinite
 from typing import Any, cast
 
 from joseph_api.execution import PhysicalOrder
@@ -591,3 +591,48 @@ class TickIntentValidator:
                 self._history = self._history[1:]
         self._last_clock = detached.as_of
         return tuple(staged)
+
+
+def tick_account_valuation(projection: Any) -> TickAccountValuation:
+    """Build decision-visible valuation from a single ledger projection."""
+    groups: dict[str, list[list[float]]] = {}
+    valuation_legs = []
+    for leg in projection.legs:
+        sides = groups.setdefault(leg.margin_group, [[], []])
+        sides[0 if leg.direction == "LONG" else 1].append(leg.current_margin)
+        valuation_legs.append(
+            TickValuationLeg(
+                leg.symbol,
+                leg.direction,
+                leg.quantity,
+                leg.mark,
+                leg.mark_time,
+                leg.booked_margin,
+                leg.current_margin,
+                leg.unrealized_pnl,
+                leg.margin_group,
+                projection.marks[leg.symbol].price_exact,
+            )
+        )
+    if projection.margin_basis == "gross":
+        margin_latest = fsum(value for sides in groups.values() for side in sides for value in side)
+    elif projection.margin_basis == "cffex_index_larger_side":
+        margin_latest = fsum(max(fsum(side) for side in sides) for sides in groups.values())
+    else:
+        raise ValueError("unsupported tick margin basis")
+    return TickAccountValuation(
+        projection.account_id,
+        projection.binding_generation,
+        projection.ledger_revision,
+        projection.valuation_revision,
+        projection.report_watermark,
+        projection.processed_fill_ids,
+        projection.margin_basis,
+        margin_latest,
+        tuple(valuation_legs),
+        bool(projection.economics)
+        and all(
+            getattr(item, "research_availability_validated", False) is True
+            for item in projection.economics.values()
+        ),
+    )

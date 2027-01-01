@@ -5,7 +5,7 @@ from datetime import datetime
 from fractions import Fraction
 from hashlib import sha256
 from math import isfinite
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from joseph_mini.oms.protocols import (
@@ -19,6 +19,9 @@ from joseph_mini.oms.protocols import (
 from joseph_mini.trading.day_context import MiniDayContext
 from joseph_mini.trading.ledger import LedgerEntry, checked_floor_float, checked_fraction_text
 from joseph_mini.trading.position import leg_margin_rate
+
+if TYPE_CHECKING:
+    from joseph_mini.tick_strategy import TickMarginUsage
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,6 +377,87 @@ class MiniBatchAccountView:
             marks,
             exact_cash,
         )
+
+    def verify_research_margins(self, at: datetime) -> None:
+        """Check daily accounting rates against frozen risk inputs before the first event."""
+        context = self._context
+        if getattr(context.cost_inputs, "research_mode", None) != "im-b":
+            return
+        from joseph_mini.batch_tick_costs import FrozenResearchTickCosts
+
+        if type(context.cost_inputs) is not FrozenResearchTickCosts:
+            raise ValueError("unverified research economics")
+        for symbol, rate in context.fill_rates.items():
+            cost = context.cost(symbol, at)
+            if Fraction(str(leg_margin_rate(rate, "LONG"))) != Fraction(
+                cost.margin_rate_long_exact
+            ) or Fraction(str(leg_margin_rate(rate, "SHORT"))) != Fraction(
+                cost.margin_rate_short_exact
+            ):
+                raise ValueError("daily margin rates differ from frozen research terms")
+
+    def margin_usage(self, owner: Any, projection: BatchRiskProjection) -> "TickMarginUsage | None":
+        """Join the research owner's exact readback to this account projection."""
+        at = projection.cutoff
+        if getattr(self._context.cost_inputs, "research_mode", None) == "im-b":
+            from joseph_mini.tick_strategy import TickMarginUsage
+
+            if (
+                getattr(self._context.cost_inputs, "research_availability_validated", None)
+                is not True
+            ):
+                raise ValueError("research availability has not been validated")
+            readback = getattr(owner, "risk_readback", None)
+            if not callable(readback):
+                raise ValueError("research owner lacks exact risk readback")
+            raw = readback(at=at)
+            if not isinstance(raw, dict):
+                raise ValueError("invalid exact risk readback")
+
+            def rational(value: Any) -> Fraction:
+                if not isinstance(value, str):
+                    raise ValueError("invalid exact risk amount")  # noqa: TRY004
+                try:
+                    amount = Fraction(value)
+                except (ValueError, ZeroDivisionError):
+                    raise ValueError("invalid exact risk amount") from None
+                if checked_fraction_text(amount) != value:
+                    raise ValueError("noncanonical exact risk amount")
+                return amount
+
+            try:
+                margin_usage = TickMarginUsage(
+                    raw["cutoff"],
+                    raw["account_id"],
+                    raw["binding_generation"],
+                    raw["ledger_revision"],
+                    raw["valuation_revision"],
+                    raw["report_watermark"],
+                    raw["processed_fill_ids"],
+                    raw["reservation_revision"],
+                    rational(raw["risk_capital_exact"]),
+                    rational(raw["margin_max_exact"]),
+                )
+                available = rational(raw["available_exact"])
+                ratio = raw["utilization_exact"]
+                if (
+                    margin_usage.as_of != at
+                    or margin_usage.account_id != projection.account_id
+                    or margin_usage.binding_generation != projection.binding_generation
+                    or margin_usage.ledger_revision != projection.ledger_revision
+                    or margin_usage.valuation_revision != projection.valuation_revision
+                    or margin_usage.report_watermark != projection.report_watermark
+                    or margin_usage.processed_fill_ids != projection.processed_fill_ids
+                    or available != margin_usage.risk_funds - margin_usage.margin_max
+                    or (None if ratio is None else rational(ratio)) != margin_usage.ratio
+                    or raw["denominator_nonpositive"] is not margin_usage.risk_funds_nonpositive
+                    or raw["severity"] != (margin_usage.level or "OK")
+                ):
+                    raise ValueError("inconsistent exact risk readback")
+            except (KeyError, TypeError):
+                raise ValueError("incomplete exact risk readback") from None
+            return margin_usage
+        return None
 
     def snapshot(self, at: datetime) -> BatchAccountSnapshot:
         quantities: dict[str, list[float]] = {}

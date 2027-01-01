@@ -29,7 +29,7 @@ from joseph_mini.batch_tick_checkpoint import (
     write_checkpoint,
 )
 from joseph_mini.batch_tick_costs import CheckedTickSessionFactory
-from joseph_mini.batch_tick_day import drive_tick_day
+from joseph_mini.batch_tick_day import drive_tick_day, native_tick_driver
 from joseph_mini.batch_tick_terms import load_research_tick_terms, load_tick_terms
 from joseph_mini.batch_tick_universe import TickUniversePreflight
 from joseph_mini.decision_host import registered_factory
@@ -211,6 +211,13 @@ def preflight_tick(
         and getattr(owner.factory, "checked_tick_ns_v1", None) is not True
     ):
         raise ValueError("checked tick owner lacks nanosecond support")
+    if selector is None and (
+        profile.resolution == "nanosecond"
+        or profile.policy == "current_book"
+        or config.oms_auto is not None
+        or "deadline-cancel" in owner.features
+    ):
+        native_tick_driver()
     modules, registry = _load_plugins(config.plugins)
     factory = registered_factory(registry, config.strategies[0].klass)
     if not callable(factory):
@@ -453,6 +460,18 @@ def assemble_tick_instance(
             owner_policy={"coherent_risk_terms": terms.risk},
         )
         tick_trace: list[dict[str, Any]] | None = [] if research is not None else None
+        from joseph_mini.batch_results import _TickAutoTrace
+
+        auto_trace = (
+            _TickAutoTrace() if tick_trace is not None and config.oms_auto is not None else None
+        )
+
+        def record_auto(outcome: dict[str, Any]) -> None:
+            assert auto_trace is not None
+            auto_trace.record(outcome)
+            if journal is not None:
+                journal.record_auto(outcome)
+
         drive_callback = callback
         current_day = binding.days[0]
 
@@ -493,6 +512,8 @@ def assemble_tick_instance(
                     "risk_level": usage.level,
                 }
             )
+            if auto_trace is not None:
+                auto_trace.stage(tick_trace[-1], intents)
             return intents
 
         decisions = _TickDecisionBinding(
@@ -553,6 +574,7 @@ def assemble_tick_instance(
                     final_window=final,
                     mark_for=mark_for,
                     decide=decisions.decide,
+                    record_auto=record_auto if auto_trace is not None else None,
                     after_step=after_step if cut_clock is not None else None,
                     deadline_supported="deadline-cancel" in engine.order_owner.features,
                     advance_before_tick=profile.policy == "current_book",
@@ -578,6 +600,8 @@ def assemble_tick_instance(
                 if signal is not pause:
                     raise
                 break
+            if auto_trace is not None and auto_trace.pending:
+                raise ValueError("automatic tick order lacks a dispatch result")
             if journal is not None and journal.settled(day, result, engine):
                 return None
             if journal is not None and journal.restored:

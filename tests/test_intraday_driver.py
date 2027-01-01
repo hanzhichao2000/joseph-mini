@@ -1,18 +1,25 @@
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from fractions import Fraction
 
 import pytest
 from cost_stub import Costs
 from joseph_api.execution import ExecutionReport, PhysicalOrder
 from joseph_dal.execution_costs import CostRecord
 
+from joseph_mini.batch_tick_costs import FrozenResearchTickCosts, research_tick_cost_revision
+from joseph_mini.batch_tick_terms import ResearchTickRecord, ResearchTickTerms
 from joseph_mini.oms import AdmissionResult, StepResult, report_prefix_entry
 from joseph_mini.trading import day_engine
 from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.intraday_policy import check_risk_terms, freeze_risk_terms
+from joseph_mini.trading.ledger import checked_fraction_text
+from joseph_mini.trading.position import MarginRates
 
 START = datetime(2025, 1, 2, 10, tzinfo=UTC)
-SYMBOL = "CFFEX.IF2502"
+SYMBOL = "CFFEX.IM2502"
+OTHER = "CFFEX.IM2503"
 
 
 def terms():
@@ -120,6 +127,29 @@ class CheckedOwner:
     def bind_batch_account(self, view):
         self.view = view
 
+    def risk_readback(self, *, at):
+        projection = self.view.risk_projection(at)
+        capital = Fraction(projection.cash_balance_exact) + sum(
+            Fraction(leg.unrealized_pnl_exact) for leg in projection.legs
+        )
+        margin = sum((Fraction(str(leg.current_margin)) for leg in projection.legs), Fraction())
+        return {
+            "cutoff": at,
+            "account_id": projection.account_id,
+            "binding_generation": projection.binding_generation,
+            "ledger_revision": projection.ledger_revision,
+            "valuation_revision": projection.valuation_revision,
+            "report_watermark": projection.report_watermark,
+            "processed_fill_ids": projection.processed_fill_ids,
+            "reservation_revision": 0,
+            "risk_capital_exact": checked_fraction_text(capital),
+            "margin_max_exact": checked_fraction_text(margin),
+            "available_exact": checked_fraction_text(capital - margin),
+            "utilization_exact": checked_fraction_text(margin / capital),
+            "denominator_nonpositive": False,
+            "severity": "OK",
+        }
+
     def unbind_batch_account(self):
         pass
 
@@ -197,15 +227,82 @@ def declare_owner(monkeypatch):
     )
 
 
-def make_engine(monkeypatch, *, window_end=None):
+def research_costs(
+    end,
+    *,
+    hedge_class="speculative",
+    second_short="0.1",
+    window_start=START,
+    symbols=(SYMBOL, OTHER),
+    multiplier=1,
+    pin=None,
+):
+    revision = "1" * 64
+    records = tuple(
+        ResearchTickRecord(
+            symbol=symbol,
+            day=start.date(),
+            known_at=window_start,
+            published_at=None,
+            effective_from=start - timedelta(hours=10),
+            effective_until=start + timedelta(hours=14),
+            research_available_at=start,
+            multiplier=Decimal(multiplier),
+            rate=Decimal(0),
+            fixed_per_lot=Decimal(2),
+            close_rate=Decimal(0),
+            close_today_rate=Decimal(0),
+            close_fixed_per_lot=Decimal(2),
+            close_today_fixed_per_lot=Decimal(2),
+            margin_rate_long=Decimal("0.1"),
+            margin_rate_short=Decimal(second_short if start != window_start else "0.1"),
+            hedge_margin_rate_long=Decimal("0.15"),
+            hedge_margin_rate_short=Decimal("0.25"),
+            opening_fee_price_ceiling=Decimal(120),
+            settlement=Decimal(100),
+            settlement_known_at=start + timedelta(seconds=1),
+            settlement_published_at=None,
+            settlement_research_available_at=start + timedelta(seconds=1),
+            source_reference=f"file:source-binding.json sha256:{revision}",
+        )
+        for symbol in symbols
+        for start in (window_start, window_start + timedelta(days=1))
+        if start <= end
+    )
+    source = ResearchTickTerms(
+        source_revision=revision,
+        known_at=window_start,
+        assumption_reason="synthetic checked account",
+        assumption_from=window_start,
+        assumption_until=end + timedelta(days=1),
+        assumption_fields=("terms", "settlement"),
+        account_id="account",
+        hedge_class=hedge_class,
+        risk_revision=revision,
+        risk_contracts=(),
+        records=records,
+        terms_sha256="2" * 64,
+    )
+    return FrozenResearchTickCosts(
+        terms=source,
+        expected_revision=pin
+        or research_tick_cost_revision(source, window_start=window_start, window_end=end),
+        window_start=window_start,
+        window_end=end,
+        evidence_digest=revision,
+    )
+
+
+def make_engine(monkeypatch, *, window_end=None, costs=None, permissions=None):
     declare_owner(monkeypatch)
     monkeypatch.setattr(
         day_engine,
         "open_order_owner",
         lambda name, *, session, planner, policy, _verified_factory: CheckedOwner(session),
     )
-    costs = FrozenTickCosts()
-    costs.window_end = window_end or START + timedelta(seconds=1)
+    if costs is None:
+        costs = FrozenTickCosts()
+        costs.window_end = window_end or START + timedelta(seconds=1)
     factory = TickSessionFactory(costs)
     engine = day_engine.TradingDayEngine(
         initial_capital=1000,
@@ -220,13 +317,99 @@ def make_engine(monkeypatch, *, window_end=None):
         route=False,
         account_id="account",
         order_owner="synthetic-checked-owner",
-        owner_policy={"coherent_risk_terms": terms()},
+        owner_policy={"coherent_risk_terms": permissions or terms()},
     )
     return engine, factory.created[0]
 
 
+def research_engine(monkeypatch, *, window_end=None):
+    end = window_end or START + timedelta(seconds=1)
+    return make_engine(monkeypatch, window_end=end, costs=research_costs(end))
+
+
+def test_scalar_terms_cannot_open_even_with_visible_mark(monkeypatch):
+    engine, gateway = make_engine(monkeypatch)
+    end = START + timedelta(seconds=1)
+    result = _run_one_intent(engine, lambda port: _prepare_one_intent(port, _one_order(), end))
+    assert [row.status for row in result.orders] == ["REJECTED"]
+    assert result.orders[0].reason == "tick margin class and four rates are not supported"
+    assert not any(call[0] == "submit" for call in gateway.calls)
+
+
+@pytest.mark.parametrize(
+    "hedge_class,first_rates,second_rates",
+    [
+        ("speculative", MarginRates(0.1, 0.1), MarginRates(0.1, 0.2)),
+        ("hedge", MarginRates(0.15, 0.25), MarginRates(0.15, 0.25)),
+    ],
+)
+def test_second_day_short_uses_daily_fill_risk_and_settlement_rates(
+    monkeypatch, hedge_class, first_rates, second_rates
+):
+    sent = START + timedelta(days=1)
+    end = sent + timedelta(seconds=1)
+    permissions = terms()
+    permissions["contracts"][SYMBOL].update(allowed=(("SELL", "OPEN"),), max_short=1)
+    costs = research_costs(end, hedge_class=hedge_class, second_short="0.2")
+    engine, gateway = make_engine(monkeypatch, window_end=end, costs=costs, permissions=permissions)
+    engine.replay_day(
+        trading_date=START.date(),
+        events=[],
+        settlement_price={SYMBOL: 100},
+        settlement_timestamp=START + timedelta(seconds=1),
+        margin_rates={SYMBOL: first_rates},
+        intraday_driver=lambda port: None,
+        intraday_start=START,
+        intraday_symbols=(SYMBOL,),
+    )
+
+    def driver(port):
+        port.begin_clock(sent)
+        port.reconcile(sent)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=sent, at=sent)
+        port.advance(until=sent)
+        port.reconcile(sent)
+        order = _one_order().model_copy(update={"side": "SELL", "as_of": sent})
+        port.submit(order, at=sent)
+        port.reconcile(sent)
+        port.step(sent)
+        port.begin_clock(end)
+        port.reconcile(end)
+        port.advance(until=end)
+        port.reconcile(end)
+        projection = engine.order_owner.view.risk_projection(end)
+        (leg,) = projection.legs
+        assert leg.direction == "SHORT"
+        assert leg.booked_margin == leg.current_margin == 100 * second_rates.short
+        assert projection.economics[SYMBOL].margin_rate_long == second_rates.long
+        port.step(end)
+        port.finish(end)
+
+    result = engine.replay_day(
+        trading_date=sent.date(),
+        events=[],
+        settlement_price={SYMBOL: 110},
+        settlement_timestamp=end,
+        margin_rates={SYMBOL: second_rates},
+        intraday_driver=driver,
+        intraday_start=sent,
+        intraday_symbols=(SYMBOL,),
+        intraday_final_window=True,
+    )
+    assert ("submit", sent, sent) in gateway.calls
+    assert result.account_margin == result.positions[0].margin == 110 * second_rates.short
+
+
+def test_mismatched_research_margin_refused_before_gateway_advance(monkeypatch):
+    end = START + timedelta(seconds=1)
+    engine, gateway = make_engine(monkeypatch, costs=research_costs(end, hedge_class="hedge"))
+    with pytest.raises(ValueError, match="daily margin rates differ"):
+        _run_one_intent(engine, lambda port: _prepare_one_intent(port, _one_order(), end))
+    assert not gateway.calls
+
+
 def test_intraday_driver_uses_actual_send_clock_and_one_final_finish(monkeypatch):
-    engine, gateway = make_engine(monkeypatch, window_end=START + timedelta(seconds=2))
+    engine, gateway = research_engine(monkeypatch, window_end=START + timedelta(seconds=2))
     sent = START + timedelta(seconds=1)
     end = START + timedelta(seconds=2)
     order = PhysicalOrder(
@@ -244,7 +427,7 @@ def test_intraday_driver_uses_actual_send_clock_and_one_final_finish(monkeypatch
     def driver(port):
         port.begin_clock(sent)
         port.reconcile(sent)
-        port.update_mark(SYMBOL, 100, source_time=START, at=sent)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=START, at=sent)
         port.advance(until=sent)
         port.reconcile(sent)
         port.submit(order, at=sent)
@@ -253,7 +436,7 @@ def test_intraday_driver_uses_actual_send_clock_and_one_final_finish(monkeypatch
         port.begin_clock(end)
         port.reconcile(end)
         assert engine.order_owner.fills == ()
-        port.update_mark(SYMBOL, 100, source_time=end, at=end)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=end, at=end)
         port.advance(until=end)
         port.reconcile(end)
         port.step(end)
@@ -549,7 +732,7 @@ def test_incomplete_checked_factory_never_opens_bar_or_invokes_owner(monkeypatch
 
 
 def test_group_event_cannot_submit_before_gateway_advances(monkeypatch):
-    engine, gateway = make_engine(monkeypatch)
+    engine, gateway = research_engine(monkeypatch)
     end = START + timedelta(seconds=1)
     order = PhysicalOrder(
         order_id="one",
@@ -566,7 +749,7 @@ def test_group_event_cannot_submit_before_gateway_advances(monkeypatch):
     def driver(port):
         port.begin_clock(end)
         port.reconcile(end)
-        port.update_mark(SYMBOL, 100, source_time=START, at=end)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=START, at=end)
         with pytest.raises(ValueError, match="group-end"):
             port.submit(order, at=end)
 
@@ -586,7 +769,7 @@ def test_group_event_cannot_submit_before_gateway_advances(monkeypatch):
 
 
 def test_empty_window_steps_at_end_without_inventing_market_data(monkeypatch):
-    engine, gateway = make_engine(monkeypatch)
+    engine, gateway = research_engine(monkeypatch)
     end = START + timedelta(seconds=1)
     result = engine.replay_day(
         trading_date=START.date(),
@@ -605,7 +788,7 @@ def test_empty_window_steps_at_end_without_inventing_market_data(monkeypatch):
 
 
 def test_same_session_rebind_preserves_fill_and_rejects_wrong_session(monkeypatch):
-    engine, gateway = make_engine(monkeypatch, window_end=START + timedelta(days=1, seconds=1))
+    engine, gateway = research_engine(monkeypatch, window_end=START + timedelta(days=1, seconds=1))
     first_end = START + timedelta(seconds=2)
     sent = START + timedelta(seconds=1)
     order = PhysicalOrder(
@@ -624,7 +807,7 @@ def test_same_session_rebind_preserves_fill_and_rejects_wrong_session(monkeypatc
     def first_day(port):
         port.begin_clock(sent)
         port.reconcile(sent)
-        port.update_mark(SYMBOL, 100, source_time=START, at=sent)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=START, at=sent)
         port.advance(until=sent)
         port.reconcile(sent)
         generations.append(engine.order_owner.view.risk_projection(sent).binding_generation)
@@ -633,7 +816,7 @@ def test_same_session_rebind_preserves_fill_and_rejects_wrong_session(monkeypatc
         port.step(sent)
         port.begin_clock(first_end)
         port.reconcile(first_end)
-        port.update_mark(SYMBOL, 100, source_time=first_end, at=first_end)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=first_end, at=first_end)
         port.advance(until=first_end)
         port.reconcile(first_end)
         port.step(first_end)
@@ -657,7 +840,7 @@ def test_same_session_rebind_preserves_fill_and_rejects_wrong_session(monkeypatc
     def second_day(port):
         port.begin_clock(second_end)
         port.reconcile(second_end)
-        port.update_mark(SYMBOL, 100, source_time=second_end, at=second_end)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=second_end, at=second_end)
         port.advance(until=second_end)
         port.reconcile(second_end)
         projection = engine.order_owner.view.risk_projection(second_end)
@@ -710,7 +893,7 @@ def _one_order():
 def _prepare_one_intent(port, order, at):
     port.begin_clock(at)
     port.reconcile(at)
-    port.update_mark(SYMBOL, 100, source_time=START, at=at)
+    port.update_mark(SYMBOL, 100, exact="100/1", source_time=START, at=at)
     port.advance(until=at)
     port.reconcile(at)
     port.submit(order, at=at)
@@ -738,7 +921,7 @@ def _run_one_intent(engine, driver):
     "mode", ["wrong_quantity", "wrong_symbol", "wrong_clock", "sent_without_admission", "extra"]
 )
 def test_checked_physical_send_must_match_one_frozen_request(monkeypatch, mode):
-    engine, gateway = make_engine(monkeypatch)
+    engine, gateway = research_engine(monkeypatch)
     owner = engine.order_owner
 
     def submit(item, *, marks, at):
@@ -771,7 +954,7 @@ def test_checked_physical_send_must_match_one_frozen_request(monkeypatch, mode):
 
 
 def test_checked_step_cannot_send_without_port_intent(monkeypatch):
-    engine, gateway = make_engine(monkeypatch)
+    engine, gateway = research_engine(monkeypatch)
     owner = engine.order_owner
     end = START + timedelta(seconds=1)
 
@@ -787,7 +970,7 @@ def test_checked_step_cannot_send_without_port_intent(monkeypatch):
     def driver(port):
         port.begin_clock(end)
         port.reconcile(end)
-        port.update_mark(SYMBOL, 100, source_time=START, at=end)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=START, at=end)
         port.advance(until=end)
         port.reconcile(end)
         port.step(end)
@@ -798,7 +981,7 @@ def test_checked_step_cannot_send_without_port_intent(monkeypatch):
 
 
 def test_swallowed_report_iteration_error_cannot_publish(monkeypatch):
-    engine, gateway = make_engine(monkeypatch, window_end=START + timedelta(seconds=2))
+    engine, gateway = research_engine(monkeypatch, window_end=START + timedelta(seconds=2))
     owner = engine.order_owner
     original_reports = gateway.reports
 
@@ -824,7 +1007,7 @@ def test_swallowed_report_iteration_error_cannot_publish(monkeypatch):
     def driver(port):
         port.begin_clock(first)
         port.reconcile(first)
-        port.update_mark(SYMBOL, 100, source_time=START, at=first)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=START, at=first)
         port.advance(until=first)
         port.reconcile(first)
         port.submit(_one_order(), at=first)
@@ -832,7 +1015,7 @@ def test_swallowed_report_iteration_error_cannot_publish(monkeypatch):
         port.step(first)
         port.begin_clock(end)
         port.reconcile(end)
-        port.update_mark(SYMBOL, 100, source_time=end, at=end)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=end, at=end)
         port.advance(until=end)
         port.reconcile(end)
         port.step(end)
@@ -854,7 +1037,7 @@ def test_swallowed_report_iteration_error_cannot_publish(monkeypatch):
 
 
 def test_reconciliation_must_fully_drain_checked_reports(monkeypatch):
-    engine, gateway = make_engine(monkeypatch)
+    engine, gateway = research_engine(monkeypatch)
     engine.order_owner.reconcile_reports = lambda *, at, marks: StepResult()
     end = START + timedelta(seconds=1)
 
@@ -869,7 +1052,7 @@ def test_reconciliation_must_fully_drain_checked_reports(monkeypatch):
 
 
 def test_driver_failure_and_failing_restore_preserve_original_and_lock_engine(monkeypatch):
-    engine, _ = make_engine(monkeypatch)
+    engine, _ = research_engine(monkeypatch)
     owner = engine.order_owner
 
     def failed_restore(state):
@@ -893,14 +1076,14 @@ def test_driver_failure_and_failing_restore_preserve_original_and_lock_engine(mo
 
 
 def test_first_clock_failure_and_swallowed_invalid_mark_poison_session(monkeypatch):
-    engine, _ = make_engine(monkeypatch)
+    engine, _ = research_engine(monkeypatch)
     with pytest.raises(RuntimeError, match="first clock"):
         _run_one_intent(engine, lambda port: (_ for _ in ()).throw(RuntimeError("first clock")))
     assert engine._failed and engine._session_counter._risk_failed
     with pytest.raises(ValueError, match="failed day"):
         _run_one_intent(engine, lambda port: None)
 
-    engine, _ = make_engine(monkeypatch)
+    engine, _ = research_engine(monkeypatch)
     end = START + timedelta(seconds=1)
 
     def driver(port):
@@ -917,14 +1100,14 @@ def test_first_clock_failure_and_swallowed_invalid_mark_poison_session(monkeypat
 
 
 def test_swallowed_order_timezone_mismatch_poison_session(monkeypatch):
-    engine, gateway = make_engine(monkeypatch)
+    engine, gateway = research_engine(monkeypatch)
     end = START + timedelta(seconds=1)
     order = _one_order().model_copy(update={"as_of": START.replace(tzinfo=None)})
 
     def driver(port):
         port.begin_clock(end)
         port.reconcile(end)
-        port.update_mark(SYMBOL, 100, source_time=START, at=end)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=START, at=end)
         port.advance(until=end)
         port.reconcile(end)
         with pytest.raises(ValueError):
@@ -941,7 +1124,7 @@ def test_swallowed_order_timezone_mismatch_poison_session(monkeypatch):
 def test_checked_owner_receives_only_stable_narrow_session_port(monkeypatch):
     from joseph_mini.oms.protocols import CheckedSessionPort
 
-    engine, _ = make_engine(monkeypatch)
+    engine, _ = research_engine(monkeypatch)
     owner = engine.order_owner
     session = owner.session
     for name in (
@@ -981,7 +1164,7 @@ def test_checked_owner_receives_only_stable_narrow_session_port(monkeypatch):
 
 @pytest.mark.parametrize("operation", ["owner_submit", "owner_step"])
 def test_owner_cannot_rearm_host_send_authorization(monkeypatch, operation):
-    engine, gateway = make_engine(monkeypatch)
+    engine, gateway = research_engine(monkeypatch)
     owner = engine.order_owner
     end = START + timedelta(seconds=1)
 
@@ -1018,7 +1201,7 @@ def test_owner_cannot_rearm_host_send_authorization(monkeypatch, operation):
 
 @pytest.mark.parametrize("mode", ["unstarted_overlap", "partial_overlap", "partial_close", "held"])
 def test_checked_report_iterator_must_finish_in_same_reconciliation(monkeypatch, mode):
-    engine, gateway = make_engine(monkeypatch, window_end=START + timedelta(seconds=2))
+    engine, gateway = research_engine(monkeypatch, window_end=START + timedelta(seconds=2))
     owner = engine.order_owner
     first = START + timedelta(seconds=1)
     end = START + timedelta(seconds=2)
@@ -1078,7 +1261,7 @@ def test_checked_report_iterator_must_finish_in_same_reconciliation(monkeypatch,
     def driver(port):
         port.begin_clock(first)
         port.reconcile(first)
-        port.update_mark(SYMBOL, 100, source_time=START, at=first)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=START, at=first)
         port.advance(until=first)
         port.reconcile(first)
         port.submit(_one_order(), at=first)
@@ -1112,7 +1295,7 @@ def test_checked_report_iterator_must_finish_in_same_reconciliation(monkeypatch,
 def test_named_refusal_is_published_and_next_order_can_trade(monkeypatch):
     from joseph_mini.oms import PhysicalRefusal
 
-    engine, gateway = make_engine(monkeypatch, window_end=START + timedelta(seconds=2))
+    engine, gateway = research_engine(monkeypatch, window_end=START + timedelta(seconds=2))
     owner = engine.order_owner
     original = owner.submit_physical
     first = START + timedelta(seconds=1)
@@ -1130,7 +1313,7 @@ def test_named_refusal_is_published_and_next_order_can_trade(monkeypatch):
     def driver(port):
         port.begin_clock(first)
         port.reconcile(first)
-        port.update_mark(SYMBOL, 100, source_time=START, at=first)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=START, at=first)
         port.advance(until=first)
         port.reconcile(first)
         assert port.submit(refused, at=first).refused[0].reason == "insufficient funds"
@@ -1140,7 +1323,7 @@ def test_named_refusal_is_published_and_next_order_can_trade(monkeypatch):
         port.step(first)
         port.begin_clock(end)
         port.reconcile(end)
-        port.update_mark(SYMBOL, 100, source_time=end, at=end)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=end, at=end)
         port.advance(until=end)
         port.reconcile(end)
         port.step(end)
@@ -1171,7 +1354,7 @@ def test_invalid_or_duplicate_refusal_never_reaches_gateway(monkeypatch, mode):
 
     from joseph_mini.oms import PhysicalRefusal
 
-    engine, gateway = make_engine(monkeypatch)
+    engine, gateway = research_engine(monkeypatch)
     owner = engine.order_owner
     end = START + timedelta(seconds=1)
 
@@ -1191,7 +1374,7 @@ def test_invalid_or_duplicate_refusal_never_reaches_gateway(monkeypatch, mode):
     def driver(port):
         port.begin_clock(end)
         port.reconcile(end)
-        port.update_mark(SYMBOL, 100, source_time=START, at=end)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=START, at=end)
         port.advance(until=end)
         port.reconcile(end)
         port.submit(_one_order(), at=end)
@@ -1208,7 +1391,7 @@ def test_invalid_or_duplicate_refusal_never_reaches_gateway(monkeypatch, mode):
 @pytest.mark.parametrize("kind,status", [("cancel", "CANCELLED"), ("reject", "REJECTED")])
 @pytest.mark.parametrize("duplicate", [False, True])
 def test_confirmed_terminal_report_updates_direct_order(monkeypatch, kind, status, duplicate):
-    engine, gateway = make_engine(monkeypatch)
+    engine, gateway = research_engine(monkeypatch)
     end = START + timedelta(seconds=1)
     order = _one_order()
 
@@ -1228,7 +1411,7 @@ def test_confirmed_terminal_report_updates_direct_order(monkeypatch, kind, statu
     def driver(port):
         port.begin_clock(end)
         port.reconcile(end)
-        port.update_mark(SYMBOL, 100, source_time=end, at=end)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=end, at=end)
         port.advance(until=end)
         port.reconcile(end)
         port.submit(order, at=end)
@@ -1256,14 +1439,14 @@ def test_confirmed_terminal_report_updates_direct_order(monkeypatch, kind, statu
 def test_intraday_visible_snapshot_is_frozen_and_time_bound(monkeypatch):
     from dataclasses import FrozenInstanceError
 
-    engine, _ = make_engine(monkeypatch)
+    engine, _ = research_engine(monkeypatch)
     end = START + timedelta(seconds=1)
     saved = []
 
     def driver(port):
         port.begin_clock(end)
         port.reconcile(end)
-        port.update_mark(SYMBOL, 100, source_time=end, at=end)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=end, at=end)
         snapshot = port.snapshot(end)
         assert snapshot.account.cutoff == end
         assert snapshot.account.marks[SYMBOL].price == 100
@@ -1295,7 +1478,7 @@ def test_intraday_visible_snapshot_is_frozen_and_time_bound(monkeypatch):
 def test_partial_order_cancelled_next_day_from_confirmed_report(monkeypatch):
     second_start = START + timedelta(days=1)
     second_end = second_start + timedelta(seconds=1)
-    engine, gateway = make_engine(monkeypatch, window_end=second_end)
+    engine, gateway = research_engine(monkeypatch, window_end=second_end)
     first_send = START + timedelta(seconds=1)
     first_end = START + timedelta(seconds=2)
     order = _one_order().model_copy(update={"quantity": 2})
@@ -1303,7 +1486,7 @@ def test_partial_order_cancelled_next_day_from_confirmed_report(monkeypatch):
     def day_one(port):
         port.begin_clock(first_send)
         port.reconcile(first_send)
-        port.update_mark(SYMBOL, 100, source_time=first_send, at=first_send)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=first_send, at=first_send)
         port.advance(until=first_send)
         port.reconcile(first_send)
         port.submit(order, at=first_send)
@@ -1311,7 +1494,7 @@ def test_partial_order_cancelled_next_day_from_confirmed_report(monkeypatch):
         port.step(first_send)
         port.begin_clock(first_end)
         port.reconcile(first_end)
-        port.update_mark(SYMBOL, 100, source_time=first_end, at=first_end)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=first_end, at=first_end)
         port.advance(until=first_end)
         port.reconcile(first_end)
         port.step(first_end)
@@ -1345,7 +1528,7 @@ def test_partial_order_cancelled_next_day_from_confirmed_report(monkeypatch):
     def day_two(port):
         port.begin_clock(second_end)
         port.reconcile(second_end)
-        port.update_mark(SYMBOL, 100, source_time=second_end, at=second_end)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=second_end, at=second_end)
         port.advance(until=second_end)
         port.reconcile(second_end)
         port.step(second_end)
@@ -1368,7 +1551,7 @@ def test_partial_order_cancelled_next_day_from_confirmed_report(monkeypatch):
 
 @pytest.mark.parametrize("mode", ["future", "foreign", "unknown"])
 def test_invalid_checked_terminal_reports_abort_day(monkeypatch, mode):
-    engine, gateway = make_engine(monkeypatch)
+    engine, gateway = research_engine(monkeypatch)
     end = START + timedelta(seconds=1)
     order = _one_order()
 
@@ -1388,7 +1571,7 @@ def test_invalid_checked_terminal_reports_abort_day(monkeypatch, mode):
     def driver(port):
         port.begin_clock(end)
         port.reconcile(end)
-        port.update_mark(SYMBOL, 100, source_time=end, at=end)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=end, at=end)
         port.advance(until=end)
         port.reconcile(end)
         port.submit(order, at=end)
@@ -1413,7 +1596,7 @@ def test_invalid_checked_terminal_reports_abort_day(monkeypatch, mode):
 
 def test_visible_fill_time_is_first_confirmed_clock_even_after_duplicate(monkeypatch):
     end = START + timedelta(seconds=4)
-    engine, gateway = make_engine(monkeypatch, window_end=end)
+    engine, gateway = research_engine(monkeypatch, window_end=end)
     one, two, three = (START + timedelta(seconds=n) for n in (1, 2, 3))
     hold = []
     original = gateway.reports
@@ -1441,7 +1624,7 @@ def test_visible_fill_time_is_first_confirmed_clock_even_after_duplicate(monkeyp
     def clock(port, at):
         port.begin_clock(at)
         port.reconcile(at)
-        port.update_mark(SYMBOL, 100, source_time=at, at=at)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=at, at=at)
         if at >= three:
             seen.append(port.snapshot(at).fills)
         port.advance(until=at)
@@ -1478,10 +1661,10 @@ def test_visible_fill_time_is_first_confirmed_clock_even_after_duplicate(monkeyp
 
 @pytest.mark.parametrize("try_open", [False, True])
 def test_previous_day_mark_remains_visible_but_cannot_authorize_new_risk(monkeypatch, try_open):
-    other = "CFFEX.IH2502"
+    other = OTHER
     day_two = START + timedelta(days=1)
     end = day_two + timedelta(seconds=1)
-    engine, gateway = make_engine(monkeypatch, window_end=end)
+    engine, gateway = research_engine(monkeypatch, window_end=end)
     sent = START + timedelta(seconds=1)
     first_end = START + timedelta(seconds=2)
     seen = []
@@ -1497,7 +1680,7 @@ def test_previous_day_mark_remains_visible_but_cannot_authorize_new_risk(monkeyp
     def first_day(port):
         port.begin_clock(sent)
         port.reconcile(sent)
-        port.update_mark(SYMBOL, 100, source_time=sent, at=sent)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=sent, at=sent)
         port.advance(until=sent)
         port.reconcile(sent)
         port.submit(_one_order(), at=sent)
@@ -1505,7 +1688,7 @@ def test_previous_day_mark_remains_visible_but_cannot_authorize_new_risk(monkeyp
         port.step(sent)
         port.begin_clock(first_end)
         port.reconcile(first_end)
-        port.update_mark(SYMBOL, 101, source_time=first_end, at=first_end)
+        port.update_mark(SYMBOL, 101, exact="101/1", source_time=first_end, at=first_end)
         port.advance(until=first_end)
         port.reconcile(first_end)
         port.step(first_end)
@@ -1527,7 +1710,7 @@ def test_previous_day_mark_remains_visible_but_cannot_authorize_new_risk(monkeyp
     def second_day(port):
         port.begin_clock(end)
         port.reconcile(end)
-        port.update_mark(other, 102, source_time=end, at=end)
+        port.update_mark(other, 102, exact="102/1", source_time=end, at=end)
         snapshot = port.snapshot(end)
         assert snapshot.account.marks[SYMBOL].price == 101
         assert snapshot.account.marks[SYMBOL].source_time == first_end
@@ -1564,7 +1747,7 @@ def test_previous_day_mark_remains_visible_but_cannot_authorize_new_risk(monkeyp
 def test_carried_marks_cannot_cross_account_or_session(monkeypatch, changed):
     from joseph_mini.oms import BatchRiskMark
 
-    engine, gateway = make_engine(monkeypatch)
+    engine, gateway = research_engine(monkeypatch)
     engine._intraday_marks = {SYMBOL: (BatchRiskMark(100, START), START)}
     engine._intraday_mark_identity = (
         "another-session" if changed == "session" else engine._session_counter.session_id,
@@ -1589,7 +1772,7 @@ def test_carried_marks_cannot_cross_account_or_session(monkeypatch, changed):
 def test_cancel_request_alone_does_not_publish_confirmed_cancellation(monkeypatch):
     from joseph_mini.oms import OrderOwnerAction
 
-    engine, _ = make_engine(monkeypatch)
+    engine, _ = research_engine(monkeypatch)
     end = START + timedelta(seconds=1)
     order = _one_order()
 
@@ -1614,7 +1797,7 @@ def test_cancel_request_alone_does_not_publish_confirmed_cancellation(monkeypatc
     def driver(port):
         port.begin_clock(end)
         port.reconcile(end)
-        port.update_mark(SYMBOL, 100, source_time=end, at=end)
+        port.update_mark(SYMBOL, 100, exact="100/1", source_time=end, at=end)
         port.advance(until=end)
         port.reconcile(end)
         port.submit(order, at=end)
@@ -1640,7 +1823,7 @@ def test_cancel_request_alone_does_not_publish_confirmed_cancellation(monkeypatc
 def test_intraday_pause_never_publishes_after_failed_rollback(monkeypatch, tmp_path, failure):
     from joseph_mini.batch_tick_host import _Pause
 
-    engine, _ = make_engine(monkeypatch)
+    engine, _ = research_engine(monkeypatch)
     pause = _Pause()
     path = tmp_path / "cut"
 

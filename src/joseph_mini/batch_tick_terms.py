@@ -15,6 +15,7 @@ from joseph_dal.execution_costs import CostRecord
 
 from joseph_mini.batch_tick_admission import reject_submicrosecond
 from joseph_mini.batch_tick_costs import FrozenTickCosts
+from joseph_mini.trading.position import MarginRate, MarginRates
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -30,12 +31,14 @@ def _utc(value: Any, *, nanosecond: bool = False) -> datetime:
     if type(value) is not str:
         raise ValueError("tick terms require an ISO UTC timestamp")
     if nanosecond:
-        exact = import_module("joseph_api.clock").EpochNanosecond
         try:
-            if len(value.partition(".")[2].split("+")[0].rstrip("Z")) > 6:
+            exact = import_module("joseph_api.clock").EpochNanosecond
+            try:
+                reject_submicrosecond(value)
+            except ValueError:
                 return cast(datetime, exact.parse(value))
             return cast(datetime, exact.from_datetime(datetime.fromisoformat(value)))
-        except (ValueError, TypeError):
+        except (ImportError, ValueError, TypeError):
             raise ValueError("tick terms require an exact ISO UTC timestamp") from None
     reject_submicrosecond(value)
     try:
@@ -76,7 +79,7 @@ class TickTerms:
     costs: FrozenTickCosts
     risk: dict[str, Any]
     settlements: dict[date, dict[str, float]]
-    margins: dict[date, dict[str, float]]
+    margins: dict[date, dict[str, MarginRate]]
     settlement_known: dict[date, dict[str, datetime]]
 
 
@@ -158,7 +161,7 @@ def load_tick_terms(
             raise ValueError("tick terms records are missing")
         records = []
         settlements: dict[date, dict[str, float]] = {}
-        margins: dict[date, dict[str, float]] = {}
+        margins: dict[date, dict[str, MarginRate]] = {}
         settlement_known: dict[date, dict[str, datetime]] = {}
         for row in data["records"]:
             fields = {
@@ -261,14 +264,24 @@ class ResearchTickRecord:
     close_fee_price_ceiling: Decimal | None = None
     close_today_fee_price_ceiling: Decimal | None = None
 
-    def exact_economics(self, hedge_class: str) -> dict[str, str]:
-        """Return reduced rationals from source decimals, never from floats."""
+    def _rates(self, hedge_class: str) -> tuple[Decimal, Decimal]:
         if hedge_class == "speculative":
-            long_rate, short_rate = self.margin_rate_long, self.margin_rate_short
+            return self.margin_rate_long, self.margin_rate_short
         elif hedge_class == "hedge":
-            long_rate, short_rate = self.hedge_margin_rate_long, self.hedge_margin_rate_short
+            return self.hedge_margin_rate_long, self.hedge_margin_rate_short
         else:
             raise ValueError("unknown research account hedge class")
+
+    def margin_rates(self, hedge_class: str) -> MarginRates:
+        """Use the same selected daily rates for fills, settlement and risk."""
+        long_rate, short_rate = self._rates(hedge_class)
+        if any(Decimal(str(float(rate))) != rate for rate in (long_rate, short_rate)):
+            raise ValueError("research margin is not representable by the installed host")
+        return MarginRates(float(long_rate), float(short_rate))
+
+    def exact_economics(self, hedge_class: str) -> dict[str, str]:
+        """Return reduced rationals from source decimals, never from floats."""
+        long_rate, short_rate = self._rates(hedge_class)
         amounts = {
             "multiplier_exact": self.multiplier,
             "margin_rate_long_exact": long_rate,
@@ -559,7 +572,7 @@ def load_research_tick_terms(
             )
         days = {row.day for row in records}
         if seen != {(symbol, day) for symbol in contracts for day in days}:
-            raise ValueError("incomplete research contract-day terms")
+            raise ValueError("incomplete daily research contract terms")
         return ResearchTickTerms(
             revision,
             known_at,

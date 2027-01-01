@@ -821,9 +821,26 @@ def test_closed_tick_group_callback_precedes_later_decisions(delayed):
     assert trace[-2:] == [("later", (2,)), ("step", (2,))]
 
 
-def test_tick_group_failure_stops_queue_and_nanoseconds_are_refused():
-    with pytest.raises(RunClockError, match="microsecond precision"):
-        RunClockQueue(precision="nanosecond")
+def test_nanosecond_queue_requires_exact_api_and_preserves_adjacent_ticks():
+    from importlib import import_module
+    from importlib.util import find_spec
+
+    if find_spec("joseph_api.clock") is None:
+        with pytest.raises(RunClockError, match="nanosecond clock support is unavailable"):
+            RunClockQueue(precision="nanosecond")
+        return
+    exact = import_module("joseph_api.clock").EpochNanosecond
+    queue = RunClockQueue(precision="nanosecond")
+    with pytest.raises(RunClockError, match="exact epoch clock"):
+        queue.push(datetime(2025, 1, 2, 13), "tick", 0, None)
+    for ns in (1, 2):
+        queue.push(exact(ns), "tick", 0, None)
+    steps = []
+    queue.drain(lambda _: None, steps.append)
+    assert [step.epoch_ns for step in steps] == [1, 2]
+
+
+def test_tick_group_failure_stops_queue():
     t = datetime(2025, 1, 2, 13)
     queue = RunClockQueue()
     queue.push(t, "tick", 0, None)

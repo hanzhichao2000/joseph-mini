@@ -1,5 +1,6 @@
 """Optional integration checks for the separately delivered intraday host."""
 
+from dataclasses import replace
 from datetime import timedelta
 from inspect import signature
 
@@ -42,7 +43,34 @@ def order(order_id, at):
 
 
 def engine_with_costs(monkeypatch, *, window_end):
-    return upstream.make_engine(monkeypatch, window_end=window_end)
+    return upstream.research_engine(monkeypatch, window_end=window_end)
+
+
+IM_A, IM_B = "CFFEX.IM2602", "CFFEX.IM2603"
+
+
+def im_days():
+    """Keep the two admitted day fixtures' event order with research contracts."""
+    from test_batch_tick_memory import A
+    from test_batch_tick_window import plans
+
+    def remap(cell, row):
+        symbol = IM_A if row["symbol"] == A else IM_B
+        return replace(cell, symbol=symbol), {**row, "symbol": symbol}
+
+    for plan, pin in zip(
+        plans(),
+        (
+            "ab818b2068582e6f4d926347af92792b427f95f4102490401421ffebce9532f9",
+            "6e17b058b54da75501414522bdb76d860e8f91c5a0fb5d7efcc6f9498368c940",
+        ),
+        strict=True,
+    ):
+        plan.source.mutate = remap
+        yield replace(
+            plan,
+            identity=replace(plan.identity, symbols=frozenset((IM_A, IM_B)), revision=pin),
+        )
 
 
 def declare_synthetic_owner(monkeypatch):
@@ -67,7 +95,7 @@ def replay(engine, queue, *, start, end, final, decide):
             start=start,
             end=end,
             final_window=final,
-            mark_for=lambda event: (event.payload, 100.0, event.clock),
+            mark_for=lambda event: (event.payload, 100.0, event.clock, "100/1"),
             decide=decide,
         )
 
@@ -174,15 +202,18 @@ def test_real_host_rolls_back_day_after_booked_fill_and_later_callback_failure(m
 def test_real_host_checked_gateway_and_admitted_memory(monkeypatch):
     checked = pytest.importorskip("joseph_trading_gw.checked")
     from joseph_api.execution import ExecutionReport
-    from joseph_dal.execution_costs import CostRecord
-    from test_batch_tick_memory import A, B, Source, T, encode, identity, trading_day_at
+    from test_batch_tick_memory import T, encode, trading_day_at
 
-    from joseph_mini.batch_tick_costs import CheckedTickSessionFactory, FrozenTickCosts
+    from joseph_mini.batch_tick_costs import CheckedTickSessionFactory
     from joseph_mini.batch_tick_memory import admit_tick_memory
     from joseph_mini.trading import day_engine
     from joseph_mini.trading.gateway_feed import GatewayFeed
 
-    admitted = admit_tick_memory(identity(), Source(), encode=encode, trading_day_at=trading_day_at)
+    A, B = IM_A, IM_B
+    first = next(im_days())
+    admitted = admit_tick_memory(
+        first.identity, first.source, encode=encode, trading_day_at=trading_day_at
+    )
     queue = admitted.schedule()
     queue.close_input()
     end = T + timedelta(seconds=1)
@@ -240,15 +271,11 @@ def test_real_host_checked_gateway_and_admitted_memory(monkeypatch):
     gateway_factory.checked_tick_v1 = True
     monkeypatch.setattr(checked, "discover_gateways", lambda: {"synthetic": gateway_factory})
     declare_synthetic_owner(monkeypatch)
-    frozen = FrozenTickCosts(
-        expected_revision="1670135d92dc1060ab7aaa71ea9221c67d22dcf0224ce479ebf80ef03ad1ce07",
+    frozen = upstream.research_costs(
+        end,
         window_start=T,
-        window_end=end,
-        records=[
-            CostRecord(symbol, T.date(), T - timedelta(seconds=1), 0, 2, 1, 0, 0, 2, 2)
-            for symbol in (A, B)
-        ],
-        coverage=frozenset((symbol, T.date()) for symbol in (A, B)),
+        symbols=(A, B),
+        pin="181efb2c331277d75602891bc2e4b64d6bf2fb3a0783d27efdba69eacec4f928",
     )
     session_factory = CheckedTickSessionFactory(
         gateway="synthetic",
@@ -315,7 +342,7 @@ def test_real_host_checked_gateway_and_admitted_memory(monkeypatch):
             start=T,
             end=end,
             final_window=True,
-            mark_for=lambda event: (event.payload.symbol, 100.0, event.payload.event_at),
+            mark_for=lambda event: (event.payload.symbol, 100.0, event.payload.event_at, "100/1"),
             decide=decide,
         )
 
@@ -338,19 +365,31 @@ def test_real_host_checked_gateway_and_admitted_memory(monkeypatch):
 def test_real_host_two_pinned_days_one_checked_session_and_frozen_costs(monkeypatch):
     checked = pytest.importorskip("joseph_trading_gw.checked")
     from joseph_api.execution import ExecutionReport
-    from test_batch_tick_costs import costs
-    from test_batch_tick_memory import A, B, T
-    from test_batch_tick_window import admit, calendar
+    from test_batch_tick_memory import T, encode
+    from test_batch_tick_window import calendar
 
     from joseph_mini.batch_tick_costs import CheckedTickSessionFactory
+    from joseph_mini.batch_tick_memory import admit_tick_window
     from joseph_mini.trading import day_engine
     from joseph_mini.trading.gateway_feed import GatewayFeed
 
     end1, start2 = T + timedelta(seconds=1), T + timedelta(days=1)
     end2 = start2 + timedelta(seconds=1)
-    admitted = admit()
+    A, B = IM_A, IM_B
+    admitted = admit_tick_window(
+        tuple(im_days()),
+        expected_days=(T.date(), start2.date()),
+        encode=encode,
+        trading_day_at=calendar,
+    )
     queue = admitted.schedule()
-    frozen = costs()
+    frozen = upstream.research_costs(
+        end2,
+        window_start=T,
+        symbols=(A, B),
+        multiplier=10,
+        pin="19201548fbc73a297c7ac97795b2e606dea8c06b57887782aa0ad5a9405ef4a4",
+    )
     calls = []
 
     class Plugin:
@@ -476,7 +515,12 @@ def test_real_host_two_pinned_days_one_checked_session_and_frozen_costs(monkeypa
                 start=start,
                 end=end,
                 final_window=final,
-                mark_for=lambda event: (event.payload.symbol, 100.0, event.payload.event_at),
+                mark_for=lambda event: (
+                    event.payload.symbol,
+                    100.0,
+                    event.payload.event_at,
+                    "100/1",
+                ),
                 decide=decide,
             )
 

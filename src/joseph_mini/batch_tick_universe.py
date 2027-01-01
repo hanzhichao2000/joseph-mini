@@ -52,7 +52,10 @@ class TickUniversePreflight:
             or dal.memory_future_bars
             or dal.future_bar_roles is not None
             or dal.corporate_actions is not None
-            or set(dal.sources) != {TRADING_CALENDAR, FUTURE_CONTRACT_CATALOG, FUTURE_BAR}
+            or len(dal.sources) != 3
+            or TRADING_CALENDAR not in dal.sources
+            or FUTURE_CONTRACT_CATALOG not in dal.sources
+            or FUTURE_BAR not in dal.sources
             or profile.capability in dal.sources
             or any(len(names) != 1 for names in dal.sources.values())
         ):

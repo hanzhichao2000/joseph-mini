@@ -41,7 +41,7 @@ from joseph_mini.oms.protocols import (
 )
 from joseph_mini.trading.accounting import FuturesFillAccounting
 from joseph_mini.trading.batch_account import MiniBatchAccountView
-from joseph_mini.trading.batch_sizing import SizingRecord, _sized_requests
+from joseph_mini.trading.batch_sizing import SizingRecord, _funded_requests, _sized_requests
 from joseph_mini.trading.checked_session import _CountingSession
 from joseph_mini.trading.day_context import (
     AllocationRequest,
@@ -59,7 +59,7 @@ from joseph_mini.trading.intraday_driver import (
     IntradayVisibleSnapshot,
 )
 from joseph_mini.trading.intraday_policy import check_risk_terms, freeze_risk_terms
-from joseph_mini.trading.ledger import EntryType, LedgerEntry, LedgerStore, checked_fraction_text
+from joseph_mini.trading.ledger import EntryType, LedgerEntry, LedgerStore
 from joseph_mini.trading.models import Bar, Fill, Order, Position, require_fixed_quantity
 from joseph_mini.trading.oms import OrderSnapshot, OrderStatus
 from joseph_mini.trading.position import (
@@ -309,64 +309,6 @@ class IntradayContext:
 TargetCallback = Callable[[IntradayContext], float]
 
 
-def _funded_requests(
-    sizer: PositionSizer,
-    requests: Sequence[WeightTarget],
-    *,
-    marks: Mapping[str, float],
-    at: datetime,
-    ledger: LedgerStore,
-    holdings: Sequence[Any],
-    multipliers: Mapping[str, float],
-    lot_size: int,
-    owner: Any,
-    costs: Callable[[str, datetime], Any],
-    snapshot: list[dict[str, float] | None],
-    trace: list[SizingRecord] | None = None,
-) -> list[WeightTarget]:
-    """Size a funded batch once, unless a sole held member already holds its sized units.
-
-    A cash account that holds exactly the one long member of an unchanged snapshot,
-    in the quantity the owner last sized, has nothing new to size and keeps its
-    units. A holding that fell short, because admission was cash-capped or a buy was
-    cancelled, is sized again so landed proceeds can complete it at this decision,
-    never automatically when cash arrives.
-    """
-    sized = getattr(owner, "sized_targets", None)
-    if not callable(sized):
-        raise TypeError("funded sizing requires an owner that reports its sized targets")
-    held = {row.symbol: float(row.current_long) for row in holdings if row.current_long > 0}
-    weights = {request.symbol: request.quantity for request in requests if request.quantity > 0}
-    member = next(iter(weights)) if len(weights) == 1 else None
-    if (
-        snapshot[0] == weights
-        and member is not None
-        and set(held) == {member}
-        and held[member] == sized().get(member)
-    ):
-        snapshot[0] = weights
-        return [
-            replace(request, quantity=held.get(request.symbol, 0.0) if request.quantity else 0.0)
-            for request in requests
-        ]
-    sized = _sized_requests(
-        sizer,
-        requests,
-        marks=marks,
-        at=at,
-        ledger=ledger,
-        holdings=holdings,
-        multipliers=multipliers,
-        lot_size=lot_size,
-        owner=owner,
-        costs=costs,
-        trace=trace,
-        funded=True,
-    )
-    snapshot[0] = weights
-    return sized
-
-
 def _dividend_amount(units: float, cash_per_unit: float) -> float:
     """Accrue the same decimal amount that the payment ledger will read."""
     exact = Fraction(str(units)) * Fraction(str(cash_per_unit))
@@ -471,6 +413,9 @@ def replay_day(
             raise ValueError("checked final window does not match the admitted boundary")
         _gateway._checked_tick = True
         _gateway._risk_terms = _intraday_terms
+        # Tick economics bind both fills and settlement to the same daily terms.
+        if margin_rates is not None:
+            margin_rate = margin_rates = dict(margin_rates)
     if not isfinite(initial_capital) or initial_capital < 0:
         raise ValueError("invalid economics")
     if _sizer is not None and (
@@ -1657,6 +1602,7 @@ def replay_day(
             if _intraday_driver is not None:
                 assert _intraday_start is not None
                 _gateway.verify_checked_fees(_intraday_start)
+                account_view.verify_research_margins(_intraday_start)
             bind_batch_account(account_view)
         if _intraday_driver is not None:
             if _gateway._risk_owner is None or _intraday_start is None or planner is not None:
@@ -1707,6 +1653,17 @@ def replay_day(
                         reason=reason,
                     )
                     return AdmissionResult(refused=(PhysicalRefusal(order.order_id, reason),))
+                if order.offset == "OPEN":
+                    required = {order.symbol} | {
+                        position.symbol for position in positions.get_all_positions()
+                    }
+                    if any(
+                        symbol not in context.intraday_marks
+                        or context.intraday_marks[symbol][1] < _intraday_start
+                        or context.intraday_marks[symbol][0].source_time < _intraday_start
+                        for symbol in required
+                    ):
+                        raise ValueError("opening risk requires current-day marks")
                 _gateway._verified_progress()
                 _gateway.verify_checked_fees(at)
                 check_risk_terms(
@@ -1825,65 +1782,7 @@ def replay_day(
                 if view is None:
                     raise ValueError("account binding is unavailable")
                 projection = view.risk_projection(at, symbols=tuple(sorted(context.intraday_marks)))
-                margin_usage = None
-                if getattr(context.cost_inputs, "research_mode", None) == "im-b":
-                    from joseph_mini.tick_strategy import TickMarginUsage
-
-                    if (
-                        getattr(context.cost_inputs, "research_availability_validated", None)
-                        is not True
-                    ):
-                        raise ValueError("research availability has not been validated")
-                    readback = getattr(owner, "risk_readback", None)
-                    if not callable(readback):
-                        raise ValueError("research owner lacks exact risk readback")
-                    raw = readback(at=at)
-                    if not isinstance(raw, dict):
-                        raise ValueError("invalid exact risk readback")
-
-                    def rational(value: Any) -> Fraction:
-                        if not isinstance(value, str):
-                            raise ValueError("invalid exact risk amount")  # noqa: TRY004
-                        try:
-                            amount = Fraction(value)
-                        except (ValueError, ZeroDivisionError):
-                            raise ValueError("invalid exact risk amount") from None
-                        if checked_fraction_text(amount) != value:
-                            raise ValueError("noncanonical exact risk amount")
-                        return amount
-
-                    try:
-                        margin_usage = TickMarginUsage(
-                            raw["cutoff"],
-                            raw["account_id"],
-                            raw["binding_generation"],
-                            raw["ledger_revision"],
-                            raw["valuation_revision"],
-                            raw["report_watermark"],
-                            raw["processed_fill_ids"],
-                            raw["reservation_revision"],
-                            rational(raw["risk_capital_exact"]),
-                            rational(raw["margin_max_exact"]),
-                        )
-                        available = rational(raw["available_exact"])
-                        ratio = raw["utilization_exact"]
-                        if (
-                            margin_usage.as_of != at
-                            or margin_usage.account_id != projection.account_id
-                            or margin_usage.binding_generation != projection.binding_generation
-                            or margin_usage.ledger_revision != projection.ledger_revision
-                            or margin_usage.valuation_revision != projection.valuation_revision
-                            or margin_usage.report_watermark != projection.report_watermark
-                            or margin_usage.processed_fill_ids != projection.processed_fill_ids
-                            or available != margin_usage.risk_funds - margin_usage.margin_max
-                            or (None if ratio is None else rational(ratio)) != margin_usage.ratio
-                            or raw["denominator_nonpositive"]
-                            is not margin_usage.risk_funds_nonpositive
-                            or raw["severity"] != (margin_usage.level or "OK")
-                        ):
-                            raise ValueError("inconsistent exact risk readback")
-                    except (KeyError, TypeError):
-                        raise ValueError("incomplete exact risk readback") from None
+                margin_usage = view.margin_usage(owner, projection)
                 if any(fill.timestamp > at for fill in fills):
                     raise ValueError("fill is newer than cutoff")
                 visible_fills = tuple(
