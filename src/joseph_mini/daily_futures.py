@@ -381,14 +381,19 @@ def execution_points(
     try:
         start = datetime.fromisoformat(closed["start"])
         end = datetime.fromisoformat(closed["timestamp"])
-        stamp = datetime.fromisoformat(observation["timestamp"])
-        known = datetime.fromisoformat(observation["known_at"])
-        session_open = datetime.fromisoformat(observation["session_open"])
+
+        def opening_time(field: str) -> datetime:
+            value = observation[field]
+            return value if isinstance(value, datetime) else datetime.fromisoformat(value)
+
+        stamp = opening_time("timestamp")
+        known = opening_time("known_at")
+        session_open = opening_time("session_open")
         price, capacity = observation["price"], observation["capacity"]
         if (
             observation["symbol"] != symbol
             or observation["subject"] != symbol
-            or observation["day"] != day.isoformat()
+            or observation["day"] not in (day, day.isoformat())
             or stamp.utcoffset() != timedelta(0)
             or known.utcoffset() != timedelta(0)
             or session_open.utcoffset() != timedelta(0)
