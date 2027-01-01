@@ -686,6 +686,16 @@ grid. A product cell and its selected contract cannot both claim the same grid
 slot. Time, interval and required-field checks still apply. Strategies with their own
 selection evidence, listing budgets or multiple instruments retain their own paths.
 
+For these bound minute selectors with `next_open`, the explicit cutoff selects
+a contract from prior-session inputs. The strategy clock uses the selected
+contract's completed minutes. Each execution leg has its own opening time for
+fees and margin. Preparation checks the selected leg, declared `prepare_coverage`
+and possible carry from earlier replay selections through their verified maturity.
+Warmup signals alone create no trading obligation. Replay uses the selected
+contract plus actual positions and unfinished orders, including an old leg
+until its last obligation ends. An unrelated catalog member needs no execution
+minutes. Its daily inputs can still be required for selection.
+
 The internal `weights` module has been retired. `futures_inputs` indexes admitted
 data, `futures_targets` resolves target identities and `futures_plan` assembles
 engine days. Target builders receive only the cutoff-bound lookups `main`,

@@ -90,7 +90,18 @@ def test_minute_grid_uses_each_days_binding_and_rejects_alias_collisions():
         bind_minute_grid(grid | expected, bindings)
 
 
-def _product_minute_clock(tmp_path, monkeypatch, mode, *, grid_symbol=None, error=None):
+def _product_minute_clock(
+    tmp_path,
+    monkeypatch,
+    mode,
+    *,
+    grid_symbol=None,
+    error=None,
+    contracts=None,
+    cutoff="09:30",
+    expected=("CFFEX.IF2502",),
+    prepare_error=None,
+):
     import weight_stub
     import yaml
     from test_batch_futures_v2 import CAT, TERMS, configure_bundle
@@ -102,7 +113,7 @@ def _product_minute_clock(tmp_path, monkeypatch, mode, *, grid_symbol=None, erro
         tmp_path,
         monkeypatch,
         minute_snapshot=mode == "manifest",
-        contracts={CAT: ("CFFEX.IF2502",), TERMS: ("CFFEX.IF2502",)},
+        contracts=contracts or {CAT: ("CFFEX.IF2502",), TERMS: ("CFFEX.IF2502",)},
     )
     doc = yaml.safe_load(path.read_text())
     if mode == "pinned":
@@ -144,7 +155,7 @@ def _product_minute_clock(tmp_path, monkeypatch, mode, *, grid_symbol=None, erro
         "symbols": [{"symbol": "CFFEX.IF*1"}],
         "filters": {"futures": {"min_volume": 0}},
     }
-    doc["decision_cutoffs"] = {day: shanghai(day, "09:30") for day in ("2025-01-02", "2025-01-03")}
+    doc["decision_cutoffs"] = {day: shanghai(day, cutoff) for day in ("2025-01-02", "2025-01-03")}
     path.write_text(yaml.safe_dump(doc))
     calls = []
     resolve = FuturesUniverseFilter.resolve
@@ -156,13 +167,13 @@ def _product_minute_clock(tmp_path, monkeypatch, mode, *, grid_symbol=None, erro
     def demands(self, start, end):
         return [CoverageCell(MINUTE, day, "CFFEX.IF", 5) for day in self.sessions]
 
-    seen = []
+    seen = {}
 
     def decide(self, as_of, view):
         if grid_symbol is not None:
             assert view.verified_clock == MINUTE
         for row in view.rows(MINUTE):
-            seen.append(row["symbol"])
+            seen.setdefault(str(row["day"]), set()).add(row["symbol"])
         from weight_stub import ZONE
 
         stamp = as_of.astimezone(ZONE).replace(tzinfo=None)
@@ -197,6 +208,12 @@ def _product_minute_clock(tmp_path, monkeypatch, mode, *, grid_symbol=None, erro
             weight_stub.WeightStub, "incremental_clock_request", clock_request, raising=False
         )
     report = _prepare(tmp_path, path)
+    if prepare_error:
+        assert report["status"] != "prepared"
+        assert prepare_error in report["error"]
+        with pytest.raises(BatchError, match="CFFEX.IF2502.*2025-01-03|2025-01-03.*CFFEX.IF2502"):
+            run(tmp_path, path)
+        return
     assert report["status"] == "prepared", report.get("error")
     assert len(calls) == len(set(calls)) == 2
     calls.clear()
@@ -208,9 +225,10 @@ def _product_minute_clock(tmp_path, monkeypatch, mode, *, grid_symbol=None, erro
         return
     result = run(tmp_path, path)
     assert len(calls) == len(set(calls)) == 2
-    assert set(seen) == {"CFFEX.IF2502"}
+    assert seen == {"2025-01-02": {expected[0]}, "2025-01-03": {expected[-1]}}
     fills = result.instances["strategy-1"].tables["fills"].to_pylist()
-    assert {fill["symbol"] for fill in fills} == {"CFFEX.IF2502"}
+    assert {fill["symbol"] for fill in fills} == set(expected)
+    return result.instances["strategy-1"].tables
 
 
 @pytest.mark.parametrize("mode", ["manifest", "pinned"])
@@ -275,12 +293,16 @@ def test_pinned_roll_keeps_old_execution_leg_optional_and_out_of_signal(
     old, new = "CFFEX.IF2502", "CFFEX.IF2503"
     signal = {CoverageCell(MINUTE, first, old, 5), CoverageCell(MINUTE, second, new, 5)}
     exit_cell = CoverageCell(MINUTE, second, old, 5)
-    seed.admit_single(MINUTE, signal | ({exit_cell} if has_old_bar else set()), tmp_path / "seed")
+    initial = CoverageCell(MINUTE, first, "CFFEX.IF2506", 5)
+    seed.admit_single(
+        MINUTE, signal | {initial} | ({exit_cell} if has_old_bar else set()), tmp_path / "seed"
+    )
     doc = yaml.safe_load(path.read_text())
     doc["dal"] = {
         "sources": {MINUTE: doc["dal"]["sources"][MINUTE]},
         "revisions": {MINUTE: [str(p.parent) for p in cache.rglob("receipt.json")]},
     }
+    doc["strategies"][0]["prepare_coverage"] = [initial.symbol]
     path.write_text(yaml.safe_dump(doc))
     pinned = load_config(path, start="2025-01-02", end="2025-01-03")
     state = AdmissionState(pinned, providers, tmp_path, None, {})
@@ -303,6 +325,7 @@ def test_pinned_roll_keeps_old_execution_leg_optional_and_out_of_signal(
     prepare_pinned_admissions(state, [instance], {}, work_dir=tmp_path / "admit")
     assert instance.demands[MINUTE] == signal
     state.scope_pinned(MINUTE, signal)
+    state.scope_pinned(MINUTE, {initial})
     if has_old_bar:
         state.scope_pinned(MINUTE, {exit_cell})
     else:
@@ -310,3 +333,249 @@ def test_pinned_roll_keeps_old_execution_leg_optional_and_out_of_signal(
             state.scope_pinned(MINUTE, {exit_cell})
     with pytest.raises(BatchError, match="invalid scoped demand"):
         state.scope_pinned(MINUTE, {CoverageCell(MINUTE, first, new, 5)})
+
+
+def test_minute_binding_ignores_unselected_contract_at_execution(tmp_path, monkeypatch):
+    from test_batch_futures_v2 import BAR, CONTRACTS
+
+    def replay(label, contracts):
+        root = tmp_path / label
+        root.mkdir()
+        with monkeypatch.context() as patch:
+            return _product_minute_clock(
+                root, patch, "manifest", contracts=contracts, cutoff="08:30", grid_symbol="CFFEX.IF"
+            )
+
+    # Only the selected contract has minutes in the first run. Both have daily history.
+    sparse = replay("sparse", {BAR: CONTRACTS})
+    full = replay("full", {BAR: CONTRACTS, MINUTE: CONTRACTS})
+    for name in ("orders", "fills", "positions", "daily", "ledger"):
+        assert sparse[name].equals(full[name]), name
+
+
+@pytest.mark.parametrize("missing_old", [False, True])
+def test_minute_binding_roll_keeps_old_leg_out_of_signal(tmp_path, monkeypatch, missing_old):
+    import test_batch_futures_v2 as fixture
+
+    from joseph_mini.batch_weight_replay import BatchDayPlanner
+
+    old, new = fixture.CONTRACTS
+    sample = fixture.sample_row
+
+    def rolled(cap, day, symbol=old):
+        row, stamp = sample(cap, day, symbol)
+        if cap == fixture.BAR and symbol == new and day.isoformat() == "2025-01-02":
+            row["volume"] = 200.0
+        return row, stamp
+
+    requests = []
+    execute = BatchDayPlanner.execution_bars
+
+    def record(self, day, contracts, *args, **kwargs):
+        requests.append((day.isoformat(), set(contracts)))
+        return execute(self, day, contracts, *args, **kwargs)
+
+    if missing_old:
+        write = fixture._write_bundle
+
+        def missing(path, roles):
+            roles[MINUTE]["scope"] = [
+                cell
+                for cell in roles[MINUTE]["scope"]
+                if (cell["day"], cell["symbol"]) != ("2025-01-03", old)
+            ]
+            return write(path, roles)
+
+        monkeypatch.setattr(fixture, "_write_bundle", missing)
+
+    monkeypatch.setattr(fixture, "sample_row", rolled)
+    monkeypatch.setattr(BatchDayPlanner, "execution_bars", record)
+    tables = _product_minute_clock(
+        tmp_path,
+        monkeypatch,
+        "manifest",
+        cutoff="08:30",
+        contracts={fixture.BAR: fixture.CONTRACTS, MINUTE: fixture.CONTRACTS},
+        expected=(old, new),
+        grid_symbol="CFFEX.IF",
+        prepare_error="2025-01-03: selected ['CFFEX.IF2503'], possible carry ['CFFEX.IF2502']"
+        if missing_old
+        else None,
+    )
+    if missing_old:
+        return
+    assert requests == [("2025-01-02", {old}), ("2025-01-03", {old, new})]
+    assert {row["symbol"] for row in tables["fills"].to_pylist()} == {old, new}
+
+
+def test_bound_minutes_retain_only_possible_and_declared_legs_through_expiry(tmp_path, monkeypatch):
+    from datetime import date
+
+    from joseph_mini import batch_futures_v2
+    from joseph_mini.batch_weight_replay import _prepare_bound_minutes
+
+    first, roll, last, after = (date(2025, 1, n) for n in (2, 3, 6, 7))
+    old, new, recent, declared = ("CFFEX.IF" + m for m in ("2501", "2502", "2503", "2506"))
+    calls = []
+
+    def clocks(instance, state, root, cache, days, physical, decisions):
+        (day,) = days
+        calls.append(physical[day])
+        return {(day, name): decisions[day] - timedelta(minutes=5) for name in physical[day]}
+
+    monkeypatch.setattr(batch_futures_v2, "_host_opening_cutoffs", clocks)
+    terms = SimpleNamespace(
+        bind_opening_cutoffs=lambda opens: None,
+        maturity_at_open=lambda day, name: last if name == old else after,
+    )
+    maturities = {}
+    for day, name in ((first, old), (roll, new), (last, recent), (after, recent)):
+        decision = datetime.fromisoformat(shanghai(day.isoformat(), "09:35"))
+        _prepare_bound_minutes(
+            None, None, tmp_path, None, terms, day, decision, {name}, {declared}, maturities
+        )
+    assert calls == [
+        {old, declared},
+        {old, new, declared},
+        {old, new, recent, declared},
+        {new, recent, declared},
+    ]
+
+
+def test_opening_clocks_follow_positions_and_pending_orders_independently():
+    from datetime import date
+
+    from joseph_mini.batch_futures_v2 import _minute_openings
+    from joseph_mini.batch_weight_replay import _carried_contracts
+
+    day = date(2025, 1, 2)
+    old, chosen, other = "CFFEX.IF2501", "CFFEX.IF2502", "CFFEX.IC2503"
+    decision = datetime.fromisoformat(shanghai(day.isoformat(), "09:35"))
+    held = SimpleNamespace(symbol=old, quantity=2)
+
+    def bar(symbol, end):
+        return end, {"day": day, "symbol": symbol, "timestamp": end, "interval": 5}
+
+    stream = [
+        bar(old, decision - timedelta(minutes=10)),
+        bar(chosen, decision),
+        bar(other, decision - timedelta(hours=1)),
+    ]
+    for positions, pending in (([held], set()), ([], {old}), ([held], {old})):
+        required = {chosen} | _carried_contracts(positions, pending)
+        cells = {CoverageCell(MINUTE, day, name, 5) for name in required}
+        assert _minute_openings(stream, cells, 5, {day: decision}) == {
+            (day, old): decision - timedelta(minutes=15),
+            (day, chosen): decision - timedelta(minutes=5),
+        }
+        with pytest.raises(BatchError, match="missing opening bar for CFFEX.IF2501"):
+            _minute_openings(
+                stream[1:] + [bar(old, decision + timedelta(minutes=5))], cells, 5, {day: decision}
+            )
+    assert not _carried_contracts([], set())
+
+
+@pytest.mark.parametrize("member_terms", [False, True])
+def test_bound_instances_share_funding_but_open_at_their_own_minutes(
+    tmp_path, monkeypatch, member_terms
+):
+    import weight_stub
+    import yaml
+    from test_batch_futures_v2 import BAR, CONTRACTS, configure_bundle
+    from test_batch_weights import run
+    from test_prepare_only_margin_fields import _prepare
+
+    monkeypatch.setattr(weight_stub.WeightStub, "decision_timing", "next_open")
+    path, _, _ = configure_bundle(
+        tmp_path,
+        monkeypatch,
+        minute_snapshot=True,
+        contracts={BAR: CONTRACTS, MINUTE: CONTRACTS},
+        first_minutes={CONTRACTS[1]: "09:45"},
+    )
+    doc = yaml.safe_load(path.read_text())
+    doc["universe"] = {"plugins": ["futures"], "filters": {"futures": {"min_volume": 0}}}
+    doc["decision_cutoffs"] = {day: shanghai(day, "08:30") for day in ("2025-01-02", "2025-01-03")}
+    # Exercise the per-member callback separately from the ordinary catalog path.
+    if member_terms:
+        from joseph_mini.futures_terms import FuturesTerms
+
+        def admit_day(self, day, symbols, at):
+            expected = "09:35" if symbols == {CONTRACTS[0]} else "09:45"
+            assert at == datetime.fromisoformat(shanghai(day.isoformat(), expected))
+
+        monkeypatch.setattr(FuturesTerms, "admit_day", admit_day, raising=False)
+        monkeypatch.setattr(
+            FuturesTerms, "prepare_candidates", lambda self, day: set(), raising=False
+        )
+    template = doc["strategies"][0]
+    doc["strategies"] = [
+        {
+            **template,
+            "id": f"leg-{i}",
+            "params": {"primary_instrument": f"CFFEX.IF*{i}", "products": ["CFFEX.IF"]},
+        }
+        for i in (1, 2)
+    ]
+    path.write_text(yaml.safe_dump(doc))
+    monkeypatch.setattr(weight_stub.WeightStub, "clock", MINUTE)
+    monkeypatch.setattr(
+        weight_stub.WeightStub,
+        "demands",
+        lambda self, start, end: [
+            CoverageCell(MINUTE, day, "CFFEX.IF", 5) for day in self.sessions
+        ],
+    )
+    seen = {}
+
+    def decide(self, as_of, view):
+        for row in view.rows(MINUTE):
+            seen.setdefault(self.primary_instrument, set()).add(row["symbol"])
+        return []
+
+    monkeypatch.setattr(weight_stub.WeightStub, "decide", decide)
+    report = _prepare(tmp_path, path)
+    assert report["status"] == "prepared", report.get("error")
+    run(tmp_path, path)
+    assert seen == {"CFFEX.IF*1": {CONTRACTS[0]}, "CFFEX.IF*2": {CONTRACTS[1]}}
+
+
+def test_failed_roll_retains_demand_until_last_exit():
+    from test_batch_next_open import engine_bar, engine_day, make_engine
+
+    from joseph_mini.batch_weight_replay import _carried_contracts
+
+    old, new = "CFFEX.IF2502", "CFFEX.IF2503"
+    engine = make_engine(capital=1000, gateway_inputs={"participation": 0.5})
+    pending = engine_day(
+        engine, 1, [(old, 2, {old}, {old: engine_bar(1, "15:00", old)})], [], symbols=(old, new)
+    )
+    assert not pending.positions
+    assert _carried_contracts(pending.positions, engine.unfinished_contracts) == {old}
+    entry = engine_day(
+        engine,
+        2,
+        [(old, 2, {old}, {old: engine_bar(2, stamp, old)}) for stamp in ("09:35", "10:00")],
+        [],
+        symbols=(old, new),
+    )
+    previous = entry
+    for day in (3, 4, 5):
+        assert old in _carried_contracts(previous.positions, engine.unfinished_contracts)
+
+        def bars(stamp, day=day):
+            return {
+                old: engine_bar(day, stamp, old).model_copy(
+                    update={"volume": 0.0 if day < 5 else 100.0}
+                ),
+                new: engine_bar(day, stamp, new),
+            }
+
+        previous = engine_day(
+            engine,
+            day,
+            [(new, 2, {old, new}, bars(stamp)) for stamp in ("09:35", "10:00")],
+            [],
+            symbols=(old, new),
+        )
+    assert old not in _carried_contracts(previous.positions, engine.unfinished_contracts)

@@ -986,7 +986,7 @@ def prepare_pinned_admissions(
                 if bound:
                     # Only replay sessions can leave positions behind. Allow a later
                     # exit without making the old leg a required signal or clock.
-                    earlier: set[str] = set()
+                    earlier: set[str] = set(config.strategies[index].prepare_coverage)
                     for day in sorted(days):
                         snapshot = bound.get(day)
                         current = snapshot.contract if snapshot else None

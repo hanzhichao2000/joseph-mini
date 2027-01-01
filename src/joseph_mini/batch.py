@@ -313,6 +313,7 @@ class _PlannedStrategy:
     warnings: list[dict[str, Any]] = field(default_factory=list)
     timer_calendar: dict[date, tuple[bool, datetime | None]] | None = None
     timers: EffectiveTimers | None = None
+    bound_minute_open: bool = False
 
 
 # Keep runtime resolution of the moved private report annotations compatible.
@@ -2238,6 +2239,10 @@ def _run_batch(
                     interval_warnings,
                     timer_calendar,
                     timer_sets.get(id(strategy)),
+                    bound_minute_open=(
+                        settings.timing == "next_open"
+                        and config.strategies[len(instances)].id in admission_cache.minute_bindings
+                    ),
                 )
             )
 
@@ -2566,6 +2571,9 @@ def _run_batch(
                         instance_id=config.strategies[index].id,
                         prepare_coverage=config.strategies[index].prepare_coverage,
                         day_cutoffs=group_cutoffs.get(index),
+                        minute_decisions=raw_cutoffs.get(index)
+                        if instance.bound_minute_open
+                        else None,
                         work_dir=Path(temp) / "prepare" / str(index) / "selector",
                         admission_cache=admission_cache,
                         universe_plugins=universe_plugins,
@@ -2573,6 +2581,7 @@ def _run_batch(
                         futures_terms=(
                             prepare_costs.get(index)
                             if isinstance(instance.strategy, FuturesHost)
+                            or instance.bound_minute_open
                             or callable(getattr(prepare_costs.get(index), "admit_day", None))
                             else None
                         ),

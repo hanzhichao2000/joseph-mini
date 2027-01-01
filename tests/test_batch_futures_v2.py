@@ -302,10 +302,12 @@ def publish_lake(root, cap, contracts, days, minute_spec=None):
         "future-bar-minute": "CFFEX.IF2502",
     }[cap]
 
+    subjects = contracts if cap == BAR or (minute_spec and contracts) else (subject,)
+
     def fetch(cells):
         output, evidence = [], {}
         for cell in cells:
-            for symbol in contracts:
+            for symbol in (cell.symbol,) if cap == BAR else contracts:
                 row, stamp = sample_row(cap, cell.day, symbol)
                 output.append(stamped(row, cell.day, symbol, cell.symbol, stamp))
             if cap == CAT:
@@ -346,7 +348,7 @@ def publish_lake(root, cap, contracts, days, minute_spec=None):
         start=days[0],
         end=days[-1],
         providers=providers,
-        symbols=[subject] if subject else None,
+        symbols=list(subjects) if subject else None,
         interval=5 if minute_spec else None,
         sources={"trading-calendar": [calendar.provider_id]},
         lake_dir=root / "batch",
@@ -371,7 +373,11 @@ def publish_lake(root, cap, contracts, days, minute_spec=None):
                 session_open="09:30" if minute_spec else None,
             )
         ],
-        [CoverageCell(cap, day, subject, 5 if minute_spec else None) for day in days],
+        [
+            CoverageCell(cap, day, name, 5 if minute_spec else None)
+            for day in days
+            for name in subjects
+        ],
         cutover=Cutover(
             "CFFEX", cap, 5 if minute_spec else None, days[-1], source.provider_id, "unused"
         ),
@@ -468,6 +474,7 @@ def configure_bundle(
     days=None,
     label="bundle",
     minute_snapshot=False,
+    first_minutes=None,
     **kwargs,
 ):
     """Pin fixed-contract data to snapshot roles and other capabilities to local receipts."""
@@ -526,7 +533,7 @@ def configure_bundle(
         out = []
         for cell in cells:
             symbol = cell.symbol if "." in (cell.symbol or "") else "CFFEX.IF2502"
-            for clock in ("09:35", "15:00"):
+            for clock in ((first_minutes or {}).get(symbol, "09:35"), "15:00"):
                 stamp_iso = shanghai(cell.day.isoformat(), clock)
                 row = {
                     "bar_timestamp": stamp_iso,
@@ -596,6 +603,7 @@ def configure_bundle(
             TERMS: None,
             "future-bar-minute": "CFFEX.IF2502",
         }[cap]
+        subjects = selected_contracts.get(cap, (subject,)) if cap in (BAR, fbm) else (subject,)
         snap_root = tmp_path / f"snapshot-{label}-{cap}"
         pin = publish_lake(
             snap_root,
@@ -613,10 +621,11 @@ def configure_bundle(
                 {
                     "capability_id": cap,
                     "day": day.isoformat(),
-                    "symbol": subject,
+                    "symbol": name,
                     **({"interval": 5} if cap == fbm else {}),
                 }
                 for day in cap_days
+                for name in subjects
             ],
         }
         pins[cap] = pin

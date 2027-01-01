@@ -1,6 +1,6 @@
 """Use admitted session catalogs and directional execution terms in Batch."""
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -138,32 +138,46 @@ def _host_opening_cutoffs(
         allow_manifest_subset=True,
         context=state.bar_context(cells, (*getattr(planned.strategy, "warmup_dates", ()), *days)),
     )
+    with closing(_merged_events(FUTURE_BAR_MINUTE, admitted, cells)) as stream:
+        return _minute_openings(
+            stream, cells, planned.minute_interval, decisions, by_symbol=physical is not None
+        )
+
+
+def _minute_openings(
+    stream: Iterable[tuple[datetime, Any]],
+    cells: set[CoverageCell],
+    minute_interval: int,
+    decisions: Mapping[date, datetime] | None,
+    *,
+    by_symbol: bool = True,
+) -> dict[Any, datetime]:
+    """Check only the requested legs, using each one's own complete opening bar."""
     opens: dict[Any, datetime] = {}
     seen: set[CoverageCell] = set()
-    with closing(_merged_events(FUTURE_BAR_MINUTE, admitted, cells)) as stream:
-        for _, row in stream:
-            day = date.fromisoformat(str(row["day"]))
-            symbol = str(row.get("symbol") or "")
-            cell = CoverageCell(FUTURE_BAR_MINUTE, day, symbol, planned.minute_interval)
-            if cell not in cells:
-                continue
-            try:
-                stamp = next_open_bar_end(row)
-            except ValueError as exc:
-                raise BatchError(str(exc)) from exc
-            interval = row.get("interval", planned.minute_interval)
-            if (
-                type(interval) is not int
-                or interval != planned.minute_interval
-                or interval <= 0
-                or row.get("_point_observation")
-            ):
-                raise BatchError(f"invalid opening bar for {symbol} on {day}")
-            start = stamp - timedelta(minutes=interval)
-            key = (day, symbol) if physical is not None else day
-            opens[key] = min(opens.get(key, start), start)
-            if decisions is None or day not in decisions or stamp <= decisions[day]:
-                seen.add(cell)
+    for _, row in stream:
+        day = date.fromisoformat(str(row["day"]))
+        symbol = str(row.get("symbol") or "")
+        cell = CoverageCell(FUTURE_BAR_MINUTE, day, symbol, minute_interval)
+        if cell not in cells:
+            continue
+        try:
+            stamp = next_open_bar_end(row)
+        except ValueError as exc:
+            raise BatchError(str(exc)) from exc
+        interval = row.get("interval", minute_interval)
+        if (
+            type(interval) is not int
+            or interval != minute_interval
+            or interval <= 0
+            or row.get("_point_observation")
+        ):
+            raise BatchError(f"invalid opening bar for {symbol} on {day}")
+        start = stamp - timedelta(minutes=interval)
+        key = (day, symbol) if by_symbol else day
+        opens[key] = min(opens.get(key, start), start)
+        if decisions is None or day not in decisions or stamp <= decisions[day]:
+            seen.add(cell)
     if missing := cells - seen:
         cell = min(missing, key=lambda item: (item.day, item.symbol))
         raise BatchError(f"missing opening bar for {cell.symbol} on {cell.day}")
@@ -460,7 +474,8 @@ def admit_terms(
     strategy = planned.strategy
     opens = (
         {}
-        if getattr(planned, "daily_clock", False)
+        # A bound selector's additional legs are known only at the session boundary.
+        if getattr(planned, "daily_clock", False) or getattr(planned, "bound_minute_open", False)
         else (
             (
                 _host_opening_cutoffs(planned, state, work_dir, cache_dir, days)
