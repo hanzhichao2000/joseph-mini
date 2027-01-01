@@ -885,7 +885,7 @@ def test_invalid_combined_manifest(tmp_path, monkeypatch, invalid):
         load_config(path, start="2025-01-02", end="2025-01-03")
 
 
-def _selector_bundle(tmp_path):
+def _selector_bundle(tmp_path, *, late_catalog=False):
     """Build a local bundle of V2 T-1 catalog and physical daily-bar roles for two contracts."""
     from types import SimpleNamespace
 
@@ -905,6 +905,8 @@ def _selector_bundle(tmp_path):
         output, evidence = [], {}
         for cell in cells:
             stamp = datetime.fromisoformat(shanghai(cell.day.isoformat(), "09:00"))
+            if late_catalog and cell.day == days[2]:
+                stamp = datetime.fromisoformat(shanghai(cell.day.isoformat(), "19:00"))
             for symbol in syms:
                 row, _ = sample_row(CAT, cell.day, symbol)
                 output.append(stamped(row, cell.day, symbol, cell.symbol, stamp))
@@ -972,6 +974,98 @@ def _selector_bundle(tmp_path):
         manifests={},
     )
     return state, days
+
+
+def test_research_selector_preserves_observation_and_decision_cutoffs(tmp_path):
+    from types import SimpleNamespace
+
+    from joseph_dal.universe_filter import activate_filters
+
+    from joseph_mini.batch_weight_replay import _admit_selector_inputs
+    from joseph_mini.futures_inputs import FuturesInputs
+
+    state, days = _selector_bundle(tmp_path)
+    day, previous = days[3], days[2]
+    decision = datetime.fromisoformat(shanghai(day.isoformat(), "09:35"))
+    expected = datetime.fromisoformat(shanghai(previous.isoformat(), "18:00"))
+    config = SimpleNamespace(
+        filters=SimpleNamespace(filters={}), dal=SimpleNamespace(research_inputs=object())
+    )
+    selector = "CFFEX.IF%1"
+    plugin, inputs, options, _ = _admit_selector_inputs(
+        selector,
+        day=day,
+        previous_day=previous,
+        cutoff=decision,
+        config=config,
+        instance_id="s1",
+        universe_plugins=activate_filters(["futures"]),
+        admission_cache=state,
+        work_dir=tmp_path / "research-selector",
+        cache=None,
+        manifests={},
+        calendar=list(days),
+        expiry_schedule={},
+        provenance=[],
+    )
+    snapshot = FuturesInputs(("CFFEX.IF",), "Asia/Shanghai", "s1").prepare_snapshot(
+        day, previous, decision, selector, plugin, inputs, options
+    )
+    assert snapshot.contract == "CFFEX.IF2503"
+    assert snapshot.cutoff == decision
+    assert snapshot.observation_cutoff == expected
+    assert snapshot.receipt.cutoff == decision
+
+
+def test_research_selector_rejects_catalog_after_observation_day_cutoff(tmp_path):
+    from types import SimpleNamespace
+
+    from joseph_dal.universe_filter import activate_filters
+
+    from joseph_mini.batch_weight_replay import _admit_selector_inputs
+
+    state, days = _selector_bundle(tmp_path, late_catalog=True)
+    day, previous = days[3], days[2]
+    decision = datetime.fromisoformat(shanghai(day.isoformat(), "09:35"))
+    config = SimpleNamespace(
+        filters=SimpleNamespace(filters={}), dal=SimpleNamespace(research_inputs=object())
+    )
+    strict = SimpleNamespace(
+        filters=SimpleNamespace(filters={}), dal=SimpleNamespace(research_inputs=None)
+    )
+    _admit_selector_inputs(
+        "CFFEX.IF%1",
+        day=day,
+        previous_day=previous,
+        cutoff=decision,
+        config=strict,
+        instance_id="s1",
+        universe_plugins=activate_filters(["futures"]),
+        admission_cache=state,
+        work_dir=tmp_path / "strict-selector",
+        cache=None,
+        manifests={},
+        calendar=list(days),
+        expiry_schedule={},
+        provenance=[],
+    )
+    with pytest.raises(BatchError, match="future-contract-catalog"):
+        _admit_selector_inputs(
+            "CFFEX.IF%1",
+            day=day,
+            previous_day=previous,
+            cutoff=decision,
+            config=config,
+            instance_id="s1",
+            universe_plugins=activate_filters(["futures"]),
+            admission_cache=state,
+            work_dir=tmp_path / "late-selector",
+            cache=None,
+            manifests={},
+            calendar=list(days),
+            expiry_schedule={},
+            provenance=[],
+        )
 
 
 def test_manifest_selector_uses_t1_daily_bars_without_observation(tmp_path, monkeypatch):
@@ -1289,7 +1383,8 @@ def test_host_member_terms_are_scoped_and_checked_at_open(
             )
             return SimpleNamespace(window=lambda _: window, physical_member_proofs=proofs)
 
-    def opens(planned, state, work_dir, cache_dir, days, physical, decisions):
+    def opens(planned, state, work_dir, cache_dir, days, physical, decisions, *, execution):
+        assert execution is None
         assert physical == {day: symbols}
         assert decisions.keys() == {day}
         return {(day, symbol): opening_by_symbol[symbol] for symbol in symbols}
@@ -1663,7 +1758,7 @@ def test_research_batch_rejects_missing_session_clock_without_results(
     assert not [p for p in output.rglob("*") if p.is_file() and p.name != ".batch-incomplete"]
 
 
-def test_research_selector_batch_binds_declared_warmup_to_first_decision(tmp_path, monkeypatch):
+def test_research_selector_batch_binds_declared_warmup_to_its_own_day(tmp_path, monkeypatch):
     from joseph_mini.batch_admission import AdmissionState
 
     path, batch = _research_three_session_bundle(tmp_path, monkeypatch, selector=True)
@@ -1676,7 +1771,7 @@ def test_research_selector_batch_binds_declared_warmup_to_first_decision(tmp_pat
     monkeypatch.setattr(AdmissionState, "catalog_roster", capture_roster)
     with pytest.raises(BatchError, match="synthetic roster cutoff captured"):
         batch(tmp_path, path)
-    assert seen == [(date(2024, 12, 31), datetime.fromisoformat(shanghai("2025-01-02", "09:35")))]
+    assert seen == [(date(2024, 12, 31), datetime.fromisoformat(shanghai("2024-12-31", "18:00")))]
 
 
 @pytest.mark.parametrize("research", [False, True], ids=["default", "research"])
@@ -1821,3 +1916,110 @@ def test_daily_v2_accepts_four_fixed_products_and_rejects_same_close():
     validate_strategy(config, strategy, declaration, "next_open")
     with pytest.raises(BatchError):
         validate_strategy(config, strategy, declaration, "same_close")
+
+
+@pytest.mark.parametrize("obligation", ["none", "pending", "held", "conflicting"])
+@pytest.mark.parametrize("catalog_late", [False, True])
+def test_settled_member_uses_opening_only_for_existing_obligations(
+    tmp_path, monkeypatch, obligation, catalog_late
+):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch_futures_v2
+
+    day = date(2025, 1, 2)
+    old, winner = "CFFEX.IF2502", "CFFEX.IF2503"
+    decision = datetime.fromisoformat(shanghai(day.isoformat(), "18:05"))
+    opening = datetime.fromisoformat(shanghai(day.isoformat(), "09:30"))
+    publication = datetime.fromisoformat(shanghai(day.isoformat(), "18:00"))
+    early = datetime.fromisoformat(shanghai(day.isoformat(), "09:00"))
+    clock = publication if catalog_late else early
+    carried = set() if obligation == "none" else {old}
+    symbols = {winner} | carried
+    proofs_seen = []
+    open_calls = []
+
+    def open_cutoffs(planned, state, work_dir, cache_dir, requested):
+        open_calls.append(requested)
+        return {(day, symbol): opening for symbol in requested[day]}
+
+    class State:
+        def context_for(self, days, **kwargs):
+            return kwargs
+
+        def read_provenance(self, *args):
+            return {"capability": TERMS}
+
+        def _admit_raw(self, demands, work_dir, **kwargs):
+            members = kwargs["physical_member_demands"]
+            proofs = {}
+            rows = []
+            for member in members:
+                proofs_seen.append((member.symbol, member.cutoff))
+                raw, _ = sample_row(TERMS, day, member.symbol)
+                rows.append(stamped(raw, day, member.symbol, "CFFEX.IF", early))
+                fields = (
+                    "product",
+                    "symbol",
+                    "listing_date",
+                    "maturity_date",
+                    "multiplier",
+                    "tick_size",
+                )
+                proof = SimpleNamespace(
+                    day=day,
+                    product="CFFEX.IF",
+                    symbol=member.symbol,
+                    listing_date=date(2024, 6, 1),
+                    maturity_date=date(2025, 3, 21),
+                    multiplier=300.0,
+                    tick_size=0.2,
+                    field_clocks=dict.fromkeys(fields, clock),
+                    known_at=clock,
+                    source="fixture",
+                    revision_id="fixture",
+                    content_digest="digest",
+                )
+                proofs[(day, member.product, member.symbol, member.cutoff)] = proof
+            window = SimpleNamespace(provider_id="fixture", result=None, events=lambda: iter(rows))
+            return SimpleNamespace(window=lambda _: window, physical_member_proofs=proofs)
+
+    monkeypatch.setattr(batch_futures_v2, "_daily_opening_cutoffs", open_cutoffs)
+    planned = SimpleNamespace(
+        strategy=SimpleNamespace(timezone="Asia/Shanghai"),
+        daily_clock=True,
+        settings=SimpleNamespace(timing="next_open"),
+    )
+    inputs = batch_futures_v2._HostMemberTerms(planned, "speculative", State(), tmp_path, None, [])
+    if obligation == "conflicting":
+        market_open = datetime.fromisoformat(shanghai(day.isoformat(), "09:29"))
+        inputs.bind_opening_cutoffs({(day, old): market_open})
+        with pytest.raises(BatchError, match="conflicting opening clock"):
+            inputs.admit_day(day, symbols, decision, opening_symbols=carried)
+        assert inputs._opening_cutoffs[day, old] == market_open
+        return
+    if carried and catalog_late:
+        with pytest.raises(BatchError, match="physical execution terms admission failed"):
+            inputs.admit_day(day, symbols, decision, opening_symbols=carried)
+    else:
+        inputs.admit_day(day, symbols, decision, opening_symbols=carried)
+    assert (winner, decision) in proofs_seen
+    assert ((old, opening) in proofs_seen) == bool(carried)
+    assert bool(open_calls) == bool(carried)
+
+
+def test_prepare_reads_each_admitted_cost_clock_once(tmp_path, monkeypatch):
+    from joseph_mini import batch
+
+    path, _ = configure(tmp_path, monkeypatch)
+    reads = []
+    original = batch._merged_events
+
+    def counted(capability, result, cells=None):
+        if capability == "example-bars" and cells:
+            reads.append(frozenset(cells))
+        yield from original(capability, result, cells)
+
+    monkeypatch.setattr(batch, "_merged_events", counted)
+    assert _prepare(tmp_path, path)["status"] == "prepared"
+    assert len(reads) == len(set(reads)) == 2

@@ -123,6 +123,13 @@ def _build_prepare_report(
     }
     if (research := getattr(config.dal, "research_inputs", None)) is not None:
         report_dict["warnings"] = [research.warning()]
+        for instance in instances:
+            for warning in getattr(instance, "warnings", ()):
+                if (
+                    warning.get("code") == "research_execution_terms_clock_assumed"
+                    and warning not in report_dict["warnings"]
+                ):
+                    report_dict["warnings"].append(warning)
     if all_source_counters:
         report_dict["source_counters"] = _merge_source_counters(all_source_counters)
     if cache_provenance is not None:

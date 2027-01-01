@@ -157,31 +157,20 @@ class _ParsedWindow:
                     self._visible[cap][index] = row
         self._last_cutoff = cutoff
         self._dated = dated
+        rows = {}
+        timestamps = {}
+        for cap, visible in sorted(self._visible.items()):
+            order = sorted(visible)
+            records = self._rows[cap]
+            rows[cap] = tuple(visible[index] for index in order)
+            timestamps[cap] = tuple(records[index].timestamp for index in order)
         result = object.__new__(AsOfView)
         object.__setattr__(result, "as_of", stamp)
         object.__setattr__(result, "verified_clock", verified_clock)
         object.__setattr__(result, "session_day", self._session_day)
         object.__setattr__(result, "_ordered_clock", None)
-        object.__setattr__(
-            result,
-            "_rows",
-            MappingProxyType(
-                {
-                    cap: tuple(rows[index] for index in sorted(rows))
-                    for cap, rows in sorted(self._visible.items())
-                }
-            ),
-        )
-        object.__setattr__(
-            result,
-            "_timestamps",
-            MappingProxyType(
-                {
-                    cap: tuple(self._rows[cap][index].timestamp for index in sorted(rows))
-                    for cap, rows in sorted(self._visible.items())
-                }
-            ),
-        )
+        object.__setattr__(result, "_rows", MappingProxyType(rows))
+        object.__setattr__(result, "_timestamps", MappingProxyType(timestamps))
         return result
 
     def rows_at(self, stamp: datetime) -> dict[str, tuple[Mapping[str, object], ...]]:

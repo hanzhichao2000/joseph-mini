@@ -47,7 +47,7 @@ def explicit_clock_rows_for_legacy_host_unit_views(monkeypatch):
                     interval = 5 if host.clock in ("spot-bar-minute", "future-bar-minute") else None
                     cell = CoverageCell(host.clock, session_day, product, interval)
                     grid[cell] = (as_of,)
-                host._clock_grids[key] = grid
+                host._clock_grids[key] = grid, {session_day: list(grid)}
             view.rows = lambda capability: rows if capability == host.clock else rows_fn(capability)
         return original(host, as_of, view)
 

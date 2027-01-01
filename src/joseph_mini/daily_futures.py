@@ -8,7 +8,7 @@ from contextlib import ExitStack, closing
 from datetime import UTC, date, datetime, time, timedelta
 from enum import Enum
 from heapq import merge
-from math import isclose
+from math import isclose, isfinite
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -19,12 +19,30 @@ from joseph_dal.streaming import ScopedRevision, Stream, open_stream
 from joseph_dal.verify import AdmittedRevision
 
 from joseph_mini.as_of import _field_clocks, _instant, _visible_row
+from joseph_mini.batch_providers import BatchError
 from joseph_mini.capabilities import EXECUTION_TERMS, FUTURE_BAR, FUTURES_OPEN
 from joseph_mini.trading.session_clock import PhysicalSession
 from joseph_mini.weight_types import DailySnapshot
 
 _MARKET_ZONE = ZoneInfo("Asia/Shanghai")
 _FUTURES_VENUES = {"CFFEX", "SHFE", "DCE", "CZCE", "INE", "GFEX"}
+
+
+def _research_daily_cutoff(day: date, cutoff: datetime | None, *, warmup: bool) -> datetime | None:
+    """Cap Shanghai research observations without inventing a formal decision."""
+    limit = datetime.combine(day, time(18), _MARKET_ZONE)
+    if cutoff is None:
+        return limit if warmup else None
+    return min(cutoff, limit)
+
+
+def _research_observation_cutoff(
+    symbol: str, previous_day: date, cutoff: datetime, research_inputs: object | None
+) -> datetime | None:
+    """Only domestic futures research binds a separate prior-session ceiling."""
+    if research_inputs is None or symbol.partition(".")[0] not in _FUTURES_VENUES:
+        return None
+    return _research_daily_cutoff(previous_day, cutoff, warmup=False)
 
 
 class _ExecutionPoint(Enum):
@@ -78,8 +96,6 @@ def contract_day_bar(
     execution_close: bool = False,
 ) -> Bar:
     from joseph_api import Exchange
-
-    from joseph_mini.batch_providers import BatchError
 
     symbol, day = row.get("symbol"), row.get("day")
     try:
@@ -185,7 +201,6 @@ def _stamped_events(
 
 def memory_daily_row(row: Mapping[str, Any]) -> Mapping[str, Any]:
     """Give the decision, execution and settlement paths the same field clocks."""
-    from joseph_mini.batch_providers import BatchError
 
     if "field_known_at" not in row and "availability" not in row:
         return row
@@ -209,8 +224,6 @@ def memory_daily_row(row: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def physical_bar_cell(row: Mapping[str, Any]) -> CoverageCell:
-    from joseph_mini.batch_providers import BatchError
-
     try:
         symbol = row["symbol"]
         if not isinstance(symbol, str) or not symbol:
@@ -226,8 +239,6 @@ def contract_day_execution_events(
     windows: tuple[PhysicalSession, ...] | None = None,
     confirmation: datetime | None = None,
 ) -> Generator[tuple[datetime, Any], None, None]:
-    from joseph_mini.batch_providers import BatchError
-
     for cell in cells:
         try:
             if cell.day is None or not cell.symbol:
@@ -450,7 +461,14 @@ def execution_points(
         opening_point["_trusted_execution_point"] = _ExecutionPoint.OPEN
         closing_point["_trusted_execution_point"] = _ExecutionPoint.VALUATION
     # Settlement is a separately published observation, never opening evidence.
-    for field in ("known_at", "availability", "field_known_at", "settle"):
+    for field in (
+        "known_at",
+        "availability",
+        "field_known_at",
+        "settle",
+        "physical_close",
+        "source_timestamp",
+    ):
         if field in closed:
             closing_point[field] = closed[field]
     return [opening_point, closing_point]
@@ -468,7 +486,6 @@ def validate_fixed_contract(symbol: str, product: str) -> None:
 
 def fixed_decision_row(row: Mapping[str, Any], arrival: datetime) -> dict[str, Any]:
     """Project an admitted physical subject into a view where subjects denote products."""
-    from joseph_mini.batch_providers import BatchError
 
     if "subject" in row and row["symbol"] != row["subject"]:
         raise BatchError("physical future-bar subject does not match symbol")
@@ -772,7 +789,7 @@ def fixed_execution_points(
     settled_open: bool = False,
 ) -> list[tuple[datetime, Any]]:
     """Read the preplanned physical execution observations for a fixed instrument."""
-    from joseph_mini.batch import BatchError, _weight_events, _window_provenance
+    from joseph_mini.batch_admission import _weight_events, _window_provenance
 
     capability = FUTURE_BAR if daily_close else clock
     cells = {CoverageCell(capability, day, symbol)}
@@ -856,11 +873,14 @@ def dynamic_execution_points(
     settled_open: bool = False,
     windows: tuple[PhysicalSession, ...] | None = None,
     clock: str = FUTURE_BAR,
+    opening_symbols: set[str] | None = None,
 ) -> list[tuple[datetime, Any]]:
     """Admit each selected, held or pending physical contract independently."""
-    from joseph_mini.batch import BatchError, _merged_events, _read_provenance
+    from joseph_mini.batch_admission import _merged_events, _read_provenance
 
     stamped: list[tuple[datetime, Any]] = []
+    if opening_symbols is not None and (not settled_open or not opening_symbols <= contracts):
+        raise BatchError("invalid settled opening obligations")
     roles = getattr(config.dal, "future_bar_roles", None)
     if roles is not None:
         if not (daily_close and contract_day):
@@ -877,10 +897,28 @@ def dynamic_execution_points(
             manifests=manifests,
             authority=admission_cache.authority,
         )
+    confirmation = None
+    research_inputs = getattr(config.dal, "research_inputs", None)
+    if (
+        not daily_close
+        and research_inputs is not None
+        and config.settlement_cutoffs is not None
+        and windows
+    ):
+        proposed = config.settlement_cutoffs.get(day)
+        decisions = getattr(config, "decision_cutoffs", None)
+        decision = decisions.get(day) if decisions is not None else None
+        if proposed is not None and decision is not None:
+            proposed = min(proposed, decision)
+            if proposed > windows[-1].end:
+                confirmation = proposed
     for symbol in sorted(contracts):
         rows: dict[str, list[Any]] = {}
         daily_capability = FUTURE_BAR if contract_day else clock
-        capabilities = (daily_capability,) if daily_close else (clock, OPEN_CAPABILITY)
+        needs_open = opening_symbols is None or symbol in opening_symbols
+        capabilities = (
+            (daily_capability,) if daily_close or not needs_open else (clock, OPEN_CAPABILITY)
+        )
         for capability in capabilities:
             cells = {CoverageCell(capability, day, symbol)}
             try:
@@ -895,11 +933,9 @@ def dynamic_execution_points(
                 raise BatchError(f"{exc} for {symbol} on {day}") from exc
             provenance.append(_read_provenance(capability, provider, admitted, admission_cache))
             stream = (
-                (
-                    contract_day_execution_events(admitted, cells, windows)
-                    if windows is not None
-                    else contract_day_execution_events(admitted, cells)
-                )
+                contract_day_execution_events(admitted, cells, windows, confirmation)
+                if capability == FUTURE_BAR and (windows is not None or confirmation is not None)
+                else contract_day_execution_events(admitted, cells)
                 if capability == FUTURE_BAR
                 else _merged_events(capability, admitted, cells)
             )
@@ -918,6 +954,44 @@ def dynamic_execution_points(
                     raise ValueError("invalid daily visibility time") from exc
                 point["known_at"] = known.isoformat()
             stamped.append((at, point))
+        elif not needs_open:
+            native = _native_daily_points(daily)
+            if len(native) != 1 or native[0].get("symbol") != symbol:
+                raise BatchError(f"missing or duplicate daily valuation for {symbol} on {day}")
+            closed = native[0]
+            value, valuation_at = closed.get("close"), _instant(closed.get("timestamp"))
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (float, int))
+                or not isfinite(value)
+                or value <= 0
+                or valuation_at is None
+            ):
+                raise BatchError(f"invalid daily valuation for {symbol} on {day}")
+            point = {
+                "day": day.isoformat(),
+                "subject": symbol,
+                "symbol": symbol,
+                "timestamp": valuation_at.isoformat(),
+                "known_at": closed.get("known_at"),
+                "open": value,
+                "high": value,
+                "low": value,
+                "close": value,
+                "volume": 0.0,
+                "_point_observation": True,
+                "_trusted_execution_point": _ExecutionPoint.VALUATION,
+            }
+            for field in (
+                "availability",
+                "field_known_at",
+                "settle",
+                "physical_close",
+                "source_timestamp",
+            ):
+                if field in closed:
+                    point[field] = closed[field]
+            stamped.append((valuation_at, point))
         else:
             try:
                 points = execution_points(
@@ -938,8 +1012,6 @@ def post_close_target_quantity(
 ) -> float:
     """Size a post-close target from one settled equity snapshot and visible price."""
     from math import floor, isfinite
-
-    from joseph_mini.batch_providers import BatchError
 
     if sizing is None or symbol != expected_symbol or not isfinite(equity) or equity < 0:
         raise BatchError("post-close decision lacks valid sizing evidence")
@@ -1004,7 +1076,6 @@ def plan_execution_inputs(
     from joseph_api.symbol_utils import extract_variety_and_date, validate_symbol_contract
     from joseph_dal import is_selector as _is_selector
 
-    from joseph_mini.batch import BatchError
     from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
     from joseph_mini.batch_universe import instruments as _instruments
 
@@ -1110,7 +1181,6 @@ def plan_execution_inputs(
 
 def validate_history_clock(cells: Any, calendar: Any) -> None:
     """Require a single declared physical clock for every mapping session."""
-    from joseph_mini.batch import BatchError
 
     for day in calendar[1:]:
         selected = [cell for cell in cells if cell.day == day]
@@ -1149,8 +1219,7 @@ def selection_history(
 
     from joseph_dal.preflight import GapError
 
-    from joseph_mini.batch import (
-        BatchError,
+    from joseph_mini.batch_admission import (
         _merged_events,
         _read_provenance,
         _weight_events,

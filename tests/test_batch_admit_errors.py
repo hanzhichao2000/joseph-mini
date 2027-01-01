@@ -399,3 +399,244 @@ def test_gap_error_keeps_the_coverage_summary(tmp_path, monkeypatch):
         _state(_config(tmp_path)).admit_single(
             SPOT_BAR, [CoverageCell(SPOT_BAR, date(2025, 1, 2), "X")], tmp_path
         )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "match",
+        "unbound",
+        "wildcard",
+        "cutoff",
+        "force",
+        "multi",
+        "owner",
+        "clock",
+        "range",
+        "interval",
+        "scope",
+        "manifest",
+        "policy",
+    ],
+)
+def test_physical_minutes_reuse_only_bound_same_day(tmp_path, monkeypatch, case):
+    from types import SimpleNamespace
+
+    cap = "future-bar-minute"
+    day, other = date(2025, 1, 2), date(2025, 1, 3)
+    state = _state(
+        SimpleNamespace(
+            dal=SimpleNamespace(
+                manifest=SimpleNamespace(sha256="a" * 64), research_futures_catalog=True
+            )
+        )
+    )
+    monkeypatch.setattr(state, "admit_single", lambda *args, **kwargs: ("fixture", object()))
+    symbol = "CFFEX.IF*" if case == "wildcard" else "CFFEX.IF2502"
+    cells = {CoverageCell(cap, day, symbol, 5)}
+    if case == "multi":
+        cells.add(CoverageCell(cap, other, symbol, 5))
+
+    def read(stage, days, hour):
+        context = AdmissionContext(
+            session_days=frozenset(days),
+            cutoff=datetime(2025, 1, 3, hour, tzinfo=UTC),
+            scope=frozenset(cells) if case == "scope" and stage == "opening" else None,
+            provider_policy_flags={"test": True} if case == "policy" and stage == "opening" else {},
+        )
+        return state.admit_cached(
+            cap,
+            cells,
+            work_dir=tmp_path,
+            context=context,
+            member_minutes=(
+                stage,
+                2 if case == "owner" and stage == "opening" else 1,
+                datetime(
+                    2025, 1, 2, 9 if case == "clock" and stage == "opening" else 10, tzinfo=UTC
+                ),
+            )
+            if stage
+            else None,
+        )
+
+    first = read(None if case == "unbound" else "execute", {day, other}, 10)
+    if case == "force":
+        monkeypatch.setenv("JOSEPH_DAL_FULL_VERIFICATION", "1")
+    if case == "manifest":
+        state.config.dal.manifest.sha256 = "b" * 64
+    if case == "range":
+        cells.add(CoverageCell(cap, day, "CFFEX.IF2503", 5))
+    if case == "interval":
+        cells = {CoverageCell(cap, day, symbol, 1)}
+    second = read("opening", {day}, 9 if case == "cutoff" else 10)
+    assert (first is second) == (case == "match")
+
+
+def _member_minute_planner(tmp_path, day):
+    from types import SimpleNamespace
+
+    from joseph_mini.batch_futures_v2 import _HostMemberTerms
+
+    planned = SimpleNamespace(
+        strategy=SimpleNamespace(products=["CFFEX.IF", "CFFEX.IC"], timezone="Asia/Shanghai"),
+        settings=SimpleNamespace(timing="next_open"),
+        minute_interval=5,
+    )
+    config = SimpleNamespace(
+        dal=SimpleNamespace(
+            manifest=SimpleNamespace(sha256="a" * 64),
+            research_futures_catalog=True,
+            sources={},
+            corporate_actions=None,
+            revisions={},
+        )
+    )
+    state = _state(config)
+    provenance = []
+    return SimpleNamespace(
+        strategy=planned.strategy,
+        config=config,
+        admission_cache=state,
+        work_dir=tmp_path,
+        inputs=SimpleNamespace(windows={}, minute_interval=5, cells={}),
+        cost_inputs=_HostMemberTerms(planned, "speculative", state, tmp_path, None, provenance),
+        calendar=(date(2024, 12, 31), day),
+        decision_timing="next_open",
+        cache=None,
+        manifests={},
+        provenance=provenance,
+    )
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_execution_admission_still_checks_the_physical_open(tmp_path, monkeypatch, late):
+    from joseph_mini.batch_futures_v2 import _host_opening_cutoffs
+    from joseph_mini.batch_weight_replay import BatchDayPlanner
+
+    day, symbol = date(2025, 1, 2), "CFFEX.IF2502"
+    clock = datetime(2025, 1, 2, 9, 35, tzinfo=UTC)
+    stamp = clock.replace(minute=40) if late else clock
+    planner = _member_minute_planner(tmp_path, day)
+    state = planner.admission_cache
+    planned = planner.cost_inputs.planned
+    calls = []
+
+    def admit(*args, **kwargs):
+        calls.append(object())
+        return "fixture", calls[-1]
+
+    def events(capability, admitted, cells):
+        assert admitted is calls[0]
+        yield stamp, {"day": day.isoformat(), "symbol": symbol, "timestamp": stamp, "interval": 5}
+
+    monkeypatch.setattr(state, "admit_single", admit)
+    monkeypatch.setattr(batch, "_merged_events", events)
+    monkeypatch.setattr(batch, "_read_provenance", lambda cap, provider, *_: {"provider": provider})
+    BatchDayPlanner.execution_bars(
+        planner, day, {symbol}, [], market_loaded=False, member_cutoff=clock
+    )
+
+    def opening():
+        return _host_opening_cutoffs(
+            planned, state, tmp_path, None, {day}, {day: {symbol}}, {day: clock}
+        )
+
+    if late:
+        with pytest.raises(BatchError, match="missing opening bar"):
+            opening()
+    else:
+        assert opening() == {(day, symbol): clock.replace(minute=30)}
+    assert len(calls) == 1
+    assert planner.provenance == [{"provider": "fixture"}]
+
+
+@pytest.mark.parametrize(
+    "case,reads,error",
+    [
+        ("exact", 1, None),
+        ("partial", 2, None),
+        ("changed", 2, None),
+        ("full", 2, None),
+        ("cutoff", 2, None),
+        ("missing", 1, "missing future-bar-minute for CFFEX.IF2502"),
+        ("late", 1, "missing opening bar for CFFEX.IF2502"),
+        ("point", 1, "invalid opening bar for CFFEX.IC2502"),
+        ("conflict", 1, "bar_timestamp equal to timestamp"),
+        ("interrupted", 1, "execution stream failed"),
+        ("fallback", 2, "bar_timestamp equal to timestamp"),
+    ],
+)
+def test_member_opening_uses_only_the_complete_execution_read(
+    tmp_path, monkeypatch, case, reads, error
+):
+    from datetime import timedelta
+
+    from joseph_mini.batch_weight_replay import BatchDayPlanner
+
+    day = date(2025, 1, 2)
+    clock = datetime(2025, 1, 2, 9, 35, tzinfo=UTC)
+    first, second = "CFFEX.IC2502", "CFFEX.IF2502"
+    symbols = {first, second}
+    planner = _member_minute_planner(tmp_path, day)
+    state = planner.admission_cache
+    if case in ("full", "cutoff"):
+        # Even the ordinary cache key matches. Reopening must still be independent.
+        planner.calendar = (day,)
+    streams = []
+    closed = []
+    openings = {}
+
+    def bar(symbol):
+        end = clock
+        if symbol == first:
+            end -= timedelta(hours=12)
+        elif case == "late":
+            end += timedelta(minutes=5)
+        row = {"day": day, "symbol": symbol, "timestamp": end, "interval": 5}
+        if case in ("conflict", "interrupted", "fallback"):
+            row["bar_timestamp"] = end - timedelta(minutes=1)
+        if case == "point":
+            row["_point_observation"] = True
+        return end, row
+
+    def read(cap, result, cells):
+        streams.append(result)
+        try:
+            for name in sorted(cell.symbol for cell in cells):
+                if case != "missing" or name != second:
+                    yield bar(name)
+                    if case == "fallback" and len(streams) == 2:
+                        pytest.fail("opening stream advanced past the first invalid bar")
+            if case == "interrupted":
+                raise BatchError("execution stream failed")
+        finally:
+            closed.append(result)
+
+    def capture(*args, physical_member_demands, **kwargs):
+        openings.update((m.symbol, m.cutoff) for m in physical_member_demands)
+        raise BatchError("reached member admission")
+
+    if case == "full":
+        monkeypatch.setenv("JOSEPH_DAL_FULL_VERIFICATION", "1")
+    monkeypatch.setattr(state, "admit_single", lambda *a, **kw: ("fixture", object()))
+    monkeypatch.setattr(state, "_admit_raw", capture)
+    monkeypatch.setattr(batch, "_merged_events", read)
+    monkeypatch.setattr(batch, "_read_provenance", lambda *args: {"provider": "fixture"})
+    stamped = [bar(first)] if case == "partial" else []
+    with pytest.raises(BatchError, match=error or "reached member admission"):
+        execution = BatchDayPlanner.execution_bars(
+            planner, day, symbols, stamped, market_loaded=False, member_cutoff=clock
+        )
+        if case in ("changed", "fallback"):
+            planner.config.dal.manifest.sha256 = "b" * 64
+        decision = clock + timedelta(minutes=5) if case == "cutoff" else clock
+        planner.cost_inputs.admit_day(day, symbols, decision, execution=execution)
+    assert len(streams) == reads
+    assert closed == streams
+    assert planner.provenance == [{"provider": "fixture"}]
+    assert openings == (
+        {first: clock - timedelta(hours=12, minutes=5), second: clock - timedelta(minutes=5)}
+        if error is None
+        else {}
+    )

@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from datetime import date, datetime
 from types import ModuleType
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from joseph_dal import UniverseSymbolsConfig, parse_selector
+from joseph_dal import CoverageCell, UniverseSymbolsConfig, parse_selector
 
 from joseph_mini.as_of import _instant, _trading_day
 from joseph_mini.batch_config import (
@@ -19,6 +19,8 @@ from joseph_mini.batch_config import (
 )
 from joseph_mini.capabilities import FUTURE_CONTRACT_CATALOG
 from joseph_mini.decision_host import PARITY_CAPTURE, decision_registries, registered_factory
+
+_ClockGrid = tuple[Mapping[CoverageCell, Iterable[datetime]], dict[date, list[CoverageCell]]]
 
 
 def _read_selection_evidence(strategy: Any, stamp: datetime, view: Any) -> Any:
@@ -145,7 +147,7 @@ class FuturesHost:
         # Strategy claims are retained for the replay to verify against admitted inputs.
         self.selector_evidence: dict[str, Any] = {}
         self.held_selectors: set[str] = set()
-        self._clock_grids: dict[str, Mapping[Any, Any]] = {}
+        self._clock_grids: dict[str, _ClockGrid] = {}
 
     @property
     def has_listing_budget(self) -> bool:
@@ -274,7 +276,7 @@ class FuturesHost:
         subscriptions = {}
         for key, c in self.children.items():
             requested, required = c.incremental_clock_request()
-            subscriptions[key] = requested
+            by_day: dict[date, list[CoverageCell]] = {}
             if {cell.day for cell in requested} != {*self.warmup_dates, *self.sessions}:
                 raise ValueError("incomplete futures clock days")
             for cell, stamps in requested.items():
@@ -288,6 +290,9 @@ class FuturesHost:
                 ):
                     raise ValueError("futures clocks do not align")
                 grid[cell] = stamps
+                by_day.setdefault(cell.day, []).append(cell)
+            # Only declared cells can trigger this child. Read their current times at publication.
+            subscriptions[key] = requested, by_day
             fields.update(required)
         self._clock_grids = subscriptions
         return grid, fields
@@ -384,13 +389,13 @@ class FuturesHost:
                 if _trading_day(row.get("day"), self.clock) == day and stamp == _instant(as_of):
                     visible.add(subject)
             for key, child in self.children.items():
-                requested = self._clock_grids.get(key)
-                if requested is not None:
+                subscription = self._clock_grids.get(key)
+                if subscription is not None:
+                    requested, by_day = subscription
                     symbols = {
                         cell.symbol
-                        for cell, stamps in requested.items()
-                        if cell.day == day
-                        and _instant(as_of) in {_instant(stamp) for stamp in stamps}
+                        for cell in by_day.get(day, ())
+                        if _instant(as_of) in {_instant(stamp) for stamp in requested.get(cell, ())}
                     }
                 else:
                     demands = getattr(child, "demands", None)

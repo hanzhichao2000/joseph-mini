@@ -302,3 +302,53 @@ def test_fixed_composite_nets_same_contract_before_one_portfolio_decision():
     assert sizing.result(0).quantity == 1
     with pytest.raises(ValueError, match="has not been sized"):
         sizing.result(1)
+
+
+@pytest.mark.parametrize(
+    ("case", "failure"),
+    [
+        ("on_time", None),
+        ("late_pending", "execution-terms CFFEX.IF2502"),
+        ("late_reselected", "execution-terms CFFEX.IF2502"),
+        ("late_new", "execution-terms CFFEX.IF2503"),
+        ("late_settlement", "settlement gap"),
+    ],
+)
+def test_settled_roll_keeps_opening_decision_and_settlement_separate(case, failure):
+    from test_futures_terms import rows
+    from weight_stub import WeightStub
+
+    from joseph_mini.futures_terms import FuturesTerms
+
+    old, new = "CFFEX.IF2502", "CFFEX.IF2503"
+    selected = old if case == "late_reselected" else new
+    replay = prepared({"CFFEX.IF*1": selected})
+    replay.builder = WeightStub()
+    replay.builder.decision_timing = "next_open"
+    inputs = replay.inputs
+    inputs.settled_open = True
+    # Shanghai 09:30 opening, 18:00 settlement and 18:05 decision.
+    settlement = datetime(2025, 1, 2, 10, tzinfo=UTC)
+    decision = settlement + timedelta(minutes=5)
+    inputs.settlement_cutoffs = {DAY: settlement}
+    inputs.session_close = {DAY: settlement - timedelta(hours=3)}
+    published = settlement + timedelta(minutes=int(case == "late_settlement"))
+    for row in inputs._contract_rows:
+        if row["day"] == DAY.isoformat():
+            row["availability"]["settle"] = published.isoformat()
+    catalog, terms = zip(rows(DAY, old), rows(DAY, new), strict=True)
+    late = case in ("late_pending", "late_reselected")
+    terms[0]["known_at"] = settlement.replace(hour=1, minute=31 if late else 30).isoformat()
+    terms[1]["known_at"] = settlement.replace(minute=6 if case == "late_new" else 4).isoformat()
+    inputs.futures_terms = FuturesTerms(catalog, terms, "speculative")
+
+    def plan():
+        return replay.plan(
+            DAY, [WeightDecision(decision, (("IF", 0.2),))], (), unfinished_contracts=(old,)
+        )
+
+    if failure:
+        with pytest.raises(WeightStrategyError, match=failure):
+            plan()
+    else:
+        assert set(plan().fill_margin_rates) == {old, new}

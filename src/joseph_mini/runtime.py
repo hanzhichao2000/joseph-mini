@@ -38,9 +38,32 @@ class RuntimeContext:
     values: Mapping[str, str] = field(repr=False)
     _redacted: Mapping[str, str] = field(repr=False)
     progress: str
+    verification: object | None = field(default=None, repr=False)
 
     def redacted_config(self) -> dict[str, str]:
         return dict(self._redacted)
+
+
+@contextmanager
+def batch_verification(runtime: RuntimeContext | None) -> Iterator[None]:
+    """Bind the host's frozen DAL settings when the installed DAL supports them."""
+    from joseph_dal import verify
+
+    scope = getattr(verify, "verification_scope", None)
+    if scope is None:
+        yield
+        return
+    with scope(getattr(runtime, "verification", None)):
+        yield
+
+
+def offline_values(runtime: RuntimeContext | None) -> dict[str, str] | None:
+    if runtime is None:
+        return None
+    from joseph_dal import verify
+
+    host_names = {item.name for item in getattr(verify, "VERIFICATION_DECLARATIONS", ())}
+    return {k: v for k, v in runtime.values.items() if k not in host_names}
 
 
 def bootstrap_context(
@@ -49,7 +72,11 @@ def bootstrap_context(
     declarations: tuple[Declaration, ...] | list[Declaration] = (),
     reservations: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (),
 ) -> RuntimeContext:
+    from joseph_dal import verify
+
     registry = Registry()
+    for item in getattr(verify, "VERIFICATION_DECLARATIONS", ()):
+        registry.register(item)
     registry.register(Declaration(owner="mini", name="JOSEPH_MINI_MODE"))
     registry.register(Declaration(owner="mini", name="JOSEPH_MINI_ACCESS_KEY", sensitive=True))
     registry.register(Declaration.shared(owner="host", name="JOSEPH_PROGRESS"))
@@ -86,7 +113,9 @@ def bootstrap_context(
             if key.startswith("JOSEPH_MINI_")
         }
     )
+    parse = getattr(verify, "parse_verification", None)
     return RuntimeContext(
+        verification=parse(values) if parse is not None else None,
         settings=settings,
         values=MappingProxyType(values),
         _redacted=MappingProxyType(registry.redacted(values)),

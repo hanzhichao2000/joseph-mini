@@ -32,6 +32,7 @@ def _catalogs(
     symbols=("CFFEX.IF2502", "CFFEX.IF2503"),
     mutate=None,
     mode="window",
+    complete_at=CUTOFF,
 ):
     from test_batch_futures_v2 import sample_row, sample_spec, stamped
 
@@ -49,7 +50,7 @@ def _catalogs(
                         row["maturity_date"] = date(2025, 3, 21)
                     row["product"] = product
                     out.append(stamped(row, cell.day, symbol, product, stamp))
-            clocks[cell] = CUTOFF
+            clocks[cell] = complete_at
         if mutate is not None:
             out = mutate(out)
         return RowFetchResult([dict(r) for r in out], completeness=clocks)
@@ -298,6 +299,38 @@ def _fixed_strategy(*fixed, products=("CFFEX.IF",), catalog_products=()):
     )
 
 
+def test_fixed_catalogs_keep_dynamic_scope_and_admit_only_missing_products(tmp_path):
+    from joseph_mini.batch_weight_replay import BatchDayPlanner
+
+    shared, other = (CoverageCell(CAT, PREV, product) for product in ("CFFEX.IF", "CFFEX.IC"))
+    strategy = _fixed_strategy(
+        "CFFEX.IF%1", "CFFEX.IC2503", catalog_products=(shared.symbol, other.symbol)
+    )
+    plugin = SimpleNamespace(
+        selectors=("%1",), expand=lambda *_: SimpleNamespace(items=frozenset({shared}))
+    )
+    state = SimpleNamespace(
+        context_for=lambda calendar, **kw: kw["cutoff"],
+        admit_cached=lambda cap, cells, **kw: ("fixture", (next(iter(cells)), kw["context"])),
+        read_provenance=lambda cap, provider, result: {"cell": result[0]},
+    )
+    planner = SimpleNamespace(
+        strategy=strategy,
+        universe_plugins={"fixture": plugin},
+        admission_cache=state,
+        config=SimpleNamespace(filters=None),
+        calendar=(PREV, DAY),
+        work_dir=tmp_path,
+        cache=None,
+        manifests={},
+        provenance=[],
+    )
+    result = BatchDayPlanner._fixed_catalogs(planner, DAY, PREV, CUTOFF)
+    assert result == [(cell, (cell, CUTOFF)) for cell in (shared, other)]
+    assert [entry["cell"] for entry in planner.provenance] == [shared, other]
+    assert all(entry["observation_cutoff"] == CUTOFF.isoformat() for entry in planner.provenance)
+
+
 @pytest.mark.parametrize("mode", ["window", "pinned"])
 def test_fixed_leg_uses_verified_catalog_in_fixed_input_modes(tmp_path, mode):
     catalogs = _catalogs(tmp_path, mode=mode)
@@ -479,3 +512,43 @@ def test_fixed_catalog_to_execution_product_correspondence_must_be_unambiguous(
     replay.load({"future-bar": [dict(row, day=previous) for row in rows]}, [previous, day])
     with pytest.raises(WeightStrategyError, match="conflicts"):
         TargetContext(replay, day, cutoff, first).composite_identity("A1", cutoff)
+
+
+def test_fixed_catalog_research_observation_cutoff_preserves_decision_receipt(tmp_path):
+    observation = datetime.fromisoformat(shanghai(PREV.isoformat(), "18:00"))
+    late = datetime.fromisoformat(shanghai(PREV.isoformat(), "19:00"))
+
+    def mark_late(rows):
+        for row in rows:
+            row["timestamp"] = row["known_at"] = late
+            row["field_known_at"] = dict.fromkeys(row["field_known_at"], late)
+        return rows
+
+    valid_catalogs = _catalogs(tmp_path / "valid", complete_at=observation)
+    visible = _replay().inputs.prepare_snapshot(
+        DAY,
+        PREV,
+        CUTOFF,
+        "CFFEX.IF2503",
+        None,
+        {"fixed_catalogs": valid_catalogs, "_observation_cutoff": observation},
+        {},
+    )
+    assert visible.receipt.cutoff == visible.cutoff == CUTOFF
+    assert visible.observation_cutoff == observation
+
+    catalogs = _catalogs(tmp_path, mutate=mark_late)
+    ordinary = _replay().inputs.prepare_snapshot(
+        DAY, PREV, CUTOFF, "CFFEX.IF2503", None, {"fixed_catalogs": catalogs}, {}
+    )
+    assert ordinary.receipt.cutoff == CUTOFF
+    with pytest.raises(WeightStrategyError, match="catalog evidence"):
+        _replay().inputs.prepare_snapshot(
+            DAY,
+            PREV,
+            CUTOFF,
+            "CFFEX.IF2503",
+            None,
+            {"fixed_catalogs": catalogs, "_observation_cutoff": observation},
+            {},
+        )

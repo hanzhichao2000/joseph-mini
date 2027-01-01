@@ -177,6 +177,28 @@ range still fail admission. For fixed minute futures with execution terms in a
 bundle, framework daily bars cover the prior session (when planned) and replay
 sessions. Explicit strategy demands retain their full warm-up history.
 
+For research catalog bundles, the opening clock can reuse a minute admission from
+the execution bars in the same run. Both requests must name the same physical
+contracts for one planned strategy. They must match the same trading day, exact cells,
+intervals, manifest, cutoff and binding. Only additional calendar days outside
+that request may differ. Selectors, wildcards, multi-day requests, replay
+windows and `JOSEPH_DAL_FULL_VERIFICATION=1` do not use this shortcut.
+
+With a DAL version exposing `VERIFICATION_DECLARATIONS`, Mini registers the
+DAL verification settings during runtime startup. The shared file is
+`$XDG_CONFIG_HOME/joseph/.env` (absolute XDG root) or `~/.config/joseph/.env`.
+In ordinary mode an environment override wins and produces a warning without
+values. Controlled startup requires the shared file and rejects inherited
+verification settings. Batch and prepare-only use the same frozen settings.
+Provider sessions do not receive these host options.
+
+DAL keeps ordinary verification by default. Set `JOSEPH_DAL_PERSONAL_RESEARCH=1`
+only for immutable, private snapshots bound to a strict-local manifest.
+In-place changes may go undetected. `JOSEPH_DAL_FULL_VERIFICATION=1` takes
+precedence. `JOSEPH_DAL_VERIFY_CACHE` selects the private verification directory
+and is redacted from published runtime configuration. Earlier DAL versions
+keep their own verification behavior.
+
 ### Prepare the cache without replay
 
 Run `joseph batch --path-config config.yaml --prepare-only` to admit the data a
@@ -1620,21 +1642,30 @@ For a research input bundle, optionally declare `dal.research_inputs` with nonem
 `dal.manifest.sha256`. This declaration marks the run as low quality: preparation
 reports and each execution summary include a `research_inputs_low_quality` warning
 with the declaration and bundle digest. The digest binds the warning to that input
-bundle; changing bundles requires a matching declaration. This declaration does not
-change DAL admission or relax input validation and does not establish historical
-availability. Omit it for ordinary fixed inputs.
+bundle; changing bundles requires a matching declaration. Research clock assumptions
+are applied as described below and do not establish historical availability or relax
+input validation. Omit the declaration for ordinary fixed inputs.
 
 For an explicitly bound research bundle only, `dal.research_futures_catalog: true`
 opts into research catalog membership admission. It requires `dal.manifest` and a
 matching `dal.research_inputs` declaration, plus a DAL version supporting research
 catalog cutoffs and member proofs. The default is `false` and retains strict catalog
 admission. Each execution session needs its own timezone-aware decision clock; a
-missing clock fails preparation instead of borrowing another session's clock. Only
-explicit warm-up dates before the first execution session may use the first decision
-clock. During selector preparation, market input coverage includes admitted prior
+missing clock fails preparation instead of borrowing another session's clock. In
+Asia/Shanghai, a missing warmup clock assumes 18:00 on that warmup session; an
+earlier explicit warmup cutoff takes precedence. During selector preparation, market input coverage includes admitted prior
 contracts that may still be held after a roll. Research membership is validated through
 member proofs and does not establish historical availability; the low-quality warning
 remains attached to the run.
+
+For settled daily next-open execution, the decision can require the next
+session's effective margin terms for newly planned contracts and actual
+remaining obligations. Before the next catalog is published, an adjacent
+verified research receipt can prove the same contract only within its
+explicit listing interval. At the open, Batch checks actual positions and
+outstanding orders again. Both preparation and execution report late fee
+assumptions with their source clocks. No late price or settlement is admitted
+on the basis of a fee assumption.
 
 Keep the existing calendar, strategy clock and minute
 sources. Configure these entries under `dal.sources` for a futures weight
@@ -1728,14 +1759,59 @@ selected-contract demand; `DataError` fails without substitution. A
 maturity-only selector requests no daily-bar input when its filter needs none.
 
 `--prepare-only` uses the same admission and account parameters as a normal run.
+Within one preparation, each weight strategy reuses its own admitted execution-terms
+clock for selector preparation. The earliest nonempty clock for each account and
+day coordinates selection. Each leg still needs its own opening evidence when
+an overnight order or position can trade. Direct strategies retain their own
+execution cutoff.
 Fixed contracts explicitly enumerate whole-window physical minute-bar and
 daily-bar cells plus terms; selector preparation admits T-1 catalog and T-1
 physical daily bars and resolves selection per day. `session_days` covers warmup
 and formal sessions and the first selection day uses its true preceding trading
-session. The machine-readable JSON report gives per-capability cell counts under
-`capabilities`. Completed stages report `completed`; incomplete upstream or
+session. Product-level bar admission also needs the configured contract catalog
+source, including when bar revisions are pinned; the catalog determines the
+physical contracts covered by the product. Daily product clock admission checks
+each session against its own explicit `decision_cutoffs` entry, including warmup
+sessions. For a shared futures host deciding after settlement for the next
+open, each product clock slot requires one visible daily bar per active
+contract in that day's admitted catalog. The decision view retains all those
+rows. Multiple contracts at the same time still trigger a single decision.
+Duplicate, unlisted and missing contracts fail verification. Minute clocks
+and clocks without a daily catalog binding retain the single-row rule.
+With `dal.research_inputs` and the Asia/Shanghai timezone, a missing
+warmup cutoff uses 18:00 on the warmup date; later explicit cutoffs are capped at
+18:00 for that day's product-bar admission. Earlier explicit cutoffs are preserved,
+and formal sessions still require explicit decision cutoffs. Selector warmup uses
+the same Shanghai limit. Formal decision receipts retain their explicit times.
+This limit leaves physical session windows and settlement cutoffs unchanged.
+These research clock assumptions are recorded in admission provenance. The machine-readable JSON report gives
+per-capability cell counts under `capabilities`. Completed stages report `completed`; incomplete upstream or
 dependent required stages report `partial`, `failed` or `unresolved` with a
 non-zero CLI exit and no fallback provider or script bypass.
+
+For domestic futures under `dal.research_inputs`, selector and fixed-composite
+catalogs and daily observations from the prior session are limited to 18:00 Asia/Shanghai on that
+session, or an earlier decision cutoff. The observation cutoff is retained
+separately; the original selector receipt and snapshot share the selection cutoff.
+When research inputs include execution terms with late observed clocks, available
+fee and margin values may be used under an explicit historical availability
+assumption. The run records a warning with the original clock; contract identity,
+effective dates, required values, and ordinary strict execution remain checked.
+For research daily next-open replay, an explicit settlement cutoff after the
+physical close can confirm a daily row at that later cutoff; the row is not
+available at the physical close or used as an opening-capacity observation.
+A selected contract without an existing position or pending order is verified at
+its decision time; a carried position or pending order still requires its own
+admitted opening observation and contract evidence at that opening. Physical
+close and later publication remain separate, including when publication and
+settlement share a timestamp; the observation is processed before settlement.
+For this settled daily selector path, prepare-only checks selection, execution
+terms and daily coverage, and conservatively checks opening observations and
+opening-time membership for prior formal selections through their expiry. Such
+potential carry does not establish an actual position or pending order. The run
+checks opening evidence for actual carried positions and unfinished orders on
+each day before consuming an opening point. A newly selected leg with no prior
+obligation is checked at the decision time.
 
 ### BREAKING / migration (V2-only futures)
 

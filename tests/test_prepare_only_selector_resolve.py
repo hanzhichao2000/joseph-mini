@@ -982,7 +982,7 @@ def test_plugin_resolve_exception_emits_single_json_report(tmp_path, monkeypatch
 
 
 def test_stream_decode_exception_emits_single_json_report(tmp_path, monkeypatch, capsys):
-    import joseph_mini.batch as batch_mod
+    import joseph_mini.batch_admission as batch_mod
 
     data = make_data()
     path = _write_config(tmp_path, monkeypatch, data)

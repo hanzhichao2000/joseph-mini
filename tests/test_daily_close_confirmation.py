@@ -674,3 +674,63 @@ def test_fixed_daily_execution_requires_terms_source(daily_batch):
     with pytest.raises(BatchError, match="execution-terms"):
         run(cached=True, missing_terms=True)
     assert observed == []
+
+
+def test_research_next_open_preserves_late_daily_confirmation(monkeypatch, tmp_path):
+    from test_daily_dynamic_roll import _open_row
+
+    from joseph_mini import batch_admission
+    from joseph_mini.daily_futures import OPEN_CAPABILITY, dynamic_execution_points
+
+    result = admission(daily_row())
+    opening = _open_row(DAY, SYMBOL, capacity=10)
+
+    class State:
+        def admit_cached(self, capability, cells, **kwargs):
+            return "fixture", result if capability == BAR else opening
+
+    def merged(capability, admitted, cells):
+        assert capability == OPEN_CAPABILITY
+        yield datetime.fromisoformat(opening["timestamp"]), opening
+
+    monkeypatch.setattr(batch_admission, "_merged_events", merged)
+    monkeypatch.setattr(batch_admission, "_read_provenance", lambda *args: {})
+    window = PhysicalSession(DAY, CLOSE.replace(hour=9, minute=30), CLOSE, False)
+    cfg = SimpleNamespace(
+        dal=SimpleNamespace(research_inputs=object()),
+        settlement_cutoffs={DAY: PUBLICATION},
+        decision_cutoffs={DAY: PUBLICATION + timedelta(minutes=5)},
+    )
+
+    def run():
+        return dynamic_execution_points(
+            DAY,
+            {SYMBOL},
+            cfg,
+            {},
+            State(),
+            tmp_path,
+            None,
+            {},
+            tmp_path,
+            [],
+            daily_close=False,
+            contract_day=True,
+            settled_open=True,
+            windows=(window,),
+        )
+
+    points = run()
+    confirmed = [row for stamp, row in points if stamp == PUBLICATION]
+    assert len(confirmed) == 1
+    assert datetime.fromisoformat(confirmed[0]["physical_close"]) == CLOSE
+    cfg.settlement_cutoffs = {DAY: PUBLICATION - timedelta(seconds=1)}
+    with pytest.raises(BatchError, match="unavailable at confirmation"):
+        run()
+    cfg.settlement_cutoffs = {DAY: PUBLICATION}
+    cfg.decision_cutoffs = {DAY: PUBLICATION - timedelta(seconds=1)}
+    with pytest.raises(BatchError, match="unavailable at confirmation"):
+        run()
+    cfg.dal.research_inputs = None
+    with pytest.raises(BatchError, match="unavailable at close"):
+        run()

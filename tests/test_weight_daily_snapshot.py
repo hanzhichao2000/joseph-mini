@@ -326,7 +326,11 @@ def test_resolved_contract_without_contract_rows_fails_closed():
 
     class ResolvedPlugin:
         def resolve(self, *args):
-            return Resolved("CFFEX.IF2402", receipt())
+            from dataclasses import replace
+
+            return Resolved(
+                "CFFEX.IF2402", replace(receipt(), day=day, previous_day=previous, cutoff=cutoff)
+            )
 
     instance.inputs.prepare_snapshot(day, previous, cutoff, "CFFEX.IF%1", ResolvedPlugin(), {}, {})
     with pytest.raises(WeightStrategyError, match="missing future-bar rows"):
@@ -421,3 +425,15 @@ def test_held_position_without_contract_rows_fails_closed():
     )
     with pytest.raises(WeightStrategyError, match="missing future-bar rows"):
         instance.plan(day, [], held)
+
+
+@pytest.mark.parametrize("contract", [None, "", 123])
+def test_resolved_selector_requires_a_contract(contract):
+    class InvalidResolved:
+        def resolve(self, *args):
+            return Resolved(contract, receipt())
+
+    with pytest.raises(WeightStrategyError, match="resolved selector requires"):
+        replay().inputs.prepare_snapshot(
+            DAY, PREVIOUS, CUTOFF, "CFFEX.IF%1", InvalidResolved(), {}, {}
+        )

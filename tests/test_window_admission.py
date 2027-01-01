@@ -13,7 +13,7 @@ from joseph_dal import (
 from joseph_dal.coverage import Coverage
 from joseph_dal.schemas import default_registry
 
-from joseph_mini import batch
+from joseph_mini import batch, batch_admission
 from joseph_mini.batch_admission import AdmissionState, TrackedWindow
 
 
@@ -285,7 +285,7 @@ def test_weight_reads_resolve_each_session_when_requested(tmp_path, monkeypatch)
             for cell in item.scope:
                 yield cell.day, item.revision.record.revision_id
 
-    monkeypatch.setattr(batch, "_merged_events", events)
+    monkeypatch.setattr(batch_admission, "_merged_events", events)
     assert list(batch._weight_events(inputs, capability, {first, second})) == [
         (first.day, "revision-revision"),
         (second.day, "revision-revision"),
@@ -316,7 +316,7 @@ def test_optional_weight_gap_is_deferred_until_the_cell_is_required(tmp_path, mo
     def events(requested_capability, result, cells=None):
         yield first.day, "available"
 
-    monkeypatch.setattr(batch, "_merged_events", events)
+    monkeypatch.setattr(batch_admission, "_merged_events", events)
     assert list(batch._weight_events(inputs, capability, {first, missing}, optional=True)) == [
         (first.day, "available")
     ]

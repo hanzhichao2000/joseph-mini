@@ -47,12 +47,153 @@ def test_shared_clock_preserves_separate_products_and_night_session():
         ),
     }
     assert host.incremental_clock_request() == ({first: (night,), second: (later,)}, {"close"})
+    host.warmup_dates = [night.date()]
+    with pytest.raises(ValueError, match="incomplete futures clock days"):
+        host.incremental_clock_request()
+    host.warmup_dates = []
     host.children["if"].incremental_clock_request = lambda: (
         {first: (night.replace(tzinfo=None),)},
         {"close"},
     )
     with pytest.raises(ValueError, match="clocks do not align"):
         host.incremental_clock_request()
+
+
+def _child_clock_host(sessions, warmup=()):
+    host = object.__new__(FuturesHost)
+    host.clock = "spot-bar-minute"
+    host.timezone = "Asia/Shanghai"
+    host.sessions, host.warmup_dates = sessions, warmup
+    host._budget_from = {}
+    return host
+
+
+def test_child_clock_subscriptions_use_session_and_preserve_publish_order():
+    from datetime import timedelta
+
+    from joseph_alpha.signals import StrategySnapshot
+
+    night = datetime(2025, 1, 2, 13, 5, tzinfo=UTC)
+    times = [night + timedelta(minutes=5 * i) for i in range(48)]
+    previous = night.date()
+    calls = []
+
+    class Grid(dict):
+        visits = 0
+
+        def items(self):
+            for entry in super().items():
+                Grid.visits += 1
+                yield entry
+
+    def leg(product, stamps):
+        symbol = product + "-index"
+        grid = Grid(
+            {
+                CoverageCell("spot-bar-minute", DAY, symbol, 5): set(stamps),
+                CoverageCell("spot-bar-minute", previous, symbol, 5): {night - timedelta(days=1)},
+            }
+        )
+
+        def publish(at, view, *, strategy_id):
+            calls.append((strategy_id, at, tuple(row["subject"] for row in view.rows(host.clock))))
+            if product == "IM":
+                return StrategySnapshot(strategy_id, at, ())
+
+        return SimpleNamespace(
+            products=(product,),
+            primary_instrument=product,
+            publish=publish,
+            incremental_clock_request=lambda: (grid, {"close"}),
+        )
+
+    host = _child_clock_host([DAY], [previous])
+    host._budget_from = {"IM": date(2025, 1, 6)}
+    host._bound_day = DAY
+    host._tradable = ("IF", "IC")
+    host.children = {"im": leg("IM", times), "if": leg("IF", times), "ic": leg("IC", times[-1:])}
+    host.incremental_clock_request()
+    Grid.visits = 0
+    for at in times:
+        rows = [
+            {"day": DAY, "timestamp": at, "subject": name + "-index"} for name in ("IC", "IF", "IM")
+        ]
+        view = SimpleNamespace(
+            verified_clock=host.clock, session_day=DAY, rows=lambda _, rows=rows: rows
+        )
+        assert host.decide_composite(at, view) == []
+    assert calls == [
+        (key, at, (key.upper() + "-index",))
+        for at in times
+        for key in ("im", "if", "ic")
+        if key != "ic" or at == times[-1]
+    ]
+    assert Grid.visits == 0
+
+
+@pytest.mark.parametrize("change", ["delete", "clear", "replace"])
+def test_child_clock_revocation_is_local_and_new_keys_need_a_fresh_request(change):
+    at = datetime(2025, 1, 3, 1, 35, tzinfo=UTC)
+    host = _child_clock_host([DAY])
+    shared = CoverageCell(host.clock, DAY, "shared", 5)
+    extra = CoverageCell(host.clock, DAY, "extra", 5)
+    request = {shared: {at}}
+    calls = []
+
+    def child(grid):
+        def publish(stamp, view, *, strategy_id):
+            calls.append((strategy_id, tuple(row["subject"] for row in view.rows(host.clock))))
+
+        return SimpleNamespace(
+            products=("product",),
+            primary_instrument="product",
+            publish=publish,
+            incremental_clock_request=lambda: (grid, {"close"}),
+        )
+
+    host.children = {"a": child(request), "b": child({shared: {at}, extra: {at}})}
+    rows = [{"day": DAY, "timestamp": at, "subject": s} for s in ("shared", "extra")]
+    view = SimpleNamespace(verified_clock=host.clock, session_day=DAY, rows=lambda _: rows)
+    host.incremental_clock_request()
+    if change == "delete":
+        del request[shared]
+    elif change == "clear":
+        request[shared].clear()
+    else:
+        request[shared] = set()
+    request[extra] = {at}
+    assert host.decide_composite(at, view) == []
+    assert calls == [("b", ("shared", "extra"))]
+    calls.clear()
+    request[shared] = {at}
+    assert host.decide_composite(at, view) == []
+    assert calls == [("a", ("shared",)), ("b", ("shared", "extra"))]
+    calls.clear()
+    del request[shared]
+    host.incremental_clock_request()
+    assert host.decide_composite(at, view) == []
+    assert calls == [("a", ("extra",)), ("b", ("shared", "extra"))]
+
+
+def test_child_clock_conversion_waits_until_its_session():
+    class BrokenStamp(datetime):
+        def astimezone(self, tz=None):
+            raise RuntimeError("clock conversion failed")
+
+    following = date(2025, 1, 6)
+    host = _child_clock_host([DAY, following])
+    at = datetime(2025, 1, 3, 1, 35, tzinfo=UTC)
+    grid = {
+        CoverageCell(host.clock, DAY, "index", 5): {at},
+        CoverageCell(host.clock, following, "index", 5): {BrokenStamp(2025, 1, 6, tzinfo=UTC)},
+    }
+    host.children = {"a": SimpleNamespace(incremental_clock_request=lambda: (grid, {"close"}))}
+    host.incremental_clock_request()
+    view = SimpleNamespace(verified_clock=host.clock, session_day=DAY, rows=lambda _: [])
+    assert host.decide_composite(at, view) == []
+    view.session_day = following
+    with pytest.raises(RuntimeError, match="clock conversion failed"):
+        host.decide_composite(datetime(2025, 1, 6, tzinfo=UTC), view)
 
 
 def test_physical_obligation_matches_product_without_selector_history():
@@ -166,7 +307,10 @@ def test_only_current_declared_clock_row_triggers_its_leg():
         return SimpleNamespace(products=(product,), primary_instrument=product, publish=publish)
 
     host.children = {"if": child("CFFEX.IF"), "ic": child("CFFEX.IC")}
-    host._clock_grids = {"if": {first: (at,)}, "ic": {second: (later,)}}
+    host.warmup_dates = []
+    host.children["if"].incremental_clock_request = lambda: ({first: (at,)}, {"close"})
+    host.children["ic"].incremental_clock_request = lambda: ({second: (later,)}, {"close"})
+    host.incremental_clock_request()
     rows = [
         {"day": DAY.isoformat(), "subject": "CFFEX.IF-INDEX", "timestamp": at},
         {"day": DAY.isoformat(), "subject": "CFFEX.IC-INDEX", "timestamp": at},
@@ -269,8 +413,11 @@ def test_shared_host_reuses_only_untouched_leg_evidence_in_same_session():
     ic_cell = CoverageCell(host.clock, DAY, "CFFEX.IC-index", 5)
     if_next = CoverageCell(host.clock, following, "CFFEX.IF-index", 5)
     host._clock_grids = {
-        "if": {if_cell: (first, second), if_next: (third,)},
-        "ic": {ic_cell: (first,)},
+        "if": (
+            {if_cell: (first, second), if_next: (third,)},
+            {DAY: [if_cell], following: [if_next]},
+        ),
+        "ic": ({ic_cell: (first,)}, {DAY: [ic_cell]}),
     }
 
     def view(day, at, subjects):

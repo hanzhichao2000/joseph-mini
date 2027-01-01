@@ -2,11 +2,14 @@
 
 from collections.abc import Iterable, Mapping
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from joseph_dal import ContractBinding, CoverageCell, is_selector, parse_selector
+from joseph_dal import verify as dal_verify
+from joseph_dal.preflight import PreflightResult
 
 from joseph_mini.batch_admission import AdmissionState
 from joseph_mini.batch_config import (
@@ -84,6 +87,17 @@ def validate_strategy(config: BatchConfig, strategy: Any, declaration: Any, timi
         )
 
 
+@dataclass(frozen=True)
+class _ExecutionMinutes:
+    """One completed physical read, borrowed only until this day's member admission."""
+
+    planned: Any
+    decision: datetime
+    cells: set[CoverageCell]
+    admission: tuple[str, PreflightResult]
+    rows: list[tuple[datetime, Any]]
+
+
 def _host_opening_cutoffs(
     planned: Any,
     state: AdmissionState,
@@ -92,6 +106,8 @@ def _host_opening_cutoffs(
     days: set[date],
     physical: Mapping[date, set[str]],
     decisions: Mapping[date, datetime] | None = None,
+    *,
+    execution: _ExecutionMinutes | None = None,
 ) -> dict[tuple[date, str], datetime]:
     """Bound every possible host leg by an admitted physical opening bar.
 
@@ -112,14 +128,28 @@ def _host_opening_cutoffs(
     }
     if not cells:
         return {}
-    _, admitted = state.admit_cached(
+    decision = decisions.get(next(iter(days))) if decisions and len(days) == 1 else None
+    admission = state.admit_cached(
         FUTURE_BAR_MINUTE,
         cells,
         work_dir=work_dir / "opening-bars",
+        member_minutes=("opening", id(planned), decision) if decision is not None else None,
         cache_dir=cache_dir,
         allow_manifest_subset=True,
         context=state.bar_context(cells, (*getattr(planned.strategy, "warmup_dates", ()), *days)),
     )
+    # Let AdmissionState decide whether both requests share the same binding and
+    # revision. Only skip the second stream, never the per-leg opening checks.
+    if (
+        execution is not None
+        and execution.admission is admission
+        and execution.planned is planned
+        and execution.decision == decision
+        and execution.cells == cells
+        and not dal_verify._full_verification()
+    ):
+        return _minute_openings(execution.rows, cells, planned.minute_interval, decisions)
+    _, admitted = admission
     with closing(_merged_events(FUTURE_BAR_MINUTE, admitted, cells)) as stream:
         return _minute_openings(stream, cells, planned.minute_interval, decisions)
 
@@ -283,7 +313,17 @@ class _HostMemberTerms(FuturesTerms):
         cache_dir: Path | None,
         provenance: list[dict[str, Any]],
     ) -> None:
-        super().__init__([], [], margin_class, timezone=planned.strategy.timezone)
+        super().__init__(
+            [],
+            [],
+            margin_class,
+            timezone=planned.strategy.timezone,
+        )
+        if (
+            getattr(getattr(getattr(state, "config", None), "dal", None), "research_inputs", None)
+            is not None
+        ):
+            self._bind_research_terms(getattr(planned, "warnings", []))
         self.planned, self.state, self.work_dir = planned, state, work_dir
         self.cache_dir, self.provenance = cache_dir, provenance
         self._prepared_maturities: dict[str, tuple[date, date]] = {}
@@ -295,22 +335,34 @@ class _HostMemberTerms(FuturesTerms):
             if first < day <= maturity
         }
 
-    def admit_day(self, day: date, symbols: set[str], cutoff: datetime) -> None:
+    def admit_day(
+        self,
+        day: date,
+        symbols: set[str],
+        cutoff: datetime,
+        *,
+        opening_symbols: set[str] | None = None,
+        execution: _ExecutionMinutes | None = None,
+    ) -> None:
         from joseph_dal import PhysicalMemberDemand
 
         if not symbols:
             return
         if cutoff.utcoffset() is None:
             raise BatchError(f"missing decision clock for futures terms on {day}")
+        if opening_symbols is not None and not opening_symbols <= symbols:
+            raise BatchError("opening obligations must be included in admitted symbols")
+        opening_required = symbols if opening_symbols is None else opening_symbols
         opens = (
             _daily_opening_cutoffs(
                 self.planned,
                 self.state,
                 self.work_dir / day.isoformat(),
                 self.cache_dir,
-                {day: symbols},
+                {day: opening_required},
             )
-            if getattr(self.planned, "daily_clock", False)
+            if opening_required
+            and getattr(self.planned, "daily_clock", False)
             and self.planned.settings.timing == "next_open"
             else {}
             if getattr(self.planned, "daily_clock", False)
@@ -322,8 +374,14 @@ class _HostMemberTerms(FuturesTerms):
                 {day},
                 {day: symbols},
                 decisions={day: cutoff},
+                execution=execution,
             )
         )
+        if opening_symbols is not None and getattr(self.planned, "daily_clock", False):
+            missing = {(day, symbol) for symbol in opening_symbols} - opens.keys()
+            if missing:
+                _, symbol = min(missing)
+                raise BatchError(f"missing independent opening clock for {symbol} on {day}")
         if any(stamp > cutoff for stamp in opens.values()):
             raise BatchError(f"opening bar is later than the decision clock on {day}")
         members = []
@@ -334,6 +392,15 @@ class _HostMemberTerms(FuturesTerms):
             effective = min(cutoff, opens.get((day, symbol), cutoff))
             members.append(PhysicalMemberDemand(day, product, symbol, effective))
         request_cutoff = max(member.cutoff for member in members)
+        previous = None
+        if (
+            self._research_terms_clock
+            and getattr(self.planned, "daily_clock", False)
+            and (opens or cutoff.date() < day)
+        ):
+            previous = max(
+                (d for d in getattr(self.state, "calendar_sessions", ()) if d < day), default=None
+            )
         cells = {CoverageCell(EXECUTION_TERMS, day, None)}
         try:
             admitted = self.state._admit_raw(
@@ -341,7 +408,10 @@ class _HostMemberTerms(FuturesTerms):
                 self.work_dir / day.isoformat() / "terms",
                 cache_dir=self.cache_dir,
                 context=self.state.context_for(
-                    {day}, instrument_kind="futures", cutoff=request_cutoff
+                    {day},
+                    instrument_kind="futures",
+                    cutoff=request_cutoff,
+                    previous_session=previous,
                 ),
                 physical_member_demands=tuple(members),
             )
@@ -402,7 +472,7 @@ class _HostMemberTerms(FuturesTerms):
                 self._terms[(day, member.symbol)] = [
                     r for r in terms_rows if r.get("symbol") == member.symbol
                 ]
-            self._opening_cutoffs.update(opens)
+            self.bind_opening_cutoffs(opens)
             for member in members:
                 self.validate(day, member.symbol, member.cutoff)
         except BatchError:
@@ -609,6 +679,8 @@ def admit_terms(
             timezone=strategy.timezone,
             opening_cutoffs=opens,
         )
+        if getattr(state.config.dal, "research_inputs", None) is not None:
+            terms._bind_research_terms(getattr(planned, "warnings", []))
         physical_symbols = tuple(symbol for symbol in symbols if not is_selector(symbol))
         if physical_symbols:
             for day in sorted(days):

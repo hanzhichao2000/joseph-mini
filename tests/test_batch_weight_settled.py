@@ -186,7 +186,8 @@ def test_futures_host_receives_only_verified_clock(monkeypatch):
     monkeypatch.setattr(FuturesHost, "incremental_clock_request", lambda self: (grid, {"close"}))
     calls = []
 
-    def admit(clock, actual, requested, fields):
+    def admit(clock, actual, requested, fields, *, daily_members):
+        assert daily_members == {}
         calls.append((clock, actual, requested, fields))
         return SimpleNamespace(capability=clock)
 

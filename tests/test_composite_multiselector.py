@@ -77,6 +77,20 @@ def test_cached_snapshot_cutoff_must_not_change():
         )
 
 
+def test_selector_observation_cutoff_cannot_exceed_decision():
+    r = prepared({"CFFEX.IF*1": "CFFEX.IF2502"})
+    with pytest.raises(WeightStrategyError, match="observation cutoff"):
+        r.inputs.prepare_snapshot(
+            DAY,
+            PREVIOUS,
+            CUTOFF,
+            "CFFEX.IF*2",
+            Plugin({}),
+            {"_observation_cutoff": CUTOFF + timedelta(seconds=1)},
+            {},
+        )
+
+
 def test_receipt_conflict_is_rejected_before_allocation():
     from dataclasses import replace
 
@@ -89,6 +103,29 @@ def test_receipt_conflict_is_rejected_before_allocation():
     with pytest.raises(WeightStrategyError, match="receipt"):
         r.plan(DAY, [WeightDecision(STAMP, (), (signal("a", selector, 0.3),))], ())
     assert not r.allocation.sizings
+
+
+def test_selector_receipt_binds_observation_cutoff_separately_from_decision():
+    from dataclasses import replace
+
+    selector = "CFFEX.IF*1"
+    r = prepared({selector: "CFFEX.IF2502"})
+    snapshot = r.inputs._selector_snapshots[(DAY, selector)]
+    observed = snapshot.cutoff - timedelta(hours=1)
+    earlier = replace(snapshot, observation_cutoff=observed)
+    r.inputs._selector_snapshots[(DAY, selector)] = earlier
+    plan = r.plan(DAY, [WeightDecision(STAMP, (), (signal("a", selector, 0.3),))], ())
+    assert plan.opportunities
+
+    r = prepared({selector: "CFFEX.IF2502"})
+    snapshot = r.inputs._selector_snapshots[(DAY, selector)]
+    r.inputs._selector_snapshots[(DAY, selector)] = replace(
+        snapshot,
+        receipt=replace(snapshot.receipt, cutoff=snapshot.cutoff - timedelta(hours=1)),
+        observation_cutoff=snapshot.cutoff - timedelta(hours=1),
+    )
+    with pytest.raises(WeightStrategyError, match="receipt"):
+        r.plan(DAY, [WeightDecision(STAMP, (), (signal("a", selector, 0.3),))], ())
 
 
 def test_rolling_one_selector_does_not_close_another_current_contract():
@@ -363,3 +400,129 @@ def test_unchanged_legs_keep_quantity(order, cross_product):
 def test_closing_a_leg_does_not_reprice_the_other():
     initial, later = replay_two_stamps("ba", close_second=True)
     assert later == pytest.approx({"CFFEX.IF2502": initial["CFFEX.IF2502"], "CFFEX.IF2503": 0.0})
+
+
+@pytest.mark.parametrize("portfolio", ["fixed", "equal"])
+@pytest.mark.parametrize("mode", ["null", "empty", "silent", "flat", "invalid"])
+def test_composite_normal_null_exits_only_authorized_held_contract(
+    tmp_path, monkeypatch, portfolio, mode
+):
+    import yaml
+    from joseph_alpha._composite_strategy import CompositeWeightStrategy
+    from joseph_alpha.components import EqualWeight
+    from joseph_alpha.exposure import FixedBudget
+    from joseph_alpha.signals import StrategyIntent, StrategySnapshot
+    from test_batch_universe_wiring import _selector_config, _selector_data_with_null_on
+    from test_batch_weights import env_builder, run
+    from weight_stub import WeightStub
+
+    data = _selector_data_with_null_on(None)
+    for row in data["example-bars"]:
+        row.update(known_at=row["timestamp"], subject="CFFEX.IF", symbol="CFFEX.IF")
+    for capability in ("future-bar", "future-bar-minute"):
+        for row in data[capability]:
+            if "IF" not in row["symbol"]:
+                continue
+            row["subject"] = "CFFEX.IF"
+            if capability == "future-bar":
+                row["product"] = "CFFEX.IF"
+                null_day = row["day"] == "2025-01-02" and mode in (
+                    "null",
+                    "empty",
+                    "silent",
+                    "invalid",
+                )
+                row["volume"] = 1 if mode == "flat" or null_day else 100
+    path = _selector_config(env_builder(tmp_path, monkeypatch), data)
+    config = yaml.safe_load(path.read_text())
+    config["universe"] = {
+        "symbols": [{"symbol": "CFFEX.IF*1"}],
+        "filters": {"futures": {"min_volume": 5}},
+    }
+    config["strategies"][0]["params"] = {}
+    config["accounts"][0]["fractional_diagnostic"] = False
+    cls = FixedBudget if portfolio == "fixed" else EqualWeight
+    config["portfolios"][0].update(klass=cls.__module__ + "." + cls.__name__, params={"gross": 0.6})
+    config["strategies"].append(dict(config["strategies"][0], id="s2"))
+    path.write_text(yaml.safe_dump(config))
+
+    def publish(self, as_of, view, *, strategy_id):
+        if as_of.day == 3 and mode == "silent":
+            return None
+        if strategy_id == "s2" or (as_of.day == 3 and mode == "empty"):
+            return StrategySnapshot(strategy_id, as_of, ())
+        return StrategySnapshot(
+            strategy_id,
+            as_of,
+            (StrategyIntent(strategy_id, self.primary_instrument, 1, 1, 0.5, as_of),),
+        )
+
+    monkeypatch.setattr(WeightStub, "publish", publish, raising=False)
+    monkeypatch.setattr(
+        WeightStub,
+        "build_composite_targets",
+        CompositeWeightStrategy.build_composite_targets,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        WeightStub, "describe", lambda self: {"name": "s", "parameters": {}}, raising=False
+    )
+    if mode == "invalid":
+        from joseph_dal.futures_universe import FuturesUniverseFilter
+        from joseph_dal.universe_filter import NormalNull, Resolved
+
+        from joseph_mini.batch import BatchError
+
+        original_resolve = FuturesUniverseFilter.resolve
+
+        def invalid_resolved(self, *args, **kwargs):
+            result = original_resolve(self, *args, **kwargs)
+            return Resolved(None, result.receipt) if isinstance(result, NormalNull) else result
+
+        monkeypatch.setattr(FuturesUniverseFilter, "resolve", invalid_resolved)
+        with pytest.raises(BatchError, match="resolved selector requires"):
+            run(tmp_path, path)
+        assert not (tmp_path / "out" / "manifest.json").exists()
+        return
+    result = run(tmp_path, path)
+    tables = result.instances["equal"].tables
+    fills = tables["fills"].to_pylist()
+    if mode == "flat":
+        assert not fills
+    else:
+        assert [fill["offset"] for fill in fills] == ["OPEN", "CLOSE"]
+        assert fills[0]["symbol"] == fills[1]["symbol"] == "CFFEX.IF2502"
+        assert fills[0]["fill_quantity"] == fills[1]["fill_quantity"]
+        assert not [
+            p
+            for p in tables["positions"].to_pylist()
+            if p["trading_date"] == DAY + timedelta(days=1)
+        ]
+
+
+@pytest.mark.parametrize("field", ["selector", "instance", "day", "previous_day", "cutoff"])
+def test_normal_null_rejects_mismatched_receipt_before_snapshot(field):
+    from dataclasses import replace
+
+    from joseph_mini.futures_inputs import FuturesInputs
+
+    selector = "CFFEX.IF*1"
+
+    class WrongReceipt:
+        def resolve(self, day, previous, inputs, name, instance, config):
+            receipt = Receipt(
+                "futures", "rule", name, instance, (), (), day, previous, inputs["cutoff"], "1"
+            )
+            wrong = {
+                "selector": "CFFEX.IF*2",
+                "instance": "other",
+                "day": day + timedelta(days=1),
+                "previous_day": previous - timedelta(days=1),
+                "cutoff": inputs["cutoff"] + timedelta(seconds=1),
+            }
+            return NormalNull("empty", replace(receipt, **{field: wrong[field]}))
+
+    inputs = FuturesInputs(("IF",), "Asia/Shanghai", "instance", instance="instance")
+    with pytest.raises(WeightStrategyError, match="receipt"):
+        inputs.prepare_snapshot(DAY, PREVIOUS, CUTOFF, selector, WrongReceipt(), {}, {})
+    assert not inputs.selector_history()
