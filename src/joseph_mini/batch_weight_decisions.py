@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -29,7 +29,7 @@ from joseph_mini.futures_host import (
     _read_selection_evidence,
     _record_selection_evidence,
 )
-from joseph_mini.weights import CONTRACT_DAY, WeightDecision
+from joseph_mini.weight_types import CONTRACT_DAY, WeightDecision
 
 if TYPE_CHECKING:
     from joseph_mini.daily_securities import SecurityMarket
@@ -298,3 +298,184 @@ def _weight_decisions(
             raise BatchError(f"duplicate decision view at {stamp}")
         views[stamp] = view
     return decision
+
+
+def _ordered_weight_days(
+    strategy: Any,
+    declaration: Any,
+    inputs: Any,
+    days: tuple[date, ...],
+    calendar: tuple[date, ...],
+    keep_views: bool = False,
+    selection_history: list[Any] | None = None,
+    verify_clock_grid: bool = True,
+    timers: Any = None,
+) -> Generator[datetime | tuple[list[WeightDecision], dict[datetime, Any]] | None, None, None]:
+    """Deliver each trading day's decisions to the settled-day engine in session order.
+
+    With ``timers``, the strategy decides only at its fired timer boundaries, each over the
+    view as of the fire time, instead of at every clock event.
+    """
+    from contextlib import closing
+    from itertools import chain
+
+    from joseph_dal.preflight import PreflightResult
+
+    from joseph_mini import batch as batch_module
+
+    host: Any = batch_module
+
+    clock = declaration.clock
+    cells = inputs.strategy_cells[clock]
+    admitted = inputs.admitted.get(clock)
+    shared = isinstance(strategy, host.FuturesHost)
+    verified_clock = None
+    history = None
+    window_clock_provenance: list[dict[str, Any]] = []
+    clock_request = getattr(strategy, "incremental_clock_request", None)
+    if (
+        clock_request is not None
+        and selection_history is None
+        and verify_clock_grid
+        and timers is None
+    ):
+        from joseph_mini._clock_admission import _admit_incremental_clock
+
+        try:
+            request = clock_request()
+            if request is not None:
+                grid, fields = request
+                if set(grid) != cells:
+                    raise ValueError("incremental clock grid must cover all declared clock cells")
+                if admitted is None:
+                    window = inputs.windows[clock]
+                    revisions = []
+                    for day in sorted({cell.day for cell in cells}, key=str):
+                        provider, result = window.select(
+                            {cell for cell in cells if cell.day == day}
+                        )
+                        revisions.extend(result.revisions)
+                        window_clock_provenance.append(
+                            host._window_provenance(clock, provider, result, window)
+                        )
+                    admitted = PreflightResult(
+                        host._coalesce_scoped_revisions(revisions), [], {"revisions": []}
+                    )
+                from joseph_dal import verify as dal_verify
+
+                covers = getattr(dal_verify, "replay_verification_covers", None)
+                keep_history = (
+                    set(inputs.strategy_cells) == {clock}
+                    and covers is not None
+                    and covers(scoped.revision for scoped in admitted.revisions)
+                )
+                proof = _admit_incremental_clock(
+                    clock, admitted, grid, fields, keep_history=keep_history
+                )
+                verified_clock, history = proof.capability, proof.history
+                if history is not None and window_clock_provenance:
+                    inputs.provenance.extend(window_clock_provenance)
+                del request, grid
+        except (TypeError, ValueError) as exc:
+            raise host.BatchError(f"incremental clock admission failed: {exc}") from exc
+    if history is not None:
+        for day in days:
+            first_day = host._window_days(day, calendar, declaration.lookback_sessions)[0]
+            start, _ = history.window(first_day, day)
+            first_index, stop = history.window(day, day)
+            yield history.timestamps[first_index] if first_index < stop else None
+            day_decisions: list[WeightDecision] = []
+            day_views: dict[datetime, Any] = {}
+            view = None
+            try:
+                for index in range(first_index, stop):
+                    stamp = history.timestamps[index]
+                    if (
+                        index > first_index
+                        and history.timestamps[index - 1] == stamp
+                        and (shared or host._has_selector_evidence(strategy))
+                    ):
+                        continue
+                    view = host._decision_view(history.view(clock, stamp, start, stop, day))
+                    recorded = len(getattr(strategy, "decisions", ()))
+                    decision = host._call_weight_decision(strategy, stamp, view)
+                    evidence_hook = getattr(strategy, "selection_evidence", None)
+                    if callable(evidence_hook):
+                        inputs.selector_evidence[stamp] = host._read_selection_evidence(
+                            strategy, stamp, view
+                        )
+                        host._record_selection_evidence(
+                            strategy, recorded, inputs.selector_evidence[stamp]
+                        )
+                    if keep_views:
+                        if stamp in day_views:
+                            raise host.BatchError(f"duplicate decision view at {stamp}")
+                        day_views[stamp] = view
+                    day_decisions.append(decision)
+            except BaseException:
+                day_views.clear()
+                view = None
+                raise
+            view = None
+            yield day_decisions, day_views
+        return
+
+    cache: dict[date, Any] = {}
+    for day in days:
+        decisions: list[WeightDecision] = []
+        day_views = {}
+        with closing(stream := host._weight_events(inputs, clock, host._cells_on(cells, (day,)))):
+            day_events = (
+                (stamp, row)
+                for stamp, row in stream
+                if host._trading_day(row.get("day"), clock) == day
+            )
+            first = next(day_events, None)
+            yield first[0] if first is not None else None
+            try:
+                if timers is not None:
+                    rows = [row for _, row in chain((first,) if first else (), day_events)]
+                    decisions, timer_views = timers.day(
+                        day,
+                        rows,
+                        lambda at, day=day: host._weight_view(
+                            inputs, declaration, day, calendar, at, cache, verified_clock
+                        ),
+                    )
+                    if keep_views:
+                        day_views.update(timer_views)
+                clock_events = (
+                    chain((first,) if first is not None else (), day_events)
+                    if timers is None
+                    else ()
+                )
+                for stamp, row in clock_events:
+                    if shared:
+                        known = host._instant(row.get("known_at"))
+                        observed = host._instant(row.get("timestamp"))
+                        if observed is None or observed > stamp or known is None or known > stamp:
+                            raise host.BatchError(f"invalid admitted clock event on {day}")
+                    if (
+                        (shared or host._has_selector_evidence(strategy))
+                        and decisions
+                        and decisions[-1].as_of == stamp
+                    ):
+                        continue
+                    decisions.append(
+                        host._weight_decisions(
+                            strategy,
+                            declaration,
+                            inputs,
+                            day,
+                            calendar,
+                            stamp,
+                            cache,
+                            clock if shared else verified_clock,
+                            day_views if keep_views else None,
+                            selection_history,
+                        )
+                    )
+            except BaseException:
+                day_views.clear()
+                raise
+        yield decisions, day_views

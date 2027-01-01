@@ -3,9 +3,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from joseph_mini.daily_securities import index_daily_rows, normalize_daily_rows
-from joseph_mini.portfolio import EpisodeSizing
-from joseph_mini.weights import WeightReplay, WeightStrategyError
+from joseph_mini.daily_securities import index_daily_rows, normalize_daily_rows, plan_security_day
+from joseph_mini.weight_types import WeightStrategyError
 
 DAY = date(2024, 1, 2)
 STAMP = "2024-01-02T15:00:00+08:00"
@@ -40,16 +39,27 @@ def test_index_is_read_only_and_not_fabricated():
     indexed = index_daily_rows(
         rows, (DAY,), (INDEX, ETF), {}, False, frozenset({INDEX}), ZoneInfo("Asia/Shanghai")
     )
-    replay = WeightReplay((ETF,), "Asia/Shanghai", EpisodeSizing(1), 1, "test", None)
-    plan = replay.plan_security_day(
-        DAY, indexed[DAY].values(), [(ETF, 1.0)], (), lot_size=1, auxiliary={INDEX}
+    plan = plan_security_day(
+        DAY,
+        indexed[DAY].values(),
+        [(ETF, 1.0)],
+        (),
+        zone=ZoneInfo("Asia/Shanghai"),
+        lot_size=1,
+        auxiliary={INDEX},
     )
     assert set(plan.bars[0]) == {ETF}
     assert plan.settlement_price == {ETF: 100.0}
     assert plan.opportunities
     with pytest.raises(WeightStrategyError, match="invalid funded target"):
-        replay.plan_security_day(
-            DAY, indexed[DAY].values(), [(INDEX, 1.0)], (), lot_size=1, auxiliary={INDEX}
+        plan_security_day(
+            DAY,
+            indexed[DAY].values(),
+            [(INDEX, 1.0)],
+            (),
+            zone=ZoneInfo("Asia/Shanghai"),
+            lot_size=1,
+            auxiliary={INDEX},
         )
 
 
@@ -59,9 +69,10 @@ def test_index_is_read_only_and_not_fabricated():
 def test_index_or_unknown_identity_not_admitted_for_trading(candidate):
     with pytest.raises(ValueError):
         normalize([candidate], (INDEX,))
-    replay = WeightReplay((INDEX,), "Asia/Shanghai", EpisodeSizing(1), 1, "test", None)
     with pytest.raises(WeightStrategyError):
-        replay.plan_security_day(DAY, [candidate], [(INDEX, 1.0)], (), lot_size=1)
+        plan_security_day(
+            DAY, [candidate], [(INDEX, 1.0)], (), zone=ZoneInfo("Asia/Shanghai"), lot_size=1
+        )
 
 
 def test_contradictory_tradability_is_rejected():

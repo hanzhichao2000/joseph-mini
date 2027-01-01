@@ -971,8 +971,7 @@ def test_manifest_selector_uses_t1_daily_bars_without_observation(tmp_path, monk
     from joseph_dal.universe_filter import DataError, NormalNull, Resolved, activate_filters
 
     from joseph_mini.batch_weight_replay import _admit_selector_inputs, _resolve_snapshot
-    from joseph_mini.portfolio import EpisodeSizing
-    from joseph_mini.weights import WeightReplay
+    from joseph_mini.futures_inputs import FuturesInputs
 
     state, days = _selector_bundle(tmp_path)
     plugins = activate_filters(["futures"])
@@ -1086,9 +1085,7 @@ def test_manifest_selector_uses_t1_daily_bars_without_observation(tmp_path, monk
         provenance=[],
     )
     assert null_options["min_open_interest"] == 100000
-    null_replay = WeightReplay(
-        ("CFFEX.IF",), "Asia/Shanghai", EpisodeSizing(1.0), 1.0, "s1", None, instance="s1"
-    )
+    null_replay = FuturesInputs(("CFFEX.IF",), "Asia/Shanghai", "s1", instance="s1")
     null_snapshot = _resolve_snapshot(
         null_replay,
         formal_day,
@@ -1120,9 +1117,7 @@ def test_manifest_selector_uses_t1_daily_bars_without_observation(tmp_path, monk
     )
     with pytest.raises(BatchError, match="forced daily input gap|Universe data error"):
         _resolve_snapshot(
-            WeightReplay(
-                ("CFFEX.IF",), "Asia/Shanghai", EpisodeSizing(1.0), 1.0, "s2", None, instance="s2"
-            ),
+            FuturesInputs(("CFFEX.IF",), "Asia/Shanghai", "s2", instance="s2"),
             formal_day,
             previous_day,
             cutoff,

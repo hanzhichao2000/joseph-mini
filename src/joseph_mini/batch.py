@@ -55,6 +55,7 @@ from joseph_mini.as_of import (
 )
 from joseph_mini.batch_admission import (
     AdmissionState,
+    _merge_source_counters,
     resolve_authority_context,
 )
 from joseph_mini.batch_admission import (
@@ -118,14 +119,15 @@ from joseph_mini.batch_timers import (
     validate_timer_strategy,
 )
 from joseph_mini.batch_universe import (
+    bind_minute_clock,
+    framework_minute_interval,
+    minute_interval_warning,
+)
+from joseph_mini.batch_universe import (
     fixed_catalog_products as _fixed_catalog_products,
 )
 from joseph_mini.batch_universe import (
     framework_cells as _framework_cells,
-)
-from joseph_mini.batch_universe import (
-    framework_minute_interval,
-    minute_interval_warning,
 )
 from joseph_mini.batch_universe import (
     future_bar_minute_cells as _future_bar_minute_cells,
@@ -152,6 +154,9 @@ from joseph_mini.batch_weight_decisions import (
 )
 from joseph_mini.batch_weight_decisions import (
     _decision_view as _decision_view,  # noqa: PLC0414
+)
+from joseph_mini.batch_weight_decisions import (
+    _ordered_weight_days as _ordered_weight_days,  # noqa: PLC0414
 )
 from joseph_mini.batch_weight_replay import (
     SelectorPrepareError,
@@ -204,13 +209,11 @@ from joseph_mini.portfolio import (
 )
 from joseph_mini.result_ownership import ReplaySource
 from joseph_mini.runtime import RuntimeContext, bootstrap_context
+from joseph_mini.settlement_quality import enter_settlement_reads
 from joseph_mini.trading.day_engine import CostInputs, DayResult
 from joseph_mini.trading.models import Position
-from joseph_mini.weights import (
+from joseph_mini.weight_types import (
     CONTRACT_DAY,
-)
-from joseph_mini.weights import (
-    _ordered_weight_days as _ordered_weight_days,  # noqa: PLC0414
 )
 
 CALENDAR = TRADING_CALENDAR
@@ -1241,6 +1244,7 @@ def _plan(
         days = _calendar_days(
             events, expiry_schedule if last > end or session_clock else timer_calendar
         )
+    admission_cache.calendar_sessions = set(days)
     if timer_calendar is not None and (last > end or session_clock):
         timer_calendar.update(expiry_schedule)
     sessions = sorted(day for day in days if start <= day <= end)
@@ -1282,52 +1286,6 @@ def _dynamic_observation_instance(instance: _PlannedStrategy) -> bool:
         and not _has_selector_evidence(instance.strategy)
         and any(map(_is_selector, _instruments(instance.strategy)))
     )
-
-
-def _merge_source_counters(summaries: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
-    total: dict[str, Any] = {
-        "attempts": 0,
-        "by_outcome": {"ok": 0, "failed": 0},
-        "by_endpoint": {},
-        "pages": 0,
-        "retries": 0,
-        "initial": 0,
-        "batch_sizes": {"min": 0, "max": 0, "sum": 0},
-        "live_client_constructions": 0,
-        "dispatches": 0,
-        "observed_dispatches": 0,
-        "measured": True,
-    }
-    minimums: list[int] = []
-    measured_all = True
-    for summary in summaries:
-        measured_all = measured_all and bool(summary.get("measured", True))
-        for key in (
-            "attempts",
-            "pages",
-            "retries",
-            "initial",
-            "live_client_constructions",
-            "dispatches",
-            "observed_dispatches",
-        ):
-            total[key] += int(summary.get(key, 0))
-        outcome = summary.get("by_outcome") or {}
-        total["by_outcome"]["ok"] += int(outcome.get("ok", 0))
-        total["by_outcome"]["failed"] += int(outcome.get("failed", 0))
-        for endpoint, count in (summary.get("by_endpoint") or {}).items():
-            by_endpoint = total["by_endpoint"]
-            by_endpoint[endpoint] = by_endpoint.get(endpoint, 0) + int(count)
-        sizes = summary.get("batch_sizes") or {}
-        total["batch_sizes"]["sum"] += int(sizes.get("sum", 0))
-        if int(summary.get("attempts", 0)) > 0:
-            minimums.append(int(sizes.get("min", 0)))
-        maximum = int(sizes.get("max", 0))
-        total["batch_sizes"]["max"] = max(total["batch_sizes"]["max"], maximum)
-    if minimums:
-        total["batch_sizes"]["min"] = min(minimums)
-    total["measured"] = measured_all and total["observed_dispatches"] == total["dispatches"]
-    return total
 
 
 class _RequiredMarginFieldError(BatchError):
@@ -1964,6 +1922,7 @@ def _run_batch(
         _tracker["in_admission"] = True
     report(progress, "planning")
     with TemporaryDirectory(prefix="joseph-batch-") as temp, ExitStack() as replay_scope:
+        enter_settlement_reads(replay_scope, config)
         pinned_work = Path(temp) / "pinned"
         if config.dal.revisions.get(CALENDAR):
             _prepare_pinned_calendar(
@@ -2076,6 +2035,21 @@ def _run_batch(
                             f"{', '.join(map(safe, missing))} for strategy {safe(klass)}"
                         ) from None
                     products, sessions, history = planning_scope(strategy, security, config)
+                    if uses_selector:
+                        bind_minute_clock(
+                            config,
+                            strategy,
+                            declaration,
+                            strategy_cells,
+                            demands,
+                            history,
+                            instance_id=config.strategies[len(instances)].id,
+                            state=admission_cache,
+                            universe_plugins=universe_plugins,
+                            expiry_schedule=expiry_schedule,
+                            work_dir=Path(temp) / "bind-clock" / str(len(instances)),
+                            provenance=planning,
+                        )
                     if settings.timing == "next_open":
                         _, clock_admission = admission_cache.admit_cached(
                             declaration.clock,
@@ -2195,7 +2169,12 @@ def _run_batch(
                                 continue
                             if (
                                 uses_selector
-                                and config.dal.manifest is not None
+                                and (
+                                    config.dal.manifest is not None
+                                    or admission_cache.minute_bindings.get(
+                                        config.strategies[len(instances)].id
+                                    )
+                                )
                                 and cell.capability_id == CONTRACT_DAY
                                 and cell.day is not None
                             ):
@@ -2521,6 +2500,7 @@ def _run_batch(
                     )
                     if not (daily_open or daily_close or instance.security is not None)
                     and config.dal.manifest is None
+                    and not admission_cache.minute_bindings.get(config.strategies[index].id)
                     else set()
                 )
                 if minute_cells:

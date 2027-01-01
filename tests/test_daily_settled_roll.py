@@ -310,20 +310,21 @@ def test_receipt_binding_rejects_missing_and_ambiguous_snapshots():
 
     from test_composite_multiselector import DAY, STAMP, prepared
 
-    from joseph_mini.weights import WeightStrategyError, _Context
+    from joseph_mini.futures_targets import TargetContext
+    from joseph_mini.weight_types import WeightStrategyError
 
     replay = prepared({"CFFEX.IF*1": OLD, "CFFEX.IF@1": OLD})
-    replay.settled_open = True
-    context = _Context(replay, DAY, STAMP, replay._daily_snapshots[DAY], {})
+    replay.inputs.settled_open = True
+    context = TargetContext(replay.inputs, DAY, STAMP, replay.inputs._daily_snapshots[DAY], {})
     with pytest.raises(WeightStrategyError, match="ambiguous selection evidence"):
         context.snapshot_for_target("IF", OLD, STAMP)
     with pytest.raises(WeightStrategyError, match="missing or ambiguous selection evidence"):
         context.snapshot_for_target("IF", NEW, STAMP)
-    del replay._selector_snapshots[(DAY, "CFFEX.IF@1")]
+    del replay.inputs._selector_snapshots[(DAY, "CFFEX.IF@1")]
     key = (DAY, "CFFEX.IF*1")
-    replay._selector_snapshots[key] = replace(
-        replay._selector_snapshots[key],
-        cutoff=replay._selector_snapshots[key].cutoff - timedelta(minutes=1),
+    replay.inputs._selector_snapshots[key] = replace(
+        replay.inputs._selector_snapshots[key],
+        cutoff=replay.inputs._selector_snapshots[key].cutoff - timedelta(minutes=1),
     )
     with pytest.raises(WeightStrategyError, match="invalid session"):
         context.snapshot_for_target("IF", OLD, STAMP)

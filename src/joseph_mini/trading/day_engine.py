@@ -77,6 +77,7 @@ __all__ = [
     "CostInputs",
     "CostRecord",
     "DayResult",
+    "ExpiryExitError",
     "IntradayContext",
     "ObservedFill",
     "OrderAction",
@@ -104,6 +105,10 @@ class CostRecord(Protocol):
 
     @property
     def multiplier(self) -> float: ...
+
+
+class ExpiryExitError(ValueError):
+    """A known expiry would leave the next session with an ineligible position."""
 
 
 class CostInputs(Protocol):
@@ -2357,6 +2362,38 @@ class TradingDayEngine:
             return frozenset(open_symbols())
         return frozenset(symbol for symbol in self._symbols if self._owner.has_open_order(symbol))
 
+    def _check_expiry_exits(self, day: date, next_day: date) -> None:
+        """Reject an impossible exit before the opening feed can generate reports.
+
+        Only the current opening proof and orders already working are visible here.
+        A full close order is necessary, not a guarantee of execution. Keep the
+        post-fill admission check for any actual outstanding quantities.
+        """
+        maturity_at_open = getattr(self._cost_inputs, "maturity_at_open", None)
+        if not callable(maturity_at_open):
+            return
+        for position in self._positions.get_all_positions():
+            symbol = position.symbol
+            if maturity_at_open(day, symbol) >= next_day:
+                continue
+            working = getattr(self._owner, "working_orders", None)
+            orders = working() if callable(working) else ()
+            cancelling = getattr(self._owner, "pending_cancellations", None)
+            pending = cancelling() if callable(cancelling) else ()
+            side = "SELL" if position.direction == "LONG" else "BUY"
+            closing = sum(
+                order.quantity - order.filled_quantity
+                for order in orders
+                if order.symbol == symbol
+                and order.side == side
+                and order.offset in ("CLOSE", "CLOSE_YESTERDAY")
+                and order.order_id not in pending
+            )
+            if closing < position.quantity:
+                raise ExpiryExitError(
+                    f"incomplete expiry exit for {symbol} on {day} before {next_day}"
+                )
+
     def replay_target_day(
         self,
         *,
@@ -2599,6 +2636,8 @@ class TradingDayEngine:
                 self._settlement_timestamp is not None and funding_at <= self._settlement_timestamp
             ):
                 raise ValueError("session funding must precede trading and follow prior settlement")
+        if admission_day is not None:
+            self._check_expiry_exits(trading_date, admission_day)
         positions = deepcopy(self._positions)
         positions.reset_daily_pnl()
         if self._ledger is None:

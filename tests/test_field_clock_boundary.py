@@ -4,7 +4,8 @@ import pytest
 
 from joseph_mini.as_of import AsOfView, _instant, _ParsedRow
 from joseph_mini.batch import _decision_view
-from joseph_mini.weights import WeightReplay, WeightStrategyError
+from joseph_mini.futures_inputs import FuturesInputs
+from joseph_mini.weight_types import WeightStrategyError
 
 DAY = date(2025, 1, 2)
 EARLY = datetime.fromisoformat("2025-01-02T09:00:00+00:00")
@@ -104,7 +105,7 @@ def test_contract_day_identity_validation(symbol, product, subject, valid):
 
 @pytest.mark.parametrize("availability", [None, {}, {"settle": None}])
 def test_missing_settlement_clock_never_uses_close(availability):
-    replay = object.__new__(WeightReplay)
+    replay = object.__new__(FuturesInputs)
     row = {
         "symbol": "X",
         "known_at": EARLY,
@@ -119,18 +120,18 @@ def test_missing_settlement_clock_never_uses_close(availability):
 
 @pytest.mark.parametrize("availability", [{}, {"open_interest": None}])
 def test_missing_open_interest_clock_is_not_zero_or_known(availability):
-    replay = object.__new__(WeightReplay)
+    replay = object.__new__(FuturesInputs)
     row = {"known_at": EARLY, "timestamp": EARLY, "open_interest": 0, "availability": availability}
     assert replay._field_clock(row, "open_interest") is None
 
 
 def test_absent_availability_retains_row_clock_fallback():
-    replay = object.__new__(WeightReplay)
+    replay = object.__new__(FuturesInputs)
     assert replay._field_clock({"known_at": EARLY}, "multiplier") == EARLY
 
 
 def test_field_clocks_are_independent():
-    replay = object.__new__(WeightReplay)
+    replay = object.__new__(FuturesInputs)
     row = {"known_at": EARLY, "availability": {"multiplier": EARLY, "margin_rate": LATE}}
     assert replay._field_clock(row, "multiplier") == EARLY
     assert replay._field_clock(row, "margin_rate") == LATE

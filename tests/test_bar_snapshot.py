@@ -1,18 +1,12 @@
 from datetime import UTC, date, datetime
+from zoneinfo import ZoneInfo
 
-from joseph_mini.portfolio import EpisodeSizing
-from joseph_mini.weights import WeightReplay
+from joseph_mini.daily_securities import plan_security_day
+from joseph_mini.futures_inputs import FuturesInputs
 
 
 def replay_and_row():
-    replay = WeightReplay(
-        ("IF",),
-        "UTC",
-        EpisodeSizing(1),
-        1,
-        "fixture",
-        None,
-    )
+    replay = FuturesInputs(("IF",), "UTC", "fixture")
     row = {
         "day": "2025-01-02",
         "timestamp": "2025-01-02T09:00:00+00:00",
@@ -40,7 +34,7 @@ def test_bar_snapshot_nested_values_are_isolated_both_ways():
 
 
 def test_scalar_bar_snapshot_does_not_deepcopy(monkeypatch):
-    from joseph_mini import weights
+    from joseph_mini import futures_inputs
 
     replay, row = replay_and_row()
     row.update(
@@ -53,13 +47,13 @@ def test_scalar_bar_snapshot_does_not_deepcopy(monkeypatch):
         }
     )
     calls = []
-    original = weights.deepcopy
+    original = futures_inputs.deepcopy
 
     def counted(value, *args):
         calls.append(value)
         return original(value, *args)
 
-    monkeypatch.setattr(weights, "deepcopy", counted)
+    monkeypatch.setattr(futures_inputs, "deepcopy", counted)
     replay.load_bars([row])
     assert calls == []
     assert replay._bar_snapshots[date(2025, 1, 2)][0][1] == row
@@ -84,10 +78,9 @@ def security_row(symbol, *, close=10.0, tradable=True, **overrides):
 
 
 def test_security_day_plan_carries_engine_inputs_and_isolates_rows():
-    replay, _ = replay_and_row()
     row = security_row("NYSE_ARCA.SPY", dividend=0.5, payment="2025-01-06", split=2.0)
-    plan = replay.plan_security_day(
-        date(2025, 1, 2), [row], [("NYSE_ARCA.SPY", 0.75)], (), lot_size=10
+    plan = plan_security_day(
+        date(2025, 1, 2), [row], [("NYSE_ARCA.SPY", 0.75)], (), zone=ZoneInfo("UTC"), lot_size=10
     )
     row["dividend"] = 9.0
     assert plan.lot_size == 10
@@ -105,16 +98,16 @@ def test_security_day_plan_carries_engine_inputs_and_isolates_rows():
 
 
 def test_security_day_suspension_skips_basket_but_retains_mark_and_actions():
-    replay, _ = replay_and_row()
     rows = [
         security_row("NYSE_ARCA.SPY", tradable=False, dividend=0.5, payment="2025-01-06"),
         security_row("NYSE_ARCA.QQQ", close=20),
     ]
-    plan = replay.plan_security_day(
+    plan = plan_security_day(
         date(2025, 1, 2),
         rows,
         [("NYSE_ARCA.SPY", 0.5), ("NYSE_ARCA.QQQ", 0.5)],
         (),
+        zone=ZoneInfo("UTC"),
         lot_size=1,
     )
     assert plan.suspended == ("NYSE_ARCA.SPY",)
@@ -129,31 +122,33 @@ def test_security_day_rejects_missing_target_or_held_price_and_invalid_lot():
 
     import pytest
 
-    replay, _ = replay_and_row()
     row = security_row("NYSE_ARCA.SPY")
     with pytest.raises(ValueError, match="NYSE_ARCA.QQQ"):
-        replay.plan_security_day(date(2025, 1, 2), [row], [("NYSE_ARCA.QQQ", 1)], (), lot_size=1)
+        plan_security_day(
+            date(2025, 1, 2), [row], [("NYSE_ARCA.QQQ", 1)], (), zone=ZoneInfo("UTC"), lot_size=1
+        )
     with pytest.raises(ValueError, match="NYSE_ARCA.QQQ"):
-        replay.plan_security_day(
+        plan_security_day(
             date(2025, 1, 2),
             [row],
             None,
             (SimpleNamespace(symbol="NYSE_ARCA.QQQ", quantity=1),),
+            zone=ZoneInfo("UTC"),
             lot_size=1,
         )
     with pytest.raises(ValueError, match="lot"):
-        replay.plan_security_day(date(2025, 1, 2), [row], None, (), lot_size=0)
+        plan_security_day(date(2025, 1, 2), [row], None, (), zone=ZoneInfo("UTC"), lot_size=0)
 
 
 def test_security_day_inputs_size_whole_lots_from_supplied_funding():
     from joseph_mini.trading.sizing import SizingTarget, WholeLots
 
-    replay, _ = replay_and_row()
-    plan = replay.plan_security_day(
+    plan = plan_security_day(
         date(2025, 1, 2),
         [security_row("NYSE_ARCA.SPY", close=12)],
         [("NYSE_ARCA.SPY", 1.0)],
         (),
+        zone=ZoneInfo("UTC"),
         lot_size=10,
     )
     quantities = WholeLots().size(
@@ -168,11 +163,16 @@ def test_security_day_inputs_size_whole_lots_from_supplied_funding():
 
 
 def test_security_day_idle_and_auxiliary_have_no_trading_opportunities():
-    replay, _ = replay_and_row()
     rows = [security_row("NYSE_ARCA.SPY"), security_row("NYSE_ARCA.QQQ", split=2)]
     rows[1].pop("round_up")
-    plan = replay.plan_security_day(
-        date(2025, 1, 2), rows, None, (), lot_size=1, auxiliary={"NYSE_ARCA.QQQ"}
+    plan = plan_security_day(
+        date(2025, 1, 2),
+        rows,
+        None,
+        (),
+        zone=ZoneInfo("UTC"),
+        lot_size=1,
+        auxiliary={"NYSE_ARCA.QQQ"},
     )
     assert plan.opportunities == []
     assert set(plan.settlement_price) == {"NYSE_ARCA.SPY"}
@@ -182,7 +182,6 @@ def test_security_day_idle_and_auxiliary_have_no_trading_opportunities():
 def test_security_day_rejects_invalid_observations_and_unavailable_marks():
     import pytest
 
-    replay, _ = replay_and_row()
     for overrides in (
         {"close": 0},
         {"close": None, "tradable": False},
@@ -192,11 +191,12 @@ def test_security_day_rejects_invalid_observations_and_unavailable_marks():
         {"dividend": 1, "payment": None},
     ):
         with pytest.raises(ValueError):
-            replay.plan_security_day(
+            plan_security_day(
                 date(2025, 1, 2),
                 [security_row("NYSE_ARCA.SPY", **overrides)],
                 [("NYSE_ARCA.SPY", 1)],
                 (),
+                zone=ZoneInfo("UTC"),
                 lot_size=1,
             )
 
@@ -206,10 +206,9 @@ def test_security_day_suspended_holding_skips_exit_and_invalid_targets_fail():
 
     import pytest
 
-    replay, _ = replay_and_row()
     row = security_row("NYSE_ARCA.SPY", tradable=False)
     held = (SimpleNamespace(symbol="NYSE_ARCA.SPY", quantity=10),)
-    plan = replay.plan_security_day(date(2025, 1, 2), [row], [], held, lot_size=1)
+    plan = plan_security_day(date(2025, 1, 2), [row], [], held, zone=ZoneInfo("UTC"), lot_size=1)
     assert plan.suspended == ("NYSE_ARCA.SPY",)
     assert not plan.opportunities
     for weights in (
@@ -218,17 +217,18 @@ def test_security_day_suspended_holding_skips_exit_and_invalid_targets_fail():
         [("NYSE_ARCA.SPY", 1.1)],
     ):
         with pytest.raises(ValueError, match="funded target"):
-            replay.plan_security_day(date(2025, 1, 2), [row], weights, (), lot_size=1)
+            plan_security_day(
+                date(2025, 1, 2), [row], weights, (), zone=ZoneInfo("UTC"), lot_size=1
+            )
 
 
 def test_security_day_preserves_skipped_decision_targets_for_result_collection():
     from types import SimpleNamespace
 
-    replay, _ = replay_and_row()
     rows = [security_row("NYSE_ARCA.SPY", tradable=False), security_row("NYSE_ARCA.QQQ")]
     held = (SimpleNamespace(symbol="NYSE_ARCA.SPY", quantity=10),)
-    plan = replay.plan_security_day(
-        date(2025, 1, 2), rows, [("NYSE_ARCA.QQQ", 0.5)], held, lot_size=1
+    plan = plan_security_day(
+        date(2025, 1, 2), rows, [("NYSE_ARCA.QQQ", 0.5)], held, zone=ZoneInfo("UTC"), lot_size=1
     )
     assert plan.suspended == ("NYSE_ARCA.SPY",)
     assert not plan.opportunities

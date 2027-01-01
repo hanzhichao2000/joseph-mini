@@ -92,7 +92,7 @@ src/joseph_mini/trading/settlement.py
 src/joseph_mini/trading/simulator.py
 src/joseph_mini/trading/sizing.py
 src/joseph_mini/trading/target_execution.py
-src/joseph_mini/weights.py
+src/joseph_mini/weight_types.py
 tests/as_of_fixture.py
 tests/canonical_fixture.py
 tests/as_of_reference.py
@@ -357,3 +357,10 @@ tests/test_legacy_execution_binding.py
 src/joseph_mini/experimental/report_emit.py
 src/joseph_mini/experimental/report_generator.py
 tests/test_experimental_report_generator.py
+src/joseph_mini/futures_inputs.py
+src/joseph_mini/futures_plan.py
+src/joseph_mini/futures_targets.py
+src/joseph_mini/settlement_quality.py
+tests/test_expired_position.py
+tests/test_settlement_quality.py
+tests/test_universe_binding.py

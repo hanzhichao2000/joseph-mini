@@ -6,8 +6,10 @@ import pytest
 from gateway_stub import gateway_engine
 from test_trading_day_engine import SYMBOL, fee_day
 
+from joseph_mini.futures_inputs import FuturesInputs
+from joseph_mini.futures_plan import FuturesDayPlanner
 from joseph_mini.futures_terms import FuturesTerms
-from joseph_mini.weights import WeightReplay, WeightStrategyError
+from joseph_mini.weight_types import WeightStrategyError
 
 D = date(2025, 1, 2)
 E = date(2025, 1, 3)
@@ -74,24 +76,21 @@ def test_held_contract_and_session_multiplier(account, rates):
         [t, ot, nt | {"fixed_per_lot": 0}],
         account,
     )
-    replay = WeightReplay(
-        ("CFFEX.IF",),
-        "Asia/Shanghai",
+    replay = FuturesDayPlanner(
+        FuturesInputs(
+            ("CFFEX.IF",), "Asia/Shanghai", "sample", margin_class=account, futures_terms=book
+        ),
         None,
-        1,
-        "sample",
         None,
-        margin_class=account,
-        futures_terms=book,
     )
-    assert tuple(replay._margin_rates(D, SYMBOL, STAMP)) == rates
-    assert replay._economic_field(D, SYMBOL, "multiplier", STAMP) == 10
-    assert replay._economic_field(E, SYMBOL, "multiplier", STAMP) == 12
+    assert tuple(replay.inputs._margin_rates(D, SYMBOL, STAMP)) == rates
+    assert replay.inputs._economic_field(D, SYMBOL, "multiplier", STAMP) == 10
+    assert replay.inputs._economic_field(E, SYMBOL, "multiplier", STAMP) == 12
     assert book.cost(NEW, E, STAMP).multiplier == 20
     assert book.cost(NEW, E, STAMP).fixed_per_lot == 0
     assert book.cost(SYMBOL, E, STAMP).fixed_per_lot == 1
     with pytest.raises(WeightStrategyError, match="IF2503"):
-        replay._economic_field(E + timedelta(days=1), SYMBOL, "multiplier", STAMP)
+        replay.inputs._economic_field(E + timedelta(days=1), SYMBOL, "multiplier", STAMP)
 
 
 @candidate
@@ -177,7 +176,7 @@ def test_fill_margin_uses_fill_cutoff_before_later_revision(timing):
     from types import SimpleNamespace
     from zoneinfo import ZoneInfo
 
-    from joseph_mini.weights import CONTRACT_BARS, CONTRACT_DAY, WeightDecision
+    from joseph_mini.weight_types import CONTRACT_BARS, CONTRACT_DAY, WeightDecision
 
     day = date(2025, 1, 2)
     zone = ZoneInfo("Asia/Shanghai")
@@ -212,8 +211,10 @@ def test_fill_margin_uses_fill_cutoff_before_later_revision(timing):
         )
 
     builder = SimpleNamespace(decision_timing=timing)
-    replay = WeightReplay(
-        ("CFFEX.IF",), "Asia/Shanghai", None, 1, "sample", builder, futures_terms=RevisionTerms()
+    replay = FuturesDayPlanner(
+        FuturesInputs(("CFFEX.IF",), "Asia/Shanghai", "sample", futures_terms=RevisionTerms()),
+        None,
+        builder,
     )
     bar_rows = []
     for hour, minute in ((9, 35), (15, 0)):
@@ -225,7 +226,7 @@ def test_fill_margin_uses_fill_cutoff_before_later_revision(timing):
                 "subject": "IF",
                 "timestamp": ts,
                 "bar_timestamp": ts,
-                "interval": replay.bar_interval,
+                "interval": replay.inputs.bar_interval,
                 "open": 3000.0,
                 "high": 3001.0,
                 "low": 2999.0,
@@ -242,9 +243,9 @@ def test_fill_margin_uses_fill_cutoff_before_later_revision(timing):
             "known_at": stamp(14, 0),
         }
     ]
-    bar_inputs = replay.load({CONTRACT_BARS: bar_rows, CONTRACT_DAY: daily_rows}, [day])
-    replay.retain_bar_window(day, 0, [day], bar_inputs)
-    replay.prepare_snapshot(
+    bar_inputs = replay.inputs.load({CONTRACT_BARS: bar_rows, CONTRACT_DAY: daily_rows}, [day])
+    replay.inputs.retain_bar_window(day, 0, [day], bar_inputs)
+    replay.inputs.prepare_snapshot(
         day,
         date(2024, 12, 31),
         datetime(2025, 1, 2, 0, 55, tzinfo=UTC),

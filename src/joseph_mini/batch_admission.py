@@ -66,6 +66,7 @@ from joseph_mini.capabilities import (
 from joseph_mini.capabilities import (
     capability_descriptor as descriptor,
 )
+from joseph_mini.weight_types import DailySnapshot
 
 _UNSET = object()
 
@@ -305,6 +306,9 @@ class AdmissionState:
     declared: dict[str, Any] = field(default_factory=dict)
     admitted_results: list[tuple[str, str, PreflightResult]] = field(default_factory=list)
     failed_source_counters: list[tuple[str | None, dict[str, Any]]] = field(default_factory=list)
+
+    calendar_sessions: set[date] = field(default_factory=set)
+    minute_bindings: dict[str, dict[date, DailySnapshot]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.declared:
@@ -952,7 +956,7 @@ def prepare_pinned_admissions(
         raise BatchError("start and end dates are required")
     declared: dict[str, set[CoverageCell]] = {}
     sessions: dict[str, set[CoverageCell]] = {}
-    for instance in instances:
+    for index, instance in enumerate(instances):
         for capability, cells in instance.demands.items():
             if capability in config.dal.revisions:
                 declared.setdefault(capability, set()).update(cells)
@@ -961,24 +965,40 @@ def prepare_pinned_admissions(
             days = tuple(getattr(strategy, "sessions", ()))
             history = (*getattr(strategy, "warmup_dates", ()), *days)
             previous = [history[history.index(day) - 1] for day in days if history.index(day) > 0]
+            bound = (
+                state.minute_bindings.get(config.strategies[index].id)
+                if state.minute_bindings
+                else None
+            )
             if FUTURE_CONTRACT_CATALOG in config.dal.revisions:
                 sessions.setdefault(FUTURE_CONTRACT_CATALOG, set()).update(
                     selector_catalog_cells(
                         strategy,
                         config,
                         universe_plugins,
-                        previous,
+                        history if bound else previous,
                         ignore_missing=True,
                     )
                 )
             if FUTURE_BAR_MINUTE in config.dal.revisions:
-                sessions.setdefault(FUTURE_BAR_MINUTE, set()).update(
-                    future_bar_minute_cells(
-                        strategy,
-                        days,
-                        interval=getattr(instance, "minute_interval", FUTURE_BAR_MINUTE_INTERVAL),
-                    )
-                )
+                optional = sessions.setdefault(FUTURE_BAR_MINUTE, set())
+                interval = getattr(instance, "minute_interval", FUTURE_BAR_MINUTE_INTERVAL)
+                if bound:
+                    # Only replay sessions can leave positions behind. Allow a later
+                    # exit without making the old leg a required signal or clock.
+                    earlier: set[str] = set()
+                    for day in sorted(days):
+                        snapshot = bound.get(day)
+                        current = snapshot.contract if snapshot else None
+                        optional.update(
+                            CoverageCell(FUTURE_BAR_MINUTE, day, symbol, interval)
+                            for symbol in earlier
+                            if symbol != current
+                        )
+                        if current is not None:
+                            earlier.add(current)
+                else:
+                    optional.update(future_bar_minute_cells(strategy, days, interval=interval))
     if EXECUTION_COSTS in config.dal.revisions:
         for instance in instances:
             declared.setdefault(EXECUTION_COSTS, set()).update(
@@ -1189,3 +1209,49 @@ def resolve_authority_context(
     except (DalHostError, ValueError, OSError, RuntimeError) as exc:
         detail = _admission_error_message(exc) if isinstance(exc, Exception) else str(exc)
         raise BatchError(f"invalid contract authority: {detail}") from exc
+
+
+def _merge_source_counters(summaries: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    total: dict[str, Any] = {
+        "attempts": 0,
+        "by_outcome": {"ok": 0, "failed": 0},
+        "by_endpoint": {},
+        "pages": 0,
+        "retries": 0,
+        "initial": 0,
+        "batch_sizes": {"min": 0, "max": 0, "sum": 0},
+        "live_client_constructions": 0,
+        "dispatches": 0,
+        "observed_dispatches": 0,
+        "measured": True,
+    }
+    minimums: list[int] = []
+    measured_all = True
+    for summary in summaries:
+        measured_all = measured_all and bool(summary.get("measured", True))
+        for key in (
+            "attempts",
+            "pages",
+            "retries",
+            "initial",
+            "live_client_constructions",
+            "dispatches",
+            "observed_dispatches",
+        ):
+            total[key] += int(summary.get(key, 0))
+        outcome = summary.get("by_outcome") or {}
+        total["by_outcome"]["ok"] += int(outcome.get("ok", 0))
+        total["by_outcome"]["failed"] += int(outcome.get("failed", 0))
+        for endpoint, count in (summary.get("by_endpoint") or {}).items():
+            by_endpoint = total["by_endpoint"]
+            by_endpoint[endpoint] = by_endpoint.get(endpoint, 0) + int(count)
+        sizes = summary.get("batch_sizes") or {}
+        total["batch_sizes"]["sum"] += int(sizes.get("sum", 0))
+        if int(summary.get("attempts", 0)) > 0:
+            minimums.append(int(sizes.get("min", 0)))
+        maximum = int(sizes.get("max", 0))
+        total["batch_sizes"]["max"] = max(total["batch_sizes"]["max"], maximum)
+    if minimums:
+        total["batch_sizes"]["min"] = min(minimums)
+    total["measured"] = measured_all and total["observed_dispatches"] == total["dispatches"]
+    return total

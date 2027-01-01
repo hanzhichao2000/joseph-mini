@@ -14,17 +14,19 @@ from test_fixed_composite import (
     _signals,
 )
 
-from joseph_mini.batch_weight_replay import WeightReplayPlanner
+from joseph_mini.batch_weight_replay import BatchDayPlanner
+from joseph_mini.futures_inputs import FuturesInputs
+from joseph_mini.futures_plan import FuturesDayPlanner
 from joseph_mini.portfolio import EpisodeSizing
-from joseph_mini.weights import WeightDecision, WeightReplay, WeightStrategyError
+from joseph_mini.weight_types import WeightDecision, WeightStrategyError
 
 
 def test_two_selectors_resolve_and_keep_one_account():
     replay = _replay()
-    replay.prepare_snapshot(
+    replay.inputs.prepare_snapshot(
         DAY, PREV, CUTOFF, "CFFEX.IF%1", _SelectorPlugin({"CFFEX.IF%1": "CFFEX.IF2502"}), {}, {}
     )
-    replay.prepare_snapshot(
+    replay.inputs.prepare_snapshot(
         DAY, PREV, CUTOFF, "CFFEX.IF%2", _SelectorPlugin({"CFFEX.IF%2": "CFFEX.IF2503"}), {}, {}
     )
     plan = replay.plan(
@@ -56,7 +58,7 @@ def test_two_selectors_resolve_and_keep_one_account():
 
 def test_snapshot_set_is_rolled_back_if_second_resolution_fails():
     replay = _replay()
-    planner = object.__new__(WeightReplayPlanner)
+    planner = object.__new__(BatchDayPlanner)
     planner.strategy = SimpleNamespace(
         primary_instrument="CFFEX.IF%1",
         additional_instruments=("CFFEX.IF%2",),
@@ -70,7 +72,7 @@ def test_snapshot_set_is_rolled_back_if_second_resolution_fails():
 
     def resolve_one(day, previous_day, cutoff, selector, catalogs):
         if selector.endswith("%2"):
-            replay.prepare_snapshot(
+            replay.inputs.prepare_snapshot(
                 day,
                 previous_day,
                 cutoff,
@@ -84,7 +86,7 @@ def test_snapshot_set_is_rolled_back_if_second_resolution_fails():
     planner._resolve_one = resolve_one
     with pytest.raises(WeightStrategyError, match="synthetic second selector failure"):
         planner.before_day(DAY, CUTOFF)
-    assert not replay._daily_snapshots and not replay._selector_snapshots
+    assert not replay.inputs._daily_snapshots and not replay.inputs._selector_snapshots
     assert not planner.current_snapshots and not planner.provenance
 
 
@@ -119,25 +121,21 @@ def test_explicit_duplicate_products_resolve_and_net(tmp_path, first, second, sa
         product="SHFE.rb",
         symbols=("SHFE.rb2502", "SHFE.rb2503"),
     )
-    replay = WeightReplay(
-        ("SHFE.rb",),
-        "Asia/Shanghai",
-        EpisodeSizing(3_000_000),
-        3_000_000,
-        "s1",
+    replay = FuturesDayPlanner(
+        FuturesInputs(("SHFE.rb",), "Asia/Shanghai", "s1", instance="s1"),
+        EpisodeSizing(3000000),
         CompositeWeightStrategy(),
-        instance="s1",
     )
     replay.allocation.share(1)
-    bars = replay.load(_shfe_data(), [DAY])
-    replay.retain_bar_window(DAY, 0, [DAY], bars)
+    bars = replay.inputs.load(_shfe_data(), [DAY])
+    replay.inputs.retain_bar_window(DAY, 0, [DAY], bars)
     for name in (first, second):
         inputs = (
             {"fixed_catalogs": catalogs}
             if "%" not in name and "*" not in name and "@" not in name
             else {}
         )
-        replay.prepare_snapshot(DAY, PREV, CUTOFF, name, plugin, inputs, {})
+        replay.inputs.prepare_snapshot(DAY, PREV, CUTOFF, name, plugin, inputs, {})
 
     plan = replay.plan(
         DAY,

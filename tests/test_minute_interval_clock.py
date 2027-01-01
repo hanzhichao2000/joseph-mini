@@ -16,8 +16,7 @@ from joseph_mini.batch_universe import (
     framework_minute_interval,
     minute_interval_warning,
 )
-from joseph_mini.portfolio import EpisodeSizing
-from joseph_mini.weights import WeightReplay
+from joseph_mini.futures_inputs import FuturesInputs
 
 DAYS = ("2025-01-02", "2025-01-03")
 CLOCKS = ("09:35", "15:00")
@@ -133,7 +132,7 @@ def test_one_minute_clock_runs_one_minute_execution_bars(tmp_path, build, capsys
     assert minute_intervals(result, "strategy-1") == [1]
     assert "minute_interval_mismatch" not in codes(result, "strategy-1")
     assert "minute_interval_mismatch" not in capsys.readouterr().err
-    replay = WeightReplay(("IF",), "UTC", EpisodeSizing(1), 1, "fixture", None, bar_interval=1)
+    replay = FuturesInputs(("IF",), "UTC", "fixture", bar_interval=1)
     day = date(2025, 1, 2)
     row = {**minute_rows(1)[0], "timestamp": "2025-01-02T09:35:00+00:00"}
     replay.retain_bar_window(day, 0, (day,), replay.load_bars([row]))
@@ -149,7 +148,7 @@ def test_five_minute_clocks_keep_the_registry_interval(tmp_path, build):
     assert framework_minute_interval("spot-bar-minute", {"spot-bar-minute": {spot}}) == 5
     assert framework_minute_interval("future-bar", {"future-bar": {daily}}) == 5
     assert {item.interval for item in framework_cells((), (date(2025, 1, 2),), "IF")} == {5}
-    replay = WeightReplay(("IF",), "UTC", EpisodeSizing(1), 1, "fixture", None)
+    replay = FuturesInputs(("IF",), "UTC", "fixture")
     day = date(2025, 1, 2)
     row = {**minute_rows(5)[0], "timestamp": "2025-01-02T09:35:00+00:00"}
     replay.retain_bar_window(day, 0, (day,), replay.load_bars([row]))

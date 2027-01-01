@@ -9,7 +9,9 @@ from joseph_dal.preflight import GapError
 from test_batch_weights import shanghai
 
 from joseph_mini.batch import BatchError
-from joseph_mini.weights import WeightDecision, WeightReplay
+from joseph_mini.futures_inputs import FuturesInputs
+from joseph_mini.futures_plan import FuturesDayPlanner
+from joseph_mini.weight_types import WeightDecision
 
 CALENDAR = (
     date(2024, 12, 30),
@@ -337,22 +339,18 @@ def test_daily_mixed_fixed_and_dynamic_legs_net_by_contract(tmp_path, fixed, exp
     from joseph_mini.portfolio import EpisodeSizing
 
     catalogs = _catalogs(tmp_path)
-    replay = WeightReplay(
-        ("CFFEX.IF",),
-        "Asia/Shanghai",
-        EpisodeSizing(9_000_000),
-        9_000_000,
-        "s1",
+    replay = FuturesDayPlanner(
+        FuturesInputs(("CFFEX.IF",), "Asia/Shanghai", "s1", instance="s1"),
+        EpisodeSizing(9000000),
         CompositeWeightStrategy(),
-        instance="s1",
     )
     replay.allocation.share(1)
-    bars = replay.load(_canonical_rows(), [DAY])
-    replay.retain_bar_window(DAY, 0, [DAY], bars)
-    replay.prepare_snapshot(
+    bars = replay.inputs.load(_canonical_rows(), [DAY])
+    replay.inputs.retain_bar_window(DAY, 0, [DAY], bars)
+    replay.inputs.prepare_snapshot(
         DAY, PREV, CUTOFF, "CFFEX.IF%1", _SelectorPlugin({"CFFEX.IF%1": "CFFEX.IF2502"}), {}, {}
     )
-    replay.prepare_snapshot(DAY, PREV, CUTOFF, fixed, None, {"fixed_catalogs": catalogs}, {})
+    replay.inputs.prepare_snapshot(DAY, PREV, CUTOFF, fixed, None, {"fixed_catalogs": catalogs}, {})
     plan = replay.plan(
         DAY,
         [WeightDecision(CUTOFF, (), _signals(("CFFEX.IF%1", 0.3), (fixed, 0.2)))],

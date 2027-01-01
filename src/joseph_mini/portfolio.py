@@ -1,5 +1,6 @@
 """Account funding and physical sizing for an open position episode."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
@@ -8,6 +9,7 @@ from math import fsum, isfinite
 from typing import Any, Protocol
 
 from joseph_mini.trading.sizing import FractionalContracts, PositionSizer, SizingTarget
+from joseph_mini.weight_types import WeightStrategyError
 
 
 def _validate_multiplier(multiplier: float) -> None:
@@ -337,3 +339,51 @@ class EpisodeSizing:
         for leg in tuple(self.sizings):
             if leg[0] == instance:
                 del self.sizings[leg]
+
+
+class InstanceAllocation:
+    def __init__(
+        self,
+        policy: Allocation,
+        instance: str | None,
+        settled: Mapping[str, SettledLots] | None = None,
+    ) -> None:
+        self._policy = policy
+        self._instance = instance
+        self._settled = settled
+
+    def share(self, instance_count: int) -> float:
+        if self._settled is not None:
+            if instance_count != 1 or not self._settled:
+                raise WeightStrategyError("settled allocation requires one funded account")
+            return next(iter(self._settled.values())).equity
+        return self._policy.share(instance_count)
+
+    def target(
+        self,
+        product: str,
+        contract: str,
+        weight: float,
+        price: float,
+        multiplier: float,
+    ) -> float:
+        if self._settled is not None:
+            result = self._settled.get(contract)
+            if result is None or (product, weight, price, multiplier) != (
+                result.product,
+                result.weight,
+                result.price,
+                result.multiplier,
+            ):
+                raise WeightStrategyError("settled allocation inputs differ from Portfolio result")
+            return result.quantity
+        return self._policy.target(
+            product, contract, weight, price, multiplier, instance=self._instance
+        )
+
+    def episode_share(self, product: str, instance: str | None = None) -> float:
+        if self._settled is not None:
+            return self.share(1)
+        return self._policy.episode_share(
+            product, instance if instance is not None else self._instance
+        )

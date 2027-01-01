@@ -34,8 +34,10 @@ from joseph_mini.batch import BatchError
 from joseph_mini.batch_admission import AdmissionState
 from joseph_mini.batch_config import DalConfig
 from joseph_mini.batch_weight_replay import _admit_selector_inputs
+from joseph_mini.futures_inputs import FuturesInputs
+from joseph_mini.futures_plan import FuturesDayPlanner
 from joseph_mini.portfolio import EpisodeSizing
-from joseph_mini.weights import WeightDecision, WeightReplay
+from joseph_mini.weight_types import WeightDecision
 
 NEXT_DAY = date(2025, 1, 3)
 
@@ -148,10 +150,10 @@ def _resolve_selector(state, plugins, selector, days, tmp_path):
 
 def test_distinct_selectors_resolve_and_trade_on_one_budget():
     replay = _replay()
-    replay.prepare_snapshot(
+    replay.inputs.prepare_snapshot(
         DAY, PREV, CUTOFF, "CFFEX.IF%1", _SelectorPlugin({"CFFEX.IF%1": "CFFEX.IF2502"}), {}, {}
     )
-    replay.prepare_snapshot(
+    replay.inputs.prepare_snapshot(
         DAY, PREV, CUTOFF, "CFFEX.IF%2", _SelectorPlugin({"CFFEX.IF%2": "CFFEX.IF2503"}), {}, {}
     )
     plan = replay.plan(
@@ -182,7 +184,7 @@ def test_same_contract_aliases_merge_once():
     replay = _replay()
     plugin = _SelectorPlugin({"CFFEX.IF%1": "CFFEX.IF2502", "CFFEX.IF@1": "CFFEX.IF2502"})
     for selector in ("CFFEX.IF%1", "CFFEX.IF@1"):
-        replay.prepare_snapshot(DAY, PREV, CUTOFF, selector, plugin, {}, {})
+        replay.inputs.prepare_snapshot(DAY, PREV, CUTOFF, selector, plugin, {}, {})
     plan = replay.plan(
         DAY,
         [
@@ -211,7 +213,7 @@ def test_missing_rank_does_not_reuse_first(tmp_path):
     assert isinstance(second, NormalNull) and second.reason == "requested rank unavailable"
 
     replay = _replay()
-    snapshot = replay.prepare_snapshot(
+    snapshot = replay.inputs.prepare_snapshot(
         DAY, PREV, CUTOFF, "CFFEX.IF%2", _StubResultPlugin(second), {}, {}
     )
     assert snapshot.contract is None
@@ -244,19 +246,15 @@ def test_selector_roll_charges_each_executed_leg_once():
 
     data = _canonical_rows()
     selector = "CFFEX.IF%1"
-    replay = WeightReplay(
-        ("CFFEX.IF",),
-        "Asia/Shanghai",
-        EpisodeSizing(3_000_000),
-        3_000_000,
-        "s1",
+    replay = FuturesDayPlanner(
+        FuturesInputs(("CFFEX.IF",), "Asia/Shanghai", "s1", instance="s1"),
+        EpisodeSizing(3000000),
         CompositeWeightStrategy(),
-        instance="s1",
     )
     replay.allocation.share(1)
-    bars = replay.load(data, [DAY, NEXT_DAY])
-    replay.retain_bar_window(DAY, 0, [DAY, NEXT_DAY], bars)
-    replay.prepare_snapshot(
+    bars = replay.inputs.load(data, [DAY, NEXT_DAY])
+    replay.inputs.retain_bar_window(DAY, 0, [DAY, NEXT_DAY], bars)
+    replay.inputs.prepare_snapshot(
         DAY, PREV, CUTOFF, selector, _SelectorPlugin({selector: "CFFEX.IF2502"}), {}, {}
     )
     first = replay.plan(
@@ -285,9 +283,9 @@ def test_selector_roll_charges_each_executed_leg_once():
     )
     next_cutoff = CUTOFF + timedelta(days=1)
     minute_rows = _canonical_rows()["future-bar-minute"]
-    bars = replay.load_bars(minute_rows)
-    replay.retain_bar_window(NEXT_DAY, 0, [DAY, NEXT_DAY], bars)
-    replay.prepare_snapshot(
+    bars = replay.inputs.load_bars(minute_rows)
+    replay.inputs.retain_bar_window(NEXT_DAY, 0, [DAY, NEXT_DAY], bars)
+    replay.inputs.prepare_snapshot(
         NEXT_DAY, DAY, next_cutoff, selector, _SelectorPlugin({selector: "CFFEX.IF2503"}), {}, {}
     )
     second = replay.plan(
@@ -325,7 +323,7 @@ def test_first_decision_retains_both_contract_sizes_after_price_change():
             row.update(open=3300.0, high=3300.0, low=3300.0, close=3300.0)
     replay = _replay(data=data)
     for selector, contract in (("CFFEX.IF%1", "CFFEX.IF2502"), ("CFFEX.IF%2", "CFFEX.IF2503")):
-        replay.prepare_snapshot(
+        replay.inputs.prepare_snapshot(
             DAY, PREV, CUTOFF, selector, _SelectorPlugin({selector: contract}), {}, {}
         )
     stamp2 = datetime.fromisoformat(late_stamp)

@@ -36,7 +36,7 @@ from joseph_mini.oms import (
     subscription_record,
 )
 from joseph_mini.trading.models import Bar, Position
-from joseph_mini.weights import WeightDecision
+from joseph_mini.weight_types import WeightDecision
 
 TIMER_BARS = FUTURE_BAR_MINUTE
 

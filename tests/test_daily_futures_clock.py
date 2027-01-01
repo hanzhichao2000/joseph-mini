@@ -68,7 +68,7 @@ def test_contract_day_projection_rejects_product_cell():
 
     from joseph_mini.batch import BatchError
     from joseph_mini.daily_futures import contract_day_execution_events
-    from joseph_mini.weights import CONTRACT_DAY
+    from joseph_mini.weight_types import CONTRACT_DAY
 
     cell = CoverageCell(CONTRACT_DAY, date(2025, 1, 3), "SHFE.ag")
     with pytest.raises(BatchError, match=r"SHFE\.ag"):
@@ -79,7 +79,7 @@ def test_contract_day_projection_scopes_physical_cells(monkeypatch):
     from types import SimpleNamespace
 
     from joseph_mini.daily_futures import contract_day_execution_events
-    from joseph_mini.weights import CONTRACT_DAY
+    from joseph_mini.weight_types import CONTRACT_DAY
 
     day = date(2025, 1, 3)
     wanted = CoverageCell(CONTRACT_DAY, day, "SHFE.ag2502")
@@ -148,7 +148,7 @@ def test_fixed_next_close_requires_declared_native_execution_row(monkeypatch):
 
     from joseph_mini.batch import BatchError
     from joseph_mini.daily_futures import fixed_execution_points
-    from joseph_mini.weights import CONTRACT_DAY
+    from joseph_mini.weight_types import CONTRACT_DAY
 
     day = date(2025, 1, 3)
     symbol = "SHFE.ag2502"
@@ -176,7 +176,7 @@ def test_daily_next_close_accepts_many_selectors():
 
     from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
     from joseph_mini.daily_futures import plan_execution_inputs
-    from joseph_mini.weights import CONTRACT_DAY
+    from joseph_mini.weight_types import CONTRACT_DAY
 
     products = tuple(f"SHFE.p{i}" for i in range(49))
     instruments = tuple(f"{product}%1" for product in products)
@@ -203,7 +203,7 @@ def test_daily_fixed_instruments_cover_every_session(timing):
     from joseph_mini.batch import BatchError
     from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
     from joseph_mini.daily_futures import OPEN_CAPABILITY, plan_execution_inputs
-    from joseph_mini.weights import CONTRACT_DAY
+    from joseph_mini.weight_types import CONTRACT_DAY
 
     capability = CONTRACT_DAY
     products = ("CFFEX.IF", "SHFE.ag")
@@ -249,7 +249,7 @@ def test_daily_fixed_instruments_are_matched_by_symbol(timing, mixed):
     from joseph_mini.batch import BatchError
     from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
     from joseph_mini.daily_futures import OPEN_CAPABILITY, plan_execution_inputs
-    from joseph_mini.weights import CONTRACT_DAY
+    from joseph_mini.weight_types import CONTRACT_DAY
 
     capability = CONTRACT_DAY
     instruments = ("SHFE.ag2502", "SHFE.ag%1" if mixed else "SHFE.ag2503")
@@ -291,7 +291,7 @@ def test_daily_fixed_instrument_requires_declared_product(timing):
     from joseph_mini.batch import BatchError
     from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
     from joseph_mini.daily_futures import OPEN_CAPABILITY, plan_execution_inputs
-    from joseph_mini.weights import CONTRACT_DAY
+    from joseph_mini.weight_types import CONTRACT_DAY
 
     strategy = SimpleNamespace(
         primary_instrument="SHFE.ag2502", additional_instruments=(), decision_timing=timing
@@ -793,7 +793,7 @@ def test_daily_next_close_missing_execution_row_names_cell_and_publishes_no_resu
     from joseph_mini.batch import BatchError
     from joseph_mini.batch_config import DEFAULT_BAR_GATEWAY
     from joseph_mini.daily_futures import plan_execution_inputs
-    from joseph_mini.weights import CONTRACT_DAY
+    from joseph_mini.weight_types import CONTRACT_DAY
 
     strategy = SimpleNamespace(
         primary_instrument="CFFEX.IF2502",
@@ -987,20 +987,19 @@ def test_native_decision_prices_visible_same_day_close_without_retiming():
     from datetime import UTC
     from types import SimpleNamespace
 
+    from joseph_mini.futures_inputs import FuturesInputs
+    from joseph_mini.futures_plan import FuturesDayPlanner
     from joseph_mini.portfolio import EpisodeSizing
     from joseph_mini.trading.models import Bar as TradingBar
-    from joseph_mini.weights import WeightReplay, WeightStrategyError
+    from joseph_mini.weight_types import WeightStrategyError
 
     day = date(2025, 1, 6)
     symbol = "SHFE.ag2502"
     close = datetime(2025, 1, 6, 15)
     cutoff = datetime(2025, 1, 6, 18)
-    replay = WeightReplay(
-        ("SHFE.ag",),
-        "Asia/Shanghai",
+    replay = FuturesDayPlanner(
+        FuturesInputs(("SHFE.ag",), "Asia/Shanghai", "fixture", decision_timing="next_close"),
         EpisodeSizing(1000),
-        1000,
-        "fixture",
         SimpleNamespace(clock="future-bar", decision_timing="next_close"),
     )
     bar = TradingBar(
@@ -1015,20 +1014,20 @@ def test_native_decision_prices_visible_same_day_close_without_retiming():
         volume=10,
     )
     key = (day, close, symbol)
-    replay.bars[key] = bar
-    replay.bars_by_day[day] = {symbol: [bar]}
-    replay._bar_rows[key] = {
+    replay.inputs.bars[key] = bar
+    replay.inputs.bars_by_day[day] = {symbol: [bar]}
+    replay.inputs._bar_rows[key] = {
         "day": day.isoformat(),
         "symbol": symbol,
         "timestamp": "2025-01-06T07:00:00+00:00",
         "known_at": "2025-01-06T09:00:00+00:00",
         "close": 100,
     }
-    replay._bar_arrivals[key] = datetime(2025, 1, 6, 9, tzinfo=UTC)
-    assert replay._bar(day, cutoff, symbol, datetime(2025, 1, 6, 10, tzinfo=UTC)) is bar
-    assert replay._opportunity(day, cutoff, {symbol})[symbol].timestamp == close
+    replay.inputs._bar_arrivals[key] = datetime(2025, 1, 6, 9, tzinfo=UTC)
+    assert replay.inputs._bar(day, cutoff, symbol, datetime(2025, 1, 6, 10, tzinfo=UTC)) is bar
+    assert replay.inputs._opportunity(day, cutoff, {symbol})[symbol].timestamp == close
     with pytest.raises(WeightStrategyError, match="missing contract bar"):
-        replay._bar(day, cutoff, symbol, datetime(2025, 1, 6, 8, tzinfo=UTC))
+        replay.inputs._bar(day, cutoff, symbol, datetime(2025, 1, 6, 8, tzinfo=UTC))
 
 
 @pytest.mark.parametrize(
@@ -1068,17 +1067,15 @@ def test_native_selector_mapping_accepts_canonical_contract():
 
 
 def test_selector_snapshot_mapping_covers_target_and_held_without_mutation():
-    from types import SimpleNamespace
-
     from joseph_mini.daily_futures import prepare_selector_mappings
-    from joseph_mini.weights import DailySnapshot
+    from joseph_mini.futures_inputs import FuturesInputs
+    from joseph_mini.weight_types import DailySnapshot
 
     day, previous = date(2025, 1, 3), date(2025, 1, 2)
     cutoff = datetime.fromisoformat("2025-01-03T07:00:00+00:00")
     old = DailySnapshot(previous, date(2024, 12, 31), "SHFE.au%1", cutoff, "SHFE.au2502")
-    replay = SimpleNamespace(
-        _selector_snapshots={(previous, old.selector): old}, _daily_snapshots={}
-    )
+    replay = FuturesInputs(("SHFE.ag", "SHFE.au"), "Asia/Shanghai", "test")
+    replay.bind_selector(old)
     selectors = {"SHFE.ag%1": "SHFE.ag", "SHFE.au%1": "SHFE.au"}
     evidence = {
         "SHFE.ag%1": {
@@ -1105,14 +1102,14 @@ def test_native_decision_mapping_rejects_missing_held_selector_before_recording(
     from types import SimpleNamespace
 
     from joseph_mini.daily_futures import selection_day_decisions
-    from joseph_mini.weights import DailySnapshot, WeightDecision
+    from joseph_mini.futures_inputs import FuturesInputs
+    from joseph_mini.weight_types import DailySnapshot, WeightDecision
 
     previous, day = date(2025, 1, 2), date(2025, 1, 3)
     cutoff = datetime.fromisoformat("2025-01-03T07:00:00+00:00")
     old = DailySnapshot(previous, date(2024, 12, 31), "SHFE.au%1", cutoff, "SHFE.au2502")
-    replay = SimpleNamespace(
-        _selector_snapshots={(previous, old.selector): old}, _daily_snapshots={}
-    )
+    replay = FuturesInputs(("SHFE.ag", "SHFE.au"), "Asia/Shanghai", "test")
+    replay.bind_selector(old)
     strategy = SimpleNamespace(
         products=("SHFE.ag", "SHFE.au"),
         universe=("SHFE.ag%1", "SHFE.au%1"),
@@ -1152,7 +1149,7 @@ def test_native_decision_mapping_rejects_missing_held_selector_before_recording(
 
 def test_research_data_plane_entry_points_are_retired():
     from joseph_mini import daily_futures
-    from joseph_mini.weights import WeightReplay
+    from joseph_mini.futures_inputs import FuturesInputs
 
     for name in (
         "research_window",
@@ -1163,7 +1160,7 @@ def test_research_data_plane_entry_points_are_retired():
         "validate_research_clock",
     ):
         assert not hasattr(daily_futures, name), name
-    assert not hasattr(WeightReplay, "prepare_research_snapshots")
+    assert not hasattr(FuturesInputs, "prepare_research_snapshots")
 
 
 def test_native_selector_window_admission_uses_only_declared_demands(monkeypatch, tmp_path):
@@ -1218,19 +1215,18 @@ def test_native_selector_window_admission_uses_only_declared_demands(monkeypatch
 
 
 def test_native_mapping_does_not_recompute_contract_ranking(monkeypatch):
-    from types import SimpleNamespace
-
-    from joseph_dal import ranked_futures
+    from joseph_dal.futures_universe import FuturesUniverseFilter
 
     from joseph_mini.daily_futures import prepare_selector_mappings
+    from joseph_mini.futures_inputs import FuturesInputs
 
     def reject(*args, **kwargs):
-        raise AssertionError("ranking must remain with the strategy")
+        raise AssertionError("an admitted mapping must not be reranked")
 
-    monkeypatch.setattr(ranked_futures, "point_in_time_window", reject)
+    monkeypatch.setattr(FuturesUniverseFilter, "resolve", reject)
     day, previous = date(2025, 1, 3), date(2025, 1, 2)
     cutoff = datetime.fromisoformat("2025-01-03T07:00:00+00:00")
-    replay = SimpleNamespace(_selector_snapshots={}, _daily_snapshots={})
+    replay = FuturesInputs(("SHFE.ag",), "Asia/Shanghai", "test")
     selector = "SHFE.ag%1"
     result = prepare_selector_mappings(
         replay,
@@ -1247,14 +1243,15 @@ def test_bare_weight_selector_mapping_uses_same_decision_evidence():
     from types import SimpleNamespace
 
     from joseph_mini.daily_futures import selection_day_decisions
-    from joseph_mini.weights import WeightDecision
+    from joseph_mini.futures_inputs import FuturesInputs
+    from joseph_mini.weight_types import WeightDecision
 
     day, previous = date(2025, 1, 3), date(2025, 1, 2)
     cutoff = datetime.fromisoformat("2025-01-03T07:00:00+00:00")
     strategy = SimpleNamespace(
         products=("SHFE.ag",), primary_instrument="SHFE.ag%1", additional_instruments=()
     )
-    replay = SimpleNamespace(_selector_snapshots={}, _daily_snapshots={})
+    replay = FuturesInputs(("SHFE.ag",), "Asia/Shanghai", "test")
     evidence = {
         "SHFE.ag%1": {
             "selector": "SHFE.ag%1",
@@ -1275,15 +1272,16 @@ def test_native_snapshot_product_rejects_mismatch_or_undeclared(declared):
 
     from test_composite_multiselector import DAY, STAMP, prepared
 
-    from joseph_mini.weights import WeightStrategyError, _Context
+    from joseph_mini.futures_targets import TargetContext
+    from joseph_mini.weight_types import WeightStrategyError
 
     selector = "CFFEX.IF*1"
     replay = prepared({selector: "CFFEX.IF2502"})
     snapshot = replace(
-        replay._selector_snapshots[(DAY, selector)], receipt=None, declared_product=declared
+        replay.inputs._selector_snapshots[(DAY, selector)], receipt=None, declared_product=declared
     )
     with pytest.raises(WeightStrategyError, match="product"):
-        _Context(replay, DAY, STAMP)._snapshot_product(snapshot, STAMP)
+        TargetContext(replay.inputs, DAY, STAMP)._snapshot_product(snapshot, STAMP)
 
 
 def test_legacy_selector_without_receipt_still_fails_closed():
@@ -1291,13 +1289,14 @@ def test_legacy_selector_without_receipt_still_fails_closed():
 
     from test_composite_multiselector import DAY, STAMP, prepared
 
-    from joseph_mini.weights import WeightStrategyError, _Context
+    from joseph_mini.futures_targets import TargetContext
+    from joseph_mini.weight_types import WeightStrategyError
 
     selector = "CFFEX.IF*1"
     replay = prepared({selector: "CFFEX.IF2502"})
-    snapshot = replace(replay._selector_snapshots[(DAY, selector)], receipt=None)
+    snapshot = replace(replay.inputs._selector_snapshots[(DAY, selector)], receipt=None)
     with pytest.raises(WeightStrategyError, match="lacks authority receipt"):
-        _Context(replay, DAY, STAMP)._snapshot_product(snapshot, STAMP)
+        TargetContext(replay.inputs, DAY, STAMP)._snapshot_product(snapshot, STAMP)
 
 
 def test_selected_contract_missing_execution_row_names_instrument_and_session(
@@ -1936,11 +1935,11 @@ def _vocabulary_violations(source, module):
         for alias in retired
     }
     # joseph_dal.futures_universe reads "daily_bars" as an admitted_inputs key without exporting
-    # a constant; exempt only that subscript key in batch_weight_replay.py (aliases still flagged).
+    # a constant; exempt only that subscript key in batch_universe.py (aliases still flagged).
     slices = {n.slice for n in ast.walk(tree) if isinstance(n, ast.Subscript)}
     allowed_keys = (
         {id(k) for k in slices if isinstance(k, ast.Constant) and k.value == "daily_bars"}
-        if module == "batch_weight_replay.py"
+        if module == "batch_universe.py"
         else set()
     )
 
@@ -2192,11 +2191,11 @@ def test_routing_rejects_capability_and_source_literal_comparisons():
         ),
         "from joseph_dal import FUTURE_BAR\nif capability == FUTURE_BAR:\n    route()\n",
         (
-            "from joseph_mini.weights import CONTRACT_DAY\n"
+            "from joseph_mini.weight_types import CONTRACT_DAY\n"
             "if capability == CONTRACT_DAY:\n    route()\n"
         ),
         (
-            "from joseph_mini.weights import CONTRACT_BARS\n"
+            "from joseph_mini.weight_types import CONTRACT_BARS\n"
             "ALIAS = CONTRACT_BARS\n"
             "if capability == ALIAS:\n    route()\n"
         ),
@@ -2218,7 +2217,7 @@ def test_routing_rejects_capability_and_source_literal_comparisons():
             "    validate(capability, rows)\n"
         ),
         (
-            "from joseph_mini.weights import CONTRACT_DAY\n"
+            "from joseph_mini.weight_types import CONTRACT_DAY\n"
             "if capability == CONTRACT_DAY:\n"
             "    validate(capability, rows)\n"
         ),
@@ -2255,7 +2254,7 @@ def test_routing_rejects_capability_and_source_literal_comparisons():
         ),
         (
             (
-                "from joseph_mini.weights import CONTRACT_DAY, CONTRACT_BARS\n"
+                "from joseph_mini.weight_types import CONTRACT_DAY, CONTRACT_BARS\n"
                 "IDS = [CONTRACT_DAY, (CONTRACT_BARS,)]\n"
             ),
             "parallel capability collection",
@@ -2385,11 +2384,13 @@ def test_native_mapping_rejects_undeclared_extra_selector_before_recording():
     from types import SimpleNamespace
 
     from joseph_mini.daily_futures import selection_day_decisions
-    from joseph_mini.weights import WeightDecision
+    from joseph_mini.weight_types import WeightDecision
 
     previous, day = date(2025, 1, 2), date(2025, 1, 3)
     cutoff = datetime.fromisoformat("2025-01-03T07:00:00+00:00")
-    replay = SimpleNamespace(_selector_snapshots={}, _daily_snapshots={})
+    from joseph_mini.futures_inputs import FuturesInputs
+
+    replay = FuturesInputs((), "UTC", "fixture")
     strategy = SimpleNamespace(
         products=("SHFE.ag",),
         universe=("SHFE.ag%1",),
@@ -2437,7 +2438,7 @@ def test_execution_capability_changes_only_decoder_not_open_points(monkeypatch, 
     from types import SimpleNamespace
 
     from joseph_mini import batch, daily_futures
-    from joseph_mini.weights import CONTRACT_DAY
+    from joseph_mini.weight_types import CONTRACT_DAY
 
     day = date(2025, 1, 6)
     symbol = "SHFE.ag2502"
@@ -2528,7 +2529,7 @@ def test_declared_next_close_keeps_contract_day_decoding_for_any_clock(monkeypat
     from types import SimpleNamespace
 
     from joseph_mini import batch, daily_futures
-    from joseph_mini.weights import CONTRACT_DAY
+    from joseph_mini.weight_types import CONTRACT_DAY
 
     day = date(2025, 1, 6)
     symbol = "SHFE.ag2502"

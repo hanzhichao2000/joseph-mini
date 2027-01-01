@@ -4,57 +4,61 @@ from types import SimpleNamespace
 import pytest
 from test_composite_multiselector import CUTOFF, DAY, STAMP, prepared
 
-from joseph_mini.weights import WeightDecision, WeightStrategyError, _Context
+from joseph_mini.futures_targets import TargetContext
+from joseph_mini.weight_types import WeightDecision, WeightStrategyError
 
 
 def test_settled_open_uses_visible_close_and_preserves_open_time():
     replay = prepared({"CFFEX.IF*1": "CFFEX.IF2502"})
-    replay.settled_open = True
+    replay.inputs.settled_open = True
     replay.builder.decision_timing = "next_open"
     close = datetime(2025, 1, 2, 15)
     decision = datetime(2025, 1, 2, 18)
     symbol = "CFFEX.IF2502"
-    bar = replay._opportunity(DAY, decision, {symbol})[symbol]
+    bar = replay.inputs._opportunity(DAY, decision, {symbol})[symbol]
     assert bar.timestamp == close
-    assert replay._bar(DAY, decision, symbol, datetime(2025, 1, 2, 10, tzinfo=UTC)) == bar
+    assert replay.inputs._bar(DAY, decision, symbol, datetime(2025, 1, 2, 10, tzinfo=UTC)) == bar
     with pytest.raises(WeightStrategyError, match="missing contract bar"):
-        replay._bar(DAY, decision, symbol, datetime(2025, 1, 2, 6, tzinfo=UTC))
+        replay.inputs._bar(DAY, decision, symbol, datetime(2025, 1, 2, 6, tzinfo=UTC))
 
 
 def test_settled_open_rejects_decision_before_settlement_even_without_target():
     replay = prepared({"CFFEX.IF*1": "CFFEX.IF2502"})
-    replay.settled_open = True
-    replay.settlement_cutoffs = {DAY: CUTOFF + timedelta(hours=2)}
+    replay.inputs.settled_open = True
+    replay.inputs.settlement_cutoffs = {DAY: CUTOFF + timedelta(hours=2)}
     with pytest.raises(WeightStrategyError, match="precedes settlement"):
         replay.plan(DAY, [WeightDecision(STAMP, ())], ())
 
 
 def test_settled_open_resolves_unique_product_snapshot_and_rejects_ambiguity():
     replay = prepared({"CFFEX.IF*1": "CFFEX.IF2502"})
-    replay.settled_open = True
-    context = _Context(replay, DAY, STAMP, replay._daily_snapshots[DAY], {})
+    replay.inputs.settled_open = True
+    context = TargetContext(replay.inputs, DAY, STAMP, replay.inputs._daily_snapshots[DAY], {})
     assert context.main("IF", STAMP) == "CFFEX.IF2502"
     replay = prepared({"CFFEX.IF*1": "CFFEX.IF2502", "CFFEX.IF*2": "CFFEX.IF2503"})
-    replay.settled_open = True
-    context = _Context(replay, DAY, STAMP, replay._daily_snapshots[DAY], {})
+    replay.inputs.settled_open = True
+    context = TargetContext(replay.inputs, DAY, STAMP, replay.inputs._daily_snapshots[DAY], {})
     with pytest.raises(WeightStrategyError, match="ambiguous product"):
         context.main("IF", STAMP)
 
 
 def test_settled_open_requires_boolean():
-    from joseph_mini.weights import WeightReplay
+    from joseph_mini.futures_inputs import FuturesInputs
+    from joseph_mini.futures_plan import FuturesDayPlanner
 
     with pytest.raises(WeightStrategyError, match="boolean"):
-        WeightReplay(("IF",), "UTC", None, 1, "test", SimpleNamespace(), settled_open=1)
+        FuturesDayPlanner(
+            FuturesInputs(("IF",), "UTC", "test", settled_open=1), None, SimpleNamespace()
+        )
 
 
 def test_settled_open_plan_settles_without_a_final_target():
     replay = prepared({"CFFEX.IF*1": "CFFEX.IF2502"})
-    replay.settled_open = True
+    replay.inputs.settled_open = True
     replay.builder.decision_timing = "next_open"
-    replay.settlement_cutoffs = {DAY: datetime(2025, 1, 2, 9, tzinfo=UTC)}
-    replay.session_close = {DAY: datetime(2025, 1, 2, 7, tzinfo=UTC)}
-    replay.calendar = (DAY,)
+    replay.inputs.settlement_cutoffs = {DAY: datetime(2025, 1, 2, 9, tzinfo=UTC)}
+    replay.inputs.session_close = {DAY: datetime(2025, 1, 2, 7, tzinfo=UTC)}
+    replay.inputs.calendar = (DAY,)
     plan = replay.plan(DAY, [], ())
     assert plan.settlement_timestamp == datetime(2025, 1, 2, 17)
     assert not plan.opportunities
@@ -65,12 +69,12 @@ def test_settled_open_plan_records_post_settlement_decision():
     from weight_stub import WeightStub
 
     replay = prepared({"CFFEX.IF*1": "CFFEX.IF2502"})
-    replay.settled_open = True
+    replay.inputs.settled_open = True
     replay.builder.decision_timing = "next_open"
-    replay.settlement_cutoffs = {DAY: datetime(2025, 1, 2, 9, tzinfo=UTC)}
-    replay.session_close = {DAY: datetime(2025, 1, 2, 7, tzinfo=UTC)}
-    replay.calendar = (DAY,)
-    for row in replay._contract_rows:
+    replay.inputs.settlement_cutoffs = {DAY: datetime(2025, 1, 2, 9, tzinfo=UTC)}
+    replay.inputs.session_close = {DAY: datetime(2025, 1, 2, 7, tzinfo=UTC)}
+    replay.inputs.calendar = (DAY,)
+    for row in replay.inputs._contract_rows:
         if row["day"] == DAY.isoformat():
             row["availability"]["settle"] = row["timestamp"]
     replay.builder = WeightStub()
@@ -98,12 +102,12 @@ def test_feedback_builder_receives_only_real_weights_and_reprices_unchanged_targ
             return super().build_targets(stamp, weights, context)
 
     replay = prepared({"CFFEX.IF*1": "CFFEX.IF2502"})
-    replay.settled_open = True
+    replay.inputs.settled_open = True
     replay.builder = Strategy()
-    replay.settlement_cutoffs = {DAY: datetime(2025, 1, 2, 9, tzinfo=UTC)}
-    replay.session_close = {DAY: datetime(2025, 1, 2, 7, tzinfo=UTC)}
-    replay.calendar = (DAY,)
-    for row in replay._contract_rows:
+    replay.inputs.settlement_cutoffs = {DAY: datetime(2025, 1, 2, 9, tzinfo=UTC)}
+    replay.inputs.session_close = {DAY: datetime(2025, 1, 2, 7, tzinfo=UTC)}
+    replay.inputs.calendar = (DAY,)
+    for row in replay.inputs._contract_rows:
         if row["day"] == DAY.isoformat():
             row["availability"]["settle"] = row["timestamp"]
     stamp = datetime(2025, 1, 2, 10, tzinfo=UTC)
@@ -134,12 +138,12 @@ def test_feedback_builder_cannot_change_prepared_contract_or_quantity():
             return [SimpleNamespace(contract="CFFEX.IF2502", quantity=999999)]
 
     replay = prepared({"CFFEX.IF*1": "CFFEX.IF2502"})
-    replay.settled_open = True
+    replay.inputs.settled_open = True
     replay.builder = BadStrategy()
-    replay.settlement_cutoffs = {DAY: datetime(2025, 1, 2, 9, tzinfo=UTC)}
-    replay.session_close = {DAY: datetime(2025, 1, 2, 7, tzinfo=UTC)}
-    replay.calendar = (DAY,)
-    for row in replay._contract_rows:
+    replay.inputs.settlement_cutoffs = {DAY: datetime(2025, 1, 2, 9, tzinfo=UTC)}
+    replay.inputs.session_close = {DAY: datetime(2025, 1, 2, 7, tzinfo=UTC)}
+    replay.inputs.calendar = (DAY,)
+    for row in replay.inputs._contract_rows:
         if row["day"] == DAY.isoformat():
             row["availability"]["settle"] = row["timestamp"]
     stamp = datetime(2025, 1, 2, 10, tzinfo=UTC)
@@ -164,11 +168,11 @@ def test_admitted_open_and_valuation_points_preserve_trusted_capacity():
         settled_open=True,
     )
     replay = prepared({"CFFEX.IF*1": "CFFEX.IF2502"})
-    replay.settled_open = True
+    replay.inputs.settled_open = True
     assert points[0]["volume"] == 0 and points[0]["opening_capacity"] == 7
-    rows = replay.load_bars(points)
-    replay.retain_bar_window(day, 0, (day,), rows)
-    open_bar, valuation = replay.bars_by_day[day][daily["symbol"]]
+    rows = replay.inputs.load_bars(points)
+    replay.inputs.retain_bar_window(day, 0, (day,), rows)
+    open_bar, valuation = replay.inputs.bars_by_day[day][daily["symbol"]]
     assert open_bar.execution_point == "open"
     assert open_bar.opening_capacity == 7 and open_bar.volume == 0
     assert open_bar.open_time == open_bar.timestamp
@@ -177,7 +181,9 @@ def test_admitted_open_and_valuation_points_preserve_trusted_capacity():
     assert valuation.opening_capacity is None and valuation.volume == 0
     assert valuation.open == valuation.high == valuation.low == valuation.close
     assert (
-        replay._bar(day, valuation.timestamp, daily["symbol"], replay._aware(valuation.timestamp))
+        replay.inputs._bar(
+            day, valuation.timestamp, daily["symbol"], replay.inputs._aware(valuation.timestamp)
+        )
         == valuation
     )
     assert Bar.from_dataclass(open_bar.to_dataclass()) == open_bar
@@ -198,19 +204,19 @@ def test_settled_open_rejects_forged_or_duplicate_point():
         settled_open=True,
     )
     replay = prepared({"CFFEX.IF*1": "CFFEX.IF2502"})
-    replay.settled_open = True
+    replay.inputs.settled_open = True
     forged = dict(points[0], _trusted_execution_point="open", execution_point="open")
     with pytest.raises(WeightStrategyError, match="requires admitted points"):
-        replay.load_bars([forged])
+        replay.inputs.load_bars([forged])
     duplicate = dict(points[0])
     duplicate["timestamp"] = (
         datetime.fromisoformat(duplicate["timestamp"]) + timedelta(minutes=1)
     ).isoformat()
     with pytest.raises(WeightStrategyError, match="duplicate opening point"):
-        replay.load_bars([points[0], duplicate])
-    replay.load_bars(points)
+        replay.inputs.load_bars([points[0], duplicate])
+    replay.inputs.load_bars(points)
     with pytest.raises(WeightStrategyError, match="duplicate opening point"):
-        replay.load_bars([points[0]])
+        replay.inputs.load_bars([points[0]])
 
 
 def test_legacy_daily_open_points_keep_volume_and_have_no_new_markers():
@@ -223,9 +229,9 @@ def test_legacy_daily_open_points_keep_volume_and_have_no_new_markers():
         day, daily["symbol"], [daily], [(datetime.fromisoformat(daily["start"]), opening)]
     )
     replay = prepared({"CFFEX.IF*1": "CFFEX.IF2502"})
-    rows = replay.load_bars(points)
-    replay.retain_bar_window(day, 0, (day,), rows)
-    open_bar, valuation = replay.bars_by_day[day][daily["symbol"]]
+    rows = replay.inputs.load_bars(points)
+    replay.inputs.retain_bar_window(day, 0, (day,), rows)
+    open_bar, valuation = replay.inputs.bars_by_day[day][daily["symbol"]]
     assert open_bar.volume == 7 and open_bar.execution_point is None
     assert valuation.volume == 0 and valuation.execution_point is None
 
@@ -275,12 +281,12 @@ def test_fixed_composite_nets_same_contract_before_one_portfolio_decision():
 
     first, second = "CFFEX.IF*1", "CFFEX.IF@1"
     replay = prepared({first: "CFFEX.IF2502", second: "CFFEX.IF2502"})
-    replay.settled_open = True
+    replay.inputs.settled_open = True
     replay.builder = CompositeWeightStrategy()
-    replay.settlement_cutoffs = {DAY: datetime(2025, 1, 2, 9, tzinfo=UTC)}
-    replay.session_close = {DAY: datetime(2025, 1, 2, 7, tzinfo=UTC)}
-    replay.calendar = (DAY,)
-    for row in replay._contract_rows:
+    replay.inputs.settlement_cutoffs = {DAY: datetime(2025, 1, 2, 9, tzinfo=UTC)}
+    replay.inputs.session_close = {DAY: datetime(2025, 1, 2, 7, tzinfo=UTC)}
+    replay.inputs.calendar = (DAY,)
+    for row in replay.inputs._contract_rows:
         if row["day"] == DAY.isoformat():
             row["availability"]["settle"] = row["timestamp"]
     stamp = datetime(2025, 1, 2, 10, tzinfo=UTC)

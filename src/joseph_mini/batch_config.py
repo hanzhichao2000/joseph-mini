@@ -740,6 +740,7 @@ class DalConfig(BaseModel):
     research_inputs: ResearchInputsConfig | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    research_settlement: ManifestConfig | None = Field(default=None, exclude_if=lambda v: v is None)
     research_futures_catalog: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     sources: dict[Name, Annotated[list[Name], Field(min_length=1)]] = Field(min_length=1)
     future_bar_roles: dict[str, Name] | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -777,6 +778,12 @@ class DalConfig(BaseModel):
                 or self.expected_records
             ):
                 raise ConfigError("dual-source future-bar pins require role-bound manifests")
+        if self.research_settlement is not None and (
+            self.research_inputs is None or self.manifest is None or FUTURE_BAR not in self.sources
+        ):
+            raise ConfigError(
+                "dal.research_settlement requires a research input manifest with future-bar"
+            )
         if self.research_futures_catalog and (
             self.manifest is None or self.research_inputs is None
         ):
