@@ -426,13 +426,26 @@ def test_bound_minutes_retain_only_possible_and_declared_legs_through_expiry(tmp
     monkeypatch.setattr(batch_futures_v2, "_host_opening_cutoffs", clocks)
     terms = SimpleNamespace(
         bind_opening_cutoffs=lambda opens: None,
-        maturity_at_open=lambda day, name: last if name == old else after,
+        validate=lambda day, name, at: {"maturity_date": last if name == old else after},
     )
     maturities = {}
     for day, name in ((first, old), (roll, new), (last, recent), (after, recent)):
         decision = datetime.fromisoformat(shanghai(day.isoformat(), "09:35"))
         _prepare_bound_minutes(
-            None, None, tmp_path, None, terms, day, decision, {name}, {declared}, maturities
+            SimpleNamespace(
+                strategy=SimpleNamespace(primary_instrument="CFFEX.IF*1"),
+                bound_minute_open=True,
+                minute_interval=5,
+            ),
+            None,
+            tmp_path,
+            None,
+            terms,
+            day,
+            decision,
+            {name},
+            [declared],
+            maturities,
         )
     assert calls == [
         {old, declared},

@@ -1003,3 +1003,243 @@ def test_stream_decode_exception_emits_single_json_report(tmp_path, monkeypatch,
     report = _json_report(captured.out)
     assert report["status"] != "prepared"
     assert _stage_map(report)["observation-admission"] in {"failed", "unresolved"}
+
+
+@pytest.mark.parametrize(
+    "host,empty,declared,product_clock",
+    [
+        (host, empty, declared, False)
+        for host in (False, True)
+        for empty, declared in [(False, False), (True, False), (True, True)]
+    ]
+    + [(True, False, False, True)],
+)
+def test_next_open_execution_follows_selection(
+    tmp_path, monkeypatch, binding_probe, host, empty, declared, product_clock
+):
+    from canonical_fixture import STRATEGIES as fixtures
+    from test_futures_host_v2_terms import Role
+
+    class Child(Role):
+        clock = "future-bar-minute" if product_clock else "example-bars"
+        warmup_sessions = 1
+
+        def __init__(self):
+            super().__init__(PRODUCT)
+            self.primary_instrument = PRODUCT + "%1"
+
+        def demands(self, start, end):
+            return [
+                CoverageCell(self.clock, d, PRODUCT, 5 if product_clock else None)
+                for d in self.sessions
+            ]
+
+        def describe(self):
+            return {}
+
+    monkeypatch.setitem(fixtures, "Child", Child)
+    monkeypatch.setattr(WeightStub, "decision_timing", "next_open")
+    data = make_data()
+    for row in data["example-bars"]:
+        row["known_at"] = row["timestamp"]
+    if not product_clock:
+        remove_contract(data, OTHER, [DAY1, DAY2], capabilities=("future-bar-minute",))
+    minutes = data["future-bar-minute"]
+    for row in minutes:
+        row["known_at"] = row["timestamp"]
+    minutes.extend([dict(row, subject=row["symbol"]) for row in minutes])
+    path = _write_config(
+        tmp_path,
+        monkeypatch,
+        data,
+        strategy_class="Child" if host else "WeightStub",
+        filter_options={"min_open_interest": 100000} if empty else None,
+        prepare_coverage=[OTHER] if declared else None,
+    )
+    raw = yaml.safe_load(path.read_text())
+    if host:
+        raw["strategies"][0]["params"] = {}
+        raw["portfolios"][0]["klass"] = "joseph_alpha.components.EqualWeight"
+    raw["trading_gateway"]["params"]["fill_timing"] = "next_open"
+    path.write_text(yaml.safe_dump(raw))
+    for prepare in (True, False):
+        binding_probe["cells"].clear()
+        binding_probe["bindings"].clear()
+        report = run_batch(
+            load_config(path),
+            base_dir=tmp_path / str(prepare),
+            output=None if prepare else tmp_path / "out",
+            prepare_only=prepare,
+        )
+        if prepare and declared:
+            assert report["status"] != "prepared" and OTHER in report["error"]
+            continue
+        if prepare:
+            assert report["status"] == "prepared", report.get("error")
+        requested = {
+            (c.day, c.symbol)
+            for c in binding_probe["cells"]
+            if c.capability_id == "future-bar-minute"
+        }
+        expected = set() if empty else {(DAY1, PRIMARY), (DAY2, PRIMARY)}
+        if product_clock:
+            expected.update({(DAY1, PRODUCT), (DAY2, PRODUCT)})
+        assert requested == expected
+        terms = {
+            day: names
+            for (cap, day), names in binding_probe["bindings"].items()
+            if cap == "execution-terms"
+        }
+        assert terms == ({} if empty else {DAY1: (PRIMARY,), DAY2: (PRIMARY,)})
+
+
+@pytest.mark.parametrize(
+    "day,known,late_open,allowed",
+    [(DAY1, "09:32", False, False), (DAY2, "09:37", True, True), (DAY2, "09:42", True, False)],
+)
+def test_selector_terms_visible_by_first_opportunity_and_decision(
+    tmp_path, monkeypatch, day, known, late_open, allowed
+):
+    monkeypatch.setattr(WeightStub, "decision_timing", "next_open")
+    data = make_data()
+    for row in _day_rows(data["execution-terms"], day):
+        if row["symbol"] == PRIMARY:
+            stamp = shanghai(day, known)
+            row.update(
+                timestamp=stamp,
+                known_at=stamp,
+                field_known_at=dict.fromkeys(row["field_known_at"], stamp),
+            )
+    for row in data["future-bar-minute"]:
+        row["subject"] = row["symbol"]
+        if (
+            late_open
+            and row["day"] == day.isoformat()
+            and row["timestamp"] == shanghai(day, "09:35")
+        ):
+            row["timestamp"] = shanghai(day, "09:45")
+    path = _write_config(tmp_path, monkeypatch, data)
+    raw = yaml.safe_load(path.read_text())
+    raw["trading_gateway"]["params"]["fill_timing"] = "next_open"
+    path.write_text(yaml.safe_dump(raw))
+    report = run_batch(load_config(path), base_dir=tmp_path, output=None, prepare_only=True)
+    if allowed:
+        # No opportunity at the early signal. The later physical open governs.
+        assert report["status"] == "prepared"
+        run_batch(load_config(path), base_dir=tmp_path, output=tmp_path / "out")
+        return
+    assert (
+        report["status"] != "prepared"
+        and PRIMARY in report["error"]
+        and day.isoformat() in report["error"]
+    )
+    with pytest.raises(BatchError, match=PRIMARY):
+        run_batch(load_config(path), base_dir=tmp_path, output=tmp_path / "out")
+
+
+def test_history_cannot_create_carry_before_first_session(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch_weight_replay as replay
+
+    strategy = SimpleNamespace(
+        sessions=[DAY2],
+        warmup_dates=[PREV_DAY1, DAY1],
+        primary_instrument=PRODUCT + "%1",
+        products=(PRODUCT,),
+        timezone="Asia/Shanghai",
+        selection_history=True,
+    )
+    clock = DAILY_SIGNAL_CAPABILITY
+    instance = SimpleNamespace(
+        strategy=strategy,
+        security=None,
+        declaration=SimpleNamespace(clock=clock, lookback_sessions=2),
+        settings=SimpleNamespace(timing="next_open"),
+        daily_clock=True,
+        strategy_cells={clock: {CoverageCell(clock, d, PRIMARY) for d in (DAY1, DAY2)}},
+        expiry_schedule={},
+    )
+    config = SimpleNamespace(
+        dal=SimpleNamespace(research_futures_catalog=False),
+        settlement_cutoffs=None,
+        session_close=None,
+    )
+    market = set()
+
+    class State:
+        def __init__(self):
+            self.manifests = {}
+
+        def catalog_roster(self, *args, **kwargs):
+            return {PRODUCT: {PRIMARY, OTHER}}
+
+        def admit_cached(self, capability, cells, **kwargs):
+            market.update((capability, c.day, c.symbol) for c in cells)
+
+    monkeypatch.setattr(replay, "_admit_selector_inputs", lambda *a, **kw: (None, {}, {}, ()))
+    monkeypatch.setattr(
+        replay,
+        "_resolve_snapshot",
+        lambda inputs, day, *a: SimpleNamespace(contract=OTHER if day == DAY1 else PRIMARY),
+    )
+    replay.prepare_selector_coverage(
+        config,
+        instance,
+        instance_id="one",
+        work_dir=tmp_path,
+        admission_cache=State(),
+        universe_plugins={},
+        cache=None,
+    )
+    assert market == {
+        (clock, PREV_DAY1, OTHER),
+        (clock, DAY1, OTHER),
+        (clock, DAY1, PRIMARY),
+        (clock, DAY2, PRIMARY),
+        (FUTURES_OPEN_CAPABILITY, DAY2, PRIMARY),
+    }
+
+
+@pytest.mark.parametrize(
+    "symbol,missing", [(PRIMARY, True), (PRIMARY, False), ("CFFEX.IC2502", False)]
+)
+def test_strategy_evidence_still_checks_declared_coverage(tmp_path, monkeypatch, symbol, missing):
+    def runtime_only(*args):
+        pytest.fail("preparation must not run selection hooks")
+
+    monkeypatch.setattr(WeightStub, "selection_evidence", runtime_only, raising=False)
+    monkeypatch.setattr(WeightStub, "decision_timing", "next_open")
+    data = make_data()
+    data["example-bars"] = [
+        row for row in data["example-bars"] if row["timestamp"] != shanghai(DAY1, "09:35")
+    ]
+    for row in data["future-bar-minute"]:
+        row["subject"] = row["symbol"]
+    for row in _day_rows(data["execution-terms"], DAY1):
+        stamp = shanghai(DAY1, "09:32")
+        row.update(
+            timestamp=stamp,
+            known_at=stamp,
+            field_known_at=dict.fromkeys(row["field_known_at"], stamp),
+        )
+    if missing:
+        remove_contract(data, PRIMARY, [DAY1], capabilities=("future-bar-minute",))
+    path = _write_config(tmp_path, monkeypatch, data, prepare_coverage=[symbol])
+    raw = yaml.safe_load(path.read_text())
+    raw["trading_gateway"]["params"]["fill_timing"] = "next_open"
+    path.write_text(yaml.safe_dump(raw))
+    report = run_batch(load_config(path), base_dir=tmp_path, output=None, prepare_only=True)
+    if symbol != PRIMARY:
+        assert (
+            report["status"] != "prepared" and "outside prepared product scope" in report["error"]
+        )
+        return
+    if not missing:
+        assert report["status"] == "prepared", report.get("error")
+        return
+    assert (
+        report["status"] != "prepared"
+        and PRIMARY in report["error"]
+        and DAY1.isoformat() in report["error"]
+    )

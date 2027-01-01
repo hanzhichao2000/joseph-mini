@@ -8,7 +8,7 @@ from pathlib import Path
 from types import ModuleType
 
 import yaml
-from joseph_dal import CoverageCell
+from joseph_dal import CoverageCell, current_contract_binding
 from joseph_dal.row_provider import RowFetchResult, RowProviderSpec
 from joseph_dal.schemas import default_registry
 from test_batch_weights import default_sources, env_builder, rows, shanghai
@@ -123,7 +123,11 @@ def install_v2_bundle(
             stamp = datetime.fromisoformat(
                 shanghai((cell.day - timedelta(days=1)).isoformat(), "09:00")
             )
+            binding = current_contract_binding()
+            requested = binding.for_cell(cell) if binding else None
             for sym in syms:
+                if requested is not None and sym not in requested:
+                    continue
                 row = dict.fromkeys(terms_fields, 0.0)
                 row.update(
                     effective_from=cell.day,

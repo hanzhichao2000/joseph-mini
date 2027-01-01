@@ -7,7 +7,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import closing
 from copy import deepcopy
 from dataclasses import replace
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from math import isfinite
 from pathlib import Path
 from typing import Any, cast
@@ -670,6 +670,7 @@ class BatchDayPlanner:
                 for contract in contracts
             }
             if self.config.dal.manifest is not None
+            or (contracts and self.decision_timing == "next_open")
             or self.admission_cache.minute_bindings.get(self.instance_id)
             else {
                 future_bar_minute_cell(CONTRACT_BARS, day, product, self.inputs.minute_interval)
@@ -677,6 +678,10 @@ class BatchDayPlanner:
             }
         )
         missing_cells = cells - self.inputs.cells.get(CONTRACT_BARS, set())
+        if contracts and self.decision_timing == "next_open":
+            # Clock discovery may already have loaded carried legs.
+            present = {row["symbol"] for _, row in stamped if row_day(row) == day}
+            missing_cells = {cell for cell in missing_cells if cell.symbol not in present}
         if missing_cells and not market_loaded:
             if CONTRACT_BARS in self.inputs.windows and not contracts:
                 with closing(
@@ -719,20 +724,26 @@ class BatchDayPlanner:
         required: set[str],
         stamped: list[tuple[datetime, Any]],
         decision: datetime | None,
+        *,
+        bind_open: bool = True,
     ) -> None:
         """Use the same physical rows as matching without admitting a second clock."""
         from joseph_mini.batch_futures_v2 import _minute_openings
 
-        if decision is None or not isinstance(self.cost_inputs, FuturesTerms):
-            raise BatchError(f"missing execution terms or decision clock on {day}")
+        if not isinstance(self.cost_inputs, FuturesTerms):
+            raise BatchError(f"missing execution terms on {day}")
         interval = self.inputs.minute_interval
         cells = {CoverageCell(CONTRACT_BARS, day, name, interval) for name in required}
+        strict = bool(self.inputs.minute_bindings)
+        if strict and decision is None:
+            raise BatchError(f"missing decision clock on {day}")
         try:
-            self.cost_inputs.bind_opening_cutoffs(
-                _minute_openings(stamped, cells, interval, {day: decision})
+            openings = _minute_openings(
+                stamped, cells, interval, {day: decision} if strict and decision else None
             )
-            for name in sorted(required):
-                self.cost_inputs.validate(day, name, decision)
+            _bind_session_terms(
+                self.cost_inputs, day, required, openings, decision, interval, bind_open
+            )
         except ValueError as exc:
             raise BatchError(f"execution terms for {sorted(required)} on {day}: {exc}") from exc
 
@@ -1025,6 +1036,49 @@ def _validate_host_prepare_terms(
             ) from exc
 
 
+def _requires_open(strategy: Any, day: date, first: date, bound: bool) -> bool:
+    return day != first or bound or isinstance(strategy, FuturesHost)
+
+
+def _bind_session_terms(
+    terms: FuturesTerms,
+    day: date,
+    needed: set[str],
+    openings: Mapping[tuple[date, str], datetime],
+    decision: datetime | None,
+    interval: int,
+    bind_open: bool,
+) -> dict[str, date]:
+    """Apply identical visibility limits in preflight and replay."""
+    from joseph_mini.batch_futures_v2 import _SessionGroupTerms
+
+    if isinstance(terms, _SessionGroupTerms):
+        terms.admit_session(day, needed, openings if bind_open else {})
+    elif bind_open:
+        terms.bind_opening_cutoffs(openings)
+    maturities = {}
+    for name in sorted(needed):
+        opening = openings[day, name]
+        at = opening
+        if decision is not None:
+            # No overnight order on a plain first session. If the first decision
+            # is later, the first bar close still triggers an economic update.
+            first_end = opening + timedelta(minutes=interval)
+            if not bind_open and first_end < decision:
+                at = first_end
+        maturity = terms.validate(day, name, at)["maturity_date"]
+        maturities[name] = maturity if type(maturity) is date else date.fromisoformat(maturity)
+    return maturities
+
+
+def _execution_contracts(
+    strategy: Any, selected: set[str], carried: set[str], declared: Sequence[str] = ()
+) -> set[str]:
+    """One physical scope per instance and session, independent of the candidate roster."""
+    fixed = {name for name in _instruments(strategy) if not _is_selector(name)}
+    return selected | fixed | carried | set(declared)
+
+
 def _prepare_bound_minutes(
     instance: Any,
     state: AdmissionState,
@@ -1032,37 +1086,78 @@ def _prepare_bound_minutes(
     cache: Path | None,
     terms: FuturesTerms,
     day: date,
-    decision: datetime,
+    decision: datetime | None,
     selected: set[str],
-    declared: set[str],
+    declared: Sequence[str],
     maturities: dict[str, date],
+    *,
+    bind_open: bool = True,
 ) -> None:
-    """Only replay selections can leave orders or positions. Retain them through expiry."""
+    """Retain only replay selections through their admitted expiry, never warmup legs."""
     from joseph_mini.batch_futures_v2 import _host_opening_cutoffs
 
     possible = {name for name, maturity in maturities.items() if day <= maturity} - selected
-    needed = selected | possible | declared
+    needed = _execution_contracts(instance.strategy, selected, possible, declared)
+    if not needed:
+        return
+    strict = getattr(instance, "bound_minute_open", False)
+    if strict and decision is None:
+        raise SelectorPrepareError(f"missing decision clock on {day}")
     try:
-        terms.bind_opening_cutoffs(
-            _host_opening_cutoffs(
-                instance,
-                state,
-                work_dir,
-                cache,
-                {day},
-                {day: needed},
-                decisions={day: decision},
-            )
+        openings = _host_opening_cutoffs(
+            instance,
+            state,
+            work_dir,
+            cache,
+            {day},
+            {day: needed},
+            decisions={day: decision} if strict and decision else None,
         )
-        for name in sorted(needed):
-            maturity = terms.maturity_at_open(day, name)
-            if name in selected or name in possible:
-                maturities[name] = maturity
+        verified = _bind_session_terms(
+            terms, day, needed, openings, decision, instance.minute_interval, bind_open
+        )
+        maturities.update({name: verified[name] for name in selected | possible})
     except (BatchError, ValueError) as exc:
         raise SelectorPrepareError(
             f"execution coverage on {day}: selected {sorted(selected)}, "
             f"possible carry {sorted(possible)}, declared {sorted(declared)}: {exc}"
         ) from exc
+
+
+def _validate_coverage_products(products: Sequence[str], prepare_coverage: Sequence[str]) -> None:
+    for symbol in prepare_coverage:
+        product = canonical_physical_product(symbol)
+        if product is None or product not in products:
+            raise SelectorPrepareError(
+                f"prepare_coverage contract {symbol} is outside prepared product scope",
+                stage_status="unresolved",
+            )
+
+
+def prepare_declared_minutes(instance: Any, terms: Any, declared: Sequence[str]) -> None:
+    """Strategy evidence is runtime-only. Check fixed and declared legs without calling it."""
+    from joseph_mini.batch_futures_v2 import _SessionGroupTerms
+
+    if not isinstance(terms, _SessionGroupTerms):
+        return
+    _validate_coverage_products(instance.strategy.products, declared)
+    first = min(terms.cutoffs, default=None)
+    if first is None:
+        return
+    for day, decision in terms.cutoffs.items():
+        _prepare_bound_minutes(
+            instance,
+            terms.state,
+            terms.work_dir / day.isoformat(),
+            terms.cache_dir,
+            terms,
+            day,
+            decision,
+            set(),
+            declared,
+            {},
+            bind_open=_requires_open(instance.strategy, day, first, instance.bound_minute_open),
+        )
 
 
 def prepare_selector_coverage(
@@ -1101,13 +1196,7 @@ def prepare_selector_coverage(
     do_t_catalog_check = bool(products) and all(
         is_canonical_product_symbol(product) for product in products
     )
-    for symbol in prepare_coverage:
-        product = canonical_physical_product(symbol)
-        if product is None or product not in products:
-            raise SelectorPrepareError(
-                f"prepare_coverage contract {symbol} is outside prepared product scope",
-                stage_status="unresolved",
-            )
+    _validate_coverage_products(products, prepare_coverage)
 
     local_replay = FuturesInputs(
         products,
@@ -1119,6 +1208,7 @@ def prepare_selector_coverage(
     )
     local_provenance: list[dict[str, Any]] = []
     selection_by_day: dict[date, set[str]] = {}
+    earlier_traded: set[str] = set()
     maturities: dict[str, date] = {}
     daily_open = bool(instance.daily_clock and instance.settings.timing == "next_open")
     daily_close = instance.settings.timing == "next_close"
@@ -1271,37 +1361,38 @@ def prepare_selector_coverage(
 
         # Selection and funding can be earlier than this instance's first complete bar.
         minute_decision = minute_decisions.get(day) if minute_decisions is not None else None
-        if getattr(instance, "bound_minute_open", False):
-            if minute_decision is None or not isinstance(futures_terms, FuturesTerms):
-                raise SelectorPrepareError(f"missing execution terms or decision clock on {day}")
-            if not member_terms:
-                _prepare_bound_minutes(
-                    instance,
-                    admission_cache,
-                    work_root / day.isoformat(),
-                    cache,
-                    futures_terms,
-                    day,
-                    minute_decision,
-                    selected_today,
-                    set(prepare_coverage),
-                    maturities,
-                )
-                continue
+        if (
+            not instance.daily_clock
+            and instance.settings.timing == "next_open"
+            and not member_terms
+            and futures_terms is not None
+        ):
+            _prepare_bound_minutes(
+                instance,
+                admission_cache,
+                work_root / day.isoformat(),
+                cache,
+                futures_terms,
+                day,
+                minute_decision,
+                selected_today,
+                prepare_coverage,
+                maturities,
+                bind_open=_requires_open(
+                    strategy, day, days[0], getattr(instance, "bound_minute_open", False)
+                ),
+            )
+            continue
 
+        possible = (
+            futures_terms.prepare_candidates(day)
+            if member_terms
+            else earlier_traded.intersection(set().union(*roster.values()))
+        )
+        earlier_traded.update(selected_today)
+        needed = _execution_contracts(strategy, selected_today, possible, prepare_coverage)
         research_member_contracts: set[str] = set()
         if futures_terms is not None:
-            listed_today = set().union(*roster.values()) if roster else set()
-            previously_selected = {
-                contract
-                for earlier, contracts in selection_by_day.items()
-                if earlier < day
-                for contract in contracts
-            }
-            needed = selected_today | (previously_selected & listed_today) | set(prepare_coverage)
-            if member_terms:
-                needed |= {name for name in _instruments(strategy) if not _is_selector(name)}
-                needed |= futures_terms.prepare_candidates(day)
             cutoffs = [
                 snapshot.cutoff
                 for (snapshot_day, _), snapshot in local_replay.selector_history().items()
@@ -1340,18 +1431,12 @@ def prepare_selector_coverage(
             except BatchError as exc:
                 raise SelectorPrepareError(str(exc), stage_status="unresolved") from exc
         if is_physical_path:
-            listed_today = set().union(*roster.values()) if roster else set()
-            previously_selected = {
-                contract
-                for earlier, contracts in selection_by_day.items()
-                if earlier < day
-                for contract in contracts
-            }
+            # Standard manifest members have their own admission. Research
+            # proofs additionally require explicit market cells for possible carry.
             physical_contracts = sorted(
-                selected_today
-                | (previously_selected & listed_today)
-                | set(prepare_coverage)
-                | research_member_contracts
+                needed - (possible - selected_today - set(prepare_coverage))
+                if member_terms and not research_member_contracts
+                else needed
             )
             physical_cells = {
                 (capability, day, contract)
@@ -1743,12 +1828,17 @@ def _replay_weights(
             carried = _carried_contracts(positions, unfinished)
             if (planner.daily_open or planner.daily_close) and cutoff is None:
                 raise BatchError(f"missing daily decision clock on {day}")
-            market_loaded = planner.uses_selector and cutoff is None and bool(carried)
+            market_loaded = False
             if planner.uses_selector and cutoff is None:
-                if market_loaded:
+                if carried:
                     planner.execution_bars(day, carried, stamped, market_loaded=False)
+                    market_loaded = True
                 cutoff = min(
-                    (stamp for stamp, row in stamped if row_day(row) == day),
+                    (
+                        stamp
+                        for stamp, row in stamped
+                        if row_day(row) == day and (not carried or row["symbol"] in carried)
+                    ),
                     default=None,
                 )
             session_cutoff = yield cutoff
@@ -1804,14 +1894,31 @@ def _replay_weights(
                     load_day_stamps=load_day_stamps,
                     provenance=planner.provenance,
                 )
-            if planner.uses_selector and (
-                snapshot is not None or (planner.selection_hooks and carried)
-            ):
-                required = carried | {
+            admit_day = getattr(planner.cost_inputs, "admit_day", None)
+            required: set[str] = set()
+            if planner.uses_selector or callable(admit_day):
+                selected = {
                     item.contract
                     for item in planner.current_snapshots.get(day, ())
                     if item.contract is not None
                 }
+                required = _execution_contracts(planner.strategy, selected, carried)
+            if planner.uses_selector:
+                if planner.decision_timing == "next_open" and not planner.daily_open:
+                    # Product clock rows belong to the strategy view. Matching uses physical rows.
+                    loaded = {
+                        c.symbol
+                        for c in planner.inputs.cells.get(CONTRACT_BARS, set())
+                        if c.day == day
+                    }
+                    if carried and market_loaded:
+                        loaded.update(carried)
+                    loaded.intersection_update(required)
+                    stamped[:] = [
+                        (stamp, row)
+                        for stamp, row in stamped
+                        if row_day(row) != day or row["symbol"] in loaded
+                    ]
                 if required:
                     if planner.daily_open or planner.daily_close:
                         from joseph_mini.daily_futures import dynamic_execution_points
@@ -1847,35 +1954,38 @@ def _replay_weights(
                             assert isinstance(planner.cost_inputs, FuturesTerms)
                             planner.cost_inputs.bind_opening_cutoffs(openings)
                     else:
-                        planner.execution_bars(day, required, stamped, market_loaded=market_loaded)
-                        if (
-                            planner.inputs.minute_bindings
-                            and planner.decision_timing == "next_open"
-                            and not callable(getattr(planner.cost_inputs, "admit_day", None))
-                        ):
-                            planner.bind_minute_openings(day, required, stamped, cutoff)
+                        next_open = planner.decision_timing == "next_open"
+                        planner.execution_bars(
+                            day, required, stamped, market_loaded=market_loaded and not next_open
+                        )
+                        if next_open and not callable(admit_day):
+                            planner.bind_minute_openings(
+                                day,
+                                required,
+                                stamped,
+                                cutoff,
+                                bind_open=bool(carried)
+                                or _requires_open(
+                                    planner.strategy,
+                                    day,
+                                    planner.days[0],
+                                    bool(planner.inputs.minute_bindings),
+                                ),
+                            )
                     if session_cutoff is None:
                         session_cutoff = min(stamp for stamp, row in stamped if row_day(row) == day)
-            admit_day = getattr(planner.cost_inputs, "admit_day", None)
-            if callable(admit_day):
-                required = (
-                    carried
-                    | {
-                        item.contract
-                        for item in planner.current_snapshots.get(day, ())
-                        if item.contract is not None
-                    }
-                    | {name for name in _instruments(planner.strategy) if not _is_selector(name)}
-                )
-                if required:
-                    terms_cutoff = (
-                        cutoff
-                        if planner.inputs.minute_bindings and planner.decision_timing == "next_open"
-                        else session_cutoff
-                    )
-                    if terms_cutoff is None:
+            if callable(admit_day) and required:
+                if planner.inputs.minute_bindings and planner.decision_timing == "next_open":
+                    # Funding can precede the instance's first complete minute.
+                    if cutoff is None:
+                        raise BatchError(
+                            f"missing minute decision clock for futures terms on {day}"
+                        )
+                    admit_day(day, required, cutoff)
+                else:
+                    if session_cutoff is None:
                         raise BatchError(f"missing decision clock for futures terms on {day}")
-                    admit_day(day, required, terms_cutoff)
+                    admit_day(day, required, session_cutoff)
             if planner.history_view is not None:
                 from joseph_mini.daily_futures import selection_history
 

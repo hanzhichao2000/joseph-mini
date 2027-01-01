@@ -171,6 +171,7 @@ from joseph_mini.batch_weight_replay import (
     _replay_weights,
     admitted_execution_binding,
     collect_prepared_execution_inputs,
+    prepare_declared_minutes,
     prepare_selector_coverage,
     validate_prepared_daily_execution,
 )
@@ -2483,14 +2484,16 @@ def _run_batch(
             if _tracker is not None:
                 _tracker["current"] = "enumerable-admission"
             for index, instance in enumerate(instances):
-                if not (instance.uses_selector and not _has_selector_evidence(instance.strategy)):
+                if not instance.uses_selector:
                     continue
-                strategy = instance.strategy
+                strategy, entry = instance.strategy, config.strategies[index]
+                if _has_selector_evidence(strategy):
+                    terms = prepare_costs.get(index)
+                    prepare_declared_minutes(instance, terms, entry.prepare_coverage)
+                    continue
                 session_days, calendar = replay_calendar(strategy, instance.security)
                 previous = [
-                    calendar[calendar.index(day) - 1]
-                    for day in session_days
-                    if calendar.index(day) > 0
+                    calendar[i - 1] for i, day in enumerate(calendar) if i and day in session_days
                 ]
                 catalog_cells = _selector_catalog_cells(
                     strategy, config, universe_plugins, previous
@@ -2503,18 +2506,16 @@ def _run_batch(
                         cache_dir=cache,
                         allow_manifest_subset=True,
                     )
-                daily_open = bool(instance.daily_clock and instance.settings.timing == "next_open")
-                daily_close = instance.settings.timing == "next_close"
-                minute_cells = (
-                    _future_bar_minute_cells(
-                        strategy, session_days, interval=instance.minute_interval
-                    )
-                    if not (daily_open or daily_close or instance.security is not None)
-                    and config.dal.manifest is None
-                    and not admission_cache.minute_bindings.get(config.strategies[index].id)
-                    else set()
-                )
-                if minute_cells:
+                if (
+                    instance.security is not None
+                    or instance.settings.timing != "same_close"
+                    or config.dal.manifest is not None
+                    or admission_cache.minute_bindings.get(entry.id)
+                ):
+                    continue
+                if minute_cells := _future_bar_minute_cells(
+                    strategy, session_days, interval=instance.minute_interval
+                ):
                     admission_cache.admit_cached(
                         FUTURE_BAR_MINUTE,
                         minute_cells,
@@ -2564,6 +2565,7 @@ def _run_batch(
                     for day in mapping
                 }
             for index, instance in observation_instances:
+                minute_open = not instance.daily_clock and instance.settings.timing == "next_open"
                 try:
                     prepare_selector_coverage(
                         config,
@@ -2571,9 +2573,7 @@ def _run_batch(
                         instance_id=config.strategies[index].id,
                         prepare_coverage=config.strategies[index].prepare_coverage,
                         day_cutoffs=group_cutoffs.get(index),
-                        minute_decisions=raw_cutoffs.get(index)
-                        if instance.bound_minute_open
-                        else None,
+                        minute_decisions=raw_cutoffs.get(index) if minute_open else None,
                         work_dir=Path(temp) / "prepare" / str(index) / "selector",
                         admission_cache=admission_cache,
                         universe_plugins=universe_plugins,
@@ -2581,7 +2581,7 @@ def _run_batch(
                         futures_terms=(
                             prepare_costs.get(index)
                             if isinstance(instance.strategy, FuturesHost)
-                            or instance.bound_minute_open
+                            or minute_open
                             or callable(getattr(prepare_costs.get(index), "admit_day", None))
                             else None
                         ),
