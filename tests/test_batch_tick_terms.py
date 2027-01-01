@@ -143,3 +143,54 @@ def test_terms_reject_compact_iso_submicrosecond_before_parsing(tmp_path):
     data["records"][0]["settlement_known_at"] = "20250102T100003.0000009Z"
     with pytest.raises(ValueError, match="invalid pinned tick terms"):
         load(tmp_path, data)
+
+
+def test_research_source_and_terms_keep_nanosecond_clock_or_fail_closed():
+    from importlib import import_module
+    from importlib.util import find_spec
+
+    from joseph_mini.batch_tick_research import _clock
+    from joseph_mini.batch_tick_terms import _utc
+
+    text = "2025-01-02T10:00:00.000000001Z"
+    if find_spec("joseph_api.clock") is None:
+        with pytest.raises(ValueError, match="exact ISO UTC timestamp"):
+            _utc(text, nanosecond=True)
+        with pytest.raises(ValueError, match="exact ISO UTC timestamp"):
+            _clock(text)
+        return
+    exact = import_module("joseph_api.clock").EpochNanosecond
+    instant = exact.parse(text)
+    assert _utc(text, nanosecond=True) == _clock(text) == _clock(instant) == instant
+    assert _clock(instant) > START
+    assert _clock(instant) != _clock("2025-01-02T10:00:00.000000002Z")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2025-01-02T10:00:00,000000001Z",
+        "2025-01-02T10:00:00.0000000001Z",
+        "20250102T100000.0000001Z",
+    ],
+)
+def test_noncanonical_submicrosecond_clocks_are_never_rounded(value):
+    from joseph_mini.batch_tick_research import _clock
+    from joseph_mini.batch_tick_terms import _utc
+
+    with pytest.raises(ValueError):
+        _utc(value, nanosecond=True)
+    with pytest.raises(ValueError):
+        _utc(value)
+    with pytest.raises(ValueError):
+        _clock(value)
+
+
+def test_research_source_microseconds_preserve_original_offset():
+    from joseph_mini.batch_tick_research import _clock
+
+    stamp = "2025-01-02T18:00:00.000001+08:00"
+    assert _clock(stamp).isoformat() == stamp
+    assert _clock(datetime.fromisoformat(stamp)) == START + timedelta(microseconds=1)
+    with pytest.raises(ValueError, match="no offset"):
+        _clock("2025-01-02T10:00:00")

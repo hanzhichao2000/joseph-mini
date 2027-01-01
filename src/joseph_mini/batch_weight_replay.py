@@ -258,6 +258,10 @@ def resolve_with_cutoff_fallback(
         return resolve_at(session_cutoff)
 
 
+# Stable host entry point shared by daily replay and Tick preparation.
+admit_selector_inputs = _admit_selector_inputs
+
+
 def _research_selector_cutoff(
     day: date,
     sessions: Sequence[date],

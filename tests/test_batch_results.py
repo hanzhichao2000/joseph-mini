@@ -1323,3 +1323,76 @@ def test_tick_timing_metadata_round_trips_without_bar_timing(tmp_path, instance)
     path.write_text(json.dumps(run))
     with pytest.raises(ValueError, match="missing decision timing"):
         read_results(tmp_path)
+
+
+@pytest.mark.parametrize("auto", [True, False])
+def test_tick_auto_outcomes_have_a_separate_round_trip_schema(tmp_path, auto):
+    from joseph_mini.trading.ledger import LedgerStore
+
+    exact = pytest.importorskip("joseph_api.clock").EpochNanosecond
+    entries = tuple(LedgerStore(10, init_timestamp=exact(1)).entries())
+    row = {
+        "trading_date": START,
+        "symbol": SYMBOL,
+        "sequence": 1,
+        "event_ns": 1,
+        "received_ns": 2,
+        "available_ns": 2,
+        "visible_ns": 2,
+        "model_identity": None,
+        "prediction": None,
+        "reason": "decision",
+        "order_ids": ["manual"],
+        "risk_funds_exact": "10",
+        "margin_max_exact": "1",
+        "risk_level": None,
+    }
+    if auto:
+        row["auto_orders"] = [
+            {
+                "parent_order_id": "parent",
+                "quantity": 3,
+                "refused_quantity": 3,
+                "reason": "no capacity",
+                "children": [
+                    {
+                        "order_id": "parent#auto#0",
+                        "quantity": 3,
+                        "offset": "OPEN",
+                        "reason": "no capacity",
+                    }
+                ],
+            }
+        ]
+        row["order_ids"].append("parent#auto#0")
+    instance = BatchInstanceResult(
+        "strategy-1",
+        "Example",
+        ((START, DayResult((), (), (), entries, 10, 0, 0)),),
+        [],
+        None,
+        None,
+        tick_decisions=[row],
+    )
+    reserve_output(tmp_path)
+    write_results(
+        tmp_path,
+        START,
+        START,
+        [instance],
+        date_source="cli",
+        configuration={"tick_replay": {"mode": "tick", "resolution": "nanosecond"}},
+    )
+    result = read_results(tmp_path)
+    assert result.instances["strategy-1"].tables["tick_decisions"].to_pylist() == [row]
+    assert ("tick_auto_format" in result.manifest["instances"][0]) == auto
+    mixed = [row, {**row, "sequence": 2, "auto_orders": []}]
+    mixed[0] = {key: value for key, value in row.items() if key != "auto_orders"}
+    with pytest.raises(ValueError, match="inconsistent automatic tick order trace"):
+        build_results(
+            START,
+            START,
+            [replace(instance, tick_decisions=mixed if auto else mixed[::-1])],
+            date_source="cli",
+            configuration={"tick_replay": {"mode": "tick", "resolution": "nanosecond"}},
+        )

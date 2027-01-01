@@ -3,19 +3,22 @@
 import json
 import os
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields, is_dataclass
 from datetime import date, datetime
+from fractions import Fraction
 from hashlib import sha256
+from importlib import import_module
 from importlib.metadata import entry_points, version
 from inspect import signature
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from types import ModuleType
-from typing import Any
+from typing import Any, cast
 
+from pydantic import BaseModel
 from pydantic_core import to_jsonable_python
 
-from joseph_mini.tick_strategy import TickDecisionContext, TickOrderIntent
+from joseph_mini.tick_strategy import TickCancelIntent, TickDecisionContext, TickOrderIntent
 
 
 @dataclass(frozen=True)
@@ -46,7 +49,28 @@ def _json(value: Any, *, sort_keys: bool = False) -> bytes:
 
 
 def _digest(value: Any) -> str:
-    return sha256(_json(to_jsonable_python(value, bytes_mode="base64"), sort_keys=True)).hexdigest()
+    def encode(item: Any) -> Any:
+        if isinstance(item, Fraction):
+            return {
+                "type": "fraction_v1",
+                "numerator": str(item.numerator),
+                "denominator": str(item.denominator),
+            }
+        if isinstance(item, datetime) and type(item).__module__ == "joseph_api.clock":
+            return {"type": "epoch_ns_v1", "epoch_ns": str(cast(Any, item).epoch_ns)}
+        if isinstance(item, BaseModel):
+            return encode(item.model_dump(mode="python"))
+        if is_dataclass(item) and not isinstance(item, type):
+            return {field.name: encode(getattr(item, field.name)) for field in fields(item)}
+        if isinstance(item, dict):
+            return {key: encode(child) for key, child in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [encode(child) for child in item]
+        return item
+
+    return sha256(
+        _json(to_jsonable_python(encode(value), bytes_mode="base64"), sort_keys=True)
+    ).hexdigest()
 
 
 def json_object(value: Any) -> bytes:
@@ -112,10 +136,19 @@ def _read(path: Path) -> dict[str, Any]:
     if (
         type(body) is not dict
         or _json(body) != encoded
-        or set(body)
+        or set(body) - {"feedback_format"}
         not in (
             {"binding", "day", "orders", "trace", "state"},
             {"binding", "after_ticks", "orders", "trace", "state"},
+            {"binding", "day", "orders", "trace", "state", "clock_format"},
+            {"binding", "after_ticks", "orders", "trace", "state", "clock_format"},
+        )
+        or body.get("feedback_format")
+        not in (
+            None,
+            "checked_order_facts_v1",
+            "checked_research_facts_v2",
+            "checked_research_auto_v3",
         )
     ):
         raise ValueError("invalid tick checkpoint")
@@ -126,10 +159,22 @@ class TickJournal:
     """Replay only recorded strategy outputs through the ordinary validator and simulator."""
 
     def __init__(
-        self, request: TickCheckpoint, strategy: Any, *, days: tuple[date, ...], identity: Any
+        self,
+        request: TickCheckpoint,
+        strategy: Any,
+        *,
+        days: tuple[date, ...],
+        identity: Any,
+        precision: str = "microsecond",
+        research: bool = False,
     ) -> None:
         self.strategy = strategy
-        self.live: Callable[[TickDecisionContext], tuple[TickOrderIntent, ...]] = strategy.on_tick
+        if precision not in ("microsecond", "nanosecond"):
+            raise ValueError("unsupported tick checkpoint precision")
+        self.precision = precision
+        self.live: Callable[
+            [TickDecisionContext], tuple[TickOrderIntent | TickCancelIntent, ...]
+        ] = strategy.on_tick
         signature(strategy.checkpoint_state).bind()
         signature(strategy.restore_state).bind({})
         self.request = request
@@ -138,6 +183,10 @@ class TickJournal:
         self.count = 0
         self.orders: dict[str, list[dict[str, Any]]] = {}
         self.saved = None
+        self.include_feedback = request.capturing
+        self.compact_facts = research and request.capturing
+        self.auto_outcomes = False
+        self._fact_digests: dict[str, tuple[tuple[Any, ...], str]] = {}
         self.day = request.after
         self.after_ticks = request.after_ticks
         if request.capturing:
@@ -145,6 +194,18 @@ class TickJournal:
                 raise FileExistsError("checkpoint already exists")
         else:
             self.saved = _read(request.path)
+            feedback_format = self.saved.get("feedback_format")
+            self.include_feedback = feedback_format is not None
+            self.auto_outcomes = feedback_format == "checked_research_auto_v3"
+            self.compact_facts = (
+                self.auto_outcomes or feedback_format == "checked_research_facts_v2"
+            )
+            if self.compact_facts and not research:
+                raise ValueError("research checkpoint requires its original mode")
+            if self.saved.get("clock_format") != (
+                "epoch_ns_v1" if precision == "nanosecond" else None
+            ):
+                raise ValueError("incompatible tick checkpoint clock format")
             if "after_ticks" in self.saved:
                 self.after_ticks = self.saved["after_ticks"]
                 if type(self.after_ticks) is not int or self.after_ticks <= 0:
@@ -152,9 +213,18 @@ class TickJournal:
             else:
                 self.day = date.fromisoformat(self.saved["day"])
         if self.after_ticks is None:
-            self.binding = _digest(("tick-day-v1", identity, days))
+            self.binding = _digest(
+                ("tick-day-v2-ns" if precision == "nanosecond" else "tick-day-v1", identity, days)
+            )
         else:
-            self.binding = _digest(("tick-group-v1", identity, days, self.after_ticks))
+            self.binding = _digest(
+                (
+                    "tick-group-v2-ns" if precision == "nanosecond" else "tick-group-v1",
+                    identity,
+                    days,
+                    self.after_ticks,
+                )
+            )
         if self.saved is not None:
             if self.saved["binding"] != self.binding or type(self.saved["orders"]) is not dict:
                 raise ValueError("incompatible tick checkpoint")
@@ -162,26 +232,137 @@ class TickJournal:
         if self.after_ticks is None and self.day not in days[:-1]:
             raise ValueError("checkpoint requires a non-final trading day")
 
-    def decide(self, context: TickDecisionContext) -> tuple[TickOrderIntent, ...]:
+    def _fact_digest(self, key: str, values: tuple[Any, ...]) -> str:
+        previous = self._fact_digests.get(key)
+        if previous is not None and previous[0] == values:
+            return previous[1]
+        digest = _digest(values)
+        self._fact_digests[key] = values, digest
+        return digest
+
+    def _account_facts(self, context: TickDecisionContext) -> dict[str, Any]:
+        """Bind the same joined facts without serializing the whole report prefix per Tick."""
+        if not self.compact_facts:
+            account = asdict(context.account)
+            for name in ("valuation", "margin_usage"):
+                if account[name] is not None:
+                    account[name].pop("binding_generation")
+            return account
+        facts = context.account
+        if facts.valuation is None or facts.margin_usage is None:
+            raise ValueError("research checkpoint requires joined account facts")
+        account = {
+            field.name: getattr(facts, field.name)
+            for field in fields(facts)
+            if field.name not in {"valuation", "margin_usage", "fills", "refusals"}
+        }
+        account["fills"] = self._fact_digest("fills", facts.fills)
+        account["refusals"] = self._fact_digest("refusals", facts.refusals)
+        joined = {
+            "report_watermark": self._fact_digest(
+                "report_watermark", facts.margin_usage.report_watermark
+            ),
+            "processed_fill_ids": self._fact_digest(
+                "processed_fill_ids", facts.margin_usage.processed_fill_ids
+            ),
+        }
+        for name in ("valuation", "margin_usage"):
+            view = getattr(facts, name)
+            account[name] = {
+                **{
+                    field.name: getattr(view, field.name)
+                    for field in fields(view)
+                    if field.name not in joined and field.name != "binding_generation"
+                },
+                **joined,
+            }
+        return account
+
+    def decide(
+        self, context: TickDecisionContext
+    ) -> tuple[TickOrderIntent | TickCancelIntent, ...]:
         if self.restored:
             return self.live(context)
         # Hash each observation once, never the growing observation history.
-        self.trace.update(_digest((context.current, context.account)).encode())
+        account = self._account_facts(context)
+        # Binding generations are intentionally fresh for each replay session.
+        # Their consistency is checked within a snapshot, not across sessions.
+        for key in (
+            "refusals",
+            "active_orders",
+            "cancellation_refusals",
+            "active_orders_available",
+        ):
+            if not self.include_feedback or not account[key]:
+                account.pop(key)
+        self.trace.update(_digest((context.current, account)).encode())
         key = str(self.count)
         self.count += 1
         if self.saved is not None:
-            intents = tuple(
-                TickOrderIntent(as_of=context.as_of, **item) for item in self.orders.pop(key, [])
-            )
+
+            def restore(item: dict[str, Any]) -> TickOrderIntent | TickCancelIntent:
+                values = dict(item)
+                if values.pop("_kind", None) == "cancel":
+                    return TickCancelIntent(as_of=context.as_of, **values)
+                if values.get("deadline") is not None:
+                    if self.precision == "nanosecond":
+                        tagged = values["deadline"]
+                        if (
+                            type(tagged) is not dict
+                            or set(tagged) != {"type", "epoch_ns"}
+                            or tagged["type"] != "epoch_ns_v1"
+                        ):
+                            raise ValueError("invalid exact deadline in checkpoint")
+                        exact = import_module("joseph_api.clock").EpochNanosecond
+                        raw = tagged["epoch_ns"]
+                        if type(raw) is not str or str(int(raw)) != raw:
+                            raise ValueError("invalid exact deadline in checkpoint")
+                        values["deadline"] = exact(int(raw))
+                    else:
+                        values["deadline"] = datetime.fromisoformat(values["deadline"])
+                return TickOrderIntent(as_of=context.as_of, **values)
+
+            intents = tuple(restore(item) for item in self.orders.pop(key, []))
         else:
             intents = self.live(context)
         if intents and self.saved is None:
-            self.orders[key] = [
-                {k: v for k, v in asdict(intent).items() if k != "as_of"} for intent in intents
-            ]
+            self.orders[key] = []
+            for intent in intents:
+                values = {k: v for k, v in asdict(intent).items() if k != "as_of"}
+                if isinstance(intent, TickCancelIntent):
+                    values["_kind"] = "cancel"
+                elif intent.deadline is None:
+                    values.pop("deadline")
+                else:
+                    values["deadline"] = (
+                        {
+                            "type": "epoch_ns_v1",
+                            "epoch_ns": str(cast(Any, intent.deadline).epoch_ns),
+                        }
+                        if self.precision == "nanosecond"
+                        else intent.deadline.isoformat()
+                    )
+                self.orders[key].append(values)
         if intents:
-            self.trace.update(_digest((key, intents)).encode())
+            trace_intents = []
+            for intent in intents:
+                values = asdict(intent)
+                if isinstance(intent, TickCancelIntent):
+                    values["_kind"] = "cancel"
+                elif intent.deadline is None:
+                    values.pop("deadline")
+                trace_intents.append(values)
+            self.trace.update(_digest((key, trace_intents)).encode())
         return intents
+
+    def record_auto(self, outcome: dict[str, Any]) -> None:
+        """Bind actual dispatch results even when the parent is refused on the final Tick."""
+        if self.restored or not self.compact_facts:
+            return
+        if self.request.capturing:
+            self.auto_outcomes = True
+        if self.auto_outcomes:
+            self.trace.update(_digest(("auto_orders_v1", outcome)).encode())
 
     def settled(self, day: date, result: Any, engine: Any) -> bool:
         """Return true only when this process has saved its last settled day."""
@@ -212,6 +393,15 @@ class TickJournal:
                 )
             ).encode()
         )
+        if self.include_feedback:
+            self.trace.update(
+                _digest(
+                    tuple(
+                        getattr(view, name, ())
+                        for name in ("active_orders", "refusals", "cancellation_refusals")
+                    )
+                ).encode()
+            )
         return self._complete(engine, {"after_ticks": self.count})
 
     def _complete(self, engine: Any, boundary: dict[str, Any]) -> dict[str, Any] | None:
@@ -224,6 +414,14 @@ class TickJournal:
         if self.saved is None:
             return {
                 "binding": self.binding,
+                **({"clock_format": "epoch_ns_v1"} if self.precision == "nanosecond" else {}),
+                "feedback_format": (
+                    "checked_research_auto_v3"
+                    if self.auto_outcomes
+                    else "checked_research_facts_v2"
+                    if self.compact_facts
+                    else "checked_order_facts_v1"
+                ),
                 **boundary,
                 "orders": self.orders,
                 "trace": self.trace.hexdigest(),

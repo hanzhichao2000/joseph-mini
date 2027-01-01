@@ -147,14 +147,26 @@ def test_binding_reads_only_port_snapshot_before_group_advance():
     from types import SimpleNamespace
 
     from joseph_mini.batch import _TickDecisionBinding
-    from joseph_mini.trading.intraday_driver import IntradayReplayPort
+    from joseph_mini.trading.intraday_driver import IntradayReplayPort, IntradayVisibleSnapshot
 
     visible = []
     booked = []
 
     def snapshot(at):
-        return SimpleNamespace(
-            account=SimpleNamespace(cutoff=at, cash_balance=1000, legs=()),
+        return IntradayVisibleSnapshot(
+            account=SimpleNamespace(
+                cutoff=at,
+                cash_balance=1000,
+                legs=(),
+                margin_basis="gross",
+                account_id="demo",
+                binding_generation=1,
+                ledger_revision=0,
+                valuation_revision=0,
+                report_watermark=at,
+                processed_fill_ids=(),
+                economics={},
+            ),
             fills=tuple(booked),
         )
 

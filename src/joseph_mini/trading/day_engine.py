@@ -41,6 +41,7 @@ from joseph_mini.oms.protocols import (
 )
 from joseph_mini.trading.accounting import FuturesFillAccounting
 from joseph_mini.trading.batch_account import MiniBatchAccountView
+from joseph_mini.trading.batch_sizing import SizingRecord, _funded_requests, _sized_requests
 from joseph_mini.trading.checked_session import _CountingSession
 from joseph_mini.trading.day_context import (
     AllocationRequest,
@@ -69,7 +70,7 @@ from joseph_mini.trading.position import (
 )
 from joseph_mini.trading.session_clock import PhysicalSession, blocks_target
 from joseph_mini.trading.settlement import settle_day
-from joseph_mini.trading.sizing import PositionSizer, SizingTarget
+from joseph_mini.trading.sizing import PositionSizer
 from joseph_mini.trading.target_execution import plan_target_execution, plan_target_legs
 
 __all__ = [
@@ -224,19 +225,6 @@ class _Wake:
 
 
 @dataclass(frozen=True, slots=True)
-class SizingRecord:
-    """Exactly what one sizer call received and returned, for publication."""
-
-    targets: tuple[tuple[str, float, float], ...]
-    budget: float
-    prices: Mapping[str, float]
-    lot_sizes: Mapping[str, int]
-    multipliers: Mapping[str, float]
-    fees: tuple[tuple[str, float, float], ...]
-    sized: tuple[float, ...]
-
-
-@dataclass(frozen=True, slots=True)
 class DayResult:
     orders: tuple[OrderSnapshot, ...]
     fills: tuple[Fill, ...]
@@ -321,64 +309,6 @@ class IntradayContext:
 TargetCallback = Callable[[IntradayContext], float]
 
 
-def _funded_requests(
-    sizer: PositionSizer,
-    requests: Sequence[WeightTarget],
-    *,
-    marks: Mapping[str, float],
-    at: datetime,
-    ledger: LedgerStore,
-    holdings: Sequence[Any],
-    multipliers: Mapping[str, float],
-    lot_size: int,
-    owner: Any,
-    costs: Callable[[str, datetime], Any],
-    snapshot: list[dict[str, float] | None],
-    trace: list[SizingRecord] | None = None,
-) -> list[WeightTarget]:
-    """Size a funded batch once, unless a sole held member already holds its sized units.
-
-    A cash account that holds exactly the one long member of an unchanged snapshot,
-    in the quantity the owner last sized, has nothing new to size and keeps its
-    units. A holding that fell short, because admission was cash-capped or a buy was
-    cancelled, is sized again so landed proceeds can complete it at this decision,
-    never automatically when cash arrives.
-    """
-    sized = getattr(owner, "sized_targets", None)
-    if not callable(sized):
-        raise TypeError("funded sizing requires an owner that reports its sized targets")
-    held = {row.symbol: float(row.current_long) for row in holdings if row.current_long > 0}
-    weights = {request.symbol: request.quantity for request in requests if request.quantity > 0}
-    member = next(iter(weights)) if len(weights) == 1 else None
-    if (
-        snapshot[0] == weights
-        and member is not None
-        and set(held) == {member}
-        and held[member] == sized().get(member)
-    ):
-        snapshot[0] = weights
-        return [
-            replace(request, quantity=held.get(request.symbol, 0.0) if request.quantity else 0.0)
-            for request in requests
-        ]
-    sized = _sized_requests(
-        sizer,
-        requests,
-        marks=marks,
-        at=at,
-        ledger=ledger,
-        holdings=holdings,
-        multipliers=multipliers,
-        lot_size=lot_size,
-        owner=owner,
-        costs=costs,
-        trace=trace,
-        funded=True,
-    )
-    snapshot[0] = weights
-    return sized
-
-
 def _dividend_amount(units: float, cash_per_unit: float) -> float:
     """Accrue the same decimal amount that the payment ledger will read."""
     exact = Fraction(str(units)) * Fraction(str(cash_per_unit))
@@ -389,87 +319,6 @@ def _dividend_amount(units: float, cash_per_unit: float) -> float:
     if Fraction(str(amount)) != exact:
         raise ValueError("unrepresentable dividend amount")
     return amount
-
-
-def _sized_requests(
-    sizer: PositionSizer,
-    requests: Sequence[WeightTarget],
-    *,
-    marks: Mapping[str, float],
-    at: datetime,
-    ledger: LedgerStore,
-    holdings: Sequence[Any],
-    multipliers: Mapping[str, float],
-    lot_size: int,
-    owner: Any,
-    costs: Callable[[str, datetime], Any],
-    trace: list[SizingRecord] | None = None,
-    funded: bool = False,
-    unrealized_pnl: float = 0.0,
-) -> list[WeightTarget]:
-    """Convert one batch of nominal weights once, at the visible marks, under one budget."""
-    held = {
-        row.symbol: max(0.0, float(row.current_long) - float(row.current_short)) for row in holdings
-    }
-    budget = Decimal(str(ledger.balance()))
-    if funded:
-        budget += sum(
-            (
-                Decimal(str(quantity)) * Decimal(str(marks[symbol]))
-                for symbol, quantity in held.items()
-            ),
-            Decimal(0),
-        )
-    else:
-        budget += Decimal(str(unrealized_pnl))
-    estimate_fee = getattr(owner, "estimate_fee", None)
-    estimate_price = getattr(owner, "estimate_price", None)
-    fees: list[tuple[str, float, float]] = []
-
-    def fee(symbol: str, quantity: float) -> float:
-        if not quantity:
-            return 0.0
-        config = costs(symbol, at)
-        price = marks[symbol]
-        if estimate_price is not None:
-            price = float(estimate_price("BUY" if quantity > 0 else "SELL", price))
-        if estimate_fee is not None:
-            value = float(estimate_fee(config, at, price, abs(quantity)))
-        else:
-            value = float(
-                abs(quantity) * (price * config.multiplier * config.rate + config.fixed_per_lot)
-            )
-        fees.append((symbol, quantity, value))
-        return value
-
-    targets = [SizingTarget(r.symbol, r.quantity, held.get(r.symbol, 0.0)) for r in requests]
-    lot_sizes = dict.fromkeys((r.symbol for r in requests), lot_size)
-    sized = sizer.size(
-        targets,
-        budget=float(budget),
-        prices=marks,
-        lot_sizes=lot_sizes,
-        multipliers=multipliers,
-        fee=fee,
-    )
-    if len(sized) != len(requests) or any(
-        isinstance(q, bool) or not isinstance(q, (int, float)) or not isfinite(q) or q < 0
-        for q in sized
-    ):
-        raise ValueError("sizer must return one finite long quantity per target")
-    if trace is not None:
-        trace.append(
-            SizingRecord(
-                targets=tuple((t.symbol, t.weight, t.held) for t in targets),
-                budget=float(budget),
-                prices=dict(marks),
-                lot_sizes=lot_sizes,
-                multipliers={r.symbol: multipliers[r.symbol] for r in requests},
-                fees=tuple(fees),
-                sized=tuple(float(q) for q in sized),
-            )
-        )
-    return [replace(r, quantity=float(q)) for r, q in zip(requests, sized, strict=True)]
 
 
 def replay_day(
@@ -564,6 +413,9 @@ def replay_day(
             raise ValueError("checked final window does not match the admitted boundary")
         _gateway._checked_tick = True
         _gateway._risk_terms = _intraday_terms
+        # Tick economics bind both fills and settlement to the same daily terms.
+        if margin_rates is not None:
+            margin_rate = margin_rates = dict(margin_rates)
     if not isfinite(initial_capital) or initial_capital < 0:
         raise ValueError("invalid economics")
     if _sizer is not None and (
@@ -621,7 +473,9 @@ def replay_day(
         raise ValueError("invalid economics")
     basis: AccountMarginBasis = "cffex_index_larger_side"
     if any(re.fullmatch(r"CFFEX\.(?:IF|IH|IC|IM)[0-9]{4}", symbol) is None for symbol in symbols):
-        if not _integer_lots:
+        if not _integer_lots and not (
+            _intraday_driver is not None and _gateway._host_constructed_checked
+        ):
             raise ValueError("unsupported symbol for CFFEX index margin")
         # No cross-contract offsets assumed for other or mixed futures books.
         basis = "gross"
@@ -1748,38 +1602,68 @@ def replay_day(
             if _intraday_driver is not None:
                 assert _intraday_start is not None
                 _gateway.verify_checked_fees(_intraday_start)
+                account_view.verify_research_margins(_intraday_start)
             bind_batch_account(account_view)
         if _intraday_driver is not None:
             if _gateway._risk_owner is None or _intraday_start is None or planner is not None:
                 raise ValueError("intraday driver requires a checked direct owner")
 
             def update_intraday_mark(
-                symbol: str, price: float, source_time: datetime, at: datetime
+                symbol: str,
+                price: float,
+                source_time: datetime,
+                at: datetime,
+                exact: str | None = None,
             ) -> None:
                 if symbol not in multipliers:
                     raise ValueError("intraday symbol was not admitted")
                 previous_mark = context.intraday_marks.get(symbol)
                 if previous_mark is not None and source_time < previous_mark[0].source_time:
                     raise ValueError("intraday mark source clock moved backwards")
-                context.intraday_marks[symbol] = (BatchRiskMark(price, source_time), at)
+                context.intraday_marks[symbol] = (BatchRiskMark(price, source_time, exact), at)
+
+            intraday_refusals: dict[str, str] = {}
+            cancellation_refusals: dict[str, str] = {}
 
             def submit_intraday(order: PhysicalOrder, at: datetime) -> AdmissionResult:
                 if order.symbol not in multipliers:
                     raise ValueError("intraday symbol was not admitted")
+                if order.deadline is not None and "deadline-cancel" not in owner.features:
+                    raise ValueError("checked owner does not support deadlines")
+                quantity = require_fixed_quantity(order.quantity)
+                if not isfinite(quantity) or quantity <= 0 or not float(quantity).is_integer():
+                    raise ValueError("checked intraday orders require positive whole lots")
+                if order.offset == "OPEN" and not (
+                    getattr(context.cost_inputs, "research_mode", None) == "im-b"
+                    and getattr(context.cost_inputs, "research_availability_validated", None)
+                    is True
+                ):
+                    # The current Tick terms schema has one scalar rate and no
+                    # position hedge identity. It cannot prove the four required
+                    # risk classes; do not infer one from a scalar rate.
+                    reason = "tick margin class and four rates are not supported"
+                    intraday_refusals[order.order_id] = reason
+                    external_orders[order.order_id] = OrderSnapshot(
+                        order.order_id,
+                        order.symbol,
+                        order.side,
+                        order.offset,
+                        quantity,
+                        "REJECTED",
+                        reason=reason,
+                    )
+                    return AdmissionResult(refused=(PhysicalRefusal(order.order_id, reason),))
                 if order.offset == "OPEN":
-                    symbols = {order.symbol} | {
+                    required = {order.symbol} | {
                         position.symbol for position in positions.get_all_positions()
                     }
                     if any(
                         symbol not in context.intraday_marks
                         or context.intraday_marks[symbol][1] < _intraday_start
                         or context.intraday_marks[symbol][0].source_time < _intraday_start
-                        for symbol in symbols
+                        for symbol in required
                     ):
                         raise ValueError("opening risk requires current-day marks")
-                quantity = require_fixed_quantity(order.quantity)
-                if not isfinite(quantity) or quantity <= 0 or not float(quantity).is_integer():
-                    raise ValueError("checked intraday orders require positive whole lots")
                 _gateway._verified_progress()
                 _gateway.verify_checked_fees(at)
                 check_risk_terms(
@@ -1834,6 +1718,7 @@ def replay_day(
                         submitted_at=at,
                     )
                 if not sent:
+                    intraday_refusals[requested.order_id] = admission.refused[0].reason
                     external_orders[requested.order_id] = OrderSnapshot(
                         requested.order_id,
                         requested.symbol,
@@ -1845,12 +1730,59 @@ def replay_day(
                     )
                 return admission
 
+            def active_intraday_orders() -> tuple[tuple[Any, ...], ...]:
+                from joseph_mini.tick_strategy import TickActiveOrder
+
+                facts = getattr(owner, "active_order_facts", None)
+                if facts is None:
+                    return ()
+                if not callable(facts):
+                    raise TypeError("invalid checked owner active order capability")
+                rows = facts()
+                if type(rows) is not tuple:
+                    raise ValueError("invalid checked owner active orders")
+                result = []
+                for row in rows:
+                    if type(row) is not tuple or len(row) != 8:
+                        raise ValueError("invalid checked owner active order row")
+                    fact = TickActiveOrder(*row)
+                    describe = getattr(owner, "describe_order", None)
+                    if (
+                        not callable(describe)
+                        or describe(fact.order_id) != (fact.symbol, fact.side, fact.offset)
+                        or fact.order_id not in _gateway._sent_orders
+                        or fact.symbol not in multipliers
+                    ):
+                        raise ValueError("active order is outside checked owner scope")
+                    result.append(row)
+                if len({row[0] for row in result}) != len(result):
+                    raise ValueError("duplicate checked owner active order")
+                return tuple(result)
+
+            def cancel_intraday(order_id: str, at: datetime) -> None:
+                _gateway._verified_progress()
+                active = {row[0]: row for row in active_intraday_orders()}
+                row = active.get(order_id)
+                if row is None or row[6] == "CANCEL_PENDING":
+                    cancellation_refusals[order_id] = "order is no longer cancellable"
+                    return
+                cancellation_refusals.pop(order_id, None)
+                _gateway.begin_checked_cancel(order_id, at)
+                try:
+                    owner.cancel_order(order_id, reason="strategy cancellation", at=at)
+                finally:
+                    sent = _gateway.end_checked_cancel()
+                if _gateway._risk_failed or not sent:
+                    _gateway._risk_failed = True
+                    raise ValueError("checked owner did not send requested cancellation")
+
             def snapshot_intraday(at: datetime) -> IntradayVisibleSnapshot:
                 _gateway._verified_progress()
                 view = _gateway._risk_view
                 if view is None:
                     raise ValueError("account binding is unavailable")
                 projection = view.risk_projection(at, symbols=tuple(sorted(context.intraday_marks)))
+                margin_usage = view.margin_usage(owner, projection)
                 if any(fill.timestamp > at for fill in fills):
                     raise ValueError("fill is newer than cutoff")
                 visible_fills = tuple(
@@ -1869,7 +1801,30 @@ def replay_day(
                     )
                     for fill in fills
                 )
-                return IntradayVisibleSnapshot(projection, visible_fills)
+                return IntradayVisibleSnapshot(
+                    projection,
+                    visible_fills,
+                    tuple(intraday_refusals.items()),
+                    active_intraday_orders(),
+                    tuple(cancellation_refusals.items()),
+                    callable(getattr(owner, "active_order_facts", None)),
+                    margin_usage,
+                )
+
+            def reject_physical(order: PhysicalOrder, reason: str) -> AdmissionResult:
+                if order.order_id in external_orders or order.order_id in intraday_refusals:
+                    raise ValueError("duplicate physical limit refusal")
+                intraday_refusals[order.order_id] = reason
+                external_orders[order.order_id] = OrderSnapshot(
+                    order.order_id,
+                    order.symbol,
+                    order.side,
+                    order.offset,
+                    require_fixed_quantity(order.quantity),
+                    "REJECTED",
+                    reason=reason,
+                )
+                return AdmissionResult(refused=(PhysicalRefusal(order.order_id, reason),))
 
             port = IntradayReplayPort(
                 start=_intraday_start,
@@ -1882,6 +1837,16 @@ def replay_day(
                 step=advance,
                 finish=_gateway.finish_checked,
                 snapshot=snapshot_intraday,
+                cancel=cancel_intraday,
+                advance_before=_gateway.advance_before_checked,
+                update_mark_exact=update_intraday_mark,
+                plan_auto=getattr(owner, "plan_automatic_offsets", None),
+                classify_auto_refusal=getattr(owner, "classify_automatic_refusal", None),
+                trading_day=trading_date,
+                reject_physical=reject_physical,
+                record_auto_refusal=lambda order_id, reason: intraday_refusals.__setitem__(
+                    order_id, reason
+                ),
             )
             _intraday_driver(port)
             port.close()
@@ -2167,10 +2132,11 @@ def replay_day(
 class TradingDayEngine:
     """Preserve settled futures state between synchronous day replays.
 
-    Whole-lot mode admits futures using per-contract inputs. A day containing contracts
-    outside the qualified index group uses gross collateral for the account, a conservative
-    simulation without exchange offsets. The optional leverage limit applies to gross
-    marked exposure against equity after estimated opening costs at admission.
+    Whole-lot mode and the checked intraday driver admit futures using per-contract inputs.
+    A day containing contracts outside the qualified index group uses gross collateral for
+    the account, a conservative simulation without exchange offsets. The optional leverage
+    limit applies to gross marked exposure against equity after estimated opening costs at
+    admission.
 
     A day that fails leaves the carried state at the previous successful day, but its orders have
     reached the gateway session: the next replay on this engine raises, and a new engine is needed.
@@ -2255,6 +2221,11 @@ class TradingDayEngine:
                 end=checked_window_end,
             )
             verified_factory = preflight_checked_owner(order_owner, checked_gateway_id)
+            if (
+                getattr(checked_session_factory, "precision", None) == "nanosecond"
+                and getattr(verified_factory.factory, "checked_tick_ns_v1", None) is not True
+            ):
+                raise ValueError("checked tick owner lacks nanosecond support")
         self._leverage_limit = leverage_limit
         self._execution = (
             (execution if execution is not None else joseph_exec.open_execution("immediate"))
@@ -2307,6 +2278,11 @@ class TradingDayEngine:
             )
         )
         if checked_session_factory is not None:
+            if (
+                getattr(checked_session_factory, "precision", None) == "nanosecond"
+                and getattr(self._owner, "checked_tick_ns_v1", None) is not True
+            ):
+                raise ValueError("checked tick owner instance lacks nanosecond support")
             assert fee_binding is not None
             assert checked_window_start is not None and checked_window_end is not None
             fee_binding.verify(checked_window_start)

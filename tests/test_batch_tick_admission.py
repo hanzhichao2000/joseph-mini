@@ -42,19 +42,22 @@ def host():
 
 def test_complete_synthetic_contract_passes_preflight_only():
     validate_tick_admission(profile(), host())
+    validate_tick_admission(profile(resolution="nanosecond"), replace(host(), exact_clock=True))
 
 
 @pytest.mark.parametrize("field", list(TickHostCapabilities.__dataclass_fields__))
 def test_every_host_binding_is_required(field):
     with pytest.raises(ValueError, match=field):
-        validate_tick_admission(profile(), replace(host(), **{field: False}))
+        config = profile(resolution="nanosecond") if field == "exact_clock" else profile()
+        validate_tick_admission(config, replace(host(), **{field: False}))
 
 
 @pytest.mark.parametrize(
     "updates, message",
     [
         ({"mode": "mixed"}, "mixed"),
-        ({"resolution": "nanosecond"}, "microsecond"),
+        ({"resolution": "nanosecond"}, "exact_clock"),
+        ({"contracts": ()}, "nonempty"),
         ({"contracts": ("CFFEX.IF2502", "CFFEX.IF2502")}, "unique"),
         ({"contracts": (" CFFEX.IF2502",)}, "canonical"),
     ],
@@ -69,7 +72,6 @@ def test_unsupported_profiles_fail(updates, message):
     [
         {"revision": "bad"},
         {"capability": ""},
-        {"contracts": ()},
         {"policy": "same_close"},
     ],
 )

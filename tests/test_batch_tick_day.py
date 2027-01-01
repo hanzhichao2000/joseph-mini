@@ -536,3 +536,117 @@ def test_caught_cursor_failure_at_boundary_does_not_succeed_or_continue(fail_at)
         queue.peek()
     with pytest.raises(ValueError, match="has failed"):
         cursor.next_group(until=T)
+
+
+@pytest.mark.parametrize("driver", [None, lambda queue: None])
+@pytest.mark.parametrize(
+    "options", [{"advance_before_tick": True}, {"deadline_supported": True}, {"oms_auto": object()}]
+)
+def test_advanced_profile_requires_compatible_scheduler_before_callbacks(
+    monkeypatch, driver, options
+):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch_tick_day
+
+    monkeypatch.setattr(
+        batch_tick_day, "import_module", lambda _: SimpleNamespace(drive_tick_clocks=driver)
+    )
+    port = Port()
+    with pytest.raises(ValueError, match="native tick clock scheduler"):
+        drive_tick_day(
+            prepared((T, 0, "A"), end=T),
+            port=port,
+            start=T,
+            end=T,
+            final_window=True,
+            mark_for=mark,
+            decide=lambda _: (),
+            **options,
+        )
+    assert port.trace == []
+
+
+def test_auto_outcomes_follow_the_source_decision_through_refusal_and_fallback(monkeypatch):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch_tick_auto
+    from joseph_mini.batch_results import _TickAutoTrace
+    from joseph_mini.batch_tick_day import _NativeQueue, _NativeTickHost
+    from joseph_mini.tick_strategy import TickOrderIntent
+
+    queue = prepared(end=T)
+    port = Port()
+    refused = []
+    port.record_auto_refusal = lambda parent, reason, at: refused.append((parent, reason))
+    port.classify_automatic_refusal = lambda reason, at: "risk_capacity"
+    trace = _TickAutoTrace()
+    host = _NativeTickHost(
+        queue,
+        _NativeQueue(queue),
+        port,
+        mark,
+        lambda event: (),
+        None,
+        None,
+        False,
+        SimpleNamespace(allow_close_today_fallback=True),
+        trace.record,
+    )
+    monkeypatch.setattr(batch_tick_auto, "explicit_limit_reason", lambda *args: None)
+    monkeypatch.setattr(batch_tick_auto, "fallback_close_today_quantity", lambda *args: 2)
+    plans = {
+        "hedge": {
+            "legs": [{"quantity": 2, "offset": "OPEN", "kind": "hedge_open"}],
+            "refused_quantity": 0,
+            "reason": None,
+        },
+        "final": {"legs": [], "refused_quantity": 3, "reason": "daily limit"},
+    }
+    monkeypatch.setattr(
+        batch_tick_auto, "plan_tick_auto", lambda order, *args: plans[order.order_id]
+    )
+
+    def submit(order, *, at):
+        if order.offset == "OPEN":
+            return SimpleNamespace(admitted=(), refused=(SimpleNamespace(reason="risk"),))
+        return SimpleNamespace(admitted=(order,), refused=())
+
+    port.submit = submit
+    first = TickOrderIntent("hedge", "A", "BUY", "AUTO", "MARKET", 2, None, T)
+    last = TickOrderIntent("final", "A", "BUY", "AUTO", "MARKET", 3, None, T)
+    a, b = {"order_ids": ["manual", "hedge"]}, {"order_ids": ["final"]}
+    trace.stage(a, (first,))
+    trace.stage(b, (last,))
+    host.submit_intent(first, T)
+    host.submit_intent(last, T)
+    assert not trace.pending
+    assert a["order_ids"] == ["manual", "hedge#auto#0", "hedge#auto#1"]
+    assert a["auto_orders"] == [
+        {
+            "parent_order_id": "hedge",
+            "quantity": 2,
+            "refused_quantity": 0,
+            "reason": None,
+            "children": [
+                {"order_id": "hedge#auto#0", "offset": "OPEN", "quantity": 2, "reason": "risk"},
+                {
+                    "order_id": "hedge#auto#1",
+                    "offset": "CLOSE_TODAY",
+                    "quantity": 2,
+                    "reason": None,
+                },
+            ],
+        }
+    ]
+    assert b["order_ids"] == []
+    assert b["auto_orders"] == [
+        {
+            "parent_order_id": "final",
+            "quantity": 3,
+            "refused_quantity": 3,
+            "reason": "daily limit",
+            "children": [],
+        }
+    ]
+    assert refused == [("final", "automatic refused quantity 3: daily limit")]

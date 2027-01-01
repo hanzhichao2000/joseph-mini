@@ -41,8 +41,10 @@ from pydantic import (
 )
 
 from joseph_mini.batch_tick_admission import (
+    OmsAutoConfig,
     TickHostCapabilities,
     TickReplayConfig,
+    reject_submicrosecond,
     validate_tick_admission,
 )
 from joseph_mini.capabilities import (
@@ -871,14 +873,51 @@ class TradingSessionsConfig(BaseModel):
         return self
 
 
+def tick_universe_selector(config: Any) -> str | None:
+    """Read the single selector declared for a Tick host."""
+    profile = config.tick_replay
+    universe = config.universe
+    if profile is None or universe is None:
+        return None
+    if not isinstance(universe, UniverseSymbolsConfig):
+        raise ConfigError("tick Universe requires a symbols declaration")
+    symbols = tuple(item.symbol for item in universe.symbols)
+    if profile.contracts and any(map(is_selector, symbols)):
+        raise ConfigError("tick Universe selector conflicts with explicit tick_replay.contracts")
+    if len(symbols) != 1 or not is_selector(symbols[0]):
+        raise ConfigError("tick Universe requires one futures selector")
+    if universe_filter_plugins(config) != ["futures"]:
+        raise ConfigError("tick Universe requires the built-in futures filter")
+    return symbols[0]
+
+
 def validate_tick_selection(config: Any) -> None:
-    """Fail closed on an unbound tick selection at every standard entry point."""
+    """Validate fixed or selector Tick declarations without admitting any data."""
     profile = config.tick_replay
     checked_id = config.checked_gateway_id
+    auto = getattr(config, "oms_auto", None)
+    if auto is not None and profile is None:
+        raise ConfigError("automatic offsets require checked tick replay")
     if profile is None:
         if checked_id is not None:
             raise ConfigError("checked gateway requires tick replay")
         return
+    selector = tick_universe_selector(config)
+    if selector is None and not profile.contracts:
+        raise ConfigError("tick replay requires explicit physical contracts")
+    if selector is not None:
+        if any((profile.revision, profile.terms_file, profile.terms_sha256, profile.fee_revision)):
+            raise ConfigError("tick Universe cannot declare a fixed tick revision or terms")
+        if any(
+            name in strategy.params
+            for strategy in config.strategies
+            for name in ("symbol", "primary_instrument", "additional_instruments", "products")
+        ) or any(
+            isinstance(strategy.params.get("rule_params"), Mapping)
+            and "symbol" in strategy.params["rule_params"]
+            for strategy in config.strategies
+        ):
+            raise ConfigError("tick Universe strategy cannot declare a physical contract")
     if (
         type(checked_id) is not str
         or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", checked_id) is None
@@ -890,8 +929,9 @@ def validate_tick_selection(config: Any) -> None:
         from datetime import timedelta
 
         profile = TickReplayConfig.model_validate(profile.model_dump())
-        if (
-            profile.window_start is None
+        if selector is None and (
+            profile.revision is None
+            or profile.window_start is None
             or profile.window_end is None
             or profile.terms_file is None
             or profile.terms_sha256 is None
@@ -901,8 +941,8 @@ def validate_tick_selection(config: Any) -> None:
             validate_tick_admission(profile, TickHostCapabilities())
         if (
             profile.mode != "tick"
-            or profile.resolution != "microsecond"
-            or profile.policy != "next_fresh_tick"
+            or profile.resolution not in ("microsecond", "nanosecond")
+            or profile.policy not in ("current_book", "next_fresh_tick")
             or profile.window_start is None
             or profile.window_end is None
             or profile.window_start.utcoffset() != timedelta(0)
@@ -924,6 +964,7 @@ class BatchConfig(BaseModel):
     end: date | None = None
     tick_replay: TickReplayConfig | None = Field(default=None, exclude_if=_unset)
     checked_gateway_id: Name | None = Field(default=None, exclude_if=_unset)
+    oms_auto: OmsAutoConfig | None = Field(default=None, exclude_if=_unset)
     decision_path: Literal["composed"] | None = Field(default=None, exclude_if=_unset)
     mode: Literal["event", "hybrid"] | None = Field(default=None, exclude_if=_unset)
     timezone: str | None = Field(default=None, exclude_if=_unset)
@@ -988,6 +1029,10 @@ class BatchConfig(BaseModel):
     @classmethod
     def reject_legacy_shape(cls, value: Any) -> Any:
         if isinstance(value, dict):
+            cutoffs = value.get("decision_cutoffs")
+            if value.get("tick_replay") is not None and isinstance(cutoffs, Mapping):
+                for stamp in cutoffs.values():
+                    reject_submicrosecond(stamp)
             for key, replacement in (
                 ("portfolio", "portfolios and accounts"),
                 ("account", "accounts"),
@@ -1384,8 +1429,6 @@ class _UniqueLoader(yaml.SafeLoader):
 
 def _tick_yaml_timestamps(text: str) -> None:
     """Inspect Tick YAML scalar text before SafeLoader can truncate timestamps."""
-    from joseph_mini.batch_tick_admission import reject_submicrosecond
-
     root = yaml.compose(text, Loader=_UniqueLoader)
 
     def declares_tick(node: Any, seen: set[int]) -> bool:
@@ -1450,6 +1493,15 @@ def validate_batch_config(data: Any) -> BatchConfig:
     try:
         return BatchConfig.model_validate(data)
     except ValidationError as exc:
+        missing_limits = sorted(
+            str(error["loc"][-1])
+            for error in exc.errors()
+            if error.get("type") == "missing" and error["loc"][:2] == ("oms_auto", "limits")
+        )
+        if missing_limits:
+            raise ConfigError(
+                "missing automatic offset limits: " + ", ".join(missing_limits)
+            ) from None
         for error in exc.errors():
             loc = error.get("loc", ())
             if error.get("type") == "extra_forbidden" and loc[:1] == ("dal",):

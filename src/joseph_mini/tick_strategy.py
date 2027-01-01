@@ -4,11 +4,15 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from fractions import Fraction
+from importlib import import_module
 from inspect import signature
-from math import isfinite
+from math import fsum, isfinite
 from typing import Any, cast
 
 from joseph_api.execution import PhysicalOrder
+
+_AUTO_CHILD_ORDER_SEPARATOR = "#auto#"
 
 
 def _clock(value: Any) -> bool:
@@ -98,6 +102,146 @@ class TickFill:
 
 
 @dataclass(frozen=True, slots=True)
+class TickRefusal:
+    """A physical admission refusal made earlier in the current trading day."""
+
+    order_id: str
+    reason: str
+
+    def __post_init__(self) -> None:
+        if any(
+            type(value) is not str or not value.strip() for value in (self.order_id, self.reason)
+        ):
+            raise ValueError("invalid tick admission refusal")
+
+
+@dataclass(frozen=True, slots=True)
+class TickActiveOrder:
+    order_id: str
+    symbol: str
+    side: str
+    offset: str
+    original_quantity: int | float
+    remaining_quantity: int | float
+    status: str
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            any(type(v) is not str or not v for v in (self.order_id, self.symbol))
+            or self.side not in ("BUY", "SELL")
+            or self.offset not in ("OPEN", "CLOSE_TODAY", "CLOSE_YESTERDAY")
+            or not _number(self.original_quantity)
+            or not _number(self.remaining_quantity)
+            or not 0 < self.remaining_quantity <= self.original_quantity
+            or self.status not in ("OPEN", "PARTIALLY_FILLED", "CANCEL_PENDING")
+            or (self.status == "OPEN" and self.remaining_quantity != self.original_quantity)
+            or (
+                self.status == "PARTIALLY_FILLED"
+                and self.remaining_quantity >= self.original_quantity
+            )
+            or (
+                self.reason is not None
+                and (type(self.reason) is not str or not self.reason.strip())
+            )
+        ):
+            raise ValueError("invalid active tick order")
+
+
+@dataclass(frozen=True, slots=True)
+class TickValuationLeg:
+    """A held leg's historical booked margin and current visible valuation."""
+
+    symbol: str
+    direction: str
+    quantity: float
+    last_price: float
+    price_time: datetime
+    booked_margin: float
+    margin_latest: float
+    unrealized_pnl: float
+    margin_group: str
+    last_price_exact: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TickAccountValuation:
+    """Account facts at the decision cutoff; excludes in-flight reservations."""
+
+    account_id: str
+    binding_generation: str
+    ledger_revision: str
+    valuation_revision: str
+    report_watermark: tuple[tuple[str, str], ...] | None
+    processed_fill_ids: tuple[str, ...]
+    margin_basis: str
+    margin_latest: float
+    legs: tuple[TickValuationLeg, ...]
+    four_rate_terms_verified: bool = False
+
+    @property
+    def margin_estimated(self) -> float:
+        raise NotImplementedError("estimated margin is not implemented")
+
+
+@dataclass(frozen=True, slots=True)
+class TickMarginUsage:
+    """Exact joined owner values, if supplied for the same account and cutoff."""
+
+    as_of: datetime
+    account_id: str
+    binding_generation: str
+    ledger_revision: str
+    valuation_revision: str
+    report_watermark: tuple[tuple[str, str], ...]
+    processed_fill_ids: tuple[str, ...]
+    reservation_revision: int
+    risk_funds: Fraction
+    margin_max: Fraction
+
+    def __post_init__(self) -> None:
+        if (
+            not _clock(self.as_of)
+            or type(self.account_id) is not str
+            or not self.account_id
+            or type(self.binding_generation) is not str
+            or not self.binding_generation
+            or type(self.ledger_revision) is not str
+            or not self.ledger_revision
+            or type(self.valuation_revision) is not str
+            or not self.valuation_revision
+            or type(self.report_watermark) is not tuple
+            or type(self.processed_fill_ids) is not tuple
+            or type(self.reservation_revision) is not int
+            or self.reservation_revision < 0
+            or type(self.risk_funds) is not Fraction
+            or type(self.margin_max) is not Fraction
+            or self.margin_max < 0
+        ):
+            raise ValueError("invalid exact joined margin usage")
+
+    @property
+    def ratio(self) -> Fraction | None:
+        return self.margin_max / self.risk_funds if self.risk_funds > 0 else None
+
+    @property
+    def level(self) -> str | None:
+        if self.margin_max > self.risk_funds:
+            return "ERROR"
+        if self.risk_funds > 0 and 100 * self.margin_max >= 95 * self.risk_funds:
+            return "WARNING"
+        return None
+
+    @property
+    def opening_blocked(self) -> bool:
+        return self.risk_funds <= 0 or self.margin_max >= self.risk_funds
+
+    @property
+    def risk_funds_nonpositive(self) -> bool:
+        return self.risk_funds <= 0
+
+
+@dataclass(frozen=True, slots=True)
 class TickAccountFacts:
     """A detached account snapshot, not an owner or account control interface."""
 
@@ -105,6 +249,16 @@ class TickAccountFacts:
     cash: float
     positions: tuple[TickPosition, ...]
     fills: tuple[TickFill, ...]
+    refusals: tuple[TickRefusal, ...] = ()
+    active_orders: tuple[TickActiveOrder, ...] = ()
+    cancellation_refusals: tuple[TickRefusal, ...] = ()
+    active_orders_available: bool = False
+    valuation: TickAccountValuation | None = None
+    margin_usage: TickMarginUsage | None = None
+
+    @property
+    def margin_estimated(self) -> float:
+        raise NotImplementedError("estimated margin is not implemented")
 
     def __post_init__(self) -> None:
         if (
@@ -113,6 +267,31 @@ class TickAccountFacts:
             or not isfinite(self.cash)
             or type(self.positions) is not tuple
             or type(self.fills) is not tuple
+            or type(self.refusals) is not tuple
+            or type(self.active_orders_available) is not bool
+            or (self.valuation is not None and type(self.valuation) is not TickAccountValuation)
+            or (self.margin_usage is not None and type(self.margin_usage) is not TickMarginUsage)
+            or (
+                self.margin_usage is not None
+                and (
+                    self.valuation is None
+                    or self.margin_usage.as_of != self.as_of
+                    or self.margin_usage.account_id != self.valuation.account_id
+                    or self.margin_usage.binding_generation != self.valuation.binding_generation
+                    or self.margin_usage.ledger_revision != self.valuation.ledger_revision
+                    or self.margin_usage.valuation_revision != self.valuation.valuation_revision
+                    or self.margin_usage.report_watermark != self.valuation.report_watermark
+                    or self.margin_usage.processed_fill_ids != self.valuation.processed_fill_ids
+                )
+            )
+            or (not self.active_orders_available and bool(self.active_orders))
+            or type(self.active_orders) is not tuple
+            or any(type(item) is not TickActiveOrder for item in self.active_orders)
+            or len({item.order_id for item in self.active_orders}) != len(self.active_orders)
+            or type(self.cancellation_refusals) is not tuple
+            or any(type(item) is not TickRefusal for item in self.cancellation_refusals)
+            or any(type(item) is not TickRefusal for item in self.refusals)
+            or len({item.order_id for item in self.refusals}) != len(self.refusals)
             or any(type(item) is not TickPosition for item in self.positions)
             or any(
                 type(item) is not TickFill or item.visible_at > self.as_of for item in self.fills
@@ -176,6 +355,7 @@ class TickOrderIntent:
     quantity: int | float
     price: int | float | None
     as_of: datetime
+    deadline: datetime | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -184,12 +364,18 @@ class TickOrderIntent:
                 for v in (self.order_id, self.symbol, self.side, self.offset, self.type)
             )
             or self.side not in ("BUY", "SELL")
-            or self.offset not in ("OPEN", "CLOSE_TODAY", "CLOSE_YESTERDAY")
+            or self.offset not in ("OPEN", "CLOSE_TODAY", "CLOSE_YESTERDAY", "AUTO")
             or self.type not in ("MARKET", "LIMIT")
             or not _number(self.quantity)
             or self.quantity <= 0
             or not float(self.quantity).is_integer()
             or not _clock(self.as_of)
+            or (
+                self.deadline is not None
+                and (
+                    self.type != "LIMIT" or not _clock(self.deadline) or self.deadline <= self.as_of
+                )
+            )
             or (self.type == "MARKET" and self.price is not None)
             or (
                 self.type == "LIMIT"
@@ -199,15 +385,29 @@ class TickOrderIntent:
             raise ValueError("invalid raw tick order intent")
 
 
+@dataclass(frozen=True, slots=True)
+class TickCancelIntent:
+    """Request cancellation of an order visible in the decision snapshot."""
+
+    order_id: str
+    as_of: datetime
+
+    def __post_init__(self) -> None:
+        if type(self.order_id) is not str or not self.order_id or not _clock(self.as_of):
+            raise ValueError("invalid tick cancellation intent")
+
+
 class TickIntentValidator:
     """Validate staged intents with a trusted, explicitly advanced trading day."""
 
     def __init__(
         self,
-        callback: Callable[[TickDecisionContext], tuple[TickOrderIntent, ...]],
+        callback: Callable[[TickDecisionContext], tuple[TickOrderIntent | TickCancelIntent, ...]],
         *,
         contracts: tuple[str, ...],
         history_limit: int | None = None,
+        precision: str = "microsecond",
+        allow_auto: bool = False,
     ):
         if not callable(callback):
             raise TypeError("tick decision callback is required")
@@ -224,6 +424,12 @@ class TickIntentValidator:
             raise ValueError("tick contracts must be unique and nonempty")
         if history_limit is not None and (type(history_limit) is not int or history_limit < 1):
             raise ValueError("tick history limit must be a positive integer")
+        if precision not in ("microsecond", "nanosecond") or type(allow_auto) is not bool:
+            raise ValueError("unsupported tick decision precision or automatic offset mode")
+        self._allow_auto = allow_auto
+        self._exact_clock = (
+            import_module("joseph_api.clock").EpochNanosecond if precision == "nanosecond" else None
+        )
         self._history_limit = history_limit
         self._sequences: set[int] = set()
         self._last_sequence: int | None = None
@@ -234,6 +440,7 @@ class TickIntentValidator:
         self._day: date | None = None
         self._prefix: tuple[TickObservation, ...] = ()
         self._last_clock: datetime | None = None
+        self._immutable_progress: dict[int, Any] = {}
 
     def begin_day(self, day: date) -> None:
         """Advance at a host-verified trading-day boundary, never a civil-date guess."""
@@ -249,9 +456,13 @@ class TickIntentValidator:
         """Build a detached daily history without sharing the validator's saved objects."""
         return (*self._history, current)
 
-    def decide(self, context: TickDecisionContext) -> tuple[PhysicalOrder, ...]:
+    def decide(
+        self, context: TickDecisionContext
+    ) -> tuple[PhysicalOrder | TickOrderIntent | TickCancelIntent, ...]:
         if self._day is None or type(context) is not TickDecisionContext:
             raise ValueError("tick decision requires a trusted day and detached context")
+        if self._exact_clock is not None and type(context.as_of) is not self._exact_clock:
+            raise ValueError("tick decision requires an exact nanosecond clock")
         if (
             context.observations != (*self._prefix, context.current)
             or context.current.sequence in self._sequences
@@ -267,25 +478,78 @@ class TickIntentValidator:
             any(item.symbol not in self._contracts for item in context.observations)
             or any(item.symbol not in self._contracts for item in context.account.positions)
             or any(item.symbol not in self._contracts for item in context.account.fills)
+            or any(item.symbol not in self._contracts for item in context.account.active_orders)
         ):
             raise ValueError("tick decision contains an unadmitted contract")
-        detached = deepcopy(context)
+        # The progress values are immutable tuples of primitive identifiers. Keep
+        # copying the enclosing views so attribute replacement is still detected.
+        memo: dict[int, Any] = {}
+        for view in (context.account.valuation, context.account.margin_usage):
+            if view is None:
+                continue
+            prefix, fills = view.report_watermark, view.processed_fill_ids
+            if type(prefix) is tuple and (
+                self._immutable_progress.get(id(prefix)) is prefix
+                or all(
+                    type(entry) is tuple
+                    and len(entry) == 2
+                    and type(entry[0]) is str
+                    and type(entry[1]) is str
+                    for entry in prefix
+                )
+            ):
+                memo[id(prefix)] = prefix
+            if type(fills) is tuple and (
+                self._immutable_progress.get(id(fills)) is fills
+                or all(type(item) is str for item in fills)
+            ):
+                memo[id(fills)] = fills
+        self._immutable_progress = memo.copy()
+        detached = deepcopy(context, memo)
         result = self._callback(context)
         if context != detached:
             raise ValueError("tick callback modified its detached context")
-        if type(result) is not tuple or any(type(item) is not TickOrderIntent for item in result):
+        if type(result) is not tuple or any(
+            type(item) not in (TickOrderIntent, TickCancelIntent) for item in result
+        ):
             raise ValueError("tick decision must return a tuple of raw tick order intents")
-        staged: list[PhysicalOrder] = []
-        ids = set(self._seen)
+        staged: list[PhysicalOrder | TickOrderIntent | TickCancelIntent] = []
+        ids: set[str] = set()
         for item in result:
             # Revalidate even frozen objects: callers can bypass constructors.
             item.__post_init__()
+            if isinstance(item, TickCancelIntent):
+                if (
+                    not context.account.active_orders_available
+                    or item.as_of != context.as_of
+                    or not any(
+                        order.order_id == item.order_id and order.status != "CANCEL_PENDING"
+                        for order in context.account.active_orders
+                    )
+                ):
+                    raise ValueError("unsupported tick cancellation intent")
+                staged.append(item)
+                continue
+            if self._allow_auto and _AUTO_CHILD_ORDER_SEPARATOR in item.order_id:
+                raise ValueError("tick order ID uses the reserved automatic child separator")
             if (
-                item.order_id in ids
+                item.order_id in self._seen
+                or item.order_id in ids
                 or item.symbol not in self._contracts
                 or item.as_of != context.as_of
+                or (
+                    self._exact_clock is not None
+                    and item.deadline is not None
+                    and type(item.deadline) is not self._exact_clock
+                )
             ):
                 raise ValueError("unsupported tick order intent")
+            if item.offset == "AUTO":
+                if not self._allow_auto or item.quantity > 2**53:
+                    raise ValueError("automatic tick intent is not admitted")
+                ids.add(item.order_id)
+                staged.append(item)
+                continue
             try:
                 order = PhysicalOrder.model_validate(
                     {
@@ -297,6 +561,7 @@ class TickIntentValidator:
                         "quantity": item.quantity,
                         "price": item.price,
                         "as_of": item.as_of,
+                        "deadline": item.deadline,
                     }
                 )
             except ValueError:
@@ -305,6 +570,7 @@ class TickIntentValidator:
                 order.quantity != item.quantity
                 or order.price != item.price
                 or order.as_of != item.as_of
+                or order.deadline != item.deadline
                 or order.order_id != item.order_id
                 or order.symbol != item.symbol
                 or order.side != item.side
@@ -314,7 +580,7 @@ class TickIntentValidator:
                 raise ValueError("tick physical order changed during conversion")
             ids.add(item.order_id)
             staged.append(order)
-        self._seen = ids
+        self._seen.update(ids)
         self._prefix = detached.observations
         self._history = context.observations
         self._last_sequence = detached.current.sequence
@@ -325,3 +591,48 @@ class TickIntentValidator:
                 self._history = self._history[1:]
         self._last_clock = detached.as_of
         return tuple(staged)
+
+
+def tick_account_valuation(projection: Any) -> TickAccountValuation:
+    """Build decision-visible valuation from a single ledger projection."""
+    groups: dict[str, list[list[float]]] = {}
+    valuation_legs = []
+    for leg in projection.legs:
+        sides = groups.setdefault(leg.margin_group, [[], []])
+        sides[0 if leg.direction == "LONG" else 1].append(leg.current_margin)
+        valuation_legs.append(
+            TickValuationLeg(
+                leg.symbol,
+                leg.direction,
+                leg.quantity,
+                leg.mark,
+                leg.mark_time,
+                leg.booked_margin,
+                leg.current_margin,
+                leg.unrealized_pnl,
+                leg.margin_group,
+                projection.marks[leg.symbol].price_exact,
+            )
+        )
+    if projection.margin_basis == "gross":
+        margin_latest = fsum(value for sides in groups.values() for side in sides for value in side)
+    elif projection.margin_basis == "cffex_index_larger_side":
+        margin_latest = fsum(max(fsum(side) for side in sides) for sides in groups.values())
+    else:
+        raise ValueError("unsupported tick margin basis")
+    return TickAccountValuation(
+        projection.account_id,
+        projection.binding_generation,
+        projection.ledger_revision,
+        projection.valuation_revision,
+        projection.report_watermark,
+        projection.processed_fill_ids,
+        projection.margin_basis,
+        margin_latest,
+        tuple(valuation_legs),
+        bool(projection.economics)
+        and all(
+            getattr(item, "research_availability_validated", False) is True
+            for item in projection.economics.values()
+        ),
+    )
