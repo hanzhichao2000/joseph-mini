@@ -103,6 +103,7 @@ from joseph_mini.batch_config import (
 from joseph_mini.batch_pin import _provenance
 from joseph_mini.batch_prepare import (
     _build_prepare_report,
+    _lake_capabilities,
     _pit_availability_summary,  # noqa: F401
 )
 from joseph_mini.batch_progress import Progress, ReplayProgress, report
@@ -209,6 +210,7 @@ from joseph_mini.daily_futures import (
     _is_daily_clock_stream,
 )
 from joseph_mini.daily_securities import (
+    RuntimeGaps,
     SecurityMarket,
     account_products,
     admit_security_strategy,
@@ -1382,7 +1384,7 @@ def run_batch(
     if ownership_receipt is not None and not ownership_audit:
         raise BatchError("ownership receipt requires ownership audit")
     if not prepare_only:
-        with batch_verification(runtime):
+        with batch_verification(runtime), closing(RuntimeGaps()) as gaps:
             return _run_batch(
                 config,
                 base_dir=base_dir,
@@ -1391,6 +1393,7 @@ def run_batch(
                 runtime=runtime,
                 progress=progress,
                 prepare_only=False,
+                runtime_gaps=gaps,
                 tick_checkpoint=tick_checkpoint,
                 ownership_audit=ownership_audit,
                 ownership_receipt=ownership_receipt,
@@ -1450,6 +1453,7 @@ def _run_batch(
     progress: Progress | None = None,
     prepare_only: bool = False,
     _tracker: dict[str, Any] | None = None,
+    runtime_gaps: RuntimeGaps | None = None,
     tick_checkpoint: TickCheckpoint | None = None,
     ownership_audit: bool = False,
     ownership_receipt: Callable[[str], None] | None = None,
@@ -1615,6 +1619,7 @@ def _run_batch(
             base_dir=base_dir,
             cache_dir=None,
             manifests=manifests,
+            prepare_only=prepare_only,
         )
         override = base_dir / config.dal.cache_dir if config.dal.cache_dir is not None else None
         try:
@@ -1637,6 +1642,9 @@ def _run_batch(
         ):
             raise BatchError("cache and output directories must be disjoint")
         admission_cache.cache_dir = cache
+        track_security = (
+            prepare_only and _tracker is not None and bool(_lake_capabilities(config, providers))
+        )
         security_work = TemporaryDirectory(prefix="joseph-batch-security-")
         security_work_dir = Path(security_work.name)
         security_admissions: dict[int, SecurityMarket] = {}
@@ -1657,6 +1665,9 @@ def _run_batch(
                 if hasattr(strategy, "initial_capital") or hasattr(strategy, "commission_config"):
                     raise TypeError("strategy must not declare capital or commission")
                 _reject_retired_capability(getattr(strategy, "clock", None))
+                if track_security:
+                    assert _tracker is not None
+                    _tracker.update(admission=admission_cache, in_admission=True)
                 security = admit_security_strategy(
                     strategy,
                     config,
@@ -1665,6 +1676,9 @@ def _run_batch(
                     work_dir=security_work_dir,
                     admission_state=admission_cache,
                 )
+                if track_security:
+                    assert _tracker is not None
+                    _tracker["in_admission"] = False
                 if security is not None:
                     security_admissions[id(strategy)] = security
                 weights = getattr(strategy, "target_kind", None) == "weights"
@@ -1713,6 +1727,16 @@ def _run_batch(
             except BatchError:
                 raise
             except Exception as exc:
+                if (
+                    track_security
+                    and _tracker is not None
+                    and _tracker["in_admission"]
+                    and config.dal.manifest is not None
+                ):
+                    raise BatchError(
+                        "security admission failed, check the manifest digest, role coverage "
+                        "and provider bindings"
+                    ) from exc
                 raise BatchError(f"invalid strategy or parameters for {entry.klass}") from exc
             declaration = None
             if weights:
@@ -1829,6 +1853,8 @@ def _run_batch(
                 bind(share)
 
     instances: list[_PlannedStrategy] = []
+    if track_security and _tracker is not None:
+        _tracker["instances"] = instances
     authority = resolve_authority_context(
         config, providers, base_dir, cache if cache is not None else resolve_cache_root()
     )
@@ -2376,6 +2402,13 @@ def _run_batch(
                 ):
                     source = _provenance(capability, provider, admitted)
                     admitted_inputs[capability] = admitted
+                    if runtime_gaps is not None:
+                        instance.security.report_gap = runtime_gaps.recorder(
+                            provider,
+                            providers[provider].capabilities[capability].source,
+                            capability,
+                            instance.warnings,
+                        )
                     if not prepare_only or instance.security.manifest_mode:
                         with closing(stream := _merged_events(capability, admitted)):
                             events[capability] = daily_at_close_rows(stream)

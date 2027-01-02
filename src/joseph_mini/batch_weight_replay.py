@@ -2055,6 +2055,9 @@ def _replay_weights(
                     finalize=day == planner.days[-1],
                     transfer=transfer,
                     next_close=next_close,
+                    pending=scheduler.unfinished_contracts
+                    if planner.security.missing
+                    else frozenset(),
                 )
                 planner.evidence.recorded_decisions.extend(records)
                 guard.check(_execution_input_binding(planner))

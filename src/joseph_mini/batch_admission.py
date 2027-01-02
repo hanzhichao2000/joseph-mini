@@ -9,6 +9,7 @@ contexts into DAL admission requests and preserves Mini's diagnostics/provenance
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Generator, Iterable, Mapping
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field, replace
@@ -35,6 +36,7 @@ from joseph_dal import (
 )
 from joseph_dal import verify as dal_verify
 from joseph_dal.exceptions import DalHostError
+from joseph_dal.lake_admission import provider_evidence_type
 from joseph_dal.manifest_replay import BundleManifestPlan, load_bundle_plan
 from joseph_dal.preflight import GapError, PreflightResult
 from joseph_dal.streaming import ScopedRevision, Stream, open_stream
@@ -367,6 +369,8 @@ class AdmissionState:
     declared: dict[str, Any] = field(default_factory=dict)
     admitted_results: list[tuple[str, str, PreflightResult]] = field(default_factory=list)
     failed_source_counters: list[tuple[str | None, dict[str, Any]]] = field(default_factory=list)
+    prepare_only: bool = False
+    _announced: set[tuple[str, str]] = field(default_factory=set, init=False)
 
     calendar_sessions: set[date] = field(default_factory=set)
     minute_bindings: dict[str, dict[date, DailySnapshot]] = field(default_factory=dict)
@@ -846,6 +850,25 @@ class AdmissionState:
             replay_manifests=replay_manifests,
             physical_member_demands=physical_member_demands,
         )
+        if self.prepare_only and request.read_policy == "local_first" and not request.manifest:
+            for capability, names in sorted(request.sources.items()):
+                if capability in request.revisions or capability in request.replay_manifests:
+                    continue
+                for name in names:
+                    registration = request.providers.get(name)
+                    if registration is None or (name, capability) in self._announced:
+                        continue
+                    spec = getattr(registration.provider, "row_spec", None)
+                    if provider_evidence_type(registration, spec) == "snapshot":
+                        continue
+                    self._announced.add((name, capability))
+                    print(
+                        f"WARNING: Preflight provider={name} capability={capability} "
+                        "checks the cache first when configured; DAL may request missing data "
+                        "only when configuration and authorization permit.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
         try:
             result = joseph_dal.admit_capabilities(request)
         except Exception as exc:

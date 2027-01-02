@@ -55,6 +55,15 @@ __all__ = [
 ]
 
 
+def securities_manifest_roles() -> frozenset[str]:
+    """Required roles shared by daily admission and fixed input selection."""
+    required = {SPOT_BAR}
+    required.add(TRADING_CALENDAR)
+    required.add(CORPORATE_ACTION)
+    required.add(SECURITY_STATUS)
+    return frozenset(required)
+
+
 def minute_interval(capability: str, *, declared: Mapping[str, Any] | None = None) -> int:
     descriptor = capability_descriptor(capability, declared=declared)
     value = descriptor.minute_interval

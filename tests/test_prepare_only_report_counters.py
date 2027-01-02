@@ -393,12 +393,18 @@ def test_warm_report_measured_with_zero_attempts(
     cold_code, cold_report, err = _prepare(config_path)
     assert cold_code == 0, err
     assert cold_report["source_counters"]["attempts"] > 0
+    assert "WARNING: Preflight provider=counterfixture capability=trading-calendar" in err
+    assert "checks the cache first" in err
+    assert "WARNING: Preflight DAL acquisition dispatches:" in err
 
     warm_calls = counter_env["tmp_path"] / "warm.calls"
     monkeypatch.setenv(CALLS_ENV, str(warm_calls))
     warm_code, warm_report, err = _prepare(config_path)
     assert warm_code == 0, err
     assert warm_report["status"] == "prepared"
+    assert "WARNING: Preflight provider=counterfixture capability=trading-calendar" in err
+    assert "may request missing data" in err
+    assert "acquisition dispatches:" not in err
     assert not warm_calls.exists(), warm_calls.read_text() if warm_calls.exists() else ""
 
     top = warm_report["source_counters"]
@@ -696,8 +702,10 @@ def test_fee_timeout_wrapped_manifest_counts_two_partial_runs(
     monkeypatch.setenv(FEE_TIMEOUT_ENV, "timeout")
     config_path = counter_env["config_path"]
 
-    code1, report1, _ = _prepare(config_path)
+    code1, report1, err = _prepare(config_path)
     assert code1 != 0 and report1["status"] != "prepared"
+    assert "WARNING: Preflight provider=counter-terms capability=execution-terms" in err
+    assert "may request missing data" in err
     top1 = report1["source_counters"]
     assert top1["attempts"] == 11
     assert top1["by_outcome"] == {"ok": 8, "failed": 3}
