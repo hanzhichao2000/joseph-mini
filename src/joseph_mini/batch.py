@@ -1717,7 +1717,16 @@ def _run_batch(
             manifests=manifests,
         )
         override = base_dir / config.dal.cache_dir if config.dal.cache_dir is not None else None
-        if pinned or memory or (override is None and admission_cache.bundle_disallows_cache()):
+        try:
+            no_cache = (
+                pinned or memory or (override is None and admission_cache.bundle_disallows_cache())
+            )
+        except BatchError:
+            # Bundle authentication now runs before the calendar admission block.
+            if _tracker is not None:
+                _tracker.update(admission=admission_cache, in_admission=True)
+            raise
+        if no_cache:
             cache = None
         else:
             cache = resolve_cache_root(override)

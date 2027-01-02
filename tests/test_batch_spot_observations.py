@@ -154,6 +154,46 @@ def test_dual_asset_observations_cross_utc_midnight_without_orders(crypto):
     ]
 
 
+@pytest.mark.parametrize(
+    ("earlier_minute", "error"),
+    [
+        (0, "day must follow previous settlement"),
+        (1, "day must follow previous settlement"),
+        (2, "events must be ordered before settlement"),
+    ],
+    ids=["before-previous-settlement", "at-previous-settlement", "out-of-order"],
+)
+def test_spot_day_rejects_invalid_observation_order(crypto, earlier_minute, error):
+    subject = engine(GatewayFeed())
+    seen = []
+
+    def decide(context):
+        seen.append(context.as_of)
+        return 0
+
+    def replay(*opens, settled_at):
+        bars = [Bar.from_spot_minute(minute(crypto, "BTC", opened)) for opened in opens]
+        return subject.replay_batch_day(
+            trading_date=bars[0].trading_date,
+            opportunities=[(bar.symbol, 0, {bar.symbol}, {bar.symbol: bar}) for bar in bars],
+            settlement_price={},
+            settlement_timestamp=settled_at,
+            next_open=False,
+            on_opportunity=decide,
+        )
+
+    settled_at = MIDNIGHT + 2 * MINUTE
+    replay(MIDNIGHT - MINUTE, settled_at=settled_at)
+    first_open = MIDNIGHT + 3 * MINUTE
+    next_settlement = MIDNIGHT + 5 * MINUTE
+    with pytest.raises(ValueError, match=error):
+        replay(first_open, MIDNIGHT + earlier_minute * MINUTE, settled_at=next_settlement)
+    assert seen == [MIDNIGHT]
+
+    replay(first_open, settled_at=next_settlement)
+    assert seen == [MIDNIGHT, first_open + MINUTE]
+
+
 @pytest.mark.parametrize("callback", [False, True])
 def test_positive_spot_intent_is_rejected_before_execution_or_ledger_changes(crypto, callback):
     feed = GatewayFeed()

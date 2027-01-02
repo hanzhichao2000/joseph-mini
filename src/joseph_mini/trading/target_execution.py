@@ -1,7 +1,7 @@
 """Plan one execution phase from the latest filled positions."""
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -18,6 +18,14 @@ class UnsupportedSpotExecutionError(ValueError):
         return cls(f"spot order execution is unsupported for {symbol} (target quantity {quantity})")
 
 
+def is_spot_observation(bar: Bar | None) -> bool:
+    return isinstance(bar, _SpotMinuteBar)
+
+
+def execution_bars(bars: Iterable[Bar]) -> Iterator[Bar]:
+    return (bar for bar in bars if not is_spot_observation(bar))
+
+
 def validate_spot_opportunity(
     bars: Mapping[str, Bar],
     managed: AbstractSet[str],
@@ -25,7 +33,7 @@ def validate_spot_opportunity(
     settlement: datetime,
 ) -> bool:
     """Check that spot observations only anchor decisions on their own UTC day."""
-    spot = {key for key, bar in bars.items() if isinstance(bar, _SpotMinuteBar)}
+    spot = {key for key, bar in bars.items() if is_spot_observation(bar)}
     if not spot:
         return False
     if (

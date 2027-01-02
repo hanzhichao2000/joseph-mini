@@ -260,6 +260,8 @@ field gap, triggers a re-query or rewrites row markers.
 
 The command exits 0 when every applicable stage completed or
 only deferred stages remain, and non-zero when a stage failed or is unresolved.
+A fixed archive bundle that fails verification during cache selection produces
+the same JSON failure report and exits 1.
 Uncached-provider refusal and usage errors exit non-zero with a diagnostic on
 standard error instead.
 
@@ -512,9 +514,11 @@ Keep the original record and its provenance for research evidence. The bar's
 timestamp measures completion, and the source's first-known clocks stay on the
 record.
 
-Use these bars as decision observations in `ReplayDay.opportunities`. A flat
-target produces an allocation trace with reason `spot observation only`. A
-nonzero target fails the batch with an explicit spot execution error. Spot
+Use these bars as decision observations in `ReplayDay.opportunities`, in timestamp
+order. Each observation must complete after the previous replay day's settlement
+and at or before its own day's settlement. A flat target produces an allocation
+trace with reason `spot observation only`. A nonzero target fails the batch with
+an explicit spot execution error. Spot
 observations cannot be used as gateway execution bars. Traceable flat decisions
 cover strategy consumption only, with no spot order, fill or cash-account
 execution semantics.

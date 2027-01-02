@@ -2,6 +2,7 @@
 
 import json
 from datetime import date, datetime
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -918,6 +919,114 @@ def test_archive_bundle_cache_decision_requires_authentication(tmp_path, monkeyp
     state = AdmissionState(config, providers={}, base_dir=tmp_path, cache_dir=None, manifests={})
     with pytest.raises(BatchError, match="manifest file sha256 mismatch"):
         state.bundle_disallows_cache()
+
+
+@pytest.mark.parametrize(
+    ("failure", "error"),
+    [
+        ("digest", "manifest file sha256 mismatch"),
+        ("missing-manifest", "manifest file unreadable"),
+        ("missing-archive", "cannot open revision receipt"),
+    ],
+)
+def test_prepare_archive_bundle_failure_preserves_report(
+    tmp_path, monkeypatch, capsys, failure, error
+):
+    crypto = pytest.importorskip("joseph_dal.crypto_history", reason="requires DAL archive roles")
+    from joseph_api.revisions import RevisionRecord
+    from joseph_dal import CRYPTO_SPOT_MINUTE
+    from joseph_dal.manifest_replay import write_bundle_manifest
+    from joseph_dal.row_provider import CryptoArchiveBinding
+
+    from joseph_mini.batch_cli import main
+
+    cap = CRYPTO_SPOT_MINUTE
+    provider = RowProviderSpec(
+        "archive",
+        cap,
+        ("record",),
+        (),
+        partial(crypto.crypto_row_cell_key, cap),
+        pytest.fail,
+        supported_intervals=(1,),
+        archive_binding=CryptoArchiveBinding("archive", cap, lambda _: "fixture.zip"),
+    )
+    monkeypatch.setattr(
+        weight_stub, "DAL_PROVIDERS", {provider.provider_id: provider}, raising=False
+    )
+    path = env_builder(tmp_path, monkeypatch)(rows())
+    doc = yaml.safe_load(path.read_text())
+    day = "2025-01-02"
+    record = RevisionRecord(
+        capability_id=cap,
+        schema_version="1",
+        source=provider.provider_id,
+        revision_id="fixture",
+        content_digest=RevisionRecord.compute_content_digest(cap, "1", provider.provider_id, ()),
+        files=(),
+    )
+    bundle = write_bundle_manifest(
+        tmp_path / "bundle.json",
+        {
+            cap: {
+                "revisions": [
+                    {
+                        "root": "missing-archive",
+                        "revision_id": record.revision_id,
+                        "content_digest": record.content_digest,
+                        "record": json.loads(record.to_json()),
+                        "scope": [
+                            {
+                                "capability_id": cap,
+                                "day": day,
+                                "symbol": "BINANCE.SPOT:BTCUSDT",
+                                "interval": 1,
+                            }
+                        ],
+                    }
+                ]
+            }
+        },
+    )
+    doc.update(start=day, end=day)
+    doc["dal"] = {
+        "sources": {cap: [provider.provider_id]},
+        "manifest": {
+            "path": bundle.path.name,
+            "sha256": "0" * 64 if failure == "digest" else bundle.sha256,
+        },
+    }
+    if failure == "missing-manifest":
+        bundle.path.unlink()
+    path.write_text(yaml.safe_dump(doc))
+    cache_home = tmp_path / "unused-cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+    cli = ["batch", "--no-progress", "--path-config", str(path)]
+    assert main([*cli, "--prepare-only"]) == 1
+    captured = capsys.readouterr()
+    assert error in captured.err
+    report = json.loads(captured.out)
+    assert report == {
+        "status": "failed",
+        "window": {"start": day, "end": day},
+        "stages": [
+            {"name": "calendar-planning", "status": "failed"},
+            {"name": "decision-clock", "status": "unresolved"},
+            {"name": "demand-admission", "status": "unresolved"},
+            {"name": "execution-cost-admission", "status": "unresolved"},
+        ],
+        "capabilities": {},
+        "deferred": [],
+        "read_policy": None,
+        "error": report["error"],
+    }
+    assert error in report["error"]
+
+    output = tmp_path / "invalid-replay"
+    assert main([*cli, "--dir-output", str(output)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and error in captured.err
+    assert not output.exists() and not cache_home.exists()
 
 
 @pytest.mark.parametrize(
