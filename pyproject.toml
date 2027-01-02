@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "joseph-mini"
-version = "0.6.16"
+version = "0.6.17"
 description = "Minimal Joseph runtime host"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -13,14 +13,14 @@ dependencies = [
     "numpy>=2.4.6",
     "pydantic-settings>=2.13.1",
     "rfc8785>=0.1.4",
-    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@v0.4.16",
-    "joseph-exec @ git+https://github.com/hanzhichao2000/joseph-exec.git@v0.1.1",
-    "joseph-exec-immediate @ git+https://github.com/hanzhichao2000/joseph-exec.git@v0.1.1#subdirectory=plugins/immediate",
-    "joseph-trading-gw @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@v0.1.10",
-    "joseph-trading-gw-bar @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@v0.1.10#subdirectory=plugins/bar",
+    "joseph-dal @ git+https://github.com/hanzhichao2000/joseph-dal.git@v0.4.17",
+    "joseph-exec @ git+https://github.com/hanzhichao2000/joseph-exec.git@v0.1.2",
+    "joseph-exec-immediate @ git+https://github.com/hanzhichao2000/joseph-exec.git@v0.1.2#subdirectory=plugins/immediate",
+    "joseph-trading-gw @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@v0.1.11",
+    "joseph-trading-gw-bar @ git+https://github.com/hanzhichao2000/joseph-trading-gw.git@v0.1.11#subdirectory=plugins/bar",
     "PyYAML>=6",
     "pyarrow>=14",
-    "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@v0.2.3",
+    "joseph-api @ git+https://github.com/hanzhichao2000/joseph-api.git@v0.2.4",
 ]
 
 [project.optional-dependencies]

@@ -90,6 +90,7 @@ def test_frozen_exchange_values():
         "NYSE",
         "NYSE_ARCA",
         "NASDAQ",
+        "BINANCE",
     }
     assert Exchange("CFFEX").value == "CFFEX"
     with pytest.raises(ValueError):
