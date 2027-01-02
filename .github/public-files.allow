@@ -158,6 +158,7 @@ tests/test_daily_futures_source_roles.py
 tests/test_daily_identity_guard.py
 tests/test_daily_native_cutover.py
 tests/test_daily_replay_scheduler.py
+tests/test_daily_runtime_gaps.py
 tests/test_daily_securities.py
 tests/test_shared_futures_settlement_batch.py
 tests/test_shared_settlement_margin.py
@@ -372,6 +373,9 @@ src/joseph_mini/futures_inputs.py
 src/joseph_mini/futures_plan.py
 src/joseph_mini/futures_targets.py
 src/joseph_mini/settlement_quality.py
+src/joseph_mini/fixed_securities.py
 tests/test_expired_position.py
 tests/test_settlement_quality.py
 tests/test_universe_binding.py
+tests/test_fixed_securities.py
+tests/test_prepare_only_lake_advice.py

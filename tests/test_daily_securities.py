@@ -754,6 +754,7 @@ def basket(tmp_path, monkeypatch):
         days=DAYS,
         fill_timing="next_close",
         cost_source=False,
+        second_instance=False,
     ):
         Scripted.security_events = {
             (date.fromisoformat(k), s): action for (k, s), action in (events or {}).items()
@@ -831,6 +832,18 @@ def basket(tmp_path, monkeypatch):
             },
         )
         config["portfolios"][0]["klass"] = "EqualNotional"
+        if second_instance:
+            config["accounts"].append({"id": "other", "initial_capital": capital})
+            config["strategies"].append(
+                dict(config["strategies"][0], id="strategy-2", accounts=["other"])
+            )
+        if fill_timing == "next_open":
+            config["accounts"][0]["funding_policy"] = "sell_and_buy"
+            config["trading_gateway"]["params"].pop("participation")
+            config["trading_sessions"] = {
+                "timezone": "America/New_York",
+                "windows": [{"start": "09:30", "end": "16:00"}],
+            }
         path.write_text(yaml.safe_dump(config))
         captured.clear()
         output = tmp_path / f"out-{next(counter)}"
@@ -1758,6 +1771,10 @@ def _build_controlled_manifest(
     open_offset: float = 0.0,
     daily_volume: float = 1_000_000.0,
     extra_symbols: tuple[str, ...] = (),
+    listing_b: date | None = None,
+    missing_b_status: bool = False,
+    late_b_status: bool = False,
+    missing_b_price: bool = False,
 ):
     """Persist four controlled fixture roles through real DAL receipts and a pinned bundle.
 
@@ -1793,6 +1810,10 @@ def _build_controlled_manifest(
         *((symbol, prices_a) for symbol in extra_symbols),
     ):
         for day, close in book.items():
+            if symbol == MS_SYMS[1] and (
+                (listing_b is not None and day < listing_b) or (missing_b_price and day == d2)
+            ):
+                continue
             ts = _ts(day.isoformat())
             row = {
                 "day": day,
@@ -1851,8 +1872,14 @@ def _build_controlled_manifest(
             continue
         for day_str in MS_DAYS:
             day = date.fromisoformat(day_str)
-            tradable = not (symbol == MS_SYMS[1] and day == d1)
+            if symbol == MS_SYMS[1] and day == d2 and missing_b_status:
+                continue
+            listing = listing_b if symbol == MS_SYMS[1] and listing_b is not None else d0
+            listed = day >= listing
+            tradable = listed and not (symbol == MS_SYMS[1] and day == d1)
             ts = _ts(day_str)
+            if symbol == MS_SYMS[1] and day == d2 and late_b_status:
+                ts = datetime.fromisoformat(local(day_str, "21:01"))
             if symbol == MS_SYMS[0] and day == d1:
                 if status_error == "missing":
                     continue
@@ -1862,8 +1889,8 @@ def _build_controlled_manifest(
                 {
                     "day": day,
                     "symbol": symbol,
-                    "listing_date": d0,
-                    "listed": True,
+                    "listing_date": listing,
+                    "listed": listed,
                     "tradable": tradable,
                     "timestamp": ts,
                     "known_at": ts,
@@ -1980,6 +2007,8 @@ def _build_controlled_manifest(
         MS_DAYS[2]: {MS_SYMS[0]: 0.5, MS_SYMS[1]: 0.5},
         MS_DAYS[3]: {MS_SYMS[0]: 0.5, MS_SYMS[1]: 0.5},
     }
+    if listing_b is not None:
+        weights = {day: {MS_SYMS[0]: 1.0, MS_SYMS[1]: 0.0} for day in MS_DAYS}
     cfg = {
         "start": MS_DAYS[0],
         "end": MS_DAYS[-1],
@@ -2705,3 +2734,207 @@ def test_daily_weight_audit_checks_action_table(tmp_path, monkeypatch):
     pq.write_table(table.replace_schema_metadata(None), actions)
     with pytest.raises(ValueError, match="source evidence for actions"):
         audit_results(output, run_id=run_id, owners=owners)
+
+
+def test_manifest_complete_unlisted_scope_preserves_cash_and_filters_price(tmp_path, monkeypatch):
+    import sys
+
+    from joseph_dal.schemas import default_registry
+
+    from joseph_mini.batch_config import load_config
+
+    listing = date(2025, 2, 1)
+    path, _, _ = _build_controlled_manifest(tmp_path, monkeypatch, listing_b=listing)
+    cfg = load_config(path, start=MS_DAYS[0], end=MS_DAYS[-1])
+    providers = joseph_batch.discover_batch_providers(
+        [sys.modules["controlled_sec_manifest_plugin"]],
+        provider_ids={p for ids in cfg.dal.sources.values() for p in ids},
+        provider_settings=cfg.dal.providers,
+        schemas=default_registry(),
+    )
+    strategy = ManifestScripted({d: {MS_SYMS[0]: 1.0} for d in MS_DAYS}, MS_SYMS)
+    market = joseph_batch.admit_security_strategy(strategy, cfg, providers, base_dir=tmp_path)
+    days = [date.fromisoformat(d) for d in MS_DAYS]
+    market.plan_source(strategy, days, [])
+    assert market.listings[MS_SYMS[1]] == listing
+    assert all(cell.symbol != MS_SYMS[1] for cell in market.demands(strategy, days[0], days[-1]))
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 0
+    tables = read_results(tmp_path / "out").instances["strategy-1"].tables
+    assert len(tables["daily"].to_pylist()) == len(days)
+    assert all(r["symbol"] != MS_SYMS[1] for r in tables["fills"].to_pylist())
+
+
+def test_manifest_listing_within_window_demands_only_available_days(tmp_path, monkeypatch):
+    import sys
+
+    from joseph_dal.schemas import default_registry
+
+    from joseph_mini.batch_config import load_config
+
+    listing = date.fromisoformat(MS_DAYS[2])
+    path, _, _ = _build_controlled_manifest(tmp_path, monkeypatch, listing_b=listing)
+    cfg = load_config(path, start=MS_DAYS[0], end=MS_DAYS[-1])
+    providers = joseph_batch.discover_batch_providers(
+        [sys.modules["controlled_sec_manifest_plugin"]],
+        provider_ids={p for ids in cfg.dal.sources.values() for p in ids},
+        provider_settings=cfg.dal.providers,
+        schemas=default_registry(),
+    )
+    strategy = ManifestScripted({d: {MS_SYMS[0]: 1.0} for d in MS_DAYS}, MS_SYMS)
+    market = joseph_batch.admit_security_strategy(strategy, cfg, providers, base_dir=tmp_path)
+    days = [date.fromisoformat(d) for d in MS_DAYS]
+    market.plan_source(strategy, days, [])
+    assert {
+        c.day for c in market.demands(strategy, days[0], days[-1]) if c.symbol == MS_SYMS[1]
+    } == set(days[2:])
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 0
+
+
+def test_manifest_unlisted_benchmark_keeps_its_cash_account(tmp_path, monkeypatch, capsys):
+    import sys
+
+    from test_composed_decision import ROLES_MODULE, document, strategy
+
+    monkeypatch.setattr(sys.modules[__name__], "MS_SYMS", ("SSE.SYNTHETIC", "SSE.512100"))
+    path, _, _ = _build_controlled_manifest(tmp_path, monkeypatch, listing_b=date(2025, 2, 1))
+    cfg = yaml.safe_load(path.read_text())
+    (tmp_path / "composed_roles.py").write_text(ROLES_MODULE)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    doc = document()
+    cfg.update(
+        {k: doc[k] for k in ("decision_path", "mode", "timezone", "factors", "signal_generators")}
+    )
+    monkeypatch.delattr(sys.modules["controlled_sec_manifest_plugin"], "FACTORS")
+    cfg["plugins"].append("composed_roles")
+    cfg["accounts"] = [
+        {"id": "main", "initial_capital": 100_000, "lot_size": 1},
+        {"id": "cash", "initial_capital": 100_000, "lot_size": 1},
+    ]
+    cfg["portfolios"] = [{"id": "p", "klass": "Equal"}, {"id": "p2", "klass": "Equal"}]
+    once = [
+        {
+            "event": "clock",
+            "schedule": "session_close",
+            "every_sessions": 1,
+            "once_when_ready": True,
+        }
+    ]
+    cfg["strategies"] = [
+        strategy(
+            id="listed",
+            accounts=["main"],
+            klass="TestSelectAll",
+            params={},
+            signals=[],
+            instruments=[MS_SYMS[0]],
+            subscriptions=once,
+        ),
+        strategy(
+            id="unlisted",
+            portfolio="p2",
+            accounts=["cash"],
+            klass="TestSelectAll",
+            params={},
+            signals=[],
+            instruments=[MS_SYMS[1]],
+            subscriptions=once,
+        ),
+    ]
+    cfg["factors"] = []
+    cfg["signal_generators"] = []
+    path.write_text(yaml.safe_dump(cfg))
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) == 0
+    result = read_results(tmp_path / "out")
+    assert "Runtime data gap" not in capsys.readouterr().err
+    cash = result.instances["unlisted"].tables
+    assert len(cash["daily"].to_pylist()) == len(MS_DAYS)
+    assert all(row["cash"] == pytest.approx(100_000) for row in cash["daily"].to_pylist())
+    assert cash["fills"].to_pylist() == []
+    assert cash["positions"].to_pylist() == []
+    assert result.instances["listed"].tables["fills"].to_pylist()
+
+
+@pytest.mark.parametrize("issue", ["missing_b_status", "late_b_status"])
+def test_unlisted_requires_complete_timely_status(tmp_path, monkeypatch, issue):
+    path, _, _ = _build_controlled_manifest(
+        tmp_path, monkeypatch, listing_b=date(2025, 2, 1), **{issue: True}
+    )
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) != 0
+    assert not (tmp_path / "out" / "run.json").exists()
+
+
+def test_listed_missing_bar_does_not_become_unlisted(tmp_path, monkeypatch):
+    path, _, _ = _build_controlled_manifest(
+        tmp_path, monkeypatch, listing_b=date.fromisoformat(MS_DAYS[2]), missing_b_price=True
+    )
+    assert main(["batch", "--path-config", str(path), "--dir-output", str(tmp_path / "out")]) != 0
+    assert not (tmp_path / "out" / "run.json").exists()
+
+
+def test_unlisted_filter_does_not_erase_an_existing_holding():
+    from types import SimpleNamespace
+
+    from joseph_mini.weight_types import WeightStrategyError
+
+    day = date.fromisoformat(MS_DAYS[0])
+    row = {
+        "day": day.isoformat(),
+        "symbol": MS_SYMS[0],
+        "subject": MS_SYMS[0],
+        "asset_type": "ETF",
+        "timestamp": _ts(MS_DAYS[0]).isoformat(),
+        "known_at": _ts(MS_DAYS[0]).isoformat(),
+        "close": 10.0,
+        "volume": 1000.0,
+    }
+    with pytest.raises(WeightStrategyError, match="missing security price"):
+        daily_securities.plan_security_day(
+            day,
+            [row],
+            None,
+            [SimpleNamespace(symbol=MS_SYMS[1], quantity=1)],
+            zone=ZoneInfo("America/New_York"),
+            lot_size=1,
+        )
+
+
+def test_manifest_does_not_send_future_status_to_custom_eligibility_callback():
+    class Custom:
+        clock = "spot-bar"
+        lookback_sessions = 0
+
+        def bind_daily_eligibility(self, listings, suspended):
+            self.bound = (listings, suspended)
+
+        def plan(self, sessions, warmup):
+            self.days = (*warmup, *sessions)
+
+        def demands(self, start, end):
+            return {
+                CoverageCell(self.clock, day, symbol) for day in self.days for symbol in MS_SYMS
+            }
+
+    days = [date.fromisoformat(d) for d in MS_DAYS]
+    future = date(2025, 2, 1)
+    events = {(days[-1], MS_SYMS[0]): {"tradable": False}}
+    source = Custom()
+    listings = {MS_SYMS[0]: days[0], MS_SYMS[1]: future}
+    daily_securities.plan_daily_source(source, days, [], listings, events, None, manifest_mode=True)
+    assert source.bound == ({}, frozenset())
+    assert daily_securities.daily_demands(
+        source, days, MS_SYMS, listings, events, days[0], days[-1]
+    ) == {CoverageCell("spot-bar", day, MS_SYMS[0]) for day in days[:-1]}
+
+
+def test_all_unlisted_universe_has_no_fabricated_close():
+    days = [date.fromisoformat(d) for d in MS_DAYS]
+    with pytest.raises(ValueError, match="missing daily session or instrument"):
+        daily_securities.index_daily_rows(
+            [],
+            days,
+            (MS_SYMS[1],),
+            {MS_SYMS[1]: date(2025, 2, 1)},
+            False,
+            frozenset(),
+            ZoneInfo("America/New_York"),
+        )

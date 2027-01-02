@@ -162,6 +162,25 @@ def _run(args: argparse.Namespace) -> int:
             )
             payload = report if isinstance(report, dict) else {"status": "failed"}
             print(json.dumps(payload, sort_keys=True))
+            lake = payload.get("lake", {})
+            if lake.get("reported_gap_cells"):
+                gaps = lake["reported_gap_cells"]
+                cell = gaps[0]
+                capability = cell["capability_id"]
+                print(
+                    f"{lake['status']}. Missing cells: {len(gaps)}. "
+                    f"First gap: provider={lake['gap_providers'][capability]} "
+                    f"capability={capability} day={cell['day']} symbol={cell['symbol']} "
+                    f"interval={cell.get('interval', 'unspecified')}. "
+                    "Review lake.gap_requests and run joseph-dal-lake backfill-plan "
+                    "with the verified request and library. No automatic Lake acquisition.",
+                    file=sys.stderr,
+                )
+            dispatches = payload.get("source_counters", {}).get("dispatches", 0)
+            if dispatches:
+                print(
+                    f"WARNING: Preflight DAL acquisition dispatches: {dispatches}", file=sys.stderr
+                )
             if payload.get("error"):
                 print(f"joseph batch: {payload['error']}", file=sys.stderr)
             succeeded = ok

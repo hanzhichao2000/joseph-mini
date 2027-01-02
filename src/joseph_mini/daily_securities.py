@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+import sys
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -21,13 +22,14 @@ from joseph_dal.manifest_replay import load_bundle_plan
 
 from joseph_mini.as_of import AsOfView, _instant, _visible_row
 from joseph_mini.batch_admission import AdmissionState
+from joseph_mini.batch_providers import BatchError
 from joseph_mini.batch_replay import EngineDay, ReplayDay
 from joseph_mini.capabilities import (
     CORPORATE_ACTION,
     EXECUTION_COSTS,
     SECURITY_STATUS,
     SPOT_BAR,
-    TRADING_CALENDAR,
+    securities_manifest_roles,
 )
 from joseph_mini.oms.timers import TradingSessions
 from joseph_mini.portfolio import SessionCapital
@@ -226,10 +228,7 @@ def _admit_manifest_security_roles(
         )
         # Use DAL's authenticated role scopes, including sparse publication days.
         roles = load_bundle_plan(request, default_capability_registry(), sources).roles
-        required = {SPOT_BAR}
-        required.add(TRADING_CALENDAR)
-        required.add(CORPORATE_ACTION)
-        required.add(SECURITY_STATUS)
+        required = securities_manifest_roles()
         if missing := required - roles.keys():
             raise ValueError(f"missing security roles: {sorted(missing)}")
 
@@ -305,9 +304,9 @@ def _admit_manifest_security_roles(
         listing_date = next(iter(listing_dates))
         listed_days = sorted(day for day, row in by_day.items() if row.get("listed") is True)
         if (
-            not listed_days
-            or listed_days[0] < listing_date
-            or (listing_date in by_day and listed_days[0] != listing_date)
+            (not listed_days and listing_date <= end_day)
+            or (listed_days and listed_days[0] < listing_date)
+            or (listed_days and listing_date in by_day and listed_days[0] != listing_date)
         ):
             raise ValueError(f"listed=True first day differs from listing_date for {symbol}")
         listings[symbol] = listing_date
@@ -392,6 +391,66 @@ def daily_at_close(arrival: datetime, row: dict[str, Any]) -> dict[str, Any]:
     return dict(visible)
 
 
+_ReportGap = Callable[[date, str, datetime | None], None]
+
+
+class RuntimeGaps:
+    """Bounded diagnostics for one Batch replay, shared by its strategy instances."""
+
+    def __init__(self) -> None:
+        self._seen: set[tuple[str, CoverageCell, datetime | None]] = set()
+        self._first = ""
+
+    def recorder(
+        self, provider: str, source: str, clock: str, warnings: list[dict[str, Any]]
+    ) -> _ReportGap:
+        reported: set[tuple[CoverageCell, datetime | None]] = set()
+
+        def missing(day: date, symbol: str, opening: datetime | None) -> None:
+            cell = CoverageCell(clock, day, symbol)
+            if (cell, opening) in reported:
+                return
+            reported.add((cell, opening))
+            at = opening.isoformat() if opening else day.isoformat()
+            granularity = "opening_point" if opening else "daily"
+            warnings.append(
+                {
+                    "code": "runtime_data_gap",
+                    "provider": provider,
+                    "source": source,
+                    "capability": clock,
+                    "symbol": symbol,
+                    "day": day.isoformat(),
+                    "at": at,
+                    "granularity": granularity,
+                }
+            )
+            key = (source, cell, opening)
+            if key in self._seen:
+                return
+            self._seen.add(key)
+            count = len(self._seen)
+            detail = (
+                f"provider={provider} source={source} capability={clock} "
+                f"symbol={symbol} at={at} granularity={granularity}"
+            )
+            if count == 1:
+                self._first = detail
+            if count > 10:
+                raise BatchError(f"Runtime data gap #{count}: {detail}. Run limit of 10 exceeded.")
+            print(f"WARNING: Runtime data gap {count}/10: {detail}", file=sys.stderr, flush=True)
+
+        return missing
+
+    def close(self) -> None:
+        if self._seen:
+            print(
+                f"Runtime data gap summary: {len(self._seen)} unique missing observations. "
+                f"First gap: {self._first}",
+                file=sys.stderr,
+            )
+
+
 @dataclass
 class SecurityMarket:
     """Admitted daily-security terms and normalized observations for one strategy."""
@@ -412,6 +471,8 @@ class SecurityMarket:
     evidence_clocks: dict[date, datetime] = field(default_factory=dict)
     provenance: list[dict[str, Any]] = field(default_factory=list)
     opening_sessions: TradingSessions | None = None
+    missing: dict[date, set[str]] = field(default_factory=dict)
+    report_gap: _ReportGap | None = None
 
     def plan_source(self, strategy: Any, sessions: Sequence[date], warmup: Sequence[date]) -> None:
         self.sessions, self.warmup = tuple(sessions), tuple(warmup)
@@ -427,6 +488,7 @@ class SecurityMarket:
             self.listings,
             self.security_events,
             self.window,
+            manifest_mode=self.manifest_mode,
         )
 
     def demands(self, strategy: Any, start: date, end: date) -> set[CoverageCell]:
@@ -443,6 +505,14 @@ class SecurityMarket:
     def load(
         self, strategy: Any, events: Mapping[str, Sequence[Mapping[str, Any]]], clock: str
     ) -> None:
+        self.missing.clear()
+
+        def record(day: date, symbol: str) -> None:
+            if self.report_gap is None:
+                raise ValueError("missing raw daily observation")
+            self.report_gap(day, symbol, None)
+            self.missing.setdefault(day, set()).add(symbol)
+
         calendar = (*self.warmup, *self.sessions)
         raw = normalize_daily_rows(
             events[clock],
@@ -453,6 +523,7 @@ class SecurityMarket:
             self.memory,
             self.auxiliary,
             raw_price_only=self.manifest_mode,
+            on_missing=record,
         )
         self.rows = index_daily_rows(
             raw,
@@ -462,6 +533,7 @@ class SecurityMarket:
             self.memory,
             self.auxiliary,
             ZoneInfo(strategy.timezone),
+            missing=self.missing,
         )
 
         if self.manifest_mode:
@@ -726,6 +798,8 @@ def plan_daily_source(
     listings: Mapping[str, date],
     security_events: Mapping[tuple[date, str], Mapping[str, Any]],
     action_window: tuple[date, date] | None,
+    *,
+    manifest_mode: bool = False,
 ) -> int:
     calendar = (*warmup, *sessions)
     if action_window and calendar:
@@ -734,16 +808,21 @@ def plan_daily_source(
             raise ValueError("daily actions must cover warm-up and replay")
     bind = getattr(source, "bind_daily_eligibility", None)
     if callable(bind):
-        # The host demands the same grid: listing dates and suspended cells
-        # only, never the dated events themselves.
-        bind(
-            listings,
-            frozenset(
-                (day, symbol)
-                for (day, symbol), terms in security_events.items()
-                if not terms.get("tradable", True)
-            ),
-        )
+        from joseph_mini.decision_host import ComposedDecision
+
+        # The built-in host uses the dated grid privately for eligibility. Never
+        # hand future status evidence to an arbitrary strategy callback.
+        if manifest_mode and type(source) is not ComposedDecision:
+            bind({}, frozenset())
+        else:
+            bind(
+                listings,
+                frozenset(
+                    (day, symbol)
+                    for (day, symbol), terms in security_events.items()
+                    if not terms.get("tradable", True)
+                ),
+            )
     source.plan(list(sessions), list(warmup))
     window = source.lookback_sessions
     if type(window) is not int or window < 0:
@@ -785,6 +864,7 @@ def normalize_daily_rows(
     memory_rows: bool,
     auxiliary: frozenset[str],
     raw_price_only: bool = False,
+    on_missing: Callable[[date, str], None] | None = None,
 ) -> Any:
     """Keep memory rows authoritative; legacy terms can supply suspensions and actions."""
     terms = security_events
@@ -830,7 +910,16 @@ def normalize_daily_rows(
                 )
                 row.pop("round_up", None)
             if row is None:
-                raise ValueError("missing raw daily observation")
+                if on_missing is None:
+                    raise ValueError("missing raw daily observation")
+                if action.get("tradable", True) is not True:
+                    raise ValueError("invalid security event")
+                on_missing(day, symbol)
+                if action.keys() - {"tradable"}:
+                    raise BatchError(
+                        f"Cannot verify corporate action without a bar for {symbol} on {day}"
+                    )
+                continue
             asset_type = row.get("asset_type")
             if asset_type not in ("ETF", "INDEX"):
                 raise ValueError("daily observation requires an explicit supported asset type")
@@ -909,6 +998,8 @@ def index_daily_rows(
     memory_rows: bool,
     auxiliary: frozenset[str],
     zone: ZoneInfo,
+    *,
+    missing: Mapping[date, set[str]] | None = None,
 ) -> dict[date, dict[str, dict[str, Any]]]:
     indexed: dict[date, dict[str, dict[str, Any]]] = {}
     for row in normalized:
@@ -963,11 +1054,17 @@ def index_daily_rows(
         ):
             raise ValueError("invalid or unsupported daily security observation")
         indexed.setdefault(day, {})[symbol] = row
-    if set(indexed) != set(calendar) or any(
-        set(rows) != {s for s in symbols if d >= listings.get(s, date.min)}
-        for d, rows in indexed.items()
-    ):
+    for day in missing or ():
+        if not indexed.get(day):
+            raise BatchError(f"Cannot establish a session clock without observations on {day}")
+    if set(indexed) != set(calendar):
         raise ValueError("missing daily session or instrument")
+    for d, rows in indexed.items():
+        required = {s for s in symbols if d >= listings.get(s, date.min)}
+        if missing and d in missing:
+            required -= missing[d]
+        if set(rows) != required:
+            raise ValueError("missing daily session or instrument")
     return indexed
 
 
@@ -1102,8 +1199,6 @@ def prepare_security_reviews(
 def security_day_stamp(security: SecurityMarket, day: date) -> datetime:
     stamps = {_stamp_value(row["timestamp"]) for row in security.rows[day].values()}
     if len(stamps) != 1:
-        from joseph_mini.batch_providers import BatchError
-
         raise BatchError("daily instrument closes must align")
     return next(iter(stamps))
 
@@ -1276,8 +1371,26 @@ def plan_security_engine_day(
     finalize: bool,
     transfer: float,
     next_close: bool = False,
+    pending: frozenset[str] = frozenset(),
 ) -> tuple[EngineDay, list[dict[str, Any]]]:
     """Plan one funded daily-security session without touching the engine."""
+    if security.missing:
+        if missing := security.missing.get(day):
+            held = {p.symbol for p in positions if p.quantity}
+            obligations = [
+                f"{symbol} ({reason})"
+                for reason, symbols in (("held position", held), ("pending order", pending))
+                for symbol in sorted(missing.intersection(symbols))
+            ]
+            if obligations:
+                raise BatchError(f"Missing settlement price on {day}: {', '.join(obligations)}")
+        if review is not None:
+            # An incomplete decision window cannot safely produce even an exit signal.
+            end = calendar.index(review)
+            if any(
+                d in security.missing for d in calendar[max(0, end - security.lookback) : end + 1]
+            ):
+                review = None
     targets, trace = (
         publish_daily(
             strategy,
@@ -1321,7 +1434,12 @@ def plan_security_engine_day(
                         )
                     continue
                 if any(row.get(key) is None for key in ("open", "high", "low", "close")):
-                    raise ValueError(f"opening point requires raw OHLC for {symbol} on {day}")
+                    # Partial or inconsistent OHLC already failed in plan_security_day.
+                    # A close-only observation can settle, but cannot execute at the open.
+                    if security.report_gap is None:
+                        raise ValueError(f"opening point requires raw OHLC for {symbol} on {day}")
+                    security.report_gap(day, symbol, opened)
+                    continue
                 points[symbol] = OpeningPoint(
                     **bar.model_dump(
                         exclude={"timestamp", "open_time", "open", "high", "low", "close", "volume"}

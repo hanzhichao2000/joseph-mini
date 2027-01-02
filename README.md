@@ -201,6 +201,17 @@ keep their own verification behavior.
 
 ### Prepare the cache without replay
 
+A reported Lake coverage gap stops preparation with a prominent error. The report
+identifies the configured provider, capability, day, symbol and interval when
+available, and provides a `backfill-plan` operation for review. A coverage gap
+can reflect fixed snapshot scope or field evidence; it does not alone establish
+that acquisition is needed. Preparation does not automatically acquire Lake data.
+For configured direct providers, preparation warns before DAL admission that it checks any configured
+cache first and may request missing data only when configuration and authorization
+permit. The warning does not mean a request was dispatched; use the report
+counters as evidence of observed activity. When DAL reports dispatches the CLI
+prints their count separately. A dispatch need not be a network call.
+
 Run `joseph batch --path-config config.yaml --prepare-only` to admit the data a
 normal run needs before replay without running the batch. Do not pass
 `--dir-output` with `--prepare-only`; `--dir-output` stays required without it.
@@ -215,6 +226,22 @@ by replay. It refuses uncached (`cache: false` or
 in-memory) providers because there is no cache to prepare, and it never reserves
 or publishes an output directory, runs strategy decisions or orders, or strips
 PIT availability markers.
+
+When a capability has one provider with DAL snapshot evidence,
+the report also includes `lake`: the already planned cells, separated by
+instance and interval, and any gap cells carried by the DAL error. Planning may
+fail before all demands exist. A reported gap can be a fixed-scope or field
+evidence problem, so it does not by itself establish that Lake must acquire
+data. The report lists the source, layout and command parameters that must be
+supplied explicitly, along with the Lake plan, strict-local and authorized
+execution commands. Extract a planned entry or reported gap request using the
+report's command and supply the missing fields. For authorized execution,
+set TARGET to the exact approved leaf, including the interval directory for
+minute bars. See the Lake provider's backfill
+request documentation for capability-specific requirements. Never infer a
+production source or authorize acquisition from this report. Strict-local may
+return a successful exit while still reporting missing cells. These hints do not
+change preparation or its exit status.
 
 Standard output carries exactly one JSON report. It has `status` (`prepared`,
 `partial` or `failed`), `window`, ordered `stages` (`name` and `status`: `completed`,
@@ -1222,8 +1249,22 @@ Missing asset identity is rejected rather than inferred from a symbol.
 
 Complete raw daily OHLC values are passed through to the execution bar; close-only inputs retain their point-bar compatibility representation. Partial or inconsistent OHLC is rejected. A daily close timestamp does not establish an opening time, so the point timestamp remains unchanged.
 
-Each daily bar and its fields must arrive by the close. Missing sessions fail validation. ETF
-weight reviews set targets at the decision close; the unified funded execution path sizes the
+Each daily bar and its fields must arrive by the close. Missing sessions fail validation.
+After successful admission, Batch counts absent daily security observations once per
+run across instances by source, capability, symbol, time and granularity. A missing
+daily bar suppresses reviews that need its window. With daily next-open execution,
+a valid close-only observation still supplies a settlement mark. Its absent opening
+point produces no execution event, and the gateway retains control of pending orders.
+Neither pre-listing dates nor declared suspensions spend the gap allowance.
+
+The first ten unique gaps emit warnings on stderr. The eleventh stops replay.
+Runs with gaps print a final count and first gap even on failure. Successful runs
+also record `runtime_data_gap` in each affected instance summary. Missing required
+settlement prices for holdings or pending orders, missing session clocks, unsafe
+corporate actions, malformed inputs and admission errors still stop the run.
+No gap policy changes the preflight, sourcing or cache rules.
+
+ETF weight reviews set targets at the decision close; the unified funded execution path sizes the
 basket from marked equity and visible prices at that same close. For both the warmup review and trading sessions,
 `daily_securities.plan_security_day` builds the funded plan from normalized rows, targets,
 positions and the strategy time zone. The daily scheduler submits that plan through the
@@ -1271,8 +1312,19 @@ rule, as does reaching the target. A zero weight still requests an exit.
 In manifest mode, daily securities use independently pinned `spot-bar`,
 `trading-calendar`, `corporate-action`, and `security-status` evidence. Status
 supplies listing and tradability; corporate-action rows supply distributions and
-conversions. A missing role or incomplete evidence fails admission. Legacy
-non-manifest configurations retain their existing corporate-action path.
+conversions. A missing role or incomplete evidence fails admission. When timely,
+complete status evidence shows a security is unlisted throughout the planned
+warm-up and replay, its declaration remains in the universe and its pre-listing
+price cells are excluded; an independent benchmark account can remain in cash.
+A security listing during the window accumulates visible price history from its
+first available listed session. Missing or late status, a missing listed price, and a trading
+halt are not evidence of a pre-listing period. This route still requires aligned
+price observations for each session across the declared universe; an entirely
+unlisted universe cannot supply the session close. In manifest mode the built-in
+composed host uses the eligibility grid internally; custom strategy eligibility
+callbacks receive no dated listings or halts, while the executor still filters
+and checks the declared price demands. Legacy non-manifest configurations retain
+their existing corporate-action path.
 
 ### Composed daily decisions
 
@@ -1379,10 +1431,10 @@ one and checks its boundary.
 
 The daily bar demands cover the whole configured pool, single-instrument
 strategies included, for every warm-up and replay session. Before planning, the
-executor binds the provider's listing dates and suspended cells through
-`bind_daily_eligibility`; they only remove cells from that raw grid, stay with the
-executor in full; listing dates also restrict the ordered members passed to the
-strategy. This route accepts a static declared universe only. Dynamic membership
+executor uses the provider's listing dates and suspended cells to remove cells
+from that raw grid. The built-in composed host receives this grid privately through
+`bind_daily_eligibility`; listing dates also restrict the ordered members passed to
+the strategy. Manifest-mode custom callbacks do not receive the dated grid. This route accepts a static declared universe only. Dynamic membership
 exit is not implemented: it requires authoritative, time-effective membership
 evidence and independent reconciliation of existing positions; a halt or missing
 quote does not establish an exit. Plugin modules exporting `SIGNAL_GENERATORS` or
@@ -1885,6 +1937,11 @@ and Mini locks together so both dependencies resolve matching commits.
 
 ### Daily securities with a fixed manifest
 
+If Lake preparation fails during securities admission, check the fixed manifest
+digest, role coverage and provider bindings. A failure before planning can leave
+both the planned requests and reported gap cells empty. This does not establish
+that the library lacks any data.
+
 Configure independent `spot-bar`, `trading-calendar`, `security-status` and
 `corporate-action` sources. Omit the legacy `corporate_actions` setting.
 DAL verifies each role. Supply status for every symbol and session including
@@ -2266,3 +2323,38 @@ and price-bound provenance remain host obligations; research availability is an
 assumption, not evidence that a term was historically known.
 
 When Tick automatic offsets are enabled, strategy order IDs must omit `#auto#`. The host uses that separator to link physical children to their parent intent and child index. Strategies may cancel a child with its full ID when it appears as cancellable in the current account view.
+
+### Freezing supplied securities inputs
+
+`joseph_mini.fixed_securities.freeze_securities_inputs(path, request, candidates)`
+provides an explicit Python entry for the first fixed securities bundle. Each
+`FixedCandidate` contains all four roles (`spot-bar`, `trading-calendar`,
+`corporate-action`, and `security-status`), the DAL provider registrations, and
+the provider settings for that complete combination. Each role is either the
+existing `{root, pin, scope}` snapshot role or a successful DAL preflight receipt
+manifest. Paths must be absolute. Snapshot provider settings must use the same
+root and pin as the role. Receipt roles are converted by DAL, and the resulting
+bundle is written with DAL's existing writer and external SHA-256 reference.
+
+DAL rejects mixing a candidate manifest with existing revision or snapshot pins
+before reading the candidate. The request supplies the full nonempty demand for each role, exactly one
+provider ID per role, and timezone-aware cutoff contexts. The caller must supply
+all candidate combinations in the explicitly approved source policy, and must
+establish field, unit, mapping, event-completeness and business eligibility from
+appropriate evidence. The entry does not discover candidates, produce missing
+data, prove that an event list is complete, or infer a source preference. It
+skips candidates whose declared fixed scopes cannot cover the demand; it rejects
+invalid or unverifiable evidence, zero eligible combinations and multiple
+eligible combinations. Each remaining combination goes through DAL strict-local
+admission; an admission failure stops selection instead of silently trying a
+replacement. The destination must not exist and is created exclusively. Reuse
+the returned manifest path and digest, selected settings, and request sources for
+subsequent runs rather than invoking selection again or following CURRENT.
+
+A cutoff for selection is not proof that every field was visible at each earlier
+decision time. The existing securities run still validates its per-session
+status and action timing, uses the four-role manifest path, and computes adjusted
+prices from raw prices and events once. Manifest configuration remains mutually
+exclusive with legacy corporate-action configuration; legacy runs continue on
+the existing path. A fixed bundle is not a claim of real-source coverage or
+business acceptance.

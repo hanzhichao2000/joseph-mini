@@ -330,6 +330,7 @@ def test_uncached_providers_refused_with_batch_error(tmp_path, monkeypatch, caps
     assert code != 0
     assert captured.out == ""
     assert captured.err.strip()
+    assert "WARNING: Preflight provider=" not in captured.err
 
     from joseph_mini import batch as batch_module
 

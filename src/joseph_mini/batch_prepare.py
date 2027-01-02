@@ -7,10 +7,11 @@ from datetime import date
 from typing import TYPE_CHECKING, Any
 
 from joseph_dal import CoverageCell
+from joseph_dal.lake_admission import provider_evidence_type
 from joseph_dal.pit_availability import summarize_pit_availability
-from joseph_dal.preflight import PreflightResult
+from joseph_dal.preflight import GapError, PreflightResult
 
-from joseph_mini.batch_admission import AdmissionState, _merge_source_counters
+from joseph_mini.batch_admission import AdmissionState, _merge_source_counters, scope_rows
 from joseph_mini.batch_config import BatchConfig
 from joseph_mini.batch_providers import BatchError
 from joseph_mini.capabilities import FUTURE_BAR
@@ -24,6 +25,119 @@ def _pit_availability_summary(
 ) -> dict[str, int] | None:
     summary = summarize_pit_availability(capability, results)
     return None if summary is None else summary.get("availability_convention")
+
+
+def _lake_capabilities(config: BatchConfig, providers: Mapping[str, Any]) -> set[str]:
+    capabilities: set[str] = set()
+    for capability, names in config.dal.sources.items():
+        if len(names) != 1 or names[0] not in providers:
+            continue
+        registration = providers[names[0]]
+        spec = getattr(registration.provider, "row_spec", None)
+        if provider_evidence_type(registration, spec) == "snapshot":
+            capabilities.add(capability)
+    return capabilities
+
+
+def _lake_prepare_advice(
+    config: BatchConfig,
+    providers: Mapping[str, Any],
+    instances: Sequence[_PlannedStrategy],
+    error: BatchError | None,
+) -> dict[str, Any] | None:
+    """Expose only already-planned cells and DAL-reported gaps for explicit Lake sources."""
+    lake_caps = _lake_capabilities(config, providers)
+    if not lake_caps:
+        return None
+    planned: list[dict[str, Any]] = []
+    for index, instance in enumerate(instances):
+        for capability, cells in sorted(instance.demands.items()):
+            if capability not in lake_caps:
+                continue
+            # Different intervals require separate Lake requests. Keep instances separate:
+            # their cutoffs and field requirements need not be the same.
+            intervals = {cell.interval for cell in cells}
+            for interval in sorted(intervals, key=lambda value: (value is not None, value or 0)):
+                group = {cell for cell in cells if cell.interval == interval}
+                entry: dict[str, Any] = {
+                    "instance_index": index,
+                    "capability": capability,
+                }
+                if interval is not None:
+                    entry["interval"] = interval
+                if all(cell.day is not None for cell in group):
+                    entry["request"] = {"capability": capability, "cells": scope_rows(group)}
+                    if interval is not None:
+                        entry["request"]["interval"] = interval
+                else:
+                    entry["cells"] = scope_rows(group)
+                planned.append(entry)
+    gaps: set[CoverageCell] = set()
+    seen: set[int] = set()
+    cause: BaseException | None = error
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, GapError):
+            gaps.update(cell for cell in cause.gaps if cell.capability_id in lake_caps)
+        cause = cause.__cause__
+    gap_requests: list[dict[str, Any]] = []
+    for capability in sorted({cell.capability_id for cell in gaps}):
+        cap_gaps = {cell for cell in gaps if cell.capability_id == capability}
+        intervals = {cell.interval for cell in cap_gaps}
+        for interval in sorted(intervals, key=lambda value: (value is not None, value or 0)):
+            group = {cell for cell in cap_gaps if cell.interval == interval}
+            if all(cell.day is not None for cell in group):
+                request: dict[str, Any] = {"capability": capability, "cells": scope_rows(group)}
+                if interval is not None:
+                    request["interval"] = interval
+                gap_requests.append({"request": request})
+    reported = scope_rows(gaps)
+    return {
+        **({"status": "ERROR: Lake coverage gap; preflight stopped"} if gaps else {}),
+        "gap_providers": {
+            cell.capability_id: config.dal.sources[cell.capability_id][0] for cell in gaps
+        },
+        "planned": planned,
+        "reported_gap_cells": reported,
+        "gap_requests": gap_requests,
+        "limitations": (
+            "Only cells already planned and gaps carried by the DAL error are shown; "
+            "other demands and missing coverage may be unresolved. A reported gap may "
+            "also reflect fixed-scope or field evidence, not missing Lake data."
+        ),
+        "request_fields_needed": [
+            "source_family",
+            "market",
+            "exchange",
+            "source",
+            "provider",
+            "timezone",
+            "units",
+            "transform",
+            "symbol_mapping",
+            "dal.providers",
+            "dal.sources.trading-calendar",
+        ],
+        "instructions": (
+            "Export REPORT, GROUP, INDEX, LIBRARY, REQUEST, PLAN and TARGET as shell variables. "
+            "Set GROUP to planned or gap_requests and extract an entry request using the "
+            "command below for dated entries. Add the listed "
+            "explicit source and layout fields and any required calendar or "
+            "capability-specific settings, including session_open for minute data. "
+            "Use backfill-plan to review coverage; preflight does not automatically acquire data. "
+            "Do not guess missing values; verify eligibility and source before acquisition. "
+            "Strict-local can return success with missing cells. Inspect its output. "
+            "Only with separate acquisition approval, set TARGET to the exact approved "
+            "leaf LIBRARY/source_family/market/exchange/capability (append /Nm for interval N)."
+        ),
+        "commands": [
+            'python -c \'import json,os; print(json.dumps(json.load(open(os.environ["REPORT"]))["lake"][os.environ["GROUP"]][int(os.environ["INDEX"])]["request"], indent=2))\' > "$REQUEST"',
+            'joseph-dal-lake "$LIBRARY" backfill-plan "$REQUEST" > "$PLAN"',
+            'joseph-dal-lake "$LIBRARY" backfill-execute "$PLAN" --strict-local',
+            'joseph-dal-lake "$LIBRARY" backfill-execute "$PLAN" --authorize-acquisition --authorize-target "$TARGET"',
+        ],
+        "command_parameters": ["REPORT", "GROUP", "INDEX", "LIBRARY", "REQUEST", "PLAN", "TARGET"],
+    }
 
 
 def _build_prepare_report(
@@ -136,4 +250,9 @@ def _build_prepare_report(
         report_dict["cache"] = cache_provenance
     if error is not None:
         report_dict["error"] = str(error)
+    advice = _lake_prepare_advice(
+        config, getattr(admission_cache, "providers", {}), instances, error
+    )
+    if advice is not None:
+        report_dict["lake"] = advice
     return report_dict
