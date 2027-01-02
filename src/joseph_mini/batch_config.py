@@ -1477,7 +1477,7 @@ def _tick_yaml_timestamps(text: str) -> None:
 
 
 def read_config(path: Path, *, start: str | None = None, end: str | None = None) -> Any:
-    """Read one YAML or JSON document and apply optional date overrides."""
+    """Read a batch document, bind its bundle path and apply date overrides."""
     suffix = path.suffix.lower()
     if suffix not in {".yaml", ".yml", ".json"}:
         raise ValueError("expected a YAML or JSON configuration")
@@ -1491,6 +1491,19 @@ def read_config(path: Path, *, start: str | None = None, end: str | None = None)
         raise ValueError("start and end must be supplied together")
     if start is not None and isinstance(data, dict):
         data = {**data, "start": start, "end": end}
+    if isinstance(data, dict) and isinstance(dal := data.get("dal"), dict):
+        manifest = dal.get("manifest")
+        if (
+            isinstance(manifest, dict)
+            and isinstance(raw_path := manifest.get("path"), str)
+            and raw_path.strip()
+        ):
+            bundle = Path(raw_path)
+            if bundle != Path(".") and not bundle.is_absolute():
+                data["dal"] = {
+                    **dal,
+                    "manifest": {**manifest, "path": str(path.absolute().parent / bundle)},
+                }
     return data
 
 

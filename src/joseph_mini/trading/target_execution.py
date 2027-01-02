@@ -4,9 +4,40 @@ import math
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from datetime import date, datetime
 from typing import Literal
 
-from joseph_mini.trading.models import Position
+from joseph_mini.trading.models import Bar, Position, _SpotMinuteBar
+
+
+class UnsupportedSpotExecutionError(ValueError):
+    """A spot observation cannot be sent to the execution stack."""
+
+    @classmethod
+    def for_target(cls, symbol: str, quantity: float) -> "UnsupportedSpotExecutionError":
+        return cls(f"spot order execution is unsupported for {symbol} (target quantity {quantity})")
+
+
+def validate_spot_opportunity(
+    bars: Mapping[str, Bar],
+    managed: AbstractSet[str],
+    trading_date: date,
+    settlement: datetime,
+) -> bool:
+    """Check that spot observations only anchor decisions on their own UTC day."""
+    spot = {key for key, bar in bars.items() if isinstance(bar, _SpotMinuteBar)}
+    if not spot:
+        return False
+    if (
+        spot != bars.keys()
+        or not managed <= spot
+        or any(
+            key != bar.symbol or bar.trading_date != trading_date or bar.timestamp > settlement
+            for key, bar in bars.items()
+        )
+    ):
+        raise ValueError("invalid spot minute decision scope or clock")
+    return True
 
 
 @dataclass(frozen=True, slots=True)

@@ -23,6 +23,7 @@ from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.models import Bar, Position
 from joseph_mini.trading.position import MarginRate
 from joseph_mini.trading.sizing import PositionSizer
+from joseph_mini.trading.target_execution import UnsupportedSpotExecutionError
 
 
 def _record_date(value: Any) -> date:
@@ -422,15 +423,18 @@ def run_direct_days(
     positions: tuple[Position, ...] = ()
     for day in days:
         plan = plans[day](positions)
-        result = scheduler.run_day(
-            EngineDay(
-                trading_date=day,
-                plan=plan,
-                finalize=day == days[-1],
-                next_open=settings.timing == "next_open",
-                on_opportunity=settings.callback,
+        try:
+            result = scheduler.run_day(
+                EngineDay(
+                    trading_date=day,
+                    plan=plan,
+                    finalize=day == days[-1],
+                    next_open=settings.timing == "next_open",
+                    on_opportunity=settings.callback,
+                )
             )
-        )
+        except UnsupportedSpotExecutionError as exc:
+            raise BatchError(f"{day.isoformat()}: {exc}") from exc
         results.append((day, result))
         if progress is not None:
             progress.advance()
