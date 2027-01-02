@@ -28,6 +28,13 @@ _MARKET_ZONE = ZoneInfo("Asia/Shanghai")
 _FUTURES_VENUES = {"CFFEX", "SHFE", "DCE", "CZCE", "INE", "GFEX"}
 
 
+def _opening_time(value: Any, *, settled_open: bool) -> datetime:
+    """Decode DAL typed clocks and ISO clocks for independent openings."""
+    if settled_open and isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(value)
+
+
 def _research_daily_cutoff(day: date, cutoff: datetime | None, *, warmup: bool) -> datetime | None:
     """Cap Shanghai research observations without inventing a formal decision."""
     limit = datetime.combine(day, time(18), _MARKET_ZONE)
@@ -382,15 +389,9 @@ def execution_points(
         start = datetime.fromisoformat(closed["start"])
         end = datetime.fromisoformat(closed["timestamp"])
 
-        def opening_time(field: str) -> datetime:
-            value = observation[field]
-            if settled_open and isinstance(value, datetime):
-                return value
-            return datetime.fromisoformat(value)
-
-        stamp = opening_time("timestamp")
-        known = opening_time("known_at")
-        session_open = opening_time("session_open")
+        stamp = _opening_time(observation["timestamp"], settled_open=settled_open)
+        known = _opening_time(observation["known_at"], settled_open=settled_open)
+        session_open = _opening_time(observation["session_open"], settled_open=settled_open)
         price, capacity = observation["price"], observation["capacity"]
         if (
             observation["symbol"] != symbol

@@ -76,6 +76,7 @@ src/joseph_mini/trading/accounting.py
 src/joseph_mini/trading/batch_account.py
 src/joseph_mini/trading/checked_session.py
 src/joseph_mini/trading/day_context.py
+src/joseph_mini/trading/_settled.py
 src/joseph_mini/trading/day_engine.py
 src/joseph_mini/trading/economics.py
 src/joseph_mini/trading/frozen_fees.py
@@ -157,6 +158,8 @@ tests/test_daily_identity_guard.py
 tests/test_daily_native_cutover.py
 tests/test_daily_replay_scheduler.py
 tests/test_daily_securities.py
+tests/test_shared_futures_settlement_batch.py
+tests/test_shared_settlement_margin.py
 tests/test_daily_settled_batch.py
 tests/test_daily_settled_roll.py
 tests/test_direct_execution_bypass.py

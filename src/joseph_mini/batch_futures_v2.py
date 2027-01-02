@@ -28,6 +28,7 @@ from joseph_mini.capabilities import (
     FUTURE_CONTRACT_CATALOG,
     FUTURES_OPEN,
 )
+from joseph_mini.daily_futures import _opening_time
 from joseph_mini.futures_terms import FuturesTerms, next_open_bar_end
 
 
@@ -222,15 +223,15 @@ def _daily_opening_cutoffs(
             try:
                 day = date.fromisoformat(str(row["day"]))
                 symbol = row["symbol"]
-                stamp = datetime.fromisoformat(row["timestamp"])
-                known = datetime.fromisoformat(row["known_at"])
-                session_open = datetime.fromisoformat(row["session_open"])
+                stamp = _opening_time(row["timestamp"], settled_open=True)
+                known = _opening_time(row["known_at"], settled_open=True)
+                session_open = _opening_time(row["session_open"], settled_open=True)
                 if (
                     CoverageCell(FUTURES_OPEN, day, symbol) not in cells
                     or row.get("subject") != symbol
-                    or stamp.utcoffset() is None
-                    or known.utcoffset() is None
-                    or session_open.utcoffset() is None
+                    or stamp.utcoffset() != timedelta(0)
+                    or known.utcoffset() != timedelta(0)
+                    or session_open.utcoffset() != timedelta(0)
                     or emitted != stamp
                     or session_open != stamp
                     or known > stamp

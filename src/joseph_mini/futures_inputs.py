@@ -374,7 +374,31 @@ class FuturesInputs:
                 self._bar_arrivals.pop(key, None)
         return by_day
 
-    def _partition_bars(self, rows: Iterable[Mapping[str, Any]]) -> dict[date, list[_BarInput]]:
+    def _extend_valuations(
+        self,
+        day: date,
+        points: Sequence[tuple[datetime, Any]],
+        lookback: int,
+        calendar: tuple[date, ...],
+    ) -> None:
+        """Add newly resolved close marks without admitting a second opening."""
+        from joseph_mini.daily_futures import _ExecutionPoint
+
+        for arrival, row in points:
+            key = (day, self._local(row["timestamp"]), row["symbol"])
+            if (
+                row_day(row) != day
+                or row.get("_trusted_execution_point") is not _ExecutionPoint.VALUATION
+                or key in self._bar_rows
+            ):
+                raise WeightStrategyError("invalid additional valuation")
+            self._bar_arrivals[key] = arrival
+        rows = self._partition_bars((row for _, row in points), extend_day=day)
+        self.retain_bar_window(day, lookback, calendar, rows)
+
+    def _partition_bars(
+        self, rows: Iterable[Mapping[str, Any]], *, extend_day: date | None = None
+    ) -> dict[date, list[_BarInput]]:
         # Timestamp order does not imply trading-day order when night sessions overlap.
         grouped: dict[date, list[tuple[tuple[date, datetime, str], Mapping[str, Any]]]] = {}
         seen: set[tuple[date, datetime, str]] = set()
@@ -436,6 +460,10 @@ class FuturesInputs:
         for key in () if self._incremental_bars else self._bar_rows.keys() - seen:
             del self._bar_rows[key]
         for session, session_rows in grouped.items():
+            if session == extend_day:
+                previous = self._bar_snapshots.get(session, ())
+                session_rows[:0] = previous
+                seen.update(key for key, _ in previous)
             if self._bar_snapshots.get(session) == session_rows:
                 continue
             for old_key, _ in self._bar_snapshots.get(session, ()):

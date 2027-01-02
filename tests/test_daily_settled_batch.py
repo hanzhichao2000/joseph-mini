@@ -848,7 +848,16 @@ def test_product_clock_exit_needs_held_contract_opening_data(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize(
-    "scenario", ["roll", "null", "missing-old-open", "flat", "flat-missing-old-open"]
+    "scenario",
+    [
+        "roll",
+        "null",
+        "missing-old-open",
+        "flat",
+        "flat-missing-old-open",
+        "missing-first-open",
+        "declared-missing-open",
+    ],
 )
 def test_daily_product_selector_carries_old_leg(tmp_path, monkeypatch, scenario):
     import json
@@ -919,6 +928,12 @@ def test_daily_product_selector_carries_old_leg(tmp_path, monkeypatch, scenario)
             for row in data["futures_open"]
             if (row["day"], row["symbol"]) != (MULTI_DAYS[-1], PRIMARY)
         ]
+    if scenario in {"missing-first-open", "declared-missing-open"}:
+        data["futures_open"] = [
+            row
+            for row in data["futures_open"]
+            if (row["day"], row["symbol"]) != (MULTI_DAYS[0], PRIMARY)
+        ]
     install_env(tmp_path, monkeypatch, data)
     module = ModuleType("daily_dynamic_probe")
     module.STRATEGIES = {"Dynamic": Dynamic}
@@ -964,6 +979,8 @@ def test_daily_product_selector_carries_old_leg(tmp_path, monkeypatch, scenario)
         "settlement_cutoffs": {day: shanghai(day, "17:00") for day in days},
         "decision_cutoffs": {day: shanghai(day, "17:00") for day in (*days, "2024-12-31")},
     }
+    if scenario == "declared-missing-open":
+        doc["strategies"][0]["prepare_coverage"] = [PRIMARY]
     path = tmp_path / "dynamic.yaml"
     path.write_text(yaml.safe_dump(doc))
 
@@ -975,6 +992,21 @@ def test_daily_product_selector_carries_old_leg(tmp_path, monkeypatch, scenario)
             date_source="cli",
         )
 
+    if scenario in {"missing-first-open", "declared-missing-open", "missing-old-open"}:
+        report = run_batch(
+            load_config(path, start=days[0], end=days[-1]),
+            base_dir=tmp_path / "prepare",
+            date_source="cli",
+            prepare_only=True,
+        )
+        if scenario != "missing-first-open":
+            assert report["status"] != "prepared" and PRIMARY in report["error"]
+            if scenario == "declared-missing-open":
+                return
+        else:
+            assert report["status"] == "prepared", report.get("error")
+            assert not any(cell.day.isoformat() == days[0] for cell in opening_requests)
+        opening_requests.clear()
     if scenario == "missing-old-open":
         with pytest.raises(BatchError, match="(?i)(opening|open|coverage)"):
             replay()
@@ -996,8 +1028,12 @@ def test_daily_product_selector_carries_old_leg(tmp_path, monkeypatch, scenario)
     )
     assert any(row["symbol"] == PRIMARY and row["offset"] == "OPEN" for row in fills)
     assert any(row["symbol"] == PRIMARY and row["offset"] == "CLOSE" for row in fills)
-    if scenario == "roll":
-        assert any(row["symbol"] == OTHER and row["offset"] == "OPEN" for row in fills)
+    if scenario in {"roll", "missing-first-open"}:
+        assert [(row["symbol"], row["offset"]) for row in fills] == [
+            (PRIMARY, "OPEN"),
+            (PRIMARY, "CLOSE"),
+            (OTHER, "OPEN"),
+        ]
     else:
         assert any(entry["status"] == "null" for entry in result.run["strategies"][0]["universe"])
 
@@ -1518,3 +1554,69 @@ def test_selector_account_keeps_close_confirmation_and_settlement_clocks(
     if research:
         assert tables["ledger"].to_pylist()[0]["timestamp"].startswith(DAYS[0] + "T18:00")
     assert tables["daily"].num_rows == 2 and tables["ledger"].num_rows > 0
+
+
+def test_typed_opening_provider_prepare_and_fill(tmp_path, monkeypatch):
+    from datetime import UTC, date, datetime, time
+
+    import weight_stub
+    from joseph_dal.row_provider import RESERVED_ROW_KEYS, RowFetchResult, RowProviderSpec
+    from joseph_dal.schemas import default_registry
+
+    path, iso = _exercise_batch_daily_settled_fixed_and_callback(tmp_path, monkeypatch)
+    assert iso["fills"].num_rows == 1
+    capability = "futures_open"
+    schema = default_registry().for_capability(capability)
+    fields = tuple(key for key in schema.fields if key not in RESERVED_ROW_KEYS)
+
+    def fetch(cells):
+        rows = []
+        for cell in cells:
+            stamp = datetime.combine(cell.day, time(1, 30), UTC)
+            rows.append(
+                {
+                    "day": cell.day,
+                    "symbol": cell.symbol,
+                    "subject": cell.symbol,
+                    "timestamp": stamp,
+                    "known_at": stamp,
+                    "session_open": stamp,
+                    "tradable": True,
+                    "capacity": 100.0,
+                    "price": 3000.0,
+                    "field_known_at": dict.fromkeys((*fields, "symbol"), stamp),
+                }
+            )
+        return RowFetchResult(rows)
+
+    def key(row):
+        return CoverageCell(capability, date.fromisoformat(str(row["day"])), row["symbol"])
+
+    monkeypatch.setitem(
+        weight_stub.DAL_PROVIDERS,
+        "typed_open",
+        RowProviderSpec(
+            provider_id="typed_open",
+            capability_id=capability,
+            fields=fields,
+            pit_fields=tuple(field for field in fields if field in schema.pit_fields),
+            cell_key=key,
+            fetch=fetch,
+        ),
+    )
+    doc = yaml.safe_load(path.read_text())
+    doc["dal"]["sources"][capability] = ["typed_open"]
+    path.write_text(yaml.safe_dump(doc))
+    config = load_config(path, start=DAYS[0], end=DAYS[-1])
+    report = run_batch(
+        config,
+        base_dir=tmp_path / "typed-prepare",
+        output=None,
+        date_source="cli",
+        prepare_only=True,
+    )
+    assert report["status"] == "prepared", report.get("error")
+    output = tmp_path / "typed-out"
+    run_batch(config, base_dir=tmp_path / "typed-run", output=output, date_source="cli")
+    instances = read_results(output).instances
+    assert sum(instance.tables["fills"].num_rows for instance in instances.values()) == 1

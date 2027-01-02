@@ -1777,9 +1777,22 @@ each session against its own explicit `decision_cutoffs` entry, including warmup
 sessions. For a shared futures host deciding after settlement for the next
 open, each product clock slot requires one visible daily bar per active
 contract in that day's admitted catalog. The decision view retains all those
-rows. The verified session close triggers each subscribed strategy once at
-the configured decision cutoff after settlement. The bars retain their
-original timestamps.
+rows. On each non-final session, the host publishes once per subscribed
+strategy at the configured decision cutoff, even if no new bar arrives then.
+When settlement and the decision coincide, settlement and the account
+deficit check run first. A failed settlement prevents publication. The bars
+retain their original timestamps and field visibility limits.
+If no strategy updates its snapshot, existing positions and working orders
+remain subject to normal execution and risk rules. A zero portfolio target
+can close a position. The host verifies new selection evidence and checks
+the combined book before submitting orders. If a new contract changes the
+collateral basis and causes a deficit, the batch fails before any new order
+is submitted. This check does not repeat settlement or strategy publication.
+The daily report keeps the collateral basis in effect at settlement.
+Before publication, the account refreshes outstanding opening orders using
+the visible next-session rates. An order awaiting cancellation keeps its
+previous reserve until the terminal report. The final session reports any
+positions left open without requesting another selector mapping.
 Duplicate, unlisted and missing contracts fail verification. Minute clocks
 and clocks without a daily catalog binding retain the single-row rule.
 With `dal.research_inputs` and the Asia/Shanghai timezone, a missing
@@ -1812,8 +1825,9 @@ settlement share a timestamp; the observation is processed before settlement.
 For this settled daily selector path, prepare-only checks selection, execution
 terms and daily coverage, and conservatively checks opening observations and
 opening-time membership for prior formal selections through their expiry. Such
-potential carry does not establish an actual position or pending order. The run
-checks opening evidence for actual carried positions and unfinished orders on
+potential carry does not establish an actual position or pending order. Explicit
+`prepare_coverage` contracts also require opening observations because they may
+represent obligations outside the replay state. The run checks opening evidence for actual carried positions and unfinished orders on
 each day before consuming an opening point. A newly selected leg with no prior
 obligation is checked at the decision time.
 

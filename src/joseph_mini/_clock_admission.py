@@ -231,7 +231,9 @@ def _admit_incremental_clock(
                         days.append(day)
                         timestamps.append(clock)
                         rows.append(visible_row)
-    required = {(cell, stamp) for cell, stamp in expected if cell not in empty}
+    required = expected
+    if empty:
+        required = {point for point in expected if point[0] not in empty}
     if seen != required or any(pending.values()):
         raise ValueError("clock grid is incomplete")
     if empty:

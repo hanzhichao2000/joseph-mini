@@ -58,7 +58,7 @@ from joseph_mini.batch_universe import (
     has_selector_evidence,
     selector_catalog_cells,
 )
-from joseph_mini.batch_weight_decisions import _WeightInputs
+from joseph_mini.batch_weight_decisions import _cells_by_day, _WeightInputs
 from joseph_mini.capabilities import (
     CONTRACT_OBSERVATION,
     EXECUTION_COSTS,
@@ -1519,8 +1519,9 @@ def _admit_daily_product_bars(
     provenance: list[dict[str, Any]] = []
     members: dict[CoverageCell, frozenset[CoverageCell]] = {}
     provider: str | None = None
-    for day in sorted({cell.day for cell in requested if cell.day is not None}):
-        daily = {cell for cell in requested if cell.day == day}
+    by_day = _cells_by_day(requested)
+    for day in sorted(day for day in by_day if day is not None):
+        daily = by_day.pop(day)
         requires_cutoff = any(is_canonical_product_symbol(cell.symbol) for cell in daily)
         cutoff = cutoffs.get(day)
         assumption = None
@@ -1615,7 +1616,18 @@ def _admit_daily_product_bars(
 
 def _previous_sessions(history: tuple[date, ...], days: tuple[date, ...]) -> list[date]:
     """Return each session's predecessor using its first occurrence in history."""
-    return [history[history.index(day) - 1] for day in days if history.index(day) > 0]
+    first: dict[date, int] = {}
+    for index, day in enumerate(history):
+        first.setdefault(day, index)
+
+    previous = []
+    for day in days:
+        position = first.get(day)
+        if position is None:
+            position = history.index(day)  # Preserve tuple.index's missing-day error.
+        if position > 0:
+            previous.append(history[position - 1])
+    return previous
 
 
 def prepare_pinned_admissions(

@@ -175,6 +175,43 @@ def test_window_clock_admission_coalesces_per_day_streams_for_single_revision(
     ordered.close()
 
 
+@pytest.mark.parametrize("settled", [False, True])
+def test_clock_window_selects_whole_days_in_order_until_first_gap(settled):
+    from joseph_mini import batch
+    from joseph_mini.batch_weight_replay import BatchDayPlanner
+
+    clock = "future-bar"
+    days = (date(2025, 1, 2), date(2025, 1, 6), date(2025, 1, 7))
+    first = {CoverageCell(clock, days[0], product) for product in ("CFFEX.IF", "CFFEX.IH")}
+    missing = CoverageCell(clock, days[1], "CFFEX.IF")
+    later = CoverageCell(clock, days[2], "CFFEX.IF")
+    cells = first | {missing, later}
+    grid = {cell: {datetime.fromisoformat(f"{cell.day}T07:00:00+00:00")} for cell in cells}
+    requests = []
+
+    def select(requested):
+        requests.append(requested)
+        if missing in requested:
+            raise batch.BatchError("missing January 6")
+        return "fixture", PreflightResult((), [], {"revisions": []})
+
+    window = SimpleNamespace(candidates=(), select=select)
+    inputs = batch._WeightInputs({}, {clock: cells}, {}, (), {clock: window})
+    strategy = SimpleNamespace(incremental_clock_request=lambda: (grid, {"close"}))
+    declaration = SimpleNamespace(clock=clock)
+    with pytest.raises(batch.BatchError, match="missing January 6"):
+        if settled:
+            planner = object.__new__(BatchDayPlanner)
+            planner.config = SimpleNamespace(verify_clock_grid=True)
+            planner.strategy, planner.inputs, planner.declaration = strategy, inputs, declaration
+            planner._verified_settled_clock()
+        else:
+            ordered = batch._ordered_weight_days(strategy, declaration, inputs, days, days)
+            assert not requests
+            next(ordered)
+    assert requests == [first, {missing}]
+
+
 def test_admits_complete_grid_and_binds_real_revision(clock_data):
     admitted, grid, _, revision = clock_data
     evidence = _admit_incremental_clock("spot-bar-minute", admitted, grid, {"close"})

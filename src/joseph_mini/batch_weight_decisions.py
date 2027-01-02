@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+from collections import defaultdict
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -62,6 +63,16 @@ def _window_days(day: date, calendar: tuple[date, ...], lookback: int) -> tuple[
 def _cells_on(cells: set[CoverageCell], days: tuple[date, ...]) -> set[CoverageCell]:
     sessions = frozenset(days)
     return {cell for cell in cells if cell.day in sessions}
+
+
+def _cells_by_day(
+    cells: set[CoverageCell] | frozenset[CoverageCell],
+) -> dict[date | None, set[CoverageCell]]:
+    """Group one declared scope, leaving ordering and undated cells to the caller."""
+    groups: dict[date | None, set[CoverageCell]] = defaultdict(set)
+    for cell in cells:
+        groups[cell.day].add(cell)
+    return groups
 
 
 class _ParsedWindow:
@@ -343,10 +354,9 @@ def _ordered_weight_days(
                 if admitted is None:
                     window = inputs.windows[clock]
                     revisions = []
-                    for day in sorted({cell.day for cell in cells}, key=str):
-                        provider, result = window.select(
-                            {cell for cell in cells if cell.day == day}
-                        )
+                    by_day = _cells_by_day(cells)
+                    for day in sorted(by_day, key=str):
+                        provider, result = window.select(by_day.pop(day))
                         revisions.extend(result.revisions)
                         window_clock_provenance.append(
                             host._window_provenance(clock, provider, result, window)

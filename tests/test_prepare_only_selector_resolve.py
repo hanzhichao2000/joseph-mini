@@ -1137,7 +1137,75 @@ def test_selector_terms_visible_by_first_opportunity_and_decision(
         run_batch(load_config(path), base_dir=tmp_path, output=tmp_path / "out")
 
 
-def test_history_cannot_create_carry_before_first_session(tmp_path, monkeypatch):
+@pytest.mark.parametrize("settled", [False, True])
+@pytest.mark.parametrize("iterator", [False, True])
+@pytest.mark.parametrize("declared,expected", [(16, 16), (20, 18), (None, 18)])
+def test_research_warmup_cutoff_before_formal_selection(
+    tmp_path, monkeypatch, settled, iterator, declared, expected
+):
+    from types import SimpleNamespace
+
+    from joseph_mini import batch_weight_replay as replay
+
+    class Strategy:
+        sessions = (DAY2,)
+        primary_instrument = PRODUCT + "%1"
+        products = (PRODUCT,)
+        timezone = "Asia/Shanghai"
+        selection_history = True
+
+        @property
+        def warmup_dates(self):
+            days = (PREV_DAY1, DAY1)
+            return iter(days) if iterator else days
+
+    clock = replay.FUTURE_BAR if settled else DAILY_SIGNAL_CAPABILITY
+    instance = SimpleNamespace(
+        strategy=Strategy(),
+        security=None,
+        declaration=SimpleNamespace(clock=clock, lookback_sessions=2),
+        settings=SimpleNamespace(timing="next_open"),
+        daily_clock=True,
+        strategy_cells={clock: {CoverageCell(clock, d, PRIMARY) for d in (DAY1, DAY2)}},
+        expiry_schedule={},
+    )
+    zone = ZoneInfo(Strategy.timezone)
+    formal = datetime.combine(DAY2, time(15), zone)
+    config = SimpleNamespace(
+        dal=SimpleNamespace(research_futures_catalog=True),
+        decision_cutoffs={DAY2: formal.replace(hour=10)},
+        settlement_cutoffs=None,
+        session_close=None,
+    )
+    if declared is not None:
+        config.decision_cutoffs[DAY1] = datetime.combine(DAY1, time(declared), zone)
+    seen = []
+
+    def admit(selector, *, day, cutoff, **kwargs):
+        seen.append((day, cutoff))
+        if day == DAY2:
+            raise BatchError("formal admission")
+        return None, {}, {}, ()
+
+    monkeypatch.setattr(replay, "_admit_selector_inputs", admit)
+    monkeypatch.setattr(replay, "_resolve_snapshot", lambda *args: SimpleNamespace(contract=OTHER))
+    with pytest.raises(BatchError, match="formal admission"):
+        replay.prepare_selector_coverage(
+            config,
+            instance,
+            instance_id="one",
+            day_cutoffs={DAY2: formal},
+            work_dir=tmp_path,
+            admission_cache=SimpleNamespace(manifests={}),
+            universe_plugins={},
+            cache=None,
+            futures_terms=replay.FuturesTerms([], [], "speculative") if settled else None,
+        )
+    assert seen == [(DAY1, datetime.combine(DAY1, time(expected), zone)), (DAY2, formal)]
+
+
+@pytest.mark.parametrize("research", [False, True])
+def test_history_cannot_create_carry_before_first_session(tmp_path, monkeypatch, research):
     from types import SimpleNamespace
 
     from joseph_mini import batch_weight_replay as replay
@@ -1160,8 +1228,11 @@ def test_history_cannot_create_carry_before_first_session(tmp_path, monkeypatch)
         strategy_cells={clock: {CoverageCell(clock, d, PRIMARY) for d in (DAY1, DAY2)}},
         expiry_schedule={},
     )
+    warmup = datetime.combine(DAY1, time(16), ZoneInfo("Asia/Shanghai"))
+    formal = datetime.combine(DAY2, time(15), ZoneInfo("Asia/Shanghai"))
     config = SimpleNamespace(
-        dal=SimpleNamespace(research_futures_catalog=False),
+        dal=SimpleNamespace(research_futures_catalog=research),
+        decision_cutoffs={DAY1: warmup, DAY2: formal.replace(hour=10)},
         settlement_cutoffs=None,
         session_close=None,
     )
@@ -1172,21 +1243,28 @@ def test_history_cannot_create_carry_before_first_session(tmp_path, monkeypatch)
             self.manifests = {}
 
         def catalog_roster(self, *args, **kwargs):
+            assert kwargs["cutoff"] == (formal if research else None)
             return {PRODUCT: {PRIMARY, OTHER}}
 
         def admit_cached(self, capability, cells, **kwargs):
             market.update((capability, c.day, c.symbol) for c in cells)
 
     monkeypatch.setattr(replay, "_admit_selector_inputs", lambda *a, **kw: (None, {}, {}, ()))
-    monkeypatch.setattr(
-        replay,
-        "_resolve_snapshot",
-        lambda inputs, day, *a: SimpleNamespace(contract=OTHER if day == DAY1 else PRIMARY),
-    )
+
+    def resolve(inputs, day, previous_day, cutoff, selector, *args):
+        if research:
+            assert cutoff == (warmup if day == DAY1 else formal)
+        contract = OTHER if day == DAY1 else PRIMARY
+        snapshot = replay.DailySnapshot(day, previous_day, selector, cutoff, contract)
+        inputs.bind_selector(snapshot)
+        return snapshot
+
+    monkeypatch.setattr(replay, "_resolve_snapshot", resolve)
     replay.prepare_selector_coverage(
         config,
         instance,
         instance_id="one",
+        day_cutoffs={DAY1: warmup.replace(hour=14), DAY2: formal} if research else None,
         work_dir=tmp_path,
         admission_cache=State(),
         universe_plugins={},

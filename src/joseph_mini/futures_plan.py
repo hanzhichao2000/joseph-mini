@@ -105,6 +105,18 @@ class FuturesDayPlanner(ReplayEvidence):
         unfinished_contracts: Iterable[str] = (),
     ) -> "ReplayDay":
         """Build the engine's day using its prepared daily snapshot."""
+        return self._plan(day, decisions, positions, unfinished_contracts)
+
+    def _plan(
+        self,
+        day: date,
+        decisions: Sequence[WeightDecision],
+        positions: tuple[Position, ...],
+        unfinished_contracts: Iterable[str],
+        settled: "ReplayDay | None" = None,
+    ) -> "ReplayDay":
+        from joseph_mini.futures_host import FuturesHost
+
         post_close = (
             getattr(self.builder, "decision_timing", None) == "next_close"
             or self.inputs.settled_open
@@ -145,6 +157,7 @@ class FuturesDayPlanner(ReplayEvidence):
         carried = held | set(unfinished_contracts)
         from joseph_mini.daily_futures import _physical_matches_product
 
+        separate_legs: set[str] = set()
         for symbol in carried:
             matching_products = [
                 product
@@ -154,6 +167,21 @@ class FuturesDayPlanner(ReplayEvidence):
             if not matching_products:
                 raise WeightStrategyError(f"held contract {symbol} has no declared product")
             if len(matching_products) > 1:
+                # The account can settle without assigning a carry to a strategy.
+                # Repeated products require exact physical identities before trading.
+                if (
+                    self.inputs.settled_open
+                    and isinstance(self.builder, FuturesHost)
+                    and (
+                        not decisions
+                        or any(
+                            current == day and item.contract == symbol
+                            for (current, _), item in self.inputs.selector_history().items()
+                        )
+                    )
+                ):
+                    separate_legs.add(symbol)
+                    continue
                 raise WeightStrategyError(
                     f"held contract {symbol} requires explicit physical ownership"
                 )
@@ -217,21 +245,22 @@ class FuturesDayPlanner(ReplayEvidence):
             if product is None:
                 raise WeightStrategyError("missing declared product for selector")
             known = {symbol for symbol in carried if _physical_matches_product(symbol, product)}
-            rule, receipt = _universe_evidence(snapshot)
-            self.universe.append(
-                {
-                    "day": day.isoformat(),
-                    "index": consumed,
-                    "product": snapshot.selector,
-                    "decision_id": None,
-                    "version": None,
-                    "status": "null",
-                    "contract": None,
-                    "gaps": [],
-                    "rule": rule,
-                    "receipt": receipt,
-                }
-            )
+            if settled is None:
+                rule, receipt = _universe_evidence(snapshot)
+                self.universe.append(
+                    {
+                        "day": day.isoformat(),
+                        "index": consumed,
+                        "product": snapshot.selector,
+                        "decision_id": None,
+                        "version": None,
+                        "status": "null",
+                        "contract": None,
+                        "gaps": [],
+                        "rule": rule,
+                        "receipt": receipt,
+                    }
+                )
             earliest = self.inputs._local(snapshot.cutoff)
             for symbol in sorted(carried & known):
                 if self.inputs.settled_open and not decisions:
@@ -445,7 +474,7 @@ class FuturesDayPlanner(ReplayEvidence):
 
                 old_contracts = {
                     symbol
-                    for symbol in carried - current_contracts - claimed_old
+                    for symbol in carried - current_contracts - claimed_old - separate_legs
                     if _physical_matches_product(symbol, product)
                 }
                 claimed_old.update(old_contracts)
@@ -527,8 +556,10 @@ class FuturesDayPlanner(ReplayEvidence):
             day, day_rows, required, snapshot, stamps, decision_stamps, post_close
         )
         settlement_cutoff = self.inputs._aware(settlement_timestamp)
-        settlement_prices = self.inputs._settlement_prices(
-            day_rows, required, day, settlement_cutoff
+        # Do not re-read or report estimated settlement prices for the opening book.
+        settled_prices = dict(settled.settlement_price) if settled is not None else {}
+        settlement_prices = settled_prices | self.inputs._settlement_prices(
+            day_rows, required - settled_prices.keys(), day, settlement_cutoff
         )
         default_fill_cutoff = self.inputs._aware(min(stamps, default=settlement_timestamp))
         fill_cutoffs: dict[str, datetime] = {}

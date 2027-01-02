@@ -228,6 +228,7 @@ from joseph_mini.futures_host import (
     _record_selection_evidence,  # noqa: F401
     bind_futures,
 )
+from joseph_mini.futures_terms import FuturesTerms
 from joseph_mini.oms import discover_order_owners
 from joseph_mini.portfolio import (
     SessionCapital,
@@ -2034,19 +2035,14 @@ def _run_batch(
                             first_session = sessions[0]
                             for warmup_day in getattr(strategy, "warmup_dates", ()):
                                 if warmup_day < first_session:
-                                    warmup_cutoffs = dict(research_clocks)
-                                    if (
-                                        config.decision_cutoffs
-                                        and warmup_day in config.decision_cutoffs
-                                    ):
-                                        warmup_cutoffs[warmup_day] = config.decision_cutoffs[
-                                            warmup_day
-                                        ]
+                                    declared = config.decision_cutoffs
                                     research_clocks[warmup_day] = _research_selector_cutoff(
                                         warmup_day,
                                         sessions,
                                         getattr(strategy, "warmup_dates", ()),
-                                        warmup_cutoffs,
+                                        declared
+                                        if declared and warmup_day in declared
+                                        else research_clocks,
                                         getattr(strategy, "timezone", "Asia/Shanghai"),
                                     )
                     framework_history = history
@@ -2282,6 +2278,30 @@ def _run_batch(
         # Each instance is budgeted within its own account.
         prepare_minutes: list[_WeightInputs] = []
         prepare_daily: list[_WeightInputs] = []
+
+        def execution_costs(
+            index: int,
+            instance: _PlannedStrategy,
+            instance_id: str,
+            provenance: list[dict[str, Any]],
+        ) -> tuple[CostInputs, dict[date, datetime | None] | None]:
+            return _execution_cost_inputs(
+                config,
+                instance.strategy,
+                start,
+                end,
+                providers,
+                admission_cache,
+                work_dir=Path(temp) / "replay" / instance_id / "cost-inputs",
+                cache_dir=cache,
+                manifests=manifests,
+                base_dir=base_dir,
+                provenance=provenance,
+                security=instance.security is not None,
+                planned=instance,
+                margin_class=accounts[bindings[index]].margin_class,
+            )
+
         prepared = []
         for index, instance in enumerate(instances, start=1):
             strategy = instance.strategy
@@ -2365,22 +2385,7 @@ def _run_batch(
                     instance, admitted_inputs, admission_cache, prepare_daily, prepare_minutes
                 )
             if not prepare_only:
-                cost_inputs, _ = _execution_cost_inputs(
-                    config,
-                    strategy,
-                    start,
-                    end,
-                    providers,
-                    admission_cache,
-                    work_dir=Path(temp) / "replay" / instance_id / "cost-inputs",
-                    cache_dir=cache,
-                    manifests=manifests,
-                    base_dir=base_dir,
-                    provenance=provenance,
-                    security=instance.security is not None,
-                    planned=instance,
-                    margin_class=accounts[bindings[index - 1]].margin_class,
-                )
+                cost_inputs, _ = execution_costs(index - 1, instance, instance_id, provenance)
                 prepared.append(
                     (instance_id, instance, events, admitted_inputs, provenance, cost_inputs)
                 )
@@ -2396,21 +2401,8 @@ def _run_batch(
             if _tracker is not None:
                 _tracker["current"] = "execution-cost-admission"
             for index, instance in enumerate(instances):
-                prepare_costs[index], instance_clock = _execution_cost_inputs(
-                    config,
-                    instance.strategy,
-                    start,
-                    end,
-                    providers,
-                    admission_cache,
-                    work_dir=Path(temp) / "replay" / config.strategies[index].id / "cost-inputs",
-                    cache_dir=cache,
-                    manifests=manifests,
-                    base_dir=base_dir,
-                    provenance=[],
-                    security=instance.security is not None,
-                    planned=instance,
-                    margin_class=accounts[bindings[index]].margin_class,
+                prepare_costs[index], instance_clock = execution_costs(
+                    index, instance, config.strategies[index].id, []
                 )
                 if instance_clock is not None:
                     cost_clocks[index] = instance_clock
@@ -2528,6 +2520,11 @@ def _run_batch(
                         futures_terms=(
                             prepare_costs.get(index)
                             if isinstance(instance.strategy, FuturesHost)
+                            or (
+                                instance.daily_clock
+                                and instance.settings.timing == "next_open"
+                                and isinstance(prepare_costs.get(index), FuturesTerms)
+                            )
                             or minute_open
                             or callable(getattr(prepare_costs.get(index), "admit_day", None))
                             else None

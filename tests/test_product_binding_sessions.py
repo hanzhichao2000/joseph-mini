@@ -57,6 +57,23 @@ def test_previous_sessions_rejects_missing_day():
         _previous_sessions((T1,), (T2,))
 
 
+def test_previous_sessions_uses_raw_warmup_and_replay_order():
+    later = T2 + timedelta(days=1)
+    warmup = (later, T1)
+    days = (T2, T1, later, T2)
+    assert _previous_sessions(warmup + days, days) == [T1, later, T1]
+
+
+def test_previous_sessions_stops_at_first_missing_day():
+    class Days(tuple):
+        def __iter__(self):
+            yield from super().__iter__()
+            pytest.fail("requested another session after the missing day")
+
+    with pytest.raises(ValueError, match="not in tuple"):
+        _previous_sessions((T1, T2), Days((T2, T2 + timedelta(days=1))))
+
+
 @pytest.fixture
 def binding_probe(monkeypatch):
     return _install_binding_probe(monkeypatch)
