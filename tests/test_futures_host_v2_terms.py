@@ -90,8 +90,8 @@ def test_all_host_legs_have_first_day_open_and_late_terms_rejected(tmp_path, mon
     from joseph_mini import batch
 
     monkeypatch.setattr(batch, "_merged_events", lambda *args: _open_rows())
-    opens = _host_opening_cutoffs(_planned(), State(), tmp_path, None, {DAY})
-    assert opens[DAY] == datetime.fromisoformat(shanghai(DAY.isoformat(), "09:30"))
+    opens = _host_opening_cutoffs(_planned(), State(), tmp_path, None, {DAY}, {DAY: set(SYMBOLS)})
+    assert opens[(DAY, SYMBOLS[0])] == datetime.fromisoformat(shanghai(DAY.isoformat(), "09:30"))
     catalog, known = sample_row(CAT, DAY)
     terms, _ = sample_row(TERMS, DAY)
     late = datetime.fromisoformat(shanghai(DAY.isoformat(), "09:32"))
@@ -112,7 +112,7 @@ def test_missing_nonprimary_host_leg_open_is_rejected(tmp_path, monkeypatch):
 
     monkeypatch.setattr(batch, "_merged_events", lambda *args: _open_rows(missing=SYMBOLS[2]))
     with pytest.raises(BatchError, match="missing opening bar for CFFEX.IM2502"):
-        _host_opening_cutoffs(_planned(), State(), tmp_path, None, {DAY})
+        _host_opening_cutoffs(_planned(), State(), tmp_path, None, {DAY}, {DAY: set(SYMBOLS)})
 
 
 def _bar_row(day, symbol, stamp):
@@ -282,15 +282,9 @@ def test_host_term_groups_use_each_session_actual_earliest_cutoff(tmp_path, monk
         def read_provenance(self, capability, provider, preflight):
             return {"capability": capability}
 
-    class Terms:
-        def __init__(self, catalog, terms, margin_class, **kwargs):
-            self.opening_cutoffs = kwargs["opening_cutoffs"]
-
     def empty_events(*args):
         yield from ()
 
-    monkeypatch.setattr(batch_futures_v2, "_host_opening_cutoffs", lambda *args: openings)
-    monkeypatch.setattr(batch_futures_v2, "FuturesTerms", Terms)
     monkeypatch.setattr(batch, "_merged_events", empty_events)
     planned = _planned()
     planned.declaration = SimpleNamespace()
@@ -298,11 +292,18 @@ def test_host_term_groups_use_each_session_actual_earliest_cutoff(tmp_path, monk
     result = batch_futures_v2.admit_terms(
         planned, "speculative", Admission(), tmp_path, None, [], cutoffs, cost_cells
     )
-    assert result.opening_cutoffs == openings
+    assert not calls
+    for day, opening in openings.items():
+        result.admit_session(
+            day,
+            set(SYMBOLS),
+            {(day, symbol): opening + timedelta(minutes=i) for i, symbol in enumerate(SYMBOLS)},
+        )
     assert len(calls) == 2
     for demands, context in calls:
         (day,) = context.session_days
         assert context.cutoff == openings[day]
+        assert context.contract_binding.for_day(day) == tuple(sorted(SYMBOLS))
         assert {cell.day for group in demands.values() for cell in group} == {day}
         assert {cell.symbol for cell in demands["future-contract-catalog"]} == {
             "CFFEX.IF",

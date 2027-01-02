@@ -572,6 +572,9 @@ def bind_futures(
                 update={
                     "id": p.id,
                     "klass": __name__ + ".FuturesHost",
+                    "prepare_coverage": list(
+                        dict.fromkeys(name for s in group for name in s.prepare_coverage)
+                    ),
                     "params": {"sources": [s.model_dump(mode="json") for s in group]},
                 }
             )

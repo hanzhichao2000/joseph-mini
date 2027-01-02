@@ -208,9 +208,9 @@ and fixed contracts never do. For such selectors, preparation admits T-1 catalog
 and T-1 physical daily bars at replay's cutoff on the replay calendar and calls DAL's
 `resolve` per day with the instance identity. `Resolved` contracts and the optional
 per-strategy `prepare_coverage` list of canonical physical contracts (such as
-initial-position, open-order or external-instrument declarations) are covered by
-the product bar/minute cells replay reads (or standalone physical cells for
-physical-execution paths); `NormalNull` is an empty selection and `DataError`
+initial-position, open-order or external-instrument declarations) use physical
+minute cells for intraday `next_open`. Other execution modes retain their
+product or physical cells. `NormalNull` is an empty selection and `DataError`
 fails without substitution. `observation-admission` is `completed`
 only when input admission and per-day `resolve` both finish. Missing required
 selection input scope or a coverage/catalog conflict is `unresolved` (or
@@ -708,6 +708,27 @@ that day's result for the physical minute request and for any incremental clock
 grid. A product cell and its selected contract cannot both claim the same grid
 slot. Time, interval and required-field checks still apply. Strategies with their own
 selection evidence, listing budgets or multiple instruments retain their own paths.
+
+For these bound minute selectors with `next_open`, the explicit cutoff selects
+a contract from prior-session inputs. The strategy clock uses the selected
+contract's completed minutes. A separately declared product clock retains
+its own input cells. Each execution leg has its own opening time.
+
+For intraday `next_open`, ordinary selectors and synchronous portfolios share
+one physical execution scope per instance and session. It includes selected
+contracts and fixed legs. Preparation also checks each child's `prepare_coverage`
+and possible carry from earlier replay selections through their verified maturity.
+Warmup signals alone create no trading obligation. Strategy-provided selection
+evidence remains a runtime input. Preparation can check its declared legs
+without calling strategy hooks.
+
+Replay adds actual positions and unfinished orders until their last obligation
+ends. An empty selection with no obligations requires no execution minutes.
+Opening checks, matching, fees and margins use the same legs. For ordinary
+providers, day-level `execution-terms` requests carry the physical contract
+binding. Providers must honor that binding. Product catalogs and historical
+daily bars retain the coverage needed for selection. Daily execution keeps
+its independent opening clock.
 
 The internal `weights` module has been retired. `futures_inputs` indexes admitted
 data, `futures_targets` resolves target identities and `futures_plan` assembles

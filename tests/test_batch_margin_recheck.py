@@ -168,8 +168,7 @@ def test_batch_publishes_margin_cancellation(tmp_path, monkeypatch):
     )
     build = env_builder(tmp_path, monkeypatch)
     data = rows()
-    extra_minutes = [{**row, "subject": row["symbol"]} for row in data["future-bar-minute"]]
-    data["future-bar-minute"].extend(extra_minutes)
+    # The fixture maps each minute to both its product and physical cell.
     stamp = shanghai("2025-01-03", "11:00")
     data["example-bars"].append(
         {"day": "2025-01-03", "subject": "IF", "symbol": "IF", "timestamp": stamp, "close": 3000.0}
@@ -187,7 +186,6 @@ def test_batch_publishes_margin_cancellation(tmp_path, monkeypatch):
             "volume": 100.0,
         }
     )
-    data["future-bar-minute"].append({**data["future-bar-minute"][-1], "subject": A})
     config_path = build(data, sources=sources, universe=None)
     config = yaml.safe_load(config_path.read_text())
     config["plugins"].insert(0, bundle_plugin)
