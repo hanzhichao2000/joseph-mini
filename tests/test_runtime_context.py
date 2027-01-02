@@ -58,3 +58,60 @@ def test_context_rejects_conflicting_declarations(monkeypatch, tmp_path):
         bootstrap_context(
             declarations=[Declaration(owner="mini", name="JOSEPH_MINI_MODE", sensitive=True)]
         )
+
+
+def test_dal_declarations_are_composed_and_bound(tmp_path, monkeypatch, caplog):
+    from joseph_dal import verify
+
+    from joseph_mini.runtime import batch_verification, offline_values
+
+    # Locked releases may predate the DAL verification interface.
+    if not hasattr(verify, "VERIFICATION_DECLARATIONS"):
+        pytest.skip("requires DAL verification declarations")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    directory = tmp_path / "joseph"
+    directory.mkdir()
+    path = directory / ".env"
+    path.write_text(
+        "JOSEPH_DAL_PERSONAL_RESEARCH=1\nJOSEPH_DAL_FULL_VERIFICATION=1\n"
+        f"JOSEPH_DAL_VERIFY_CACHE={tmp_path / CANARY}\n"
+    )
+    path.chmod(0o600)
+    monkeypatch.delenv("JOSEPH_DAL_VERIFY_CACHE", raising=False)
+    monkeypatch.delenv("JOSEPH_DAL_PERSONAL_RESEARCH", raising=False)
+    monkeypatch.setenv("JOSEPH_DAL_FULL_VERIFICATION", "0")
+    runtime = bootstrap_context()
+    assert runtime.redacted_config()["JOSEPH_DAL_VERIFY_CACHE"] == "***"
+    assert not any(key.startswith("JOSEPH_DAL_") for key in offline_values(runtime))
+    assert "JOSEPH_DAL_FULL_VERIFICATION file environment" in caplog.text
+    assert CANARY not in caplog.text and CANARY not in repr(runtime)
+    with pytest.raises(ValueError, match="Disallowed environment"):
+        bootstrap_context(controlled=True)
+    monkeypatch.setenv("JOSEPH_DAL_FULL_VERIFICATION", "1")
+    forced = bootstrap_context()
+    with batch_verification(runtime):
+        assert verify.verification_settings().personal
+        assert not verify._full_verification()
+        with batch_verification(forced):
+            assert verify._full_verification()
+            assert not verify.verification_settings().personal
+        assert not verify._full_verification()
+    monkeypatch.setenv("JOSEPH_DAL_PERSONAL_RESEARCH", CANARY)
+    with pytest.raises(ValueError, match="JOSEPH_DAL_PERSONAL_RESEARCH") as exc:
+        bootstrap_context()
+    assert CANARY not in str(exc.value)
+    with pytest.raises(ValueError, match="Conflicting declaration"):
+        bootstrap_context(declarations=[Declaration("dal", "JOSEPH_DAL_VERIFY_CACHE")])
+
+
+def test_legacy_dal_has_no_new_configuration_dependency(tmp_path, monkeypatch):
+    from joseph_dal import verify
+
+    from joseph_mini.runtime import batch_verification
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    for attr in ("VERIFICATION_DECLARATIONS", "parse_verification", "verification_scope"):
+        monkeypatch.delattr(verify, attr, raising=False)
+    runtime = bootstrap_context()
+    with batch_verification(runtime):
+        assert runtime.verification is None

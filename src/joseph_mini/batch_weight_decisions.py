@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+from collections import defaultdict
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -62,6 +63,16 @@ def _window_days(day: date, calendar: tuple[date, ...], lookback: int) -> tuple[
 def _cells_on(cells: set[CoverageCell], days: tuple[date, ...]) -> set[CoverageCell]:
     sessions = frozenset(days)
     return {cell for cell in cells if cell.day in sessions}
+
+
+def _cells_by_day(
+    cells: set[CoverageCell] | frozenset[CoverageCell],
+) -> dict[date | None, set[CoverageCell]]:
+    """Group one declared scope, leaving ordering and undated cells to the caller."""
+    groups: dict[date | None, set[CoverageCell]] = defaultdict(set)
+    for cell in cells:
+        groups[cell.day].add(cell)
+    return groups
 
 
 class _ParsedWindow:
@@ -157,31 +168,20 @@ class _ParsedWindow:
                     self._visible[cap][index] = row
         self._last_cutoff = cutoff
         self._dated = dated
+        rows = {}
+        timestamps = {}
+        for cap, visible in sorted(self._visible.items()):
+            order = sorted(visible)
+            records = self._rows[cap]
+            rows[cap] = tuple(visible[index] for index in order)
+            timestamps[cap] = tuple(records[index].timestamp for index in order)
         result = object.__new__(AsOfView)
         object.__setattr__(result, "as_of", stamp)
         object.__setattr__(result, "verified_clock", verified_clock)
         object.__setattr__(result, "session_day", self._session_day)
         object.__setattr__(result, "_ordered_clock", None)
-        object.__setattr__(
-            result,
-            "_rows",
-            MappingProxyType(
-                {
-                    cap: tuple(rows[index] for index in sorted(rows))
-                    for cap, rows in sorted(self._visible.items())
-                }
-            ),
-        )
-        object.__setattr__(
-            result,
-            "_timestamps",
-            MappingProxyType(
-                {
-                    cap: tuple(self._rows[cap][index].timestamp for index in sorted(rows))
-                    for cap, rows in sorted(self._visible.items())
-                }
-            ),
-        )
+        object.__setattr__(result, "_rows", MappingProxyType(rows))
+        object.__setattr__(result, "_timestamps", MappingProxyType(timestamps))
         return result
 
     def rows_at(self, stamp: datetime) -> dict[str, tuple[Mapping[str, object], ...]]:
@@ -354,10 +354,9 @@ def _ordered_weight_days(
                 if admitted is None:
                     window = inputs.windows[clock]
                     revisions = []
-                    for day in sorted({cell.day for cell in cells}, key=str):
-                        provider, result = window.select(
-                            {cell for cell in cells if cell.day == day}
-                        )
+                    by_day = _cells_by_day(cells)
+                    for day in sorted(by_day, key=str):
+                        provider, result = window.select(by_day.pop(day))
                         revisions.extend(result.revisions)
                         window_clock_provenance.append(
                             host._window_provenance(clock, provider, result, window)

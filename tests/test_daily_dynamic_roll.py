@@ -71,7 +71,7 @@ def _snap(day, contract, reason=None):
 
 
 def _run_history(monkeypatch, tmp_path, *, day, lookback, snapshots, missing=()):
-    from joseph_mini import batch
+    from joseph_mini import batch_admission
     from joseph_mini.daily_futures import selection_history
 
     bars = [
@@ -100,8 +100,8 @@ def _run_history(monkeypatch, tmp_path, *, day, lookback, snapshots, missing=())
         for row in matched:
             yield datetime.fromisoformat(row["timestamp"]), dict(row)
 
-    monkeypatch.setattr(batch, "_merged_events", merged)
-    monkeypatch.setattr(batch, "_read_provenance", lambda *args, **kwargs: {})
+    monkeypatch.setattr(batch_admission, "_merged_events", merged)
+    monkeypatch.setattr(batch_admission, "_read_provenance", lambda *args, **kwargs: {})
     config = SimpleNamespace(dal=SimpleNamespace(revisions={}))
     return selection_history(
         day,
@@ -207,7 +207,7 @@ def test_selection_history_rejects_multiple_daily_clock_contracts():
 
 
 def test_selection_history_hides_close_after_decision_cutoff(monkeypatch, tmp_path):
-    from joseph_mini import batch
+    from joseph_mini import batch_admission
     from joseph_mini.daily_futures import selection_history
 
     d2, d3 = date(2025, 1, 3), date(2025, 1, 6)
@@ -225,8 +225,8 @@ def test_selection_history_hides_close_after_decision_cutoff(monkeypatch, tmp_pa
             if CoverageCell(capability, _bar_day(row["day"]), row["symbol"]) in wanted:
                 yield datetime.fromisoformat(row["timestamp"]), dict(row)
 
-    monkeypatch.setattr(batch, "_merged_events", merged)
-    monkeypatch.setattr(batch, "_read_provenance", lambda *args, **kwargs: {})
+    monkeypatch.setattr(batch_admission, "_merged_events", merged)
+    monkeypatch.setattr(batch_admission, "_read_provenance", lambda *args, **kwargs: {})
     records = selection_history(
         d3,
         CALENDAR[: CALENDAR.index(d3) + 1],
@@ -251,7 +251,7 @@ def test_selection_history_hides_close_after_decision_cutoff(monkeypatch, tmp_pa
 
 
 def _run_open_points(monkeypatch, tmp_path, *, missing_old=False, late=False, capacity=1.0):
-    from joseph_mini import batch
+    from joseph_mini import batch_admission
     from joseph_mini.daily_futures import OPEN_CAPABILITY, dynamic_execution_points
 
     day = date(2025, 1, 7)
@@ -280,8 +280,8 @@ def _run_open_points(monkeypatch, tmp_path, *, missing_old=False, late=False, ca
         stamp = datetime.fromisoformat(row["timestamp"])
         yield stamp, dict(row)
 
-    monkeypatch.setattr(batch, "_merged_events", merged)
-    monkeypatch.setattr(batch, "_read_provenance", lambda *args, **kwargs: {})
+    monkeypatch.setattr(batch_admission, "_merged_events", merged)
+    monkeypatch.setattr(batch_admission, "_read_provenance", lambda *args, **kwargs: {})
     return dynamic_execution_points(
         day,
         {"CFFEX.IF2502", "CFFEX.IF2503"},

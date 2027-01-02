@@ -847,9 +847,9 @@ def test_clock_without_admitted_coverage_does_not_run_decide(tmp_path, env, monk
 def test_weight_inputs_decode_one_replay_day_at_a_time(tmp_path, env, monkeypatch):
     from weight_stub import WeightStub
 
-    import joseph_mini.batch as batch_module
+    from joseph_mini import batch_admission
 
-    original_merge = batch_module._merged_events
+    original_merge = batch_admission._merged_events
     reads = []
 
     def merged_events(capability, result, cells=None):
@@ -865,10 +865,11 @@ def test_weight_inputs_decode_one_replay_day_at_a_time(tmp_path, env, monkeypatc
         next_day_reads.append(reads.count("2025-01-03"))
         return original_decide(self, as_of, view)
 
-    monkeypatch.setattr(batch_module, "_merged_events", merged_events)
+    monkeypatch.setattr(batch_admission, "_merged_events", merged_events)
     monkeypatch.setattr(WeightStub, "decide", decide)
     run(tmp_path, env(rows()))
     assert next_day_reads[0] == 0
+    assert "2025-01-03" in reads
 
 
 @pytest.mark.parametrize("lookback", [0, 1])

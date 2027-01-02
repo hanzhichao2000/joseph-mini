@@ -16,6 +16,73 @@ from joseph_mini.batch_universe import bind_minute_clock, bind_minute_grid, boun
 MINUTE = "future-bar-minute"
 
 
+def test_account_cutoff_aggregation_matches_original_scan():
+    from datetime import date
+
+    from joseph_mini.batch import _account_day_cutoffs
+
+    first, second, third = (date(2025, 1, n) for n in (2, 3, 6))
+    early = datetime.fromisoformat(shanghai(first.isoformat(), "08:30"))
+    late = early + timedelta(hours=1)
+    bindings = ["a", "a", "b", "a", "c"]
+    raw = {
+        0: {first: late, second: None},
+        1: {first: early, third: late},
+        2: {first: early - timedelta(hours=1), second: early},
+        3: {first: None, second: None},
+        4: {},
+    }
+    original = {
+        index: {
+            day: min(
+                (
+                    stamp
+                    for other, stamps in raw.items()
+                    for other_day, stamp in stamps.items()
+                    if other_day == day and bindings[other] == bindings[index] and stamp is not None
+                ),
+                default=None,
+            )
+            for day in mapping
+        }
+        for index, mapping in raw.items()
+    }
+    before = {index: stamps.copy() for index, stamps in raw.items()}
+    earliest = _account_day_cutoffs(
+        (bindings[index], day, stamp)
+        for index, mapping in raw.items()
+        for day, stamp in mapping.items()
+    )
+    grouped = {
+        index: {day: earliest[bindings[index], day] for day in mapping}
+        for index, mapping in raw.items()
+    }
+    assert grouped == original
+    assert grouped[0] == {first: early, second: None}
+    assert grouped[1] == {first: early, third: late}
+    assert grouped[2][first] == early - timedelta(hours=1)
+    assert grouped[4] == {}
+    assert raw == before  # Individual decision clocks remain untouched.
+
+    # Run scheduling only includes workers present on that day.
+    active = {0: late, 2: early - timedelta(hours=1), 3: None}
+    run_earliest = _account_day_cutoffs(
+        (bindings[index], first, stamp) for index, stamp in active.items()
+    )
+    assert {index: run_earliest[bindings[index], first] for index in active} == {
+        index: min(
+            (
+                stamp
+                for other, stamp in active.items()
+                if bindings[other] == bindings[index] and stamp is not None
+            ),
+            default=None,
+        )
+        for index in active
+    }
+    assert run_earliest["a", first] == late
+
+
 def test_manifest_minute_binding_preserves_resolution_across_warmup_and_session(
     tmp_path, monkeypatch
 ):

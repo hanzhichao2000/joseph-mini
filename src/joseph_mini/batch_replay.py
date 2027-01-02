@@ -12,6 +12,7 @@ import joseph_trading_gw
 
 from joseph_mini.batch_config import AccountConfig, BatchConfig, GatewayConfig
 from joseph_mini.batch_progress import ReplayProgress
+from joseph_mini.trading._settled import _SettledDecision
 from joseph_mini.trading.day_engine import (
     CostInputs,
     DayResult,
@@ -351,6 +352,11 @@ class ReplayScheduler:
 
     def run_day(self, day: EngineDay) -> DayResult:
         plan = day.plan
+        saved = (
+            (self.multiplier.copy(), self.margin_rates.copy())
+            if isinstance(day.on_settled, _SettledDecision)
+            else None
+        )
         self.multiplier.update(plan.multiplier)
         self.margin_rates.update(
             day.margin_rates_update if day.margin_rates_update is not None else plan.margin_rates
@@ -394,6 +400,13 @@ class ReplayScheduler:
                 submissions=plan.submissions or None,
                 arrivals=(plan.arrivals or None) if plan.submissions else None,
             )
+        except BaseException:
+            if saved is not None:
+                self.multiplier.clear()
+                self.multiplier.update(saved[0])
+                self.margin_rates.clear()
+                self.margin_rates.update(saved[1])
+            raise
         finally:
             if configured_views:
                 self._engine.set_decision_views({})

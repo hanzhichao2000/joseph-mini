@@ -849,7 +849,7 @@ def test_daily_close_point_normalizes_untradable_and_limited_bars(changes):
 def test_dynamic_close_admits_each_physical_contract_without_open(monkeypatch, tmp_path):
     from types import SimpleNamespace
 
-    from joseph_mini import batch
+    from joseph_mini import batch_admission
     from joseph_mini.daily_futures import dynamic_execution_points
 
     day = date(2025, 1, 6)
@@ -876,7 +876,7 @@ def test_dynamic_close_admits_each_physical_contract_without_open(monkeypatch, t
         )
 
     monkeypatch.setattr("joseph_mini.daily_futures.contract_day_execution_events", events)
-    monkeypatch.setattr(batch, "_read_provenance", lambda *args: {})
+    monkeypatch.setattr(batch_admission, "_read_provenance", lambda *args: {})
     config = SimpleNamespace(dal=SimpleNamespace(revisions={}))
     points = dynamic_execution_points(
         day, symbols, config, {}, State(), tmp_path, None, {}, tmp_path, [], daily_close=True
@@ -2437,7 +2437,7 @@ def test_dal_registry_retired_ids_absent_from_production():
 def test_execution_capability_changes_only_decoder_not_open_points(monkeypatch, tmp_path, kind):
     from types import SimpleNamespace
 
-    from joseph_mini import batch, daily_futures
+    from joseph_mini import batch_admission, daily_futures
     from joseph_mini.weight_types import CONTRACT_DAY
 
     day = date(2025, 1, 6)
@@ -2482,15 +2482,15 @@ def test_execution_capability_changes_only_decoder_not_open_points(monkeypatch, 
 
     monkeypatch.setattr(daily_futures, "contract_day_execution_events", contract_events)
     monkeypatch.setattr(daily_futures, "execution_points", points)
-    monkeypatch.setattr(batch, "_weight_events", weight_events)
-    monkeypatch.setattr(batch, "_merged_events", admitted_events)
+    monkeypatch.setattr(batch_admission, "_weight_events", weight_events)
+    monkeypatch.setattr(batch_admission, "_merged_events", admitted_events)
 
     class State:
         @staticmethod
         def admit_cached(capability, cells, **kwargs):
             return "fixture", capability
 
-    monkeypatch.setattr(batch, "_read_provenance", lambda *args: {})
+    monkeypatch.setattr(batch_admission, "_read_provenance", lambda *args: {})
     outputs = []
     for clock in (CONTRACT_DAY, "renamed_daily"):
         if kind == "fixed":
@@ -2528,7 +2528,7 @@ def test_execution_capability_changes_only_decoder_not_open_points(monkeypatch, 
 def test_declared_next_close_keeps_contract_day_decoding_for_any_clock(monkeypatch, tmp_path, kind):
     from types import SimpleNamespace
 
-    from joseph_mini import batch, daily_futures
+    from joseph_mini import batch_admission, daily_futures
     from joseph_mini.weight_types import CONTRACT_DAY
 
     day = date(2025, 1, 6)
@@ -2558,7 +2558,7 @@ def test_declared_next_close_keeps_contract_day_decoding_for_any_clock(monkeypat
         def admit_cached(capability, cells, **kwargs):
             return "fixture", capability
 
-    monkeypatch.setattr(batch, "_read_provenance", lambda *args: {})
+    monkeypatch.setattr(batch_admission, "_read_provenance", lambda *args: {})
     cell = CoverageCell(CONTRACT_DAY, day, symbol)
     outputs = []
     for clock in (CONTRACT_DAY, "renamed_daily"):
@@ -2595,7 +2595,7 @@ def test_declared_next_close_keeps_contract_day_decoding_for_any_clock(monkeypat
 def read_history_row(monkeypatch, tmp_path, row):
     from types import SimpleNamespace
 
-    from joseph_mini import batch
+    from joseph_mini import batch_admission
     from joseph_mini.daily_futures import selection_history
 
     previous, current = date(2025, 1, 2), date(2025, 1, 3)
@@ -2610,8 +2610,8 @@ def read_history_row(monkeypatch, tmp_path, row):
         yield datetime.fromisoformat(row["timestamp"]), row
 
     state = SimpleNamespace(admit_cached=lambda *args, **kwargs: ("fixture", object()))
-    monkeypatch.setattr(batch, "_merged_events", events)
-    monkeypatch.setattr(batch, "_read_provenance", lambda *args: {})
+    monkeypatch.setattr(batch_admission, "_merged_events", events)
+    monkeypatch.setattr(batch_admission, "_read_provenance", lambda *args: {})
     return selection_history(
         current,
         (previous, current),

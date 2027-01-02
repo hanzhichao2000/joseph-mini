@@ -20,6 +20,11 @@ from joseph_dal import is_selector as _is_selector
 from joseph_mini.as_of import AsOfView, _instant, _trading_day
 from joseph_mini.batch_admission import (
     AdmissionState,
+    _admit_daily_product_bars,
+    _daily_members,
+    _DailyProductBars,
+    _read_provenance,
+    _window,
 )
 from joseph_mini.batch_admission import (
     selector_manifest_scope as _selector_manifest_scope,
@@ -30,6 +35,7 @@ from joseph_mini.batch_config import (
     canonical_physical_product,
     is_canonical_product_symbol,
 )
+from joseph_mini.batch_futures_v2 import _ExecutionMinutes, _HostMemberTerms
 from joseph_mini.batch_providers import BatchError
 from joseph_mini.batch_replay import (
     EngineDay,
@@ -46,7 +52,7 @@ from joseph_mini.batch_universe import (
 )
 from joseph_mini.batch_universe import has_selector_evidence as _has_selector_evidence
 from joseph_mini.batch_universe import instruments as _instruments
-from joseph_mini.batch_weight_decisions import _WeightInputs
+from joseph_mini.batch_weight_decisions import _cells_on, _WeightInputs, _window_days
 from joseph_mini.capabilities import (
     EXECUTION_TERMS,
     FUTURE_BAR,
@@ -55,6 +61,7 @@ from joseph_mini.capabilities import (
     capability_descriptor,
     future_bar_minute_cell,
 )
+from joseph_mini.daily_futures import _research_daily_cutoff, _research_observation_cutoff
 from joseph_mini.daily_securities import (
     plan_security_engine_day,
     prepare_security_reviews,
@@ -72,9 +79,11 @@ from joseph_mini.portfolio import (
     SessionCapital,
     SettledSizing,
     episode_resize_callback,
+    settled_resize_callback,
 )
 from joseph_mini.settlement_quality import SettlementQuality
-from joseph_mini.trading.day_engine import CostInputs, DayResult, ExpiryExitError
+from joseph_mini.trading._settled import _SettledDecision
+from joseph_mini.trading.day_engine import CostInputs, DayResult, ExpiryExitError, SettledAccount
 from joseph_mini.trading.models import Bar, Position
 from joseph_mini.trading.position import MarginRate
 from joseph_mini.weight_types import (
@@ -146,10 +155,16 @@ def _research_selector_cutoff(
     sessions: Sequence[date],
     warmup_dates: Iterable[date],
     day_cutoffs: Mapping[date, datetime | None] | None,
+    timezone_name: str = "Asia/Shanghai",
 ) -> datetime:
     cutoff = day_cutoffs.get(day) if day_cutoffs is not None else None
-    if day in warmup_dates and day < sessions[0]:
-        cutoff = day_cutoffs.get(sessions[0]) if day_cutoffs is not None else None
+    if timezone_name == "Asia/Shanghai" and day in warmup_dates and day < sessions[0]:
+        if cutoff is not None and cutoff.utcoffset() is None:
+            raise SelectorPrepareError(
+                f"invalid decision clock for research catalog on {day}",
+                stage_status="unresolved",
+            )
+        cutoff = _research_daily_cutoff(day, cutoff, warmup=True)
     if cutoff is None or cutoff.utcoffset() is None:
         raise SelectorPrepareError(
             f"missing decision clock for research catalog on {day}",
@@ -164,6 +179,7 @@ def _prepare_clock_cutoffs(
     *,
     work_dir: Path,
     cache: Path | None,
+    prepared: Mapping[int, dict[date, datetime | None]] | None = None,
 ) -> dict[int, dict[date, datetime | None]]:
     """Read each weight instance's replay clock cutoff per session from admitted clock rows."""
     from joseph_mini.batch import _merged_events
@@ -172,21 +188,29 @@ def _prepare_clock_cutoffs(
     for index, instance in enumerate(instances):
         if instance.declaration is None or instance.security is not None:
             continue
+        # Same preparation, same ordered instances. Preserve each raw clock
+        # until the caller groups by account, including days without a stamp.
+        if prepared is not None and index in prepared:
+            result[index] = prepared[index]
+            continue
         strategy = instance.strategy
         days, calendar = replay_calendar(strategy, instance.security)
         clock = instance.declaration.clock
-        clock_cells = tuple(instance.strategy_cells.get(clock, ()))
-        daily_open = bool(instance.daily_clock and instance.settings.timing == "next_open")
-        daily_close = instance.settings.timing == "next_close"
+        clock_cells_by_day: dict[date | None, list[CoverageCell]] = {}
+        for cell in instance.strategy_cells.get(clock, ()):
+            clock_cells_by_day.setdefault(cell.day, []).append(cell)
+        # Clock preparation precedes terms binding and sees only declared sources.
+        sources = getattr(getattr(admission_cache.config, "dal", None), "sources", {})
+        daily_open, daily_close, settled_open = _daily_execution(
+            instance.daily_clock,
+            instance.settings.timing,
+            clock,
+            has_terms=EXECUTION_TERMS in (sources or {}),
+        )
         per_day: dict[date, datetime | None] = {}
         for day in days:
-            day_clock_cells = {cell for cell in clock_cells if cell.day == day}
+            day_clock_cells = set(clock_cells_by_day.get(day, ()))
             cutoff: datetime | None = None
-            settled_open = (
-                daily_open
-                and clock == FUTURE_BAR
-                and EXECUTION_TERMS in admission_cache.config.dal.sources
-            )
             product_clock = (
                 (daily_close or settled_open)
                 and clock == FUTURE_BAR
@@ -213,14 +237,27 @@ def _prepare_clock_cutoffs(
                     context = admission_cache.bar_context(day_clock_cells, calendar)
                     if explicit is not None:
                         context = replace(context, cutoff=explicit)
-                    _, clock_admitted = admission_cache.admit_cached(
-                        clock,
-                        day_clock_cells,
-                        work_dir=work_dir / str(index) / day.isoformat(),
-                        cache_dir=cache,
-                        allow_manifest_subset=True,
-                        context=context,
-                    )
+                    if settled_open and any(
+                        is_canonical_product_symbol(cell.symbol) for cell in day_clock_cells
+                    ):
+                        _, clock_admitted, _ = _admit_daily_product_bars(
+                            admission_cache,
+                            day_clock_cells,
+                            calendar,
+                            strategy.timezone,
+                            work_dir / str(index) / day.isoformat(),
+                            cache,
+                        )
+                    else:
+                        _, clock_admitted = admission_cache.admit_cached(
+                            clock,
+                            day_clock_cells,
+                            work_dir=work_dir / str(index) / day.isoformat(),
+                            strategy_clock=("cutoff", id(strategy)),
+                            cache_dir=cache,
+                            allow_manifest_subset=True,
+                            context=context,
+                        )
                     with closing(stream := _merged_events(clock, clock_admitted, day_clock_cells)):
                         for stamp, row in stream:
                             if isinstance(row, Mapping):
@@ -258,6 +295,13 @@ def _prepare_clock_cutoffs(
     return result
 
 
+def _daily_execution(
+    daily_clock: bool, timing: str | None, clock: str, *, has_terms: bool
+) -> tuple[bool, bool, bool]:
+    daily_open = bool(daily_clock and timing == "next_open")
+    return daily_open, timing == "next_close", daily_open and clock == FUTURE_BAR and has_terms
+
+
 class BatchDayPlanner:
     """Build daily weight replay plans without touching the engine."""
 
@@ -287,8 +331,6 @@ class BatchDayPlanner:
         expiry_schedule: Mapping[date, tuple[bool, datetime | None]],
         timers: Any = None,
     ) -> None:
-        from joseph_mini.batch import _window
-
         self.config = config
         self.strategy = strategy
         self.declaration = declaration
@@ -317,12 +359,11 @@ class BatchDayPlanner:
             raise BatchError(
                 "a weight strategy needs planned replay days within the configured interval"
             )
-        self.daily_open = inputs.daily_clock and decision_timing == "next_open"
-        self.daily_close = decision_timing == "next_close"
-        self.settled_open = (
-            self.daily_open
-            and declaration.clock == FUTURE_BAR
-            and isinstance(cost_inputs, FuturesTerms)
+        self.daily_open, self.daily_close, self.settled_open = _daily_execution(
+            inputs.daily_clock,
+            decision_timing,
+            declaration.clock,
+            has_terms=isinstance(cost_inputs, FuturesTerms),
         )
         self.selection_hooks = uses_selector and _has_selector_evidence(strategy)
         if timers is not None and (self.security is not None or self.selection_hooks):
@@ -455,6 +496,7 @@ class BatchDayPlanner:
 
         from joseph_mini._clock_admission import _admit_incremental_clock
         from joseph_mini.batch_providers import coalesce_scoped_revisions
+        from joseph_mini.batch_weight_decisions import _cells_by_day
 
         try:
             if not self.config.verify_clock_grid:
@@ -468,16 +510,31 @@ class BatchDayPlanner:
             if set(grid) != cells:
                 raise ValueError("clock grid does not cover the declared cells")
             admitted = self.inputs.admitted.get(clock)
+            members = admitted.members if isinstance(admitted, _DailyProductBars) else {}
             if admitted is None:
                 window = self.inputs.windows[clock]
+                members = _daily_members(window, cells)
                 revisions = []
-                for day in sorted({cell.day for cell in cells}, key=str):
-                    _, selected = window.select({cell for cell in cells if cell.day == day})
+                by_day = _cells_by_day(cells)
+                for day in sorted(by_day, key=str):
+                    _, selected = window.select(by_day.pop(day))
                     revisions.extend(selected.revisions)
                 admitted = PreflightResult(
                     coalesce_scoped_revisions(revisions), [], {"revisions": []}
                 )
-            return _admit_incremental_clock(clock, admitted, grid, fields).capability
+            proof = _admit_incremental_clock(clock, admitted, grid, fields, daily_members=members)
+            if members:
+                triggers: dict[tuple[date, datetime], dict[str, datetime]] = {}
+                for cell, stamp in proof.grid:
+                    if cell not in members or cell.day is None or cell.symbol is None:
+                        continue
+                    close = (self.config.session_close or {}).get(cell.day)
+                    settlement = (self.config.settlement_cutoffs or {}).get(cell.day)
+                    cutoff = (self.config.decision_cutoffs or {}).get(cell.day)
+                    if close == stamp and settlement and cutoff and stamp < settlement <= cutoff:
+                        triggers.setdefault((cell.day, cutoff), {})[cell.symbol] = stamp
+                self.strategy._settled_clocks = triggers
+            return proof.capability
         except (KeyError, TypeError, ValueError) as exc:
             raise BatchError(f"settled futures host clock verification failed: {exc}") from exc
 
@@ -497,33 +554,38 @@ class BatchDayPlanner:
             return None
         return symbol
 
-    def _fixed_catalogs(self, day: date, previous_day: date) -> list[tuple[Any, Any]]:
+    def _fixed_catalogs(
+        self, day: date, previous_day: date, observation_cutoff: datetime | None = None
+    ) -> list[tuple[Any, Any]]:
         from joseph_dal.universe_filter import require_filter
 
-        from joseph_mini import batch as batch_module
+        gathered: dict[CoverageCell, Any] = {}
 
-        instruments = _instruments(self.strategy)
-        gathered: dict[Any, Any] = {}
-        for dynamic in filter(_is_selector, instruments):
-            filter_plugin = require_filter(self.universe_plugins, dynamic)
-            name = next(
-                key for key, value in self.universe_plugins.items() if value is filter_plugin
-            )
-            options = self.config.filters.filters.get(name, {}) if self.config.filters else {}
-            demand = filter_plugin.expand([dynamic], [previous_day], options)
+        def gather(cells: set[CoverageCell] | frozenset[CoverageCell]) -> None:
             provider, admitted = self.admission_cache.admit_cached(
                 FUTURE_CONTRACT_CATALOG,
-                demand.items,
+                cells,
                 work_dir=self.work_dir / day.isoformat() / "catalog",
                 cache_dir=self.cache,
                 allow_manifest_subset=True,
-            )
-            self.provenance.append(
-                batch_module._read_provenance(
-                    FUTURE_CONTRACT_CATALOG, provider, admitted, self.admission_cache
+                context=self.admission_cache.context_for(
+                    self.calendar,
+                    cutoff=observation_cutoff,
+                    instrument_kind="futures",
                 )
+                if observation_cutoff is not None
+                else None,
             )
-            for cell in demand.items:
+            entry = _read_provenance(
+                FUTURE_CONTRACT_CATALOG, provider, admitted, self.admission_cache
+            )
+            if observation_cutoff is not None:
+                entry["observation_cutoff"] = observation_cutoff.isoformat()
+                entry["observation_cutoff_assumption"] = (
+                    "research daily availability at 18:00 Asia/Shanghai"
+                )
+            self.provenance.append(entry)
+            for cell in cells:
                 if cell in gathered:
                     continue
                 gathered[cell] = (
@@ -531,27 +593,19 @@ class BatchDayPlanner:
                     if FUTURE_CONTRACT_CATALOG in self.manifests
                     else admitted
                 )
+
+        for dynamic in filter(_is_selector, _instruments(self.strategy)):
+            filter_plugin = require_filter(self.universe_plugins, dynamic)
+            name = next(
+                key for key, value in self.universe_plugins.items() if value is filter_plugin
+            )
+            options = self.config.filters.filters.get(name, {}) if self.config.filters else {}
+            demand = filter_plugin.expand([dynamic], [previous_day], options)
+            gather(demand.items)
         for product in _fixed_catalog_products(self.strategy):
             cell = CoverageCell(FUTURE_CONTRACT_CATALOG, previous_day, product)
-            if cell in gathered:
-                continue
-            provider, admitted = self.admission_cache.admit_cached(
-                FUTURE_CONTRACT_CATALOG,
-                {cell},
-                work_dir=self.work_dir / day.isoformat() / "catalog",
-                cache_dir=self.cache,
-                allow_manifest_subset=True,
-            )
-            self.provenance.append(
-                batch_module._read_provenance(
-                    FUTURE_CONTRACT_CATALOG, provider, admitted, self.admission_cache
-                )
-            )
-            gathered[cell] = (
-                _selector_manifest_scope(FUTURE_CONTRACT_CATALOG, provider, admitted, {cell})
-                if FUTURE_CONTRACT_CATALOG in self.manifests
-                else admitted
-            )
+            if cell not in gathered:
+                gather({cell})
         return list(gathered.items())
 
     def _resolve_one(
@@ -589,11 +643,16 @@ class BatchDayPlanner:
                 provenance=self.provenance,
             )
             catalogs[selector] = (admitted_inputs["catalog"], catalog_items)
-        if not _is_selector(selector) and callable(
-            getattr(self.strategy, "decide_composite", None)
-        ):
+        elif callable(getattr(self.strategy, "decide_composite", None)):
             try:
-                admitted_inputs["fixed_catalogs"] = self._fixed_catalogs(day, previous_day)
+                observation_cutoff = _research_observation_cutoff(
+                    selector, previous_day, cutoff, self.config.dal.research_inputs
+                )
+                if observation_cutoff is not None:
+                    admitted_inputs["_observation_cutoff"] = observation_cutoff
+                admitted_inputs["fixed_catalogs"] = self._fixed_catalogs(
+                    day, previous_day, observation_cutoff
+                )
             except Exception as exc:
                 raise BatchError(
                     f"fixed composite {FUTURE_CONTRACT_CATALOG} admission failed"
@@ -611,10 +670,7 @@ class BatchDayPlanner:
 
     def before_day(self, day: date, cutoff: datetime) -> DailySnapshot:
         instruments = _instruments(self.strategy)
-        index = self.calendar.index(day)
-        if index == 0:
-            raise BatchError("a weight strategy requires a previous trading session")
-        previous_day = self.calendar[index - 1]
+        previous_day = _previous_session(self.calendar, day, BatchError)
         provenance_checkpoint = len(self.provenance)
         catalogs: dict[str, Any] = {}
         try:
@@ -645,7 +701,8 @@ class BatchDayPlanner:
         stamped: list[tuple[datetime, Any]],
         *,
         market_loaded: bool,
-    ) -> None:
+        member_cutoff: datetime | None = None,
+    ) -> _ExecutionMinutes | None:
         from joseph_mini import batch as batch_module
 
         products = set(self.strategy.products)
@@ -664,24 +721,20 @@ class BatchDayPlanner:
                 raise BatchError(
                     f"missing {CONTRACT_DAY} for {', '.join(sorted(contracts - known))} on {day}"
                 )
-        cells = (
-            {
-                CoverageCell(CONTRACT_BARS, day, contract, self.inputs.minute_interval)
-                for contract in contracts
-            }
-            if self.config.dal.manifest is not None
+        physical = bool(
+            self.config.dal.manifest is not None
             or (contracts and self.decision_timing == "next_open")
             or self.admission_cache.minute_bindings.get(self.instance_id)
-            else {
-                future_bar_minute_cell(CONTRACT_BARS, day, product, self.inputs.minute_interval)
-                for product in products
-            }
+        )
+        cells = _minute_cells(
+            day, contracts if physical else products, self.inputs.minute_interval, physical=physical
         )
         missing_cells = cells - self.inputs.cells.get(CONTRACT_BARS, set())
         if contracts and self.decision_timing == "next_open":
             # Clock discovery may already have loaded carried legs.
             present = {row["symbol"] for _, row in stamped if row_day(row) == day}
             missing_cells = {cell for cell in missing_cells if cell.symbol not in present}
+        execution = None
         if missing_cells and not market_loaded:
             if CONTRACT_BARS in self.inputs.windows and not contracts:
                 with closing(
@@ -690,13 +743,18 @@ class BatchDayPlanner:
                     )
                 ):
                     stamped.extend(stream)
-                return
+                return None
             names = ", ".join(sorted(contracts))
             try:
-                provider, admitted = self.admission_cache.admit_cached(
+                admission = self.admission_cache.admit_cached(
                     CONTRACT_BARS,
                     missing_cells,
                     work_dir=self.work_dir / day.isoformat() / "execution-bars",
+                    member_minutes=("execute", id(self.cost_inputs.planned), member_cutoff)
+                    if member_cutoff is not None
+                    and contracts
+                    and isinstance(self.cost_inputs, _HostMemberTerms)
+                    else None,
                     cache_dir=self.cache,
                     allow_manifest_subset=True,
                     context=self.admission_cache.bar_context(missing_cells, self.calendar),
@@ -704,19 +762,31 @@ class BatchDayPlanner:
             except BatchError as exc:
                 subject = f" for {names}" if names else ""
                 raise BatchError(f"{exc}{subject} on {day}") from exc
+            provider, admitted = admission
             source = batch_module._read_provenance(
                 CONTRACT_BARS, provider, admitted, self.admission_cache
             )
             if CONTRACT_BARS not in self.manifests or source not in self.provenance:
                 self.provenance.append(source)
+            # A mixed list cannot prove which admission supplied each opening bar.
+            complete = not stamped and missing_cells == cells
             with closing(
                 stream := batch_module._merged_events(CONTRACT_BARS, admitted, missing_cells)
             ):
                 stamped.extend(stream)
+            if (
+                complete
+                and member_cutoff is not None
+                and isinstance(self.cost_inputs, _HostMemberTerms)
+            ):
+                execution = _ExecutionMinutes(
+                    self.cost_inputs.planned, member_cutoff, cells, admission, stamped
+                )
         present = {row["symbol"] for _, row in stamped if row_day(row) == day}
         if missing := contracts - present:
             names = ", ".join(sorted(missing))
             raise BatchError(f"missing {CONTRACT_BARS} for {names} on {day}")
+        return execution
 
     def bind_minute_openings(
         self,
@@ -733,7 +803,7 @@ class BatchDayPlanner:
         if not isinstance(self.cost_inputs, FuturesTerms):
             raise BatchError(f"missing execution terms on {day}")
         interval = self.inputs.minute_interval
-        cells = {CoverageCell(CONTRACT_BARS, day, name, interval) for name in required}
+        cells = _minute_cells(day, required, interval, physical=True)
         strict = bool(self.inputs.minute_bindings)
         if strict and decision is None:
             raise BatchError(f"missing decision clock on {day}")
@@ -767,6 +837,130 @@ class BatchDayPlanner:
             )
         except WeightStrategyError as exc:
             raise BatchError(str(exc)) from exc
+
+    def _host_decision(
+        self,
+        day: date,
+        cutoff: datetime,
+        positions: tuple[Position, ...],
+        unfinished: frozenset[str],
+        admitted: set[str],
+        windows: Any,
+        base: ReplayDay,
+        decisions: list[Any],
+        bind_views: Callable[[Mapping[datetime, Any]], None],
+    ) -> _SettledDecision:
+        """Resume the decision iterator only after successful account settlement."""
+        from joseph_mini.daily_futures import dynamic_execution_points, selection_day_decisions
+
+        market = self.replay.inputs
+        carried = _carried_contracts(positions, unfinished)
+
+        def resolve(account: SettledAccount) -> ReplayDay:
+            if (
+                account.as_of != market._local(cutoff)
+                or account.settled_at != base.settlement_timestamp
+            ):
+                raise BatchError("unexpected settled account clock")
+            # An unsubscribed child must not reuse yesterday's selection claims.
+            if self.selection_hooks:
+                self.strategy.selector_evidence = {}
+            published, views = next(self.ordered)
+            decisions.extend(published)
+            bind_views({market._local(stamp): view for stamp, view in views.items()})
+            if self.selection_hooks:
+                try:
+                    selection_day_decisions(
+                        day,
+                        self.calendar,
+                        cutoff,
+                        self.strategy,
+                        market,
+                        (published, views),
+                        carried,
+                        self.current_snapshots,
+                    )
+                except ValueError as exc:
+                    raise BatchError(str(exc)) from exc
+            if not any(decision.composite for decision in decisions):
+                return base
+            selected = _selected_contracts(self.current_snapshots.get(day, ()))
+            missing = selected - admitted if self.selection_hooks else set()
+            try:
+                if missing:
+                    # The additional legs have no opening obligations on this trading day.
+                    points = dynamic_execution_points(
+                        day,
+                        missing,
+                        self.config,
+                        self.providers,
+                        self.admission_cache,
+                        self.work_dir,
+                        self.cache,
+                        self.manifests,
+                        self.base_dir,
+                        self.provenance,
+                        daily_close=False,
+                        contract_day=False,
+                        settled_open=True,
+                        windows=windows,
+                        clock=self.declaration.clock,
+                        opening_symbols=set(),
+                    )
+                    if isinstance(self.cost_inputs, _HostMemberTerms):
+                        self.cost_inputs.admit_day(day, missing, cutoff, opening_symbols=set())
+                    market._extend_valuations(
+                        day, points, self.declaration.lookback_sessions, self.calendar
+                    )
+                plan = self.replay._plan(day, decisions, positions, unfinished, settled=base)
+                snapshot = market.snapshot(day)
+                if not plan.opportunities or (
+                    snapshot is not None
+                    and snapshot.contract is None
+                    and all(
+                        (day, i) not in self.replay.opportunity_sizing
+                        and quantity == 0
+                        and managed == {symbol}
+                        for i, (symbol, quantity, managed, _) in enumerate(plan.opportunities)
+                    )
+                ):
+                    return plan
+                sizing = SettledSizing()
+                self.replay.build_settled_targets(
+                    day, cutoff, None, plan, account.net_equity, sizing, decisions[0].composite
+                )
+                quantity_for = settled_resize_callback(self.replay, plan, day, sizing)
+                return replace(
+                    plan,
+                    opportunities=[
+                        (
+                            symbol,
+                            quantity_for(
+                                i,
+                                symbol,
+                                quantity,
+                                bool(account.positions),
+                                bool(account.pending_orders),
+                                account.net_equity,
+                            ),
+                            managed,
+                            bars,
+                        )
+                        for i, (symbol, quantity, managed, bars) in enumerate(plan.opportunities)
+                    ],
+                )
+            except WeightStrategyError as exc:
+                raise BatchError(str(exc)) from exc
+
+        marks = tuple(
+            bar
+            for group in base.bars
+            for bar in group.values()
+            if bar.execution_point == "valuation"
+            and bar.symbol in carried
+            and market._has_price(day, bar.timestamp, bar.symbol, cutoff)
+        )
+        return _SettledDecision(resolve, marks)
 
     def _settled_feedback(
         self, day: date, stamp: datetime, view: AsOfView, plan: ReplayDay, sizing: SettledSizing
@@ -876,15 +1070,32 @@ class BatchDayPlanner:
     ) -> tuple[EngineDay, Any, Any]:
         runtime_policy = deepcopy(self.policy)
         runtime_sizing_inputs = self.replay._sizing_inputs.copy()
-        plan = self.target_plan(day, decisions, positions, bar_rows, unfinished_contracts)
-        resize_target = episode_resize_callback(
-            self.replay,
-            plan,
-            runtime_policy,
-            day,
-            self.instance_id,
-            runtime_sizing_inputs,
-        )
+        host = self.settled_open and isinstance(self.strategy, FuturesHost)
+        if host:
+            cutoff = (self.config.decision_cutoffs or {}).get(day)
+            close = (self.config.session_close or {}).get(day)
+            settlement = (self.config.settlement_cutoffs or {}).get(day)
+            if not cutoff or not close or not settlement or not close < settlement <= cutoff:
+                raise BatchError(f"invalid settled host clock on {day}")
+        if (
+            host
+            and self.selection_hooks
+            and not bar_rows.get(day)
+            and not positions
+            and not unfinished_contracts
+        ):
+            assert cutoff and close and settlement
+            # Without physical obligations, require the independently verified product close.
+            observed = (self.strategy._settled_clocks or {}).get((day, cutoff))
+            if not observed or any(stamp != close for stamp in observed.values()):
+                raise BatchError(f"incomplete session close bars for {day}")
+            self.replay.inputs.retain_bar_window(
+                day, self.declaration.lookback_sessions, self.calendar, bar_rows
+            )
+            self.replay.target_counts[day] = 0
+            plan = ReplayDay((), {}, {}, {}, self.replay.inputs._local(settlement))
+        else:
+            plan = self.target_plan(day, decisions, positions, bar_rows, unfinished_contracts)
         funding_timestamp: datetime | None
         post_times: Sequence[datetime] | None
         post_rates: Mapping[str, MarginRate] | None
@@ -900,9 +1111,39 @@ class BatchDayPlanner:
             post_rates = cast(Mapping[str, MarginRate], options["post_settlement_margin_rates"])
             post_resize = options["post_settlement_resize_target"]
             resize = None
-            if (
+            missing_sizing = {
+                index
+                for index in range(len(plan.opportunities))
+                if (day, index) not in self.replay.opportunity_sizing
+            }
+            snapshot = self.replay.inputs.snapshot(day)
+            exit_only = (
+                self.settled_open
+                and bool(plan.opportunities)
+                and len(missing_sizing) == len(plan.opportunities)
+                and snapshot is not None
+                and snapshot.contract is None
+                and all(
+                    quantity == 0 and managed == {symbol}
+                    for symbol, quantity, managed, _ in plan.opportunities
+                )
+            )
+            if self.settled_open and missing_sizing and not exit_only:
+                raise BatchError("settled opportunity lacks Portfolio sizing")
+            if exit_only:
+                # A normal-null Universe produces explicit zero targets for held
+                # legs; there is no new Portfolio target to size or validate.
+                post_resize = None
+            if host and not finalize:
+                assert cutoff and close
+                post_times = (self.replay.inputs._local(cutoff),)
+                post_resize = None
+                if not plan.bars:
+                    funding_timestamp = self.replay.inputs._local(close)
+            elif (
                 self.settled_open
                 and not finalize
+                and not exit_only
                 and callable(getattr(self.strategy, "decide_after_settlement", None))
             ):
                 if session_cutoff is None:
@@ -912,7 +1153,7 @@ class BatchDayPlanner:
                     raise BatchError("settled feedback requires its bounded decision view")
                 assert settled_sizing is not None
                 on_settled = self._settled_feedback(day, session_cutoff, view, plan, settled_sizing)
-            elif self.settled_open and not finalize and plan.opportunities:
+            elif self.settled_open and not finalize and plan.opportunities and not exit_only:
                 if session_cutoff is None or len(decisions) != 1:
                     raise BatchError("settled sizing requires one decision cutoff")
                 assert settled_sizing is not None
@@ -940,7 +1181,14 @@ class BatchDayPlanner:
             post_times = None
             post_rates = None
             post_resize = None
-            resize = resize_target
+            resize = episode_resize_callback(
+                self.replay,
+                plan,
+                runtime_policy,
+                day,
+                self.instance_id,
+                runtime_sizing_inputs,
+            )
         settlement_cutoffs = (
             self.config.settlement_cutoffs is not None or self.replay.inputs.research
         )
@@ -1020,6 +1268,13 @@ class SelectorPrepareError(BatchError):
         self.stage_status = stage_status
 
 
+def _previous_session(calendar: tuple[date, ...], day: date, error: type[BatchError]) -> date:
+    index = calendar.index(day)
+    if index == 0:
+        raise error("a weight strategy requires a previous trading session")
+    return calendar[index - 1]
+
+
 def _validate_host_prepare_terms(
     terms: Any, day: date, needed: set[str], cutoffs: Sequence[datetime]
 ) -> None:
@@ -1071,12 +1326,28 @@ def _bind_session_terms(
     return maturities
 
 
+def _selected_contracts(snapshots: Iterable[DailySnapshot]) -> set[str]:
+    return {item.contract for item in snapshots if item.contract is not None}
+
+
+def _minute_cells(
+    day: date, symbols: Iterable[str], interval: int, *, physical: bool
+) -> set[CoverageCell]:
+    cell = CoverageCell if physical else future_bar_minute_cell
+    return {cell(CONTRACT_BARS, day, symbol, interval) for symbol in symbols}
+
+
 def _execution_contracts(
-    strategy: Any, selected: set[str], carried: set[str], declared: Sequence[str] = ()
-) -> set[str]:
-    """One physical scope per instance and session, independent of the candidate roster."""
+    strategy: Any,
+    selected: set[str],
+    carried: set[str],
+    declared: Sequence[str] = (),
+    *,
+    settled_open: bool = False,
+) -> tuple[set[str], set[str] | None]:
+    """Return physical demand and any settled opening subset, including empty carry."""
     fixed = {name for name in _instruments(strategy) if not _is_selector(name)}
-    return selected | fixed | carried | set(declared)
+    return selected | fixed | carried | set(declared), carried if settled_open else None
 
 
 def _prepare_bound_minutes(
@@ -1097,7 +1368,7 @@ def _prepare_bound_minutes(
     from joseph_mini.batch_futures_v2 import _host_opening_cutoffs
 
     possible = {name for name, maturity in maturities.items() if day <= maturity} - selected
-    needed = _execution_contracts(instance.strategy, selected, possible, declared)
+    needed, _ = _execution_contracts(instance.strategy, selected, possible, declared)
     if not needed:
         return
     strict = getattr(instance, "bound_minute_open", False)
@@ -1207,12 +1478,15 @@ def prepare_selector_coverage(
         session_close=config.session_close,
     )
     local_provenance: list[dict[str, Any]] = []
-    selection_by_day: dict[date, set[str]] = {}
     earlier_traded: set[str] = set()
     maturities: dict[str, date] = {}
-    daily_open = bool(instance.daily_clock and instance.settings.timing == "next_open")
-    daily_close = instance.settings.timing == "next_close"
-    is_physical_path = bool(selectors) and (daily_open or daily_close)
+    daily_open, daily_close, settled_open = _daily_execution(
+        instance.daily_clock,
+        instance.settings.timing,
+        declaration.clock,
+        has_terms=isinstance(futures_terms, FuturesTerms),
+    )
+    is_physical_path = daily_open or daily_close
     roster_products = (
         products
         if do_t_catalog_check
@@ -1227,32 +1501,40 @@ def prepare_selector_coverage(
     )
     prepare_days = list(days)
     if reads_history:
+        selection_by_day: dict[date, set[str]] = {}
         validate_history_clock(instance.strategy_cells[declaration.clock], calendar)
         window = history_positions(calendar, days[0], declaration.lookback_sessions)
         prepare_days = [calendar[p] for p in window if calendar[p] not in days] + prepare_days
 
     for day in prepare_days:
-        index = calendar.index(day)
-        if index == 0:
-            raise SelectorPrepareError("a weight strategy requires a previous trading session")
-        previous_day = calendar[index - 1]
-        initial_cutoff = day_cutoffs.get(day) if day_cutoffs is not None else None
-        if getattr(config.dal, "research_futures_catalog", False):
+        previous_day = _previous_session(calendar, day, SelectorPrepareError)
+        if not getattr(config.dal, "research_futures_catalog", False):
+            initial_cutoff = day_cutoffs.get(day) if day_cutoffs is not None else None
+        else:
+            declared = getattr(config, "decision_cutoffs", None)
+            research_cutoffs = day_cutoffs
+            if day in getattr(strategy, "warmup_dates", ()) and declared and day in declared:
+                research_cutoffs = declared
+            # The strategy may return a fresh iterator on each access.
             initial_cutoff = _research_selector_cutoff(
-                day, days, getattr(strategy, "warmup_dates", ()), day_cutoffs
+                day,
+                days,
+                getattr(strategy, "warmup_dates", ()),
+                research_cutoffs,
+                getattr(strategy, "timezone", "Asia/Shanghai"),
             )
 
         def resolve_at(
             stamp: datetime, day: date = day, previous_day: date = previous_day
-        ) -> dict[str, str | None]:
-            result_by_selector: dict[str, str | None] = {}
+        ) -> list[DailySnapshot]:
+            resolved = []
             for selector in selectors:
                 bound = bound_minute_snapshot(
                     admission_cache, instance_id, day, previous_day, selector, stamp
                 )
                 if bound is not None:
                     local_replay.bind_minute_snapshot(bound)
-                    result_by_selector[selector] = bound.contract
+                    resolved.append(bound)
                     continue
                 plugin, admitted_inputs, options, _ = _admit_selector_inputs(
                     selector,
@@ -1280,14 +1562,11 @@ def prepare_selector_coverage(
                     admitted_inputs,
                     options,
                 )
-                result_by_selector[selector] = snapshot.contract
-            return result_by_selector
+                resolved.append(snapshot)
+            return resolved
 
         def load_day_stamps(day: date = day) -> list[datetime]:
-            cells = {
-                future_bar_minute_cell(CONTRACT_BARS, day, product, instance.minute_interval)
-                for product in products
-            }
+            cells = _minute_cells(day, products, instance.minute_interval, physical=False)
             if not cells:
                 return []
             try:
@@ -1315,24 +1594,18 @@ def prepare_selector_coverage(
             load_day_stamps=load_day_stamps,
             provenance=local_provenance,
         )
-        selected_today = {contract for contract in chosen.values() if contract is not None}
-        selection_by_day[day] = selected_today
+        selected_today = _selected_contracts(chosen)
+        if reads_history:
+            selection_by_day[day] = selected_today
         if day not in days:
             continue
 
         roster: dict[str, set[str]] = {}
         member_terms = callable(getattr(futures_terms, "admit_day", None))
+        research = getattr(config.dal, "research_futures_catalog", False)
+        cutoffs = [snapshot.cutoff for snapshot in chosen]
         if (do_t_catalog_check or is_physical_path) and not member_terms:
-            roster_cutoff = None
-            if getattr(config.dal, "research_futures_catalog", False):
-                roster_cutoff = min(
-                    (
-                        snapshot.cutoff
-                        for (snapshot_day, _), snapshot in local_replay.selector_history().items()
-                        if snapshot_day == day
-                    ),
-                    default=None,
-                )
+            roster_cutoff = min(cutoffs, default=None) if research else None
             try:
                 roster = admission_cache.catalog_roster(
                     day,
@@ -1344,20 +1617,17 @@ def prepare_selector_coverage(
             except BatchError as exc:
                 raise SelectorPrepareError(str(exc), stage_status="unresolved") from exc
             if do_t_catalog_check:
-                for contract in sorted(selected_today):
-                    product = canonical_physical_product(contract) or ""
-                    if contract not in roster.get(product, set()):
-                        raise SelectorPrepareError(
-                            f"selected contract {contract} on {day} is not covered by "
-                            "T-dated catalog binding"
-                        )
-                for contract in prepare_coverage:
-                    product = canonical_physical_product(contract) or ""
-                    if contract not in roster.get(product, set()):
-                        raise SelectorPrepareError(
-                            f"prepare_coverage contract {contract} on {day} is not covered by "
-                            "T-dated catalog binding"
-                        )
+                for origin, contracts in (
+                    ("selected", sorted(selected_today)),
+                    ("prepare_coverage", prepare_coverage),
+                ):
+                    for contract in contracts:
+                        product = canonical_physical_product(contract) or ""
+                        if contract not in roster.get(product, set()):
+                            raise SelectorPrepareError(
+                                f"{origin} contract {contract} on {day} is not covered by "
+                                "T-dated catalog binding"
+                            )
 
         # Selection and funding can be earlier than this instance's first complete bar.
         minute_decision = minute_decisions.get(day) if minute_decisions is not None else None
@@ -1390,24 +1660,42 @@ def prepare_selector_coverage(
             else earlier_traded.intersection(set().union(*roster.values()))
         )
         earlier_traded.update(selected_today)
-        needed = _execution_contracts(strategy, selected_today, possible, prepare_coverage)
+        needed, opening_symbols = _execution_contracts(
+            strategy, selected_today, possible, settled_open=settled_open, declared=prepare_coverage
+        )
+        if opening_symbols is not None:
+            # Explicit coverage can represent obligations outside the replay state.
+            opening_symbols = opening_symbols | set(prepare_coverage)
         research_member_contracts: set[str] = set()
         if futures_terms is not None:
-            cutoffs = [
-                snapshot.cutoff
-                for (snapshot_day, _), snapshot in local_replay.selector_history().items()
-                if snapshot_day == day
-            ]
             if minute_decision is not None:
                 cutoffs = [minute_decision]
             if member_terms and needed and cutoffs:
-                futures_terms.admit_day(day, needed, min(cutoffs))
+                if opening_symbols is not None:
+                    # Prior formal selections through expiry are potential carry,
+                    # including a leg selected again today, not proof of holdings.
+                    try:
+                        futures_terms.admit_day(
+                            day, needed, min(cutoffs), opening_symbols=opening_symbols
+                        )
+                    except BatchError as exc:
+                        raise SelectorPrepareError(
+                            f"execution admission on {day}, potential opening legs "
+                            f"{sorted(opening_symbols)}: {exc}",
+                            stage_status="unresolved",
+                        ) from exc
+                else:
+                    futures_terms.admit_day(day, needed, min(cutoffs))
             elif daily_open and declaration.clock == FUTURE_BAR and not member_terms:
                 from joseph_mini.batch_futures_v2 import _daily_opening_cutoffs
 
                 futures_terms.bind_opening_cutoffs(
                     _daily_opening_cutoffs(
-                        instance, admission_cache, work_root / day.isoformat(), cache, {day: needed}
+                        instance,
+                        admission_cache,
+                        work_root / day.isoformat(),
+                        cache,
+                        {day: needed if opening_symbols is None else opening_symbols},
                     )
                 )
             _validate_host_prepare_terms(futures_terms, day, needed, cutoffs)
@@ -1415,10 +1703,9 @@ def prepare_selector_coverage(
                 research_member_contracts = needed
 
         if research_member_contracts and not is_physical_path:
-            cells = {
-                CoverageCell(CONTRACT_BARS, day, contract, instance.minute_interval)
-                for contract in research_member_contracts
-            }
+            cells = _minute_cells(
+                day, research_member_contracts, instance.minute_interval, physical=True
+            )
             try:
                 admission_cache.admit_cached(
                     CONTRACT_BARS,
@@ -1433,18 +1720,16 @@ def prepare_selector_coverage(
         if is_physical_path:
             # Standard manifest members have their own admission. Research
             # proofs additionally require explicit market cells for possible carry.
-            physical_contracts = sorted(
+            physical_contracts = (
                 needed - (possible - selected_today - set(prepare_coverage))
                 if member_terms and not research_member_contracts
                 else needed
             )
-            physical_cells = {
-                (capability, day, contract)
-                for contract in physical_contracts
-                for capability in dict.fromkeys(
-                    (FUTURE_BAR,) if daily_close else (declaration.clock, OPEN_CAPABILITY)
-                )
-            }
+            daily_capability = FUTURE_BAR if daily_close else declaration.clock
+            physical_cells = {(daily_capability, day, name) for name in physical_contracts}
+            if not daily_close:
+                openings = physical_contracts if opening_symbols is None else opening_symbols
+                physical_cells.update((OPEN_CAPABILITY, day, name) for name in openings)
             if reads_history:
                 for position in history_positions(calendar, day, declaration.lookback_sessions):
                     physical_cells.update(
@@ -1463,7 +1748,10 @@ def prepare_selector_coverage(
                         allow_manifest_subset=True,
                     )
                 except BatchError as exc:
-                    raise SelectorPrepareError(str(exc), stage_status="unresolved") from exc
+                    raise SelectorPrepareError(
+                        f"physical {capability} for {contract} on {cell_day}: {exc}",
+                        stage_status="unresolved",
+                    ) from exc
                 except Exception as exc:
                     raise SelectorPrepareError(
                         f"physical execution cell admission failed for {contract} on {day}",
@@ -1660,8 +1948,6 @@ def _replay_weights(
 ]:
     """Drive one weight strategy through the shared daily scheduler."""
     from joseph_mini import batch as batch_module
-    from joseph_mini.batch_weight_decisions import _cells_on as cells_on
-    from joseph_mini.batch_weight_decisions import _window_days as window_days
 
     planner = BatchDayPlanner(
         config,
@@ -1778,9 +2064,10 @@ def _replay_weights(
                 continue
             cutoff = next(planner.ordered)
             assert cutoff is None or isinstance(cutoff, datetime)
-            window = window_days(day, planner.calendar, planner.declaration.lookback_sessions)
+            window = _window_days(day, planner.calendar, planner.declaration.lookback_sessions)
             new_window = tuple(session for session in window if session not in previous_window)
             previous_window = set(window)
+            execution_minutes = None
             stamped: list[tuple[datetime, Any]] = []
             admitted_bars = planner.inputs.admitted.get(CONTRACT_BARS)
             if admitted_bars is not None or CONTRACT_BARS in planner.inputs.windows:
@@ -1788,7 +2075,7 @@ def _replay_weights(
                     stream := batch_module._weight_events(
                         planner.inputs,
                         CONTRACT_BARS,
-                        cells_on(planner.inputs.cells.get(CONTRACT_BARS, set()), new_window),
+                        _cells_on(planner.inputs.cells.get(CONTRACT_BARS, set()), new_window),
                     )
                 ):
                     stamped = list(stream)
@@ -1845,11 +2132,9 @@ def _replay_weights(
             assert session_cutoff is None or isinstance(session_cutoff, datetime)
             snapshot = None
             early_decisions = None
-            if planner.selection_hooks:
-                from joseph_mini.daily_futures import (
-                    reconcile_held_selectors,
-                    selection_day_decisions,
-                )
+            settled_host = planner.settled_open and isinstance(planner.strategy, FuturesHost)
+            if planner.selection_hooks and not settled_host:
+                from joseph_mini.daily_futures import selection_day_decisions
 
                 if session_cutoff is None:
                     raise BatchError(f"missing selector decision clock on {day}")
@@ -1871,7 +2156,7 @@ def _replay_weights(
                     )
                 except ValueError as exc:
                     raise BatchError(str(exc)) from exc
-            else:
+            elif not planner.selection_hooks:
 
                 def load_day_stamps(
                     day: date = day,
@@ -1896,13 +2181,12 @@ def _replay_weights(
                 )
             admit_day = getattr(planner.cost_inputs, "admit_day", None)
             required: set[str] = set()
+            opening_symbols = None
             if planner.uses_selector or callable(admit_day):
-                selected = {
-                    item.contract
-                    for item in planner.current_snapshots.get(day, ())
-                    if item.contract is not None
-                }
-                required = _execution_contracts(planner.strategy, selected, carried)
+                selected = _selected_contracts(planner.current_snapshots.get(day, ()))
+                required, opening_symbols = _execution_contracts(
+                    planner.strategy, selected, carried, settled_open=planner.settled_open
+                )
             if planner.uses_selector:
                 if planner.decision_timing == "next_open" and not planner.daily_open:
                     # Product clock rows belong to the strategy view. Matching uses physical rows.
@@ -1939,9 +2223,10 @@ def _replay_weights(
                             settled_open=planner.settled_open,
                             windows=windows,
                             clock=planner.declaration.clock,
+                            opening_symbols=opening_symbols,
                         )
                         stamped.extend(points)
-                        if planner.settled_open:
+                        if opening_symbols is not None:
                             from joseph_mini.daily_futures import _ExecutionPoint
 
                             openings = {
@@ -1949,14 +2234,22 @@ def _replay_weights(
                                 for stamp, row in points
                                 if row.get("_trusted_execution_point") is _ExecutionPoint.OPEN
                             }
-                            if any((day, name) not in openings for name in required):
+                            if any((day, name) not in openings for name in opening_symbols):
                                 raise BatchError(f"missing independent opening clock on {day}")
                             assert isinstance(planner.cost_inputs, FuturesTerms)
                             planner.cost_inputs.bind_opening_cutoffs(openings)
                     else:
                         next_open = planner.decision_timing == "next_open"
-                        planner.execution_bars(
-                            day, required, stamped, market_loaded=market_loaded and not next_open
+                        execution_minutes = planner.execution_bars(
+                            day,
+                            required,
+                            stamped,
+                            market_loaded=market_loaded and not next_open,
+                            member_cutoff=(
+                                cutoff if planner.inputs.minute_bindings else session_cutoff
+                            )
+                            if next_open and callable(admit_day)
+                            else None,
                         )
                         if next_open and not callable(admit_day):
                             planner.bind_minute_openings(
@@ -1981,11 +2274,19 @@ def _replay_weights(
                         raise BatchError(
                             f"missing minute decision clock for futures terms on {day}"
                         )
-                    admit_day(day, required, cutoff)
+                    terms_cutoff = cutoff
                 else:
                     if session_cutoff is None:
                         raise BatchError(f"missing decision clock for futures terms on {day}")
-                    admit_day(day, required, session_cutoff)
+                    terms_cutoff = session_cutoff
+                if execution_minutes is not None:
+                    admit_day(day, required, terms_cutoff, execution=execution_minutes)
+                elif opening_symbols is not None and isinstance(
+                    planner.cost_inputs, _HostMemberTerms
+                ):
+                    admit_day(day, required, terms_cutoff, opening_symbols=opening_symbols)
+                else:
+                    admit_day(day, required, terms_cutoff)
             if planner.history_view is not None:
                 from joseph_mini.daily_futures import selection_history
 
@@ -2033,7 +2334,16 @@ def _replay_weights(
             count, transfer = allocation
             if eligible:
                 planner.policy.share(count)
-            value = early_decisions if planner.selection_hooks else next(planner.ordered)
+            deferred = settled_host and day != planner.days[-1]
+            value: Any
+            if deferred:
+                value = ([], {})
+            else:
+                value = (
+                    early_decisions
+                    if planner.selection_hooks and not settled_host
+                    else next(planner.ordered)
+                )
             assert isinstance(value, tuple)
             decisions, day_views = value
             views: dict[datetime, AsOfView] = {}
@@ -2054,6 +2364,20 @@ def _replay_weights(
                     views=views,
                     finalize=day == planner.days[-1],
                 )
+                if deferred:
+                    assert cutoff is not None
+                    decision = planner._host_decision(
+                        day,
+                        cutoff,
+                        positions,
+                        unfinished,
+                        required,
+                        windows,
+                        request.plan,
+                        decisions,
+                        engine.set_decision_views,
+                    )
+                    request = replace(request, on_settled=decision)
                 guard.check(_execution_input_binding(planner))
                 try:
                     result = scheduler.run_day(request)
@@ -2063,7 +2387,18 @@ def _replay_weights(
                 views.clear()
                 day_views.clear()
             plan = request.plan
-            if planner.selection_hooks and isinstance(planner.strategy, FuturesHost):
+            if isinstance(request.on_settled, _SettledDecision):
+                if request.on_settled.plan is None:
+                    raise BatchError("missing settled host decision")
+                plan = request.on_settled.plan
+            if (
+                planner.selection_hooks
+                and isinstance(planner.strategy, FuturesHost)
+                and not (settled_host and day == planner.days[-1])
+            ):
+                # No later decision needs retained selector evidence after final settlement.
+                from joseph_mini.daily_futures import reconcile_held_selectors
+
                 reconcile_held_selectors(
                     planner.strategy,
                     decisions,

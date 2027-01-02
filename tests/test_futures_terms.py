@@ -172,7 +172,7 @@ def test_record_keeps_latest_required_clock():
 
 
 @pytest.mark.parametrize("timing", ["same_close", "next_open"])
-def test_fill_margin_uses_fill_cutoff_before_later_revision(timing):
+def test_fill_margin_uses_fill_cutoff_before_later_revision(timing, monkeypatch):
     from types import SimpleNamespace
     from zoneinfo import ZoneInfo
 
@@ -260,7 +260,16 @@ def test_fill_margin_uses_fill_cutoff_before_later_revision(timing):
         else []
     )
     positions = (SimpleNamespace(symbol=SYMBOL, quantity=1),)
+    lookups = []
+    margin_rates = replay.inputs._margin_rates
+
+    def tracked(day, symbol, cutoff):
+        lookups.append((day, symbol, cutoff))
+        return margin_rates(day, symbol, cutoff)
+
+    monkeypatch.setattr(replay.inputs, "_margin_rates", tracked)
     plan = replay.plan(day, decisions, positions)
+    assert len(lookups) == len(set(lookups)) == 2
     assert plan.fill_margin_rates[SYMBOL].long == pytest.approx(0.1)
     assert plan.fill_margin_rates[SYMBOL].short == pytest.approx(0.12)
     assert plan.margin_rates[SYMBOL].long == pytest.approx(0.3)
@@ -310,3 +319,50 @@ def test_research_proof_is_retained_when_matching_terms_revision():
     book._lookup = lookup
     assert book.cost(SYMBOL, D, STAMP).known_at == STAMP
     assert calls == [((), proof, 2), ((), proof, 1), ((), proof, 1)]
+
+
+@candidate
+def test_research_late_terms_warn_and_retain_source_clock():
+    catalog, terms = rows()
+    late = STAMP + timedelta(days=7)
+    terms["known_at"] = late.isoformat()
+    terms["availability"] = {"rate": late.isoformat()}
+    with pytest.raises(ValueError):
+        FuturesTerms([catalog], [terms], "speculative").validate(D, SYMBOL, STAMP)
+    warnings = []
+    book = FuturesTerms([catalog], [terms], "speculative")
+    book._bind_research_terms(warnings)
+    assert book.validate(D, SYMBOL, STAMP)["fixed_per_lot"] == 1
+    assert book.cost(SYMBOL, D, STAMP).known_at == STAMP
+    assert book._terms[(D, SYMBOL)][0]["known_at"] == late.isoformat()
+    assert warnings and warnings[0]["code"] == "research_execution_terms_clock_assumed"
+    assert warnings[0]["original_known_at"] == late.isoformat()
+    terms["fixed_per_lot"] = None
+    with pytest.raises(ValueError, match="fixed_per_lot"):
+        book = FuturesTerms([catalog], [terms], "speculative")
+        book._bind_research_terms([])
+        book.validate(D, SYMBOL, STAMP)
+
+
+@candidate
+def test_research_late_terms_execute_with_warning():
+    catalog, terms = rows()
+    terms["known_at"] = (STAMP + timedelta(days=7)).isoformat()
+    warnings = []
+    book = FuturesTerms([catalog], [terms], "speculative")
+    book._bind_research_terms(warnings)
+    engine = gateway_engine(initial_capital=10000, multiplier=10, margin_rate=0.1, cost_inputs=book)
+    result = fee_day(engine, 2, [1])
+    assert result.fills[0].fee == 1
+    assert warnings and warnings[0]["code"] == "research_execution_terms_clock_assumed"
+
+
+@candidate
+def test_research_late_clocks_must_agree_before_adjustment():
+    catalog, terms = rows()
+    terms["availability"] = {"rate": STAMP + timedelta(hours=2)}
+    terms["field_known_at"] = {"rate": STAMP + timedelta(hours=1)}
+    book = FuturesTerms([catalog], [terms], "speculative")
+    book._bind_research_terms([])
+    with pytest.raises(ValueError, match="contradictory"):
+        book.validate(D, SYMBOL, STAMP)

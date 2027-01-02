@@ -20,6 +20,7 @@ from joseph_mini.capabilities import (
     FUTURE_CONTRACT_CATALOG,
     future_bar_minute_cell,
 )
+from joseph_mini.daily_futures import _research_observation_cutoff
 from joseph_mini.weight_types import DailySnapshot
 
 if TYPE_CHECKING:
@@ -375,6 +376,15 @@ def _admit_selector_inputs(
     try:
         name = next(key for key, value in universe_plugins.items() if value is plugin)
         options = config.filters.filters.get(name, {}) if config.filters else {}
+        observation_cutoff = (
+            _research_observation_cutoff(
+                parse_selector(selector)[0],
+                previous_day,
+                cutoff,
+                getattr(getattr(config, "dal", None), "research_inputs", None),
+            )
+            or cutoff
+        )
         catalog_demand = plugin.expand([selector], [previous_day], options)
         capability = FUTURE_CONTRACT_CATALOG
         provider, catalog = admission_cache.admit_cached(
@@ -383,11 +393,21 @@ def _admit_selector_inputs(
             work_dir=work_dir / day.isoformat() / "catalog",
             cache_dir=cache,
             allow_manifest_subset=True,
-            context=admission_cache.context_for(calendar, cutoff=cutoff, instrument_kind="futures"),
+            context=admission_cache.context_for(
+                calendar,
+                cutoff=None if capability in manifests else observation_cutoff,
+                instrument_kind="futures",
+            ),
         )
-        provenance.append(
-            batch_module._read_provenance(capability, provider, catalog, admission_cache)
+        catalog_provenance = batch_module._read_provenance(
+            capability, provider, catalog, admission_cache
         )
+        if observation_cutoff != cutoff:
+            catalog_provenance["observation_cutoff"] = observation_cutoff.isoformat()
+            catalog_provenance["observation_cutoff_assumption"] = (
+                "research daily availability at 18:00 Asia/Shanghai"
+            )
+        provenance.append(catalog_provenance)
         visible_catalog = (
             _selector_manifest_scope(capability, provider, catalog, catalog_demand.items)
             if capability in manifests
@@ -395,6 +415,7 @@ def _admit_selector_inputs(
         )
         admitted_inputs: dict[str, Any] = {
             "catalog": visible_catalog,
+            "_observation_cutoff": observation_cutoff,
             "calendar": (
                 batch_module._expiry_calendar(
                     day,
@@ -411,7 +432,7 @@ def _admit_selector_inputs(
             day,
             previous_day,
             visible_catalog,
-            cutoff,
+            observation_cutoff,
             selector,
             **({"config": options} if "config" in extra_params else {}),
         )
@@ -420,7 +441,14 @@ def _admit_selector_inputs(
             by_capability.setdefault(cell.capability_id, set()).add(cell)
         for input_capability, items in sorted(by_capability.items()):
             context = admission_cache.context_for(
-                calendar, cutoff=cutoff, instrument_kind="futures"
+                calendar, cutoff=observation_cutoff, instrument_kind="futures"
+            )
+            # Verify an entire physical replay manifest without applying today's cutoff
+            # to its future rows. DailyBars below checks the scoped observation at O.
+            verification_context = (
+                admission_cache.context_for(calendar, instrument_kind="futures")
+                if input_capability == FUTURE_BAR and input_capability in manifests
+                else context
             )
             provider, bars_result = admission_cache.admit_cached(
                 input_capability,
@@ -428,7 +456,7 @@ def _admit_selector_inputs(
                 work_dir=work_dir / day.isoformat() / input_capability,
                 cache_dir=cache,
                 allow_manifest_subset=True,
-                context=context,
+                context=verification_context,
             )
             provenance.append(
                 batch_module._read_provenance(
@@ -445,11 +473,11 @@ def _admit_selector_inputs(
                     FUTURE_CONTRACT_CATALOG, previous_day, parse_selector(selector)[0]
                 )
                 source = bars_result.revisions[0].revision.record.source
-                daily_bars = DailyBars(catalog, cat_cell, cutoff, source)
+                daily_bars = DailyBars(catalog, cat_cell, observation_cutoff, source)
                 daily_bars.prepare(
                     DataDemand(frozenset(items)),
                     _admit_from_result(scoped_result),
-                    cutoff=cutoff,
+                    cutoff=observation_cutoff,
                 )
                 admitted_inputs["daily_bars"] = daily_bars
             else:

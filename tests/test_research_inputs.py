@@ -134,7 +134,7 @@ def test_research_catalog_request_requires_clock_and_supported_dal(tmp_path, mon
 def test_research_roster_passes_its_decision_clock(tmp_path, monkeypatch):
     from datetime import UTC, datetime
 
-    from joseph_mini import batch
+    from joseph_mini import batch_admission
     from joseph_mini.batch_admission import AdmissionState
 
     config = DalConfig(
@@ -151,7 +151,7 @@ def test_research_roster_passes_its_decision_clock(tmp_path, monkeypatch):
         return "fixture", None
 
     monkeypatch.setattr(state, "admit_cached", admitted)
-    monkeypatch.setattr(batch, "_merged_events", lambda *args: (row for row in ()))
+    monkeypatch.setattr(batch_admission, "_merged_events", lambda *args: (row for row in ()))
     day = date(2024, 1, 2)
     cutoff = datetime(2024, 1, 2, tzinfo=UTC)
     state.catalog_roster(day, ("X.A",), work_dir=tmp_path, cutoff=cutoff)
@@ -159,6 +159,39 @@ def test_research_roster_passes_its_decision_clock(tmp_path, monkeypatch):
     assert seen[0].cutoff == cutoff
     state.catalog_roster(day, ("X.A",), work_dir=tmp_path)
     assert seen[1] is None
+
+
+def test_research_product_bar_binding_carries_catalog_cutoff(tmp_path):
+    from datetime import UTC, datetime
+
+    from joseph_dal import CoverageCell
+
+    from joseph_mini.batch_admission import AdmissionState
+
+    config = DalConfig(
+        sources={"future-bar": ["bar"], "future-contract-catalog": ["catalog"]},
+        manifest={"path": "input.json", "sha256": DIGEST},
+        research_inputs=declaration(),
+        research_futures_catalog=True,
+    )
+    state = AdmissionState(SimpleNamespace(dal=config), {}, tmp_path, None, {}, declared={"x": 1})
+    day = date(2024, 1, 2)
+    cutoff = datetime(2024, 1, 2, 10, tzinfo=UTC)
+    cell = CoverageCell("future-bar", day, "CFFEX.IF")
+    context = state.context_for({day}, instrument_kind="futures", cutoff=cutoff)
+    request = state._request(
+        {"future-bar": (cell,)},
+        tmp_path,
+        allow_partial=False,
+        required_demands=None,
+        context=context,
+        capability_contexts=None,
+        cache_dir=None,
+        expected_records={},
+    )
+    assert request.research_catalog_cutoff == cutoff
+    assert request.read_policy == "strict_local"
+    assert request.context.instrument_kind == "futures"
 
 
 @pytest.mark.parametrize("missing", [0, 1, 2])
@@ -211,8 +244,9 @@ def test_research_clock_missing_each_session_fails_closed(
     assert not list(tmp_path.iterdir())
 
 
-def test_research_warmup_uses_first_decision_only():
+def test_research_warmup_uses_its_own_session_cutoff():
     from datetime import UTC, datetime
+    from zoneinfo import ZoneInfo
 
     from joseph_mini.batch_weight_replay import SelectorPrepareError, _research_selector_cutoff
 
@@ -220,9 +254,49 @@ def test_research_warmup_uses_first_decision_only():
     first_clock = datetime(2024, 1, 2, 10, tzinfo=UTC)
     second_clock = datetime(2024, 1, 3, 11, tzinfo=UTC)
     clocks = {first: first_clock, second: second_clock}
-    assert _research_selector_cutoff(warmup, (first, second), (warmup,), clocks) == first_clock
+    assert _research_selector_cutoff(warmup, (first, second), (warmup,), clocks) == datetime(
+        2024, 1, 1, 18, tzinfo=ZoneInfo("Asia/Shanghai")
+    )
+    earlier = datetime(2024, 1, 1, 8, tzinfo=UTC)
+    assert (
+        _research_selector_cutoff(warmup, (first, second), (warmup,), {**clocks, warmup: earlier})
+        == earlier
+    )
     assert _research_selector_cutoff(second, (first, second), (warmup,), clocks) == second_clock
     with pytest.raises(SelectorPrepareError):
         _research_selector_cutoff(warmup, (first, second), (), clocks)
     with pytest.raises(SelectorPrepareError):
         _research_selector_cutoff(second, (first, second), (warmup,), {first: first_clock})
+
+
+def test_warmup_ceiling_is_local_to_shanghai_research():
+    from datetime import UTC, datetime
+
+    from joseph_mini.batch_weight_replay import SelectorPrepareError, _research_selector_cutoff
+
+    warmup, session = date(2024, 12, 27), date(2024, 12, 30)
+    late = datetime(2024, 12, 27, 11, tzinfo=UTC)
+    args = (warmup, (session,), (warmup,))
+    assert _research_selector_cutoff(*args, {warmup: late}) == late.replace(hour=10)
+    assert _research_selector_cutoff(*args, {warmup: late}, "UTC") == late
+    with pytest.raises(SelectorPrepareError, match="missing decision clock"):
+        _research_selector_cutoff(*args, {}, "UTC")
+    with pytest.raises(SelectorPrepareError, match="invalid decision clock"):
+        _research_selector_cutoff(*args, {warmup: late.replace(tzinfo=None)})
+
+
+@pytest.mark.parametrize("venue", ["CFFEX", "SHFE", "DCE", "CZCE", "INE", "GFEX"])
+def test_prior_session_observation_ceiling_preserves_earlier_decisions(venue):
+    from datetime import UTC, datetime
+
+    from joseph_mini.daily_futures import _research_observation_cutoff
+
+    friday = date(2024, 12, 27)
+    monday = datetime(2024, 12, 30, 1, tzinfo=UTC)
+    ceiling = datetime(2024, 12, 27, 10, tzinfo=UTC)
+    early = ceiling.replace(hour=9)
+    for symbol in (f"{venue}.X", f"{venue}.X2501"):
+        assert _research_observation_cutoff(symbol, friday, monday, object()) == ceiling
+        assert _research_observation_cutoff(symbol, friday, early, object()) == early
+        assert _research_observation_cutoff(symbol, friday, monday, None) is None
+    assert _research_observation_cutoff("CME.ES", friday, monday, object()) is None

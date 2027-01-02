@@ -30,6 +30,23 @@ def test_repeated_cutoff_returns_identical_rows():
     assert first[0] is not second[0]
 
 
+def test_late_first_row_keeps_visible_rows_and_timestamps_aligned():
+    events = fixture_events()
+    events["signal"][0][1]["known_at"] = CUTS[-1].isoformat()
+    window = _ParsedWindow(events, CALENDAR[:2])
+    earlier = view(window, CUTS[1])
+    later = view(window, CUTS[-1])
+    assert list(later._rows) == list(later._timestamps) == ["contract-day", "empty", "signal"]
+    assert [row["label"] for row in later.rows("signal")] == [
+        "current",
+        "interleaved",
+        "same clock",
+    ]
+    assert later.rows_after("signal", CUTS[0]) == earlier.rows("signal")
+    assert view(window, CUTS[-1]) == later
+    assert view(window, CUTS[1]) == earlier
+
+
 def exercise_day_transitions(monkeypatch, days):
     from types import SimpleNamespace
 
@@ -37,7 +54,7 @@ def exercise_day_transitions(monkeypatch, days):
     from as_of_reference import grouped_window
     from joseph_dal.coverage import CoverageCell
 
-    from joseph_mini import batch
+    from joseph_mini import batch, batch_admission
     from joseph_mini.as_of import _WeightDecisionDeclaration
 
     events = fixture_events()
@@ -56,7 +73,7 @@ def exercise_day_transitions(monkeypatch, days):
     cells = {cap: {CoverageCell(cap, day, "X") for day in CALENDAR} for cap in events}
     inputs = batch._WeightInputs({cap: None for cap in events}, cells, cells, ())
     monkeypatch.setattr(
-        batch,
+        batch_admission,
         "_merged_events",
         lambda cap, admitted, selected: iter(
             (stamp, row)

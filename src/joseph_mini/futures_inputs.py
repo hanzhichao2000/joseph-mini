@@ -36,6 +36,13 @@ if TYPE_CHECKING:
 _SNAPSHOT_SCALARS = (type(None), bool, int, float, str, bytes, date, datetime, Decimal)
 
 
+@dataclass(frozen=True)
+class _ObservedSnapshot(DailySnapshot):
+    """Keep the observation ceiling separate from the selector decision."""
+
+    observation_cutoff: datetime | None = None
+
+
 def _snapshot_row(row: Mapping[str, Any]) -> dict[str, Any]:
     memo: dict[int, Any] = {}
     return {
@@ -51,6 +58,7 @@ def _fixed_catalog_receipt(
     cutoff: datetime,
     instance: str,
     catalogs: Sequence[tuple[Any, Any]],
+    observation_cutoff: datetime | None = None,
 ) -> Any:
     """Bind an exact physical ID to verified, causally complete catalog evidence."""
     import json
@@ -58,6 +66,7 @@ def _fixed_catalog_receipt(
 
     from joseph_dal.universe_filter import Receipt, admitted_catalog
 
+    visible_at = observation_cutoff or cutoff
     matches: list[tuple[Mapping[str, Any], tuple[str, ...], tuple[str, ...]]] = []
     seen: dict[str, Mapping[str, Any]] = {}
     if not catalogs:
@@ -70,7 +79,7 @@ def _fixed_catalog_receipt(
                 or not isinstance(getattr(cell, "symbol", None), str)
             ):
                 raise ValueError("invalid catalog scope")
-            rows, identities = admitted_catalog(result, cell, cutoff)
+            rows, identities = admitted_catalog(result, cell, visible_at)
             cell_matches: list[Mapping[str, Any]] = []
             eligible_symbols: list[str] = []
             for row in rows:
@@ -88,7 +97,7 @@ def _fixed_catalog_receipt(
                     or maturity < listing
                     or not isinstance(known, datetime)
                     or known.utcoffset() is None
-                    or known > cutoff
+                    or known > visible_at
                     or not isinstance(clocks, Mapping)
                 ):
                     raise ValueError("invalid catalog metadata")
@@ -97,7 +106,7 @@ def _fixed_catalog_receipt(
                     if (
                         not isinstance(clock, datetime)
                         or clock.utcoffset() is None
-                        or clock > cutoff
+                        or clock > visible_at
                     ):
                         raise ValueError("invalid catalog metadata clock")
                 if symbol in seen and seen[symbol] != row:
@@ -212,10 +221,22 @@ class FuturesInputs:
     ) -> DailySnapshot:
         if previous_day >= day or cutoff.utcoffset() is None or not selector:
             raise WeightStrategyError("invalid daily snapshot inputs")
+        observation_cutoff = admitted_inputs.get("_observation_cutoff", cutoff)
+        if (
+            not isinstance(observation_cutoff, datetime)
+            or observation_cutoff.utcoffset() is None
+            or observation_cutoff > cutoff
+        ):
+            raise WeightStrategyError("invalid selector observation cutoff")
         key = (day, selector)
         if key in self._selector_snapshots:
             snapshot = self._selector_snapshots[key]
-            if snapshot.previous_day != previous_day or snapshot.cutoff != cutoff:
+            if (
+                snapshot.previous_day != previous_day
+                or snapshot.cutoff != cutoff
+                or (getattr(snapshot, "observation_cutoff", None) or snapshot.cutoff)
+                != observation_cutoff
+            ):
                 raise WeightStrategyError("daily snapshot identity changed")
             return snapshot
         primary = self._daily_snapshots.get(day)
@@ -226,11 +247,13 @@ class FuturesInputs:
         from joseph_dal import is_selector
 
         if is_selector(selector):
-            from joseph_dal.universe_filter import DataError, NormalNull, Resolved
+            from joseph_dal.universe_filter import DataError, NormalNull, Receipt, Resolved
 
             if plugin is None:
                 raise WeightStrategyError("selector requires an activated Universe plugin")
-            inputs = dict(admitted_inputs, cutoff=cutoff)
+            inputs = dict(admitted_inputs)
+            inputs.pop("_observation_cutoff", None)
+            inputs["cutoff"] = cutoff
             result = plugin.resolve(
                 day, previous_day, inputs, selector, self.instance or self.identity, dict(config)
             )
@@ -238,13 +261,38 @@ class FuturesInputs:
                 raise WeightStrategyError(
                     f"Universe data error on {day} for {self.identity} {selector}: {result.cause}"
                 )
+            if isinstance(result, (Resolved, NormalNull)):
+                receipt = result.receipt
+                if not isinstance(receipt, Receipt) or (
+                    receipt.day != day
+                    or receipt.previous_day != previous_day
+                    or receipt.selector != selector
+                    or receipt.instance != (self.instance or self.identity)
+                    or receipt.cutoff != cutoff
+                ):
+                    raise WeightStrategyError("selector receipt conflicts with snapshot")
             if isinstance(result, Resolved):
-                snapshot = DailySnapshot(
-                    day, previous_day, selector, cutoff, result.contract, receipt=result.receipt
+                if not isinstance(result.contract, str) or not result.contract:
+                    raise WeightStrategyError("resolved selector requires a physical contract")
+                snapshot = _ObservedSnapshot(
+                    day,
+                    previous_day,
+                    selector,
+                    cutoff,
+                    result.contract,
+                    receipt=result.receipt,
+                    observation_cutoff=observation_cutoff,
                 )
             elif isinstance(result, NormalNull):
-                snapshot = DailySnapshot(
-                    day, previous_day, selector, cutoff, None, result.reason, result.receipt
+                snapshot = _ObservedSnapshot(
+                    day,
+                    previous_day,
+                    selector,
+                    cutoff,
+                    None,
+                    result.reason,
+                    result.receipt,
+                    observation_cutoff=observation_cutoff,
                 )
             else:
                 raise WeightStrategyError("invalid Universe plugin result")
@@ -260,8 +308,17 @@ class FuturesInputs:
                     cutoff,
                     self.instance or self.identity,
                     admitted_inputs["fixed_catalogs"],
+                    observation_cutoff,
                 )
-            snapshot = DailySnapshot(day, previous_day, selector, cutoff, selector, receipt=receipt)
+            snapshot = _ObservedSnapshot(
+                day,
+                previous_day,
+                selector,
+                cutoff,
+                selector,
+                receipt=receipt,
+                observation_cutoff=observation_cutoff,
+            )
         self._selector_snapshots[key] = snapshot
         self._daily_snapshots.setdefault(day, snapshot)
         return snapshot
@@ -301,10 +358,15 @@ class FuturesInputs:
             for (day, stamp, symbol), arrival in (arrivals or {}).items()
         }
         by_day = self._partition_bars(rows)
-        keys = set(self._bar_rows)
-        for key in () if self._incremental_bars else self._bar_arrivals.keys() - keys:
-            del self._bar_arrivals[key]
-        for key in normalized.keys() if self._incremental_bars else keys:
+        keys: Iterable[tuple[date, datetime, str]]
+        if self._incremental_bars:
+            keys = normalized.keys()
+        else:
+            retained_keys = set(self._bar_rows)
+            for key in self._bar_arrivals.keys() - retained_keys:
+                del self._bar_arrivals[key]
+            keys = retained_keys
+        for key in keys:
             if key in normalized:
                 if self._bar_arrivals.get(key) != normalized[key]:
                     self._bar_arrivals[key] = normalized[key]
@@ -312,7 +374,31 @@ class FuturesInputs:
                 self._bar_arrivals.pop(key, None)
         return by_day
 
-    def _partition_bars(self, rows: Iterable[Mapping[str, Any]]) -> dict[date, list[_BarInput]]:
+    def _extend_valuations(
+        self,
+        day: date,
+        points: Sequence[tuple[datetime, Any]],
+        lookback: int,
+        calendar: tuple[date, ...],
+    ) -> None:
+        """Add newly resolved close marks without admitting a second opening."""
+        from joseph_mini.daily_futures import _ExecutionPoint
+
+        for arrival, row in points:
+            key = (day, self._local(row["timestamp"]), row["symbol"])
+            if (
+                row_day(row) != day
+                or row.get("_trusted_execution_point") is not _ExecutionPoint.VALUATION
+                or key in self._bar_rows
+            ):
+                raise WeightStrategyError("invalid additional valuation")
+            self._bar_arrivals[key] = arrival
+        rows = self._partition_bars((row for _, row in points), extend_day=day)
+        self.retain_bar_window(day, lookback, calendar, rows)
+
+    def _partition_bars(
+        self, rows: Iterable[Mapping[str, Any]], *, extend_day: date | None = None
+    ) -> dict[date, list[_BarInput]]:
         # Timestamp order does not imply trading-day order when night sessions overlap.
         grouped: dict[date, list[tuple[tuple[date, datetime, str], Mapping[str, Any]]]] = {}
         seen: set[tuple[date, datetime, str]] = set()
@@ -374,6 +460,10 @@ class FuturesInputs:
         for key in () if self._incremental_bars else self._bar_rows.keys() - seen:
             del self._bar_rows[key]
         for session, session_rows in grouped.items():
+            if session == extend_day:
+                previous = self._bar_snapshots.get(session, ())
+                session_rows[:0] = previous
+                seen.update(key for key, _ in previous)
             if self._bar_snapshots.get(session) == session_rows:
                 continue
             for old_key, _ in self._bar_snapshots.get(session, ()):
@@ -428,14 +518,15 @@ class FuturesInputs:
     ) -> None:
         index = bisect_left(calendar, day)
         window = (*calendar[max(0, index - lookback) : index], day)
-        for expired in self._bar_inputs.keys() - set(window):
+        window_set = set(window)
+        for expired in self._bar_inputs.keys() - window_set:
             del self._bar_inputs[expired]
             del self._bar_snapshots[expired]
         for key in list(self._bar_rows):
-            if key[0] not in window:
+            if key[0] not in window_set:
                 del self._bar_rows[key]
                 self._bar_arrivals.pop(key, None)
-        for expired in self.bars_by_day.keys() - set(window):
+        for expired in self.bars_by_day.keys() - window_set:
             for symbol, bars in self.bars_by_day.pop(expired).items():
                 for bar in bars:
                     key = (expired, bar.timestamp, symbol)
@@ -499,6 +590,12 @@ class FuturesInputs:
         return {name: self._bar(day, timestamp, name, as_of) for name in sorted(managed)}
 
     def _margin_rates(self, day: date, contract: str, as_of: datetime) -> MarginRates:
+        if self.settled_open and self._local(as_of).date() < day:
+            # Both planned legs and actual residual positions/orders need tomorrow's
+            # effective schedule at today's decision, before any opening observation.
+            admit = getattr(self.futures_terms, "admit_day", None)
+            if callable(admit):
+                admit(day, {contract}, as_of, opening_symbols=set())
         prefix = "hedge_" if self.margin_class == "hedging" else ""
         return MarginRates(
             long=float(self._economic_field(day, contract, f"{prefix}margin_rate_long", as_of)),

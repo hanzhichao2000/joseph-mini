@@ -380,9 +380,9 @@ def _record(monkeypatch):
     original_memo = getattr(verify, "_admit_receipt_file", None)
     if original_memo is not None:
 
-        def verified_memo(root, name, pin, memo):
+        def verified_memo(root, name, pin, memo, *args, **kwargs):
             seen.reads.append(json.loads((Path(root) / name).read_text())["capability_id"])
-            return original_memo(root, name, pin, memo)
+            return original_memo(root, name, pin, memo, *args, **kwargs)
 
         monkeypatch.setattr(verify, "_admit_receipt_file", verified_memo)
 

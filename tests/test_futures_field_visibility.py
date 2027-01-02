@@ -99,3 +99,32 @@ def test_close_execution_point_rejects_late_physical_close():
     daily["field_known_at"] = {"close": LATE}
     with pytest.raises(ValueError, match="daily close unavailable"):
         execution_points(day, "CFFEX.IF2502", [daily], [(at, obs)])
+
+
+@pytest.mark.parametrize("invalid", [None, "date", "late", "naive", "offset", "session", "field"])
+def test_settled_open_accepts_typed_utc_observations_only_at_open(invalid):
+    day, daily, obs = _opening_inputs()
+    at = datetime.fromisoformat(obs["timestamp"])
+    obs.update(day=day, known_at=at, session_open=at)
+    if invalid == "date":
+        obs["day"] = day + timedelta(days=1)
+    elif invalid == "late":
+        obs["known_at"] = at + timedelta(seconds=1)
+    elif invalid == "naive":
+        obs["known_at"] = at.replace(tzinfo=None)
+    elif invalid == "offset":
+        obs["known_at"] = at.astimezone(ZONE)
+    elif invalid == "session":
+        obs["session_open"] = at - timedelta(minutes=1)
+    elif invalid == "field":
+        obs["field_known_at"] = {"price": at + timedelta(seconds=1)}
+    if invalid:
+        with pytest.raises(ValueError, match="invalid independent opening|unavailable at open"):
+            execution_points(day, obs["symbol"], [daily], [(at, obs)], settled_open=True)
+        return
+    with pytest.raises(ValueError, match="missing independent opening observation fields"):
+        execution_points(day, obs["symbol"], [daily], [(at, obs)])
+    opening, _ = execution_points(day, obs["symbol"], [daily], [(at, obs)], settled_open=True)
+    assert opening["opening_capacity"] == obs["capacity"]
+    assert opening["open"] == obs["price"]
+    assert opening["timestamp"] == at.isoformat()

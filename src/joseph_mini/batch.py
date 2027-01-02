@@ -12,7 +12,6 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from fractions import Fraction
-from heapq import merge
 from importlib import import_module
 from inspect import signature
 from itertools import pairwise
@@ -26,14 +25,12 @@ from zoneinfo import ZoneInfo
 import joseph_exec
 from joseph_api import RevisionRecord
 from joseph_dal import (
-    RETIRED_CAPABILITY_IDS,
     AdmissionRequest,
     AdmissionResult,
     BatchProviderRegistration,
     CoverageCell,
     discover_batch_providers,
     resolve_cache_root,
-    validate_capability_id,
 )
 from joseph_dal import (
     is_selector as _is_selector,
@@ -41,7 +38,6 @@ from joseph_dal import (
 from joseph_dal.exceptions import DalHostError
 from joseph_dal.preflight import GapError, PreflightResult
 from joseph_dal.schemas import default_registry
-from joseph_dal.streaming import ScopedRevision, Stream, open_stream
 from joseph_dal.verify import AdmittedRevision
 
 import joseph_mini.batch_prepare as _batch_prepare
@@ -58,8 +54,29 @@ from joseph_mini.as_of import (
 )
 from joseph_mini.batch_admission import (  # noqa: F401 - re-export the report counter helper
     AdmissionState,
+    _bar_demand_context,
     _merge_source_counters,
+    _reject_retired_capability,
+    _research_roster_cutoff,
     resolve_authority_context,
+)
+from joseph_mini.batch_admission import (
+    _admit_daily_product_bars as _admit_daily_product_bars,  # noqa: PLC0414
+)
+from joseph_mini.batch_admission import (
+    _merged_events as _merged_events,  # noqa: PLC0414
+)
+from joseph_mini.batch_admission import (
+    _read_provenance as _read_provenance,  # noqa: PLC0414
+)
+from joseph_mini.batch_admission import (
+    _weight_events as _weight_events,  # noqa: PLC0414
+)
+from joseph_mini.batch_admission import (
+    _window as _window,  # noqa: PLC0414
+)
+from joseph_mini.batch_admission import (
+    _window_provenance as _window_provenance,  # noqa: PLC0414
 )
 from joseph_mini.batch_admission import (
     prepare_pinned_admissions as _prepare_pinned_admissions,
@@ -77,6 +94,7 @@ from joseph_mini.batch_config import (
     ConfigError,
     bind_universe_symbols,
     canonical_physical_product,
+    is_canonical_product_symbol,
     open_configured_execution,
     universe_filter_plugins,
     validate_execution_config,
@@ -169,6 +187,7 @@ from joseph_mini.batch_weight_replay import (
     SelectorPrepareError,
     _prepare_clock_cutoffs,
     _replay_weights,
+    _research_selector_cutoff,
     admitted_execution_binding,
     collect_prepared_execution_inputs,
     prepare_declared_minutes,
@@ -188,7 +207,6 @@ from joseph_mini.capabilities import (
 )
 from joseph_mini.daily_futures import (
     _is_daily_clock_stream,
-    _stamped_events,
 )
 from joseph_mini.daily_securities import (
     SecurityMarket,
@@ -210,13 +228,19 @@ from joseph_mini.futures_host import (
     _record_selection_evidence,  # noqa: F401
     bind_futures,
 )
+from joseph_mini.futures_terms import FuturesTerms
 from joseph_mini.oms import discover_order_owners
 from joseph_mini.portfolio import (
     SessionCapital,
     SessionFunding,
 )
 from joseph_mini.result_ownership import ReplaySource
-from joseph_mini.runtime import RuntimeContext, bootstrap_context
+from joseph_mini.runtime import (
+    RuntimeContext,
+    batch_verification,
+    bootstrap_context,
+    offline_values,
+)
 from joseph_mini.settlement_quality import enter_settlement_reads
 from joseph_mini.trading.day_engine import CostInputs, DayResult
 from joseph_mini.trading.models import Position
@@ -225,26 +249,6 @@ from joseph_mini.weight_types import (
 )
 
 CALENDAR = TRADING_CALENDAR
-
-
-def _bar_demand_context(
-    admission_cache: Any,
-    cells: Iterable[CoverageCell],
-    planning_history: Iterable[date],
-    timezone_name: str,
-) -> Any:
-    from zoneinfo import ZoneInfo
-
-    context = admission_cache.bar_context(cells, planning_history)
-    days = [
-        cell.day for cell in cells if cell.capability_id == CONTRACT_DAY and cell.day is not None
-    ]
-    cutoff = context.cutoff or (
-        datetime.combine(max(days), datetime.max.time(), tzinfo=ZoneInfo(timezone_name))
-        if days
-        else None
-    )
-    return context if context.cutoff is not None else replace(context, cutoff=cutoff)
 
 
 _run_direct_days = run_direct_days
@@ -326,89 +330,6 @@ def _timer_record(timers: EffectiveTimers | None) -> list[dict[str, Any]]:
     if timers is None or set(timers.sources) == {"strategy"}:
         return []
     return timers.record
-
-
-def _merged_events(
-    capability: str, result: PreflightResult, cells: set[CoverageCell] | None = None
-) -> Generator[tuple[datetime, Any], None, None]:
-    def validate_event(event: tuple[datetime, Any]) -> tuple[datetime, Any]:
-        _, row = event
-        if (
-            capability == FUTURE_BAR_MINUTE
-            and isinstance(row, Mapping)
-            and row.get("_point_observation")
-        ):
-            raise BatchError("invalid execution bar source")
-        return event
-
-    if result.manifest.get("mode") == "memory":
-        # Rows stay in this process; the source's ordered events replace revision streams.
-        from joseph_mini.daily_futures import memory_daily_row, physical_bar_cell
-
-        physical = (
-            cells is not None
-            and capability == FUTURE_BAR
-            and all(canonical_physical_product(cell.symbol) is not None for cell in cells)
-        )
-        for event in cast(Any, result).events():
-            if physical and cells is not None and physical_bar_cell(event[1]) not in cells:
-                continue
-            if capability == FUTURE_BAR:
-                event = event[0], memory_daily_row(event[1])
-            yield validate_event(event)
-        return
-    with ExitStack() as stack:
-        streams = []
-        for revision in sorted(result.revisions, key=lambda item: item.revision.record.revision_id):
-            if cells is not None:
-                scope = revision.scope & cells
-                if not scope:
-                    continue
-                revision = ScopedRevision(revision.revision, scope, revision.provider)
-            stream: Stream[AdmittedRevision, Any] = open_stream((revision,), capability)
-            streams.append(
-                _stamped_events(stack.enter_context(closing(stream)), revision.scope, capability)
-            )
-        # The stable merge uses revision ID order to break ties, like the former stable sort.
-        for event in merge(*streams, key=lambda item: item[0]):
-            yield validate_event(event)
-
-
-def _window_provenance(
-    capability: str, provider: str, result: PreflightResult, window: Any
-) -> dict[str, Any]:
-    method = getattr(window, "provenance_for_result", None)
-    if callable(method):
-        return cast(dict[str, Any], method(provider, result))
-    return _provenance(capability, provider, result)
-
-
-def _weight_events(
-    inputs: _WeightInputs, capability: str, cells: set[CoverageCell], *, optional: bool = False
-) -> Generator[tuple[datetime, Any], None, None]:
-    """Resolve each actual session demand against its window before reading it."""
-    window = inputs.windows.get(capability)
-    if window is None:
-        yield from _merged_events(capability, inputs.admitted[capability], cells)
-        return
-    groups: dict[tuple[date | None, str | None], set[CoverageCell]] = {}
-    for cell in cells:
-        groups.setdefault((cell.day, cell.symbol if optional else None), set()).add(cell)
-    streams = []
-    with ExitStack() as stack:
-        for key in sorted(groups, key=str):
-            requested = groups[key]
-            if not requested <= window.cells:
-                raise BatchError(f"invalid scoped demand for {capability}")
-            try:
-                provider, result = window.select(requested)
-            except BatchError:
-                if optional:
-                    continue
-                raise
-            inputs.provenance.append(_window_provenance(capability, provider, result, window))
-            streams.append(stack.enter_context(closing(_merged_events(capability, result))))
-        yield from merge(*streams, key=lambda item: item[0])
 
 
 def _payloads(
@@ -1058,32 +979,6 @@ def runtime_context(config: BatchConfig) -> RuntimeContext:
     return bootstrap_context(declarations=declarations, reservations=reservations)
 
 
-def _window(config: BatchConfig) -> tuple[date, date]:
-    if config.start is None or config.end is None:
-        raise BatchError("start and end dates are required")
-    return config.start, config.end
-
-
-def _reject_retired_capability(capability: Any) -> None:
-    if not isinstance(capability, str):
-        return
-    if capability in RETIRED_CAPABILITY_IDS:
-        raise BatchError(f"retired capability {capability} is unsupported")
-    try:
-        validate_capability_id(capability)
-    except ValueError as exc:
-        if "retired capability" in str(exc):
-            raise BatchError(str(exc)) from None
-
-
-def _read_provenance(
-    capability: str, provider: str, result: PreflightResult, cache: Any
-) -> dict[str, Any]:
-    if hasattr(cache, "read_provenance"):
-        return cast(dict[str, Any], cast(Any, cache).read_provenance(capability, provider, result))
-    return _provenance(capability, provider, result)
-
-
 def _prepare_pinned_calendar(
     config: BatchConfig,
     validated: Sequence[tuple[str, Strategy, _WeightDecisionDeclaration | None, _DecisionSettings]],
@@ -1139,11 +1034,11 @@ def _execution_cost_inputs(
     security: bool = False,
     planned: _PlannedStrategy | None = None,
     margin_class: str = "speculative",
-) -> CostInputs:
+) -> tuple[CostInputs, dict[date, datetime | None] | None]:
     from joseph_dal.execution_costs import ExecutionCostInputs
 
     if security and (commission := security_commission(config)) is not None:
-        return commission
+        return commission, None
     cost_cells = _execution_cost_cells(strategy, start, end)
     if not security and EXECUTION_TERMS in config.dal.sources:
         from joseph_mini.batch_futures_v2 import admit_terms
@@ -1165,7 +1060,7 @@ def _execution_cost_inputs(
             cutoffs = _prepare_clock_cutoffs(
                 [planned], admission_cache, work_dir=work_dir / "clock", cache=cache_dir
             )[0]
-        return admit_terms(
+        terms = admit_terms(
             planned,
             margin_class,
             admission_cache,
@@ -1175,10 +1070,11 @@ def _execution_cost_inputs(
             cutoffs,
             cost_cells,
         )
+        return terms, cutoffs if planned.declaration is not None else None
     if not security:
         if EXECUTION_COSTS in config.dal.sources or planned and planned.declaration is not None:
             raise BatchError(FUTURES_COSTS_MIGRATION_ERROR)
-        return _NoExecutionInputs()
+        return _NoExecutionInputs(), None
     context = admission_cache.context_for(
         {cell.day for cell in cost_cells if cell.day is not None},
         instrument_kind=getattr(strategy, "instrument_kind", None),
@@ -1204,7 +1100,7 @@ def _execution_cost_inputs(
     if not inputs:
         raise BatchError("missing admitted execution costs")
     combined = inputs[0] if len(inputs) == 1 else _CombinedExecutionCostInputs(inputs)
-    return _ZonedCostInputs(combined, getattr(strategy, "timezone", "Asia/Shanghai"))
+    return _ZonedCostInputs(combined, getattr(strategy, "timezone", "Asia/Shanghai")), None
 
 
 def _calendar_end(config: BatchConfig, strategy: Strategy, end: date) -> date:
@@ -1219,6 +1115,19 @@ def _calendar_end(config: BatchConfig, strategy: Strategy, end: date) -> date:
     ]
     # Like warm-up planning, allow for weekends and exchange holidays.
     return end + timedelta(days=max(21, 3 * (max(limits) + 1))) if limits else end
+
+
+def _account_day_cutoffs(
+    entries: Iterable[tuple[str, date, datetime | None]],
+) -> dict[tuple[str, date], datetime | None]:
+    """Aggregate each account's earliest nonempty cutoff for each day."""
+    result: dict[tuple[str, date], datetime | None] = {}
+    for account, day, stamp in entries:
+        key = (account, day)
+        previous = result.get(key)
+        if key not in result or (stamp is not None and (previous is None or stamp < previous)):
+            result[key] = stamp
+    return result
 
 
 def _expiry_calendar(
@@ -1473,18 +1382,19 @@ def run_batch(
     if ownership_receipt is not None and not ownership_audit:
         raise BatchError("ownership receipt requires ownership audit")
     if not prepare_only:
-        return _run_batch(
-            config,
-            base_dir=base_dir,
-            output=output,
-            date_source=date_source,
-            runtime=runtime,
-            progress=progress,
-            prepare_only=False,
-            tick_checkpoint=tick_checkpoint,
-            ownership_audit=ownership_audit,
-            ownership_receipt=ownership_receipt,
-        )
+        with batch_verification(runtime):
+            return _run_batch(
+                config,
+                base_dir=base_dir,
+                output=output,
+                date_source=date_source,
+                runtime=runtime,
+                progress=progress,
+                prepare_only=False,
+                tick_checkpoint=tick_checkpoint,
+                ownership_audit=ownership_audit,
+                ownership_receipt=ownership_receipt,
+            )
     tracker: dict[str, Any] = {
         "stage_statuses": {},
         "current": "calendar-planning",
@@ -1499,16 +1409,17 @@ def run_batch(
         ],
     }
     try:
-        return _run_batch(
-            config,
-            base_dir=base_dir,
-            output=output,
-            date_source=date_source,
-            runtime=runtime,
-            progress=progress,
-            prepare_only=True,
-            _tracker=tracker,
-        )
+        with batch_verification(runtime):
+            return _run_batch(
+                config,
+                base_dir=base_dir,
+                output=output,
+                date_source=date_source,
+                runtime=runtime,
+                progress=progress,
+                prepare_only=True,
+                _tracker=tracker,
+            )
     except BatchError as exc:
         if isinstance(exc, _RequiredMarginFieldError):
             raise
@@ -1529,15 +1440,6 @@ def run_batch(
         )
 
 
-def _research_roster_cutoff(
-    clocks: Mapping[date, datetime], day: date, enabled: bool
-) -> datetime | None:
-    cutoff = clocks.get(day)
-    if enabled and cutoff is None:
-        raise BatchError(f"missing decision clock for research catalog on {day}")
-    return cutoff
-
-
 def _run_batch(
     config: BatchConfig,
     *,
@@ -1553,9 +1455,7 @@ def _run_batch(
     ownership_receipt: Callable[[str], None] | None = None,
 ) -> PublishedBatch | dict[str, Any] | None:
     """Return uncached results in process or publish a cached batch to the required output."""
-    prepared_tick = _validate_tick_host(
-        config, offline=dict(runtime.values) if runtime is not None else None
-    )
+    prepared_tick = _validate_tick_host(config, offline=offline_values(runtime))
     if config.tick_replay is not None:
         from joseph_mini.batch_tick_universe import TickUniversePreflight, run_tick_universe
 
@@ -1683,9 +1583,7 @@ def _run_batch(
                 universe_plugins = activate_filters(plugin_names)
             except Exception as exc:
                 raise BatchError("cannot activate Universe plugins") from exc
-        providers, memory = batch_sources(
-            config, modules, dict(runtime.values) if runtime is not None else None
-        )
+        providers, memory = batch_sources(config, modules, offline_values(runtime))
         if memory and output is not None:
             raise BatchError("uncached providers cannot publish to an output directory")
         if prepare_only and memory:
@@ -2070,16 +1968,31 @@ def _run_batch(
                             work_dir=Path(temp) / "bind-clock" / str(len(instances)),
                             provenance=planning,
                         )
+                    product_clock_admission: PreflightResult | None = None
                     if settings.timing == "next_open":
-                        _, clock_admission = admission_cache.admit_cached(
-                            declaration.clock,
-                            strategy_cells[declaration.clock],
-                            work_dir=Path(temp) / "clock" / str(len(instances)),
-                            cache_dir=cache,
-                            context=admission_cache.bar_context(
-                                strategy_cells[declaration.clock], history
-                            ),
-                        )
+                        clock_cells = strategy_cells[declaration.clock]
+                        if declaration.clock == FUTURE_BAR and any(
+                            is_canonical_product_symbol(cell.symbol) for cell in clock_cells
+                        ):
+                            _, clock_admission, clock_provenance = _admit_daily_product_bars(
+                                admission_cache,
+                                clock_cells,
+                                history,
+                                getattr(strategy, "timezone", "Asia/Shanghai"),
+                                Path(temp) / "clock" / str(len(instances)),
+                                cache,
+                            )
+                            planning.extend(clock_provenance)
+                            product_clock_admission = clock_admission
+                        else:
+                            _, clock_admission = admission_cache.admit_cached(
+                                declaration.clock,
+                                clock_cells,
+                                work_dir=Path(temp) / "clock" / str(len(instances)),
+                                strategy_clock=("plan", id(strategy)),
+                                cache_dir=cache,
+                                context=admission_cache.bar_context(clock_cells, history),
+                            )
                         daily_clock = _is_daily_clock_stream(clock_admission, declaration.clock)
                         if security is None and EXECUTION_TERMS in config.dal.sources:
                             if daily_clock and declaration.clock != FUTURE_BAR:
@@ -2105,13 +2018,16 @@ def _run_batch(
                         and config.dal.manifest is not None
                     ):
                         clock_cells = strategy_cells[declaration.clock]
-                        _, clock_result = admission_cache.admit_cached(
-                            declaration.clock,
-                            clock_cells,
-                            work_dir=Path(temp) / "research-clock" / str(len(instances)),
-                            cache_dir=cache,
-                            context=admission_cache.bar_context(clock_cells, history),
-                        )
+                        if product_clock_admission is not None:
+                            clock_result = product_clock_admission
+                        else:
+                            _, clock_result = admission_cache.admit_cached(
+                                declaration.clock,
+                                clock_cells,
+                                work_dir=Path(temp) / "research-clock" / str(len(instances)),
+                                cache_dir=cache,
+                                context=admission_cache.bar_context(clock_cells, history),
+                            )
                         with closing(
                             _merged_events(declaration.clock, clock_result, clock_cells)
                         ) as stream:
@@ -2127,12 +2043,20 @@ def _run_batch(
                                 raise BatchError(
                                     f"missing decision clock for research catalog on {session}"
                                 )
-                        # Only declared warmup dates may use the first decision's clock.
                         if sessions:
                             first_session = sessions[0]
                             for warmup_day in getattr(strategy, "warmup_dates", ()):
                                 if warmup_day < first_session:
-                                    research_clocks[warmup_day] = research_clocks[first_session]
+                                    declared = config.decision_cutoffs
+                                    research_clocks[warmup_day] = _research_selector_cutoff(
+                                        warmup_day,
+                                        sessions,
+                                        getattr(strategy, "warmup_dates", ()),
+                                        declared
+                                        if declared and warmup_day in declared
+                                        else research_clocks,
+                                        getattr(strategy, "timezone", "Asia/Shanghai"),
+                                    )
                     framework_history = history
                     fixed_minute = (
                         not uses_selector
@@ -2366,6 +2290,30 @@ def _run_batch(
         # Each instance is budgeted within its own account.
         prepare_minutes: list[_WeightInputs] = []
         prepare_daily: list[_WeightInputs] = []
+
+        def execution_costs(
+            index: int,
+            instance: _PlannedStrategy,
+            instance_id: str,
+            provenance: list[dict[str, Any]],
+        ) -> tuple[CostInputs, dict[date, datetime | None] | None]:
+            return _execution_cost_inputs(
+                config,
+                instance.strategy,
+                start,
+                end,
+                providers,
+                admission_cache,
+                work_dir=Path(temp) / "replay" / instance_id / "cost-inputs",
+                cache_dir=cache,
+                manifests=manifests,
+                base_dir=base_dir,
+                provenance=provenance,
+                security=instance.security is not None,
+                planned=instance,
+                margin_class=accounts[bindings[index]].margin_class,
+            )
+
         prepared = []
         for index, instance in enumerate(instances, start=1):
             strategy = instance.strategy
@@ -2384,6 +2332,28 @@ def _run_batch(
             )
             for demand_index, (capability, cells) in enumerate(sorted(instance.demands.items())):
                 if declaration is not None and capability in admission_cache.windows:
+                    continue
+                if (
+                    capability == FUTURE_BAR
+                    and declaration is not None
+                    and instance.daily_clock
+                    and instance.settings.timing == "next_open"
+                    and any(
+                        is_canonical_product_symbol(cell.symbol)
+                        for cell in instance.strategy_cells.get(declaration.clock, ())
+                    )
+                    and any(is_canonical_product_symbol(cell.symbol) for cell in cells)
+                ):
+                    _, admitted, daily_provenance = _admit_daily_product_bars(
+                        admission_cache,
+                        cells,
+                        planning_history,
+                        getattr(strategy, "timezone", "Asia/Shanghai"),
+                        Path(temp) / "replay" / instance_id / str(demand_index),
+                        cache,
+                    )
+                    admitted_inputs[capability] = admitted
+                    provenance.extend(daily_provenance)
                     continue
                 demand_context = _bar_demand_context(
                     admission_cache,
@@ -2427,22 +2397,7 @@ def _run_batch(
                     instance, admitted_inputs, admission_cache, prepare_daily, prepare_minutes
                 )
             if not prepare_only:
-                cost_inputs = _execution_cost_inputs(
-                    config,
-                    strategy,
-                    start,
-                    end,
-                    providers,
-                    admission_cache,
-                    work_dir=Path(temp) / "replay" / instance_id / "cost-inputs",
-                    cache_dir=cache,
-                    manifests=manifests,
-                    base_dir=base_dir,
-                    provenance=provenance,
-                    security=instance.security is not None,
-                    planned=instance,
-                    margin_class=accounts[bindings[index - 1]].margin_class,
-                )
+                cost_inputs, _ = execution_costs(index - 1, instance, instance_id, provenance)
                 prepared.append(
                     (instance_id, instance, events, admitted_inputs, provenance, cost_inputs)
                 )
@@ -2453,26 +2408,16 @@ def _run_batch(
         )
         stage_statuses["demand-admission"] = "completed"
         prepare_costs: dict[int, CostInputs] = {}
+        cost_clocks: dict[int, dict[date, datetime | None]] = {}
         if prepare_only:
             if _tracker is not None:
                 _tracker["current"] = "execution-cost-admission"
             for index, instance in enumerate(instances):
-                prepare_costs[index] = _execution_cost_inputs(
-                    config,
-                    instance.strategy,
-                    start,
-                    end,
-                    providers,
-                    admission_cache,
-                    work_dir=Path(temp) / "replay" / config.strategies[index].id / "cost-inputs",
-                    cache_dir=cache,
-                    manifests=manifests,
-                    base_dir=base_dir,
-                    provenance=[],
-                    security=instance.security is not None,
-                    planned=instance,
-                    margin_class=accounts[bindings[index]].margin_class,
+                prepare_costs[index], instance_clock = execution_costs(
+                    index, instance, config.strategies[index].id, []
                 )
+                if instance_clock is not None:
+                    cost_clocks[index] = instance_clock
         stage_statuses["execution-cost-admission"] = (
             "completed"
             if any(
@@ -2548,6 +2493,7 @@ def _run_batch(
                 raw_cutoffs = _prepare_clock_cutoffs(
                     instances,
                     admission_cache,
+                    prepared=cost_clocks,
                     work_dir=Path(temp) / "prepare" / "clock",
                     cache=cache,
                 )
@@ -2560,22 +2506,15 @@ def _run_batch(
             except Exception as exc:
                 stage_statuses["observation-admission"] = "failed"
                 raise BatchError(f"selector preparation failed: {exc}") from exc
-            group_cutoffs: dict[int, dict[date, datetime | None]] = {}
-            for index, mapping in raw_cutoffs.items():
-                group_cutoffs[index] = {
-                    day: min(
-                        (
-                            stamp
-                            for other, stamps in raw_cutoffs.items()
-                            for other_day, stamp in stamps.items()
-                            if other_day == day
-                            and bindings[other] == bindings[index]
-                            and stamp is not None
-                        ),
-                        default=None,
-                    )
-                    for day in mapping
-                }
+            earliest_cutoffs = _account_day_cutoffs(
+                (bindings[index], day, stamp)
+                for index, mapping in raw_cutoffs.items()
+                for day, stamp in mapping.items()
+            )
+            group_cutoffs = {
+                index: {day: earliest_cutoffs[bindings[index], day] for day in mapping}
+                for index, mapping in raw_cutoffs.items()
+            }
             for index, instance in observation_instances:
                 minute_open = not instance.daily_clock and instance.settings.timing == "next_open"
                 try:
@@ -2593,6 +2532,11 @@ def _run_batch(
                         futures_terms=(
                             prepare_costs.get(index)
                             if isinstance(instance.strategy, FuturesHost)
+                            or (
+                                instance.daily_clock
+                                and instance.settings.timing == "next_open"
+                                and isinstance(prepare_costs.get(index), FuturesTerms)
+                            )
                             or minute_open
                             or callable(getattr(prepare_costs.get(index), "admit_day", None))
                             else None
@@ -2933,19 +2877,14 @@ def _run_batch(
                             raise BatchError(
                                 f"replay failed for {config.strategies[index].id}"
                             ) from exc
+                earliest_cutoffs = _account_day_cutoffs(
+                    (bindings[index], day, stamp) for index, stamp in cutoffs.items()
+                )
                 states = {}
                 for index in cutoffs:
                     worker, _ = workers[index]
                     try:
-                        cutoff = min(
-                            (
-                                stamp
-                                for other, stamp in cutoffs.items()
-                                if bindings[other] == bindings[index] and stamp is not None
-                            ),
-                            default=None,
-                        )
-                        states[index] = worker.send(cutoff)
+                        states[index] = worker.send(earliest_cutoffs[bindings[index], day])
                     except BatchError:
                         raise
                     except Exception as exc:

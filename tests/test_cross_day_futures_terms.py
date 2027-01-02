@@ -155,3 +155,94 @@ def test_checked_session_never_falls_back_or_prices_a_future_admission():
     context.admission_day = NEXT
     with pytest.raises(ValueError, match="frozen session"):
         context.cost(SYMBOL, DECISION)
+
+
+@pytest.mark.parametrize("typed", [False, True])
+@pytest.mark.parametrize("multi_leg", [False, True])
+def test_daily_opening_cutoff_accepts_iso_and_typed(tmp_path, monkeypatch, typed, multi_leg):
+    from joseph_mini import batch
+
+    class State:
+        def admit_cached(self, *args, **kwargs):
+            return "fixture", object()
+
+    opens = {SYMBOL: OPEN}
+    if multi_leg:
+        opens["CFFEX.IC2502"] = OPEN - timedelta(hours=1)
+
+    def events(*args):
+        for symbol, stamp in opens.items():
+            value = stamp if typed else stamp.isoformat()
+            yield (
+                stamp,
+                {
+                    "day": NEXT if typed else NEXT.isoformat(),
+                    "symbol": symbol,
+                    "subject": symbol,
+                    "timestamp": value,
+                    "known_at": value,
+                    "session_open": value,
+                },
+            )
+
+    monkeypatch.setattr(batch, "_merged_events", events)
+    assert _daily_opening_cutoffs(
+        SimpleNamespace(), State(), tmp_path, None, {NEXT: set(opens)}
+    ) == {(NEXT, symbol): stamp for symbol, stamp in opens.items()}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "naive",
+        "non_utc",
+        "late",
+        "session",
+        "emitted",
+        "subject",
+        "unrequested",
+        "field",
+        "duplicate",
+        "missing",
+    ],
+)
+def test_daily_opening_cutoff_rejects_invalid_typed_points(tmp_path, monkeypatch, bad):
+    from datetime import timezone
+
+    from joseph_mini import batch
+
+    class State:
+        def admit_cached(self, *args, **kwargs):
+            return "fixture", object()
+
+    row = {
+        "day": NEXT,
+        "symbol": SYMBOL,
+        "subject": SYMBOL,
+        "timestamp": OPEN,
+        "known_at": OPEN,
+        "session_open": OPEN,
+    }
+    emitted = OPEN
+    if bad == "naive":
+        row["timestamp"] = OPEN.replace(tzinfo=None)
+    elif bad == "non_utc":
+        row["timestamp"] = OPEN.astimezone(timezone(timedelta(hours=8)))
+    elif bad == "late":
+        row["known_at"] = OPEN + timedelta(seconds=1)
+    elif bad == "session":
+        row["session_open"] = OPEN - timedelta(seconds=1)
+    elif bad == "emitted":
+        emitted -= timedelta(seconds=1)
+    elif bad == "subject":
+        row["subject"] = "CFFEX.IC2502"
+    elif bad == "unrequested":
+        row["symbol"] = row["subject"] = "CFFEX.IC2502"
+    elif bad == "field":
+        del row["known_at"]
+    points = [] if bad == "missing" else [(emitted, row)]
+    if bad == "duplicate":
+        points *= 2
+    monkeypatch.setattr(batch, "_merged_events", lambda *args: (point for point in points))
+    with pytest.raises(BatchError, match="independent opening clock"):
+        _daily_opening_cutoffs(SimpleNamespace(), State(), tmp_path, None, {NEXT: {SYMBOL}})

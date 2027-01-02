@@ -11,7 +11,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 
-from joseph_dal import CoverageCell
+from joseph_dal import CoverageCell, canonical_futures_contract
 from joseph_dal.preflight import PreflightResult
 
 from joseph_mini.as_of import (
@@ -24,6 +24,7 @@ from joseph_mini.as_of import (
 )
 from joseph_mini.as_of import validate_decision_rows as _validate_decision_rows
 from joseph_mini.batch import _merged_events
+from joseph_mini.capabilities import FUTURE_BAR
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,7 @@ def _admit_incremental_clock(
     fields: AbstractSet[str],
     *,
     keep_history: bool = False,
+    daily_members: Mapping[CoverageCell, frozenset[CoverageCell]] | None = None,
 ) -> _ClockAdmission:
     """Scan selected cells once; grid must describe every replay and warmup clock.
 
@@ -112,6 +114,24 @@ def _admit_incremental_clock(
     ] = {}
     for cell, stamps in grid.items():
         by_day_symbol.setdefault((cell.day, cell.symbol), []).append((cell, stamps))
+    # Coverage stays logical. A settled daily product needs one event for
+    # every active physical member at each requested instant.
+    pending: dict[tuple[CoverageCell, datetime], set[CoverageCell]] = {}
+    if capability == FUTURE_BAR and daily_members:
+        for cell, stamp in expected:
+            if cell not in daily_members:
+                continue
+            if cell in empty:
+                raise ValueError("empty clock proof conflicts with daily members")
+            members = daily_members[cell]
+            if not members or any(
+                member != CoverageCell(FUTURE_BAR, cell.day, member.symbol)
+                or canonical_futures_contract(cell.symbol or "", member.symbol or "")
+                != member.symbol
+                for member in members
+            ):
+                raise ValueError("invalid daily clock binding")
+            pending[cell, stamp] = set(members)
     seen: set[tuple[CoverageCell, datetime]] = set()
     days: list[date] = []
     timestamps: list[datetime] = []
@@ -152,7 +172,16 @@ def _admit_incremental_clock(
             coordinate = (found, clock)
             if coordinate[0] in empty:
                 raise ValueError("empty clock cell contains an event")
-            if coordinate not in expected or coordinate in seen:
+            remaining = pending.get(coordinate)
+            if remaining is not None:
+                symbol = row.get("symbol")
+                if row.get("product") != found.symbol or not isinstance(symbol, str):
+                    raise ValueError("invalid daily clock identity")
+                physical = CoverageCell(FUTURE_BAR, day, symbol)
+                if physical not in remaining:
+                    raise ValueError("unexpected or duplicate clock coordinate")
+                remaining.remove(physical)
+            elif coordinate not in expected or coordinate in seen:
                 raise ValueError("unexpected or duplicate clock coordinate")
             known = _instant(row.get("known_at"))
             if known is None or known > clock:
@@ -171,10 +200,12 @@ def _admit_incremental_clock(
                         raise ValueError(
                             "required signal field is missing a published clock or is late"
                         )
-            if "subject" in availability:
-                visible = _instant(availability["subject"])
-                if visible is None or visible > clock:
-                    raise ValueError("required signal field subject is late")
+            identity = ("subject",) if remaining is None else ("subject", "symbol", "product")
+            for key in identity:
+                if key in availability:
+                    visible = _instant(availability[key])
+                    if visible is None or visible > clock:
+                        raise ValueError(f"required signal field {key} is late")
             _validate_decision_rows(capability, (row,))
             seen.add(coordinate)
             if keep_history:
@@ -200,8 +231,10 @@ def _admit_incremental_clock(
                         days.append(day)
                         timestamps.append(clock)
                         rows.append(visible_row)
-    required = {(cell, stamp) for cell, stamp in expected if cell not in empty}
-    if seen != required:
+    required = expected
+    if empty:
+        required = {point for point in expected if point[0] not in empty}
+    if seen != required or any(pending.values()):
         raise ValueError("clock grid is incomplete")
     if empty:
         if any(cell.day is None for cell in cells):

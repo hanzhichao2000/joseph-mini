@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from datetime import date, datetime
 from types import ModuleType
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from joseph_dal import UniverseSymbolsConfig, parse_selector
+from joseph_dal import CoverageCell, UniverseSymbolsConfig, parse_selector
 
 from joseph_mini.as_of import _instant, _trading_day
 from joseph_mini.batch_config import (
@@ -19,6 +19,8 @@ from joseph_mini.batch_config import (
 )
 from joseph_mini.capabilities import FUTURE_CONTRACT_CATALOG
 from joseph_mini.decision_host import PARITY_CAPTURE, decision_registries, registered_factory
+
+_ClockGrid = tuple[Mapping[CoverageCell, Iterable[datetime]], dict[date, list[CoverageCell]]]
 
 
 def _read_selection_evidence(strategy: Any, stamp: datetime, view: Any) -> Any:
@@ -78,6 +80,7 @@ class FuturesHost:
     target_kind = "weights"
     planning = "calendar"
     session_admission = False
+    _settled_clocks: dict[tuple[date, datetime], dict[str, datetime]] | None = None
 
     def __init__(
         self, children: dict[str, Any], portfolio: Any, *, allow_duplicate_products: bool = False
@@ -145,7 +148,7 @@ class FuturesHost:
         # Strategy claims are retained for the replay to verify against admitted inputs.
         self.selector_evidence: dict[str, Any] = {}
         self.held_selectors: set[str] = set()
-        self._clock_grids: dict[str, Mapping[Any, Any]] = {}
+        self._clock_grids: dict[str, _ClockGrid] = {}
 
     @property
     def has_listing_budget(self) -> bool:
@@ -169,6 +172,7 @@ class FuturesHost:
         self.selector_evidence.clear()
         self.held_selectors.clear()
         self._clock_grids.clear()
+        self._settled_clocks = None
         for c in self.children.values():
             c.plan(sessions, warmup_sessions)
 
@@ -274,7 +278,7 @@ class FuturesHost:
         subscriptions = {}
         for key, c in self.children.items():
             requested, required = c.incremental_clock_request()
-            subscriptions[key] = requested
+            by_day: dict[date, list[CoverageCell]] = {}
             if {cell.day for cell in requested} != {*self.warmup_dates, *self.sessions}:
                 raise ValueError("incomplete futures clock days")
             for cell, stamps in requested.items():
@@ -288,7 +292,11 @@ class FuturesHost:
                 ):
                     raise ValueError("futures clocks do not align")
                 grid[cell] = stamps
+                by_day.setdefault(cell.day, []).append(cell)
+            # Only declared cells can trigger this child. Read their current times at publication.
+            subscriptions[key] = requested, by_day
             fields.update(required)
+        self._settled_clocks = None
         self._clock_grids = subscriptions
         return grid, fields
 
@@ -298,7 +306,8 @@ class FuturesHost:
     def decide_composite(self, as_of: datetime, view: Any) -> list[dict[str, Any]]:
         if view.verified_clock != self.clock:
             raise ValueError("shared portfolio requires verified clock")
-        if _instant(as_of) is None:
+        instant = _instant(as_of)
+        if instant is None:
             raise ValueError("shared portfolio requires timezone-aware decision time")
         local = as_of.astimezone(ZoneInfo(self.timezone)).replace(tzinfo=None)
         sessions = getattr(self, "sessions", ())
@@ -373,6 +382,9 @@ class FuturesHost:
                 clock_rows = view.rows(self.clock)
             except (KeyError, ValueError) as exc:
                 raise ValueError("verified clock rows are missing") from exc
+            # A verified daily close can drive its explicit post-settlement
+            # decision. Both the row and this child's subscription must match.
+            clocks = (self._settled_clocks or {}).get((day, as_of), {})
             visible = set()
             for row in clock_rows:
                 if not isinstance(row, Mapping):
@@ -381,16 +393,19 @@ class FuturesHost:
                 subject = row.get("subject") or row.get("symbol") or row.get("instrument")
                 if stamp is None or not isinstance(subject, str) or not subject:
                     continue
-                if _trading_day(row.get("day"), self.clock) == day and stamp == _instant(as_of):
+                if _trading_day(row.get("day"), self.clock) == day and stamp == clocks.get(
+                    subject, instant
+                ):
                     visible.add(subject)
             for key, child in self.children.items():
-                requested = self._clock_grids.get(key)
-                if requested is not None:
+                subscription = self._clock_grids.get(key)
+                if subscription is not None:
+                    requested, by_day = subscription
                     symbols = {
                         cell.symbol
-                        for cell, stamps in requested.items()
-                        if cell.day == day
-                        and _instant(as_of) in {_instant(stamp) for stamp in stamps}
+                        for cell in by_day.get(day, ())
+                        if clocks.get(cell.symbol or "", instant)
+                        in {_instant(stamp) for stamp in requested.get(cell, ())}
                     }
                 else:
                     demands = getattr(child, "demands", None)

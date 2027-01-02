@@ -3,7 +3,7 @@
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
-from math import isclose
+from math import isclose, isfinite
 from typing import TYPE_CHECKING, Any
 
 from joseph_mini.futures_inputs import FuturesInputs
@@ -105,6 +105,18 @@ class FuturesDayPlanner(ReplayEvidence):
         unfinished_contracts: Iterable[str] = (),
     ) -> "ReplayDay":
         """Build the engine's day using its prepared daily snapshot."""
+        return self._plan(day, decisions, positions, unfinished_contracts)
+
+    def _plan(
+        self,
+        day: date,
+        decisions: Sequence[WeightDecision],
+        positions: tuple[Position, ...],
+        unfinished_contracts: Iterable[str],
+        settled: "ReplayDay | None" = None,
+    ) -> "ReplayDay":
+        from joseph_mini.futures_host import FuturesHost
+
         post_close = (
             getattr(self.builder, "decision_timing", None) == "next_close"
             or self.inputs.settled_open
@@ -145,6 +157,7 @@ class FuturesDayPlanner(ReplayEvidence):
         carried = held | set(unfinished_contracts)
         from joseph_mini.daily_futures import _physical_matches_product
 
+        separate_legs: set[str] = set()
         for symbol in carried:
             matching_products = [
                 product
@@ -154,6 +167,21 @@ class FuturesDayPlanner(ReplayEvidence):
             if not matching_products:
                 raise WeightStrategyError(f"held contract {symbol} has no declared product")
             if len(matching_products) > 1:
+                # The account can settle without assigning a carry to a strategy.
+                # Repeated products require exact physical identities before trading.
+                if (
+                    self.inputs.settled_open
+                    and isinstance(self.builder, FuturesHost)
+                    and (
+                        not decisions
+                        or any(
+                            current == day and item.contract == symbol
+                            for (current, _), item in self.inputs.selector_history().items()
+                        )
+                    )
+                ):
+                    separate_legs.add(symbol)
+                    continue
                 raise WeightStrategyError(
                     f"held contract {symbol} requires explicit physical ownership"
                 )
@@ -178,7 +206,34 @@ class FuturesDayPlanner(ReplayEvidence):
             )
         ):
             if any(decision.composite for decision in decisions):
-                raise WeightStrategyError("composite selector has no authoritative mapping")
+                from joseph_dal.universe_filter import Receipt
+
+                receipt = snapshot.receipt
+                if (
+                    len(self.inputs.products) != 1
+                    or not isinstance(receipt, Receipt)
+                    or receipt.selector != snapshot.selector
+                    or receipt.instance != (self.inputs.instance or self.inputs.identity)
+                    or receipt.day != snapshot.day
+                    or receipt.previous_day != snapshot.previous_day
+                    or receipt.cutoff != snapshot.cutoff
+                ):
+                    raise WeightStrategyError("composite selector has no authoritative mapping")
+                for decision in decisions:
+                    for item in decision.composite or ():
+                        if (
+                            not isinstance(item, Mapping)
+                            or set(item) != {"signal", "as_of", "selector", "weight"}
+                            or not isinstance(item["signal"], str)
+                            or not item["signal"]
+                            or item["selector"] != snapshot.selector
+                            or item["as_of"] != decision.as_of
+                            or type(item["weight"]) not in (int, float)
+                            or not isfinite(item["weight"])
+                        ):
+                            raise WeightStrategyError(
+                                "composite selector has no authoritative mapping"
+                            )
             from joseph_mini.daily_futures import _physical_matches_product
 
             selector_products = dict(
@@ -190,21 +245,22 @@ class FuturesDayPlanner(ReplayEvidence):
             if product is None:
                 raise WeightStrategyError("missing declared product for selector")
             known = {symbol for symbol in carried if _physical_matches_product(symbol, product)}
-            rule, receipt = _universe_evidence(snapshot)
-            self.universe.append(
-                {
-                    "day": day.isoformat(),
-                    "index": consumed,
-                    "product": snapshot.selector,
-                    "decision_id": None,
-                    "version": None,
-                    "status": "null",
-                    "contract": None,
-                    "gaps": [],
-                    "rule": rule,
-                    "receipt": receipt,
-                }
-            )
+            if settled is None:
+                rule, receipt = _universe_evidence(snapshot)
+                self.universe.append(
+                    {
+                        "day": day.isoformat(),
+                        "index": consumed,
+                        "product": snapshot.selector,
+                        "decision_id": None,
+                        "version": None,
+                        "status": "null",
+                        "contract": None,
+                        "gaps": [],
+                        "rule": rule,
+                        "receipt": receipt,
+                    }
+                )
             earliest = self.inputs._local(snapshot.cutoff)
             for symbol in sorted(carried & known):
                 if self.inputs.settled_open and not decisions:
@@ -418,7 +474,7 @@ class FuturesDayPlanner(ReplayEvidence):
 
                 old_contracts = {
                     symbol
-                    for symbol in carried - current_contracts - claimed_old
+                    for symbol in carried - current_contracts - claimed_old - separate_legs
                     if _physical_matches_product(symbol, product)
                 }
                 claimed_old.update(old_contracts)
@@ -468,12 +524,21 @@ class FuturesDayPlanner(ReplayEvidence):
             bar.timestamp for bars in self.inputs.bars_by_day.get(day, {}).values() for bar in bars
         )
         required = carried | {name for _, _, managed, _ in opportunities for name in managed}
+        # No opening or valuation exposure exists for a newly selected leg.
+        # Its economics first become necessary at the post-settlement decision.
+        first_use: dict[str, datetime] = {}
+        if self.inputs.settled_open:
+            for stamp, (_, _, managed, _) in zip(opportunity_times, opportunities, strict=True):
+                for name in managed - carried:
+                    first_use[name] = min(stamp, first_use.get(name, stamp))
         economic_updates = {}
         for stamp in stamps:
             due = {
                 name
                 for name, bars in self.inputs.bars_by_day.get(day, {}).items()
-                if name in required and any(bar.timestamp == stamp for bar in bars)
+                if name in required
+                and stamp >= first_use.get(name, stamp)
+                and any(bar.timestamp == stamp for bar in bars)
             }
             for when, (_, _, managed, _) in zip(opportunity_times, opportunities, strict=True):
                 if when == stamp:
@@ -491,8 +556,10 @@ class FuturesDayPlanner(ReplayEvidence):
             day, day_rows, required, snapshot, stamps, decision_stamps, post_close
         )
         settlement_cutoff = self.inputs._aware(settlement_timestamp)
-        settlement_prices = self.inputs._settlement_prices(
-            day_rows, required, day, settlement_cutoff
+        # Do not re-read or report estimated settlement prices for the opening book.
+        settled_prices = dict(settled.settlement_price) if settled is not None else {}
+        settlement_prices = settled_prices | self.inputs._settlement_prices(
+            day_rows, required - settled_prices.keys(), day, settlement_cutoff
         )
         default_fill_cutoff = self.inputs._aware(min(stamps, default=settlement_timestamp))
         fill_cutoffs: dict[str, datetime] = {}
@@ -503,13 +570,15 @@ class FuturesDayPlanner(ReplayEvidence):
             fill_cutoffs = _opening_cutoffs(
                 day,
                 () if self.inputs.settled_open else opportunities,
-                required if self.inputs.settled_open else unfinished_contracts,
+                carried if self.inputs.settled_open else unfinished_contracts,
                 self.inputs.bars_by_day.get(day, {}),
                 self.inputs._aware,
             )
-            opening_fallback = min(fill_cutoffs.values(), default=default_fill_cutoff)
-            for name in required:
-                if name not in fill_cutoffs:
+            # Settled openings are complete for carry. A decision-only leg has
+            # no fill clock today, even if its valuation bar has an open_time.
+            if not self.inputs.settled_open:
+                opening_fallback = min(fill_cutoffs.values(), default=default_fill_cutoff)
+                for name in required - fill_cutoffs.keys():
                     bars = self.inputs.bars_by_day.get(day, {}).get(name)
                     fill_cutoffs[name] = (
                         self.inputs._aware(min(bar.open_time for bar in bars))
@@ -539,37 +608,51 @@ class FuturesDayPlanner(ReplayEvidence):
             name: (
                 post_rates[name]
                 if post_close and name not in carried and name in post_rates
-                else self.inputs._margin_rates(day, name, settlement_cutoff)
+                else self.inputs._margin_rates(
+                    day,
+                    name,
+                    self.inputs._aware(first_use[name]) if name in first_use else settlement_cutoff,
+                )
             )
             for name in required
         }
-        initial_rates = {
-            name: (
-                self.inputs._margin_rates(day, name, fill_cutoffs[name])
-                if name in carried
-                else rates[name]
-            )
+        # Validate carry before multipliers. The same fill-time rates apply
+        # whether or not the strategy makes its next decision after settlement.
+        carry_rates = {
+            name: self.inputs._margin_rates(day, name, fill_cutoffs[name])
             for name in required
+            if name in carried
         }
         replay = ReplayDay(
             opportunities=opportunities,
             settlement_price=settlement_prices,
             margin_rates=rates,
             multiplier={
-                name: float(self.inputs._economic_field(day, name, "multiplier", settlement_cutoff))
+                name: float(
+                    self.inputs._economic_field(
+                        day,
+                        name,
+                        "multiplier",
+                        self.inputs._aware(first_use[name])
+                        if name in first_use
+                        else settlement_cutoff,
+                    )
+                )
                 for name in required
             },
             settlement_timestamp=settlement_timestamp,
             bars=list(_bars_of_the_day(self.inputs.bars_by_day.get(day, {})).values()),
             economic_updates=economic_updates,
-            fill_margin_rates=(
-                initial_rates
-                if post_close
-                else {
-                    name: self.inputs._margin_rates(day, name, fill_cutoffs[name])
-                    for name in required
-                }
-            ),
+            fill_margin_rates={
+                name: (
+                    carry_rates[name]
+                    if name in carried
+                    else rates[name]
+                    if post_close
+                    else self.inputs._margin_rates(day, name, fill_cutoffs[name])
+                )
+                for name in required
+            },
             decision_times=opportunity_times if post_close else (),
             post_settlement_margin_rates=post_rates,
         )
@@ -603,19 +686,41 @@ class FuturesDayPlanner(ReplayEvidence):
                 raise WeightStrategyError(f"invalid settlement cutoff or session close for {day}")
             day_bars = self.inputs.bars_by_day.get(day, {})
             empty_universe = snapshot is not None and snapshot.contract is None and not required
-            final_bar = max(
-                (bar.timestamp for bars in day_bars.values() for bar in bars), default=None
-            )
+
+            def physical_close(bar: Bar) -> datetime:
+                row = self.inputs._bar_rows.get((day, bar.timestamp, bar.symbol), {})
+                raw = row.get("physical_close")
+                if raw is None:
+                    return bar.timestamp
+                if not self.inputs.settled_open or bar.execution_point != "valuation":
+                    raise WeightStrategyError(f"invalid physical session close for {day}")
+                actual = self.inputs._local(raw)
+                if actual > bar.timestamp or actual.date() != day:
+                    raise WeightStrategyError(f"invalid physical session close for {day}")
+                return actual
+
+            bars = [bar for values in day_bars.values() for bar in values]
+            final_bar = max((physical_close(bar) for bar in bars), default=None)
             if final_bar != session_end and not (final_bar is None and empty_universe):
                 raise WeightStrategyError(f"incomplete session close bars for {day}")
-            checked_stamps = (
-                {bar.timestamp for bars in day_bars.values() for bar in bars}
-                if post_close
-                else stamps | decision_stamps
-            )
-            if settlement_timestamp.date() != day or any(
-                stamp >= settlement_timestamp for stamp in checked_stamps
-            ):
+            if post_close:
+                invalid_time = any(
+                    bar.timestamp > settlement_timestamp
+                    or (
+                        bar.timestamp == settlement_timestamp
+                        and not (
+                            self.inputs.settled_open
+                            and bar.execution_point == "valuation"
+                            and physical_close(bar) == session_end
+                        )
+                    )
+                    for bar in bars
+                )
+            else:
+                invalid_time = any(
+                    stamp >= settlement_timestamp for stamp in stamps | decision_stamps
+                )
+            if settlement_timestamp.date() != day or invalid_time:
                 raise WeightStrategyError(f"invalid settlement cutoff for {day}")
         elif self.inputs.research:
             settlement_timestamp = datetime.combine(day, time(18))

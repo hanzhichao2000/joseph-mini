@@ -233,3 +233,39 @@ def test_security_day_preserves_skipped_decision_targets_for_result_collection()
     assert plan.suspended == ("NYSE_ARCA.SPY",)
     assert not plan.opportunities
     assert plan.recorded_targets == (("NYSE_ARCA.QQQ", 0.5), ("NYSE_ARCA.SPY", 0.0))
+
+
+def test_incremental_replacement_and_window_expire_unmaterialized_rows():
+    replay, row = replay_and_row()
+    replay._incremental_bars = True
+    first, second = date(2025, 1, 2), date(2025, 1, 3)
+    stamp = datetime(2025, 1, 2, 21, tzinfo=UTC)
+    first_row = dict(row, symbol="CFFEX.IF", timestamp=stamp.isoformat())
+    second_row = dict(first_row, day=second.isoformat(), symbol="CFFEX.IF2")
+    local_stamp = replay._local(stamp)
+    first_key = (first, local_stamp, "CFFEX.IF")
+    replay.load_bars([first_row], {(first, stamp, "CFFEX.IF"): stamp})
+    replay.load_bars([second_row], {(second, stamp, "CFFEX.IF2"): stamp})
+    replacement = dict(second_row, symbol="CFFEX.IF3", close=2.0, high=2.0)
+    third_key = (second, local_stamp, "CFFEX.IF3")
+    indexed = replay.load_bars([replacement], {(second, stamp, "CFFEX.IF3"): stamp})
+    assert set(replay._bar_rows) == {first_key, third_key}
+    assert set(replay._bar_arrivals) == {first_key, third_key}
+    assert not replay.bars
+    replay.retain_bar_window(second, 0, (first, second), indexed)
+    assert set(replay._bar_rows) == {third_key}
+    assert set(replay._bar_arrivals) == {third_key}
+    assert set(replay.bars) == {third_key}
+    assert replay.bars[third_key].close == 2.0
+
+
+def test_nonincremental_load_removes_absent_rows_and_arrivals():
+    replay, row = replay_and_row()
+    day = date(2025, 1, 2)
+    stamp = datetime(2025, 1, 2, 9, tzinfo=UTC)
+    key = (day, stamp, "IF")
+    replay.load_bars([row], {key: stamp})
+    replay.load_bars([])
+    assert not replay._bar_rows
+    assert not replay._bar_arrivals
+    assert not replay._bar_inputs

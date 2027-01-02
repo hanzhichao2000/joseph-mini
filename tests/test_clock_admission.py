@@ -175,6 +175,43 @@ def test_window_clock_admission_coalesces_per_day_streams_for_single_revision(
     ordered.close()
 
 
+@pytest.mark.parametrize("settled", [False, True])
+def test_clock_window_selects_whole_days_in_order_until_first_gap(settled):
+    from joseph_mini import batch
+    from joseph_mini.batch_weight_replay import BatchDayPlanner
+
+    clock = "future-bar"
+    days = (date(2025, 1, 2), date(2025, 1, 6), date(2025, 1, 7))
+    first = {CoverageCell(clock, days[0], product) for product in ("CFFEX.IF", "CFFEX.IH")}
+    missing = CoverageCell(clock, days[1], "CFFEX.IF")
+    later = CoverageCell(clock, days[2], "CFFEX.IF")
+    cells = first | {missing, later}
+    grid = {cell: {datetime.fromisoformat(f"{cell.day}T07:00:00+00:00")} for cell in cells}
+    requests = []
+
+    def select(requested):
+        requests.append(requested)
+        if missing in requested:
+            raise batch.BatchError("missing January 6")
+        return "fixture", PreflightResult((), [], {"revisions": []})
+
+    window = SimpleNamespace(candidates=(), select=select)
+    inputs = batch._WeightInputs({}, {clock: cells}, {}, (), {clock: window})
+    strategy = SimpleNamespace(incremental_clock_request=lambda: (grid, {"close"}))
+    declaration = SimpleNamespace(clock=clock)
+    with pytest.raises(batch.BatchError, match="missing January 6"):
+        if settled:
+            planner = object.__new__(BatchDayPlanner)
+            planner.config = SimpleNamespace(verify_clock_grid=True)
+            planner.strategy, planner.inputs, planner.declaration = strategy, inputs, declaration
+            planner._verified_settled_clock()
+        else:
+            ordered = batch._ordered_weight_days(strategy, declaration, inputs, days, days)
+            assert not requests
+            next(ordered)
+    assert requests == [first, {missing}]
+
+
 def test_admits_complete_grid_and_binds_real_revision(clock_data):
     admitted, grid, _, revision = clock_data
     evidence = _admit_incremental_clock("spot-bar-minute", admitted, grid, {"close"})
@@ -957,3 +994,197 @@ def test_optional_bare_evidence_preserves_decision_and_order(monkeypatch):
         )
     assert result[0] == result[1]
     assert result[1].weights == weights
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["match", "owner", "context", "purpose", "pin", "source", "full", "ordinary", "memory", "gap"],
+)
+def test_planned_clock_window_scopes_only_matching_daily_cutoffs(
+    clock_data, tmp_path, monkeypatch, case
+):
+    import joseph_dal
+    from joseph_dal import verify
+    from joseph_dal.preflight import GapError
+
+    from joseph_mini.batch_config import DalConfig, ManifestConfig
+    from joseph_mini.batch_weight_replay import SelectorPrepareError, _prepare_clock_cutoffs
+
+    # Older DAL releases must continue to admit each day independently.
+    reuse = hasattr(verify, "verification_settings") and case in {"match", "gap"}
+    monkeypatch.setenv("JOSEPH_DAL_PERSONAL_RESEARCH", "1")
+    monkeypatch.setenv("JOSEPH_DAL_FULL_VERIFICATION", "0")
+    admitted, grid, _, _ = clock_data
+    first, last = sorted(grid, key=lambda cell: cell.day)
+    clock = first.capability_id
+    days = (first.day, last.day)
+    dal = DalConfig.model_construct(
+        sources={clock: ["fixture"]},
+        manifest=ManifestConfig(path=tmp_path / "bundle", sha256="a" * 64),
+        research_futures_catalog=True,
+    )
+    state = AdmissionState(SimpleNamespace(dal=dal), {}, tmp_path, None, {})
+    strategy = SimpleNamespace(sessions=days)
+    instance = SimpleNamespace(
+        strategy=strategy,
+        declaration=SimpleNamespace(clock=clock),
+        strategy_cells={clock: set(grid)},
+        daily_clock=False,
+        settings=SimpleNamespace(timing="next_open"),
+        security=None,
+    )
+    requests = []
+
+    def admit(request):
+        cells = frozenset(request.demands[clock])
+        requests.append(cells)
+        if missing := cells - grid.keys():
+            raise GapError(missing)
+        window = AdmittedWindow(
+            clock,
+            cells,
+            (AdmittedCandidate("fixture", admitted),),
+            "memory" if case == "memory" and len(requests) == 1 else "revision",
+            context=request.context,
+        )
+        return SimpleNamespace(windows={clock: window}, window=lambda cap: window)
+
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", admit)
+    state.admit_cached(
+        clock,
+        grid,
+        work_dir=tmp_path,
+        context=state.bar_context(grid, days),
+        strategy_clock=None if case == "purpose" else ("plan", id(strategy)),
+    )
+    if case == "owner":
+        instance.strategy = SimpleNamespace(sessions=days)
+    if case == "context":
+        strategy.warmup_dates = (date(2024, 12, 31),)
+    if case == "pin":
+        dal.manifest = ManifestConfig(path=tmp_path / "other", sha256="b" * 64)
+    if case == "source":
+        dal.sources[clock].insert(0, "other")
+    if case == "full":
+        monkeypatch.setenv("JOSEPH_DAL_FULL_VERIFICATION", "1")
+    if case == "ordinary":
+        monkeypatch.setenv("JOSEPH_DAL_PERSONAL_RESEARCH", "0")
+    if reuse:
+        from joseph_mini import batch
+
+        read = batch._merged_events
+
+        def first_only(capability, result, cells):
+            assert result.revisions[0].scope == cells
+            yield from read(capability, result, cells)
+            pytest.fail("cutoff read past the first clock event")
+
+        monkeypatch.setattr(batch, "_merged_events", first_only)
+    if case == "gap":
+        missing = CoverageCell(clock, last.day, "missing", 5)
+        instance.strategy_cells[clock].add(missing)
+        with pytest.raises(SelectorPrepareError, match=f"missing on {last.day}"):
+            _prepare_clock_cutoffs([instance], state, work_dir=tmp_path, cache=None)
+        assert requests == [set(grid), *([] if reuse else [{first}]), {last, missing}]
+        return
+
+    cutoffs = _prepare_clock_cutoffs([instance], state, work_dir=tmp_path, cache=None)
+    assert cutoffs == {0: {cell.day: min(stamps) for cell, stamps in grid.items()}}
+    assert requests == ([set(grid)] if reuse else [set(grid), {first}, {last}])
+    assert len(state.admitted_results) == len(requests)
+
+
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("complete", None),
+        ("duplicate", "duplicate"),
+        ("unlisted", "unexpected"),
+        ("wrong-product", "identity"),
+        ("wrong-subject", "unexpected"),
+        ("wrong-day", "unexpected"),
+        ("missing-contract", "incomplete"),
+        ("missing-clock", "incomplete"),
+        ("empty", "empty clock"),
+        ("late", "late"),
+        ("late-symbol", "late"),
+        ("late-field", "late"),
+        ("ordinary", "duplicate"),
+        ("minute", "duplicate"),
+    ],
+)
+def test_bound_daily_product_clock(monkeypatch, case, error):
+    from joseph_mini import _clock_admission
+
+    day = date(2025, 1, 2)
+    stamp = datetime.fromisoformat("2025-01-02T07:00:00+00:00")
+    minute = case == "minute"
+    capability = "future-bar-minute" if minute else "future-bar"
+    product = "CFFEX.IF"
+    cell = CoverageCell(capability, day, product, 5 if minute else None)
+    contracts = ("CFFEX.IF2502", "CFFEX.IF2503")
+    physical = frozenset(
+        CoverageCell(capability, day, symbol, cell.interval) for symbol in contracts
+    )
+    record = SimpleNamespace(source="fixture", revision_id="rev", content_digest="digest")
+    provider = SimpleNamespace()
+    revision = ScopedRevision(SimpleNamespace(record=record), frozenset({cell}), provider)
+    admitted = PreflightResult((revision,), [], {"revisions": []})
+    grid = {cell: {stamp}}
+    rows = [
+        {
+            "day": day,
+            "subject": product,
+            "product": product,
+            "symbol": symbol,
+            "timestamp": stamp,
+            "known_at": stamp,
+            "close": 1.0,
+        }
+        for symbol in contracts
+    ]
+    late = "2025-01-02T08:00:00Z"
+    if case == "duplicate":
+        rows.append(dict(rows[0], close=2.0))
+    elif case == "missing-contract":
+        rows.pop()
+    elif case == "missing-clock":
+        grid[cell].add(datetime.fromisoformat(late))
+    elif case == "empty":
+        provider.covered_empty = lambda revision: frozenset({cell})
+        rows.clear()
+    else:
+        rows[-1].update(
+            {
+                "unlisted": {"symbol": "CFFEX.IF2506"},
+                "wrong-product": {"product": "CFFEX.IH"},
+                "wrong-subject": {"subject": "CFFEX.IH"},
+                "wrong-day": {"day": "2025-01-03"},
+                "late": {"known_at": late},
+                "late-symbol": {"field_known_at": {"symbol": late}},
+                "late-field": {"field_known_at": {"close": late}},
+            }.get(case, {})
+        )
+    monkeypatch.setattr(
+        _clock_admission, "_merged_events", lambda *args: ((stamp, row) for row in rows)
+    )
+
+    def scan():
+        return _admit_incremental_clock(
+            capability,
+            admitted,
+            grid,
+            {"close"},
+            keep_history=True,
+            daily_members={} if case == "ordinary" else {cell: physical},
+        )
+
+    if error:
+        with pytest.raises(ValueError, match=error):
+            scan()
+        return
+    proof = scan()
+    assert proof.grid == {(cell, stamp)}
+    assert proof.history.timestamps == (stamp, stamp)
+    view = proof.history.view(capability, stamp, 0, 2, day)
+    assert [row["symbol"] for row in view.rows(capability)] == list(contracts)

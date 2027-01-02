@@ -1,4 +1,3 @@
-import re
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -34,10 +33,13 @@ from joseph_mini.oms.protocols import (
     LogicalOrderSummary,
     OrderOwner,
     PhysicalRefusal,
-    PlanningState,
-    PlanningTrigger,
-    PlanResult,
     RemainderRecord,
+)
+from joseph_mini.trading._settled import (
+    _account_snapshot,
+    _opening_terms,
+    _SettledDecision,
+    _uses_gross_margin,
 )
 from joseph_mini.trading.accounting import FuturesFillAccounting
 from joseph_mini.trading.batch_account import MiniBatchAccountView
@@ -51,6 +53,7 @@ from joseph_mini.trading.day_context import (
     opening_margin,
 )
 from joseph_mini.trading.economics import AccountMarginBasis, account_collateral_margin
+from joseph_mini.trading.execution_capability import _ExecutionPlanningPort
 from joseph_mini.trading.frozen_fees import FrozenFeeBinding
 from joseph_mini.trading.gateway_feed import GatewayFeed
 from joseph_mini.trading.intraday_driver import (
@@ -121,95 +124,6 @@ class ExpiryExitError(ValueError):
 
 class CostInputs(Protocol):
     def cost(self, symbol: str, trading_day: date, at: datetime) -> CostRecord: ...
-
-
-class _ExecutionPlanningPort:
-    features: tuple[str, ...] = ("single-physical",)
-    owner_needs: tuple[str, ...] = ()
-
-    def __init__(self, execution: Any) -> None:
-        self._execution = execution
-        self.algo_id = getattr(execution, "algo_id", "immediate")
-        self.features = getattr(execution, "features", ("single-physical",))
-        self.owner_needs = getattr(execution, "owner_needs", ())
-        self._views: Mapping[datetime, joseph_exec.AsOfView] = {}
-        self.orders: dict[str, PhysicalOrder] = {}
-
-    def set_views(self, views: Mapping[datetime, joseph_exec.AsOfView]) -> None:
-        self._views = dict(views)
-
-    def plan(
-        self,
-        order: LogicalOrder,
-        *,
-        trigger: PlanningTrigger,
-        at: datetime,
-        state: PlanningState | None = None,
-        remainder: float | None = None,
-    ) -> PlanResult:
-        command = OrderCommand.model_validate(order.model_dump(exclude={"decision_id", "leg"}))
-        planned = joseph_exec.PlannedOrder(command, order.decision_id, order.leg)
-        view = self._views.get(order.as_of if trigger == "decision" else at)
-        batch_plan = getattr(self._execution, "plan_batch", None)
-        if batch_plan is not None and "split" in self.features:
-            from dataclasses import asdict
-
-            if trigger == "decision":
-                batch = batch_plan(planned, data=view)
-            else:
-                if state is None:
-                    raise ValueError("later planning requires state")
-                later_state = joseph_exec.LaterCallState(
-                    state.logical_order_id,
-                    state.requested_quantity,
-                    state.filled_quantity,
-                    state.remaining_quantity,
-                    state.in_flight_orders,
-                    state.admitted_reports,
-                    remainder,
-                )
-                batch = self._execution.plan_later(
-                    planned, state=later_state, trigger=trigger, clock=at, data=view
-                )
-            result = PlanResult(
-                tuple(PhysicalOrder.model_validate(asdict(child)) for child in batch.children),
-                batch.next_wakeup,
-            )
-            self.orders.update((child.order_id, child) for child in result.orders)
-            return result
-        plan = getattr(self._execution, "plan", None)
-        if plan is None:
-            commands: list[OrderCommand] = []
-            self._execution.execute(planned, data=view, submit=commands.append)
-            fields = (
-                "order_id",
-                "symbol",
-                "side",
-                "offset",
-                "type",
-                "quantity",
-                "price",
-                "as_of",
-                "after",
-            )
-            if len(commands) != 1 or any(
-                getattr(commands[0], field) != getattr(command, field) for field in fields
-            ):
-                raise joseph_exec.ExecutionRefused(
-                    "legacy execution must emit one unchanged command"
-                )
-            children = [
-                PhysicalOrder.model_validate({**c.model_dump(), "logical_order_id": order.order_id})
-                for c in commands
-            ]
-        else:
-            from dataclasses import asdict
-
-            children = [
-                PhysicalOrder.model_validate(asdict(child)) for child in plan(planned, data=view)
-            ]
-        self.orders.update((child.order_id, child) for child in children)
-        return PlanResult(tuple(children))
 
 
 @dataclass(frozen=True, slots=True)
@@ -487,7 +401,7 @@ def replay_day(
     ):
         raise ValueError("invalid economics")
     basis: AccountMarginBasis = "cffex_index_larger_side"
-    if any(re.fullmatch(r"CFFEX\.(?:IF|IH|IC|IM)[0-9]{4}", symbol) is None for symbol in symbols):
+    if _uses_gross_margin(symbols):
         if not _integer_lots and not (
             _intraday_driver is not None and _gateway._host_constructed_checked
         ):
@@ -972,6 +886,9 @@ def replay_day(
             else:
                 at = next(iter(row[1][3].values())).timestamp
             decisions.setdefault(at, []).append(row)
+        if isinstance(_on_settled, _SettledDecision):
+            assert _decision_times is not None
+            decisions.setdefault(_decision_times[0], [])
         arriving: dict[datetime, dict[tuple[str, datetime], Bar]] = {}
         for mapping in _bars or ():
             for bar in mapping.values():
@@ -1110,7 +1027,7 @@ def replay_day(
             if _decision_times is not None and batch_stamp == settlement_timestamp:
                 yield "settle"
             batch = decisions.get(batch_stamp)
-            if not batch:
+            if batch is None:
                 if _gateway._risk_owner is not None:
                     yield _ClockEnd(batch_stamp)
                 continue
@@ -1135,41 +1052,43 @@ def replay_day(
                     for fill in new_fills
                 )
             if _on_settled is not None:
-                working = getattr(owner, "working_orders", None)
-                cancellations = getattr(owner, "pending_cancellations", None)
-                margins = getattr(owner, "margin_state", None)
-                available = getattr(owner, "settled_available_funds", None)
-                if (
-                    settled_equity is None
-                    or not callable(working)
-                    or not callable(cancellations)
-                    or not callable(margins)
-                    or not callable(available)
-                ):
-                    raise ValueError("settled feedback requires a settled reference account")
-                held = positions.get_all_positions()
-                occupied = account_collateral_margin(held, margin_basis=basis)
-                _, _, _, long_reserved, short_reserved = margins(marked=False)
-                total = max(occupied, context.collateral(long_reserved, short_reserved))
+                if isinstance(_on_settled, _SettledDecision):
+                    # Terms may become visible between settlement and the decision.
+                    _opening_terms(
+                        context,
+                        owner,
+                        fill_rates,
+                        _admission_day,
+                        _post_settlement_rates,
+                        _remaining_margin_rate,
+                    )
+                    for valuation in _on_settled.marks:
+                        latest[valuation.symbol] = valuation
                 _on_settled(
-                    SettledAccount(
-                        trading_date,
+                    _account_snapshot(
+                        context,
+                        owner,
                         batch_stamp,
                         settlement_timestamp,
-                        tuple(
-                            SettledPosition(p.symbol, p.direction, p.quantity, p.margin)
-                            for p in held
-                        ),
-                        working(),
-                        cancellations(),
-                        observed_fills,
-                        basis,
-                        occupied,
-                        total - occupied,
-                        available(batch_stamp),
                         settled_equity,
+                        observed_fills,
+                        check_funds=isinstance(_on_settled, _SettledDecision),
                     )
                 )
+            if isinstance(_on_settled, _SettledDecision):
+                plan = _on_settled.plan
+                assert plan is not None
+                symbols.update(
+                    _on_settled.admit(context, owner, fill_rates, batch_stamp, settlement_timestamp)
+                )
+                # The result keeps the settlement basis; admission uses context.margin_basis.
+                final_multipliers.update(plan.multiplier)
+                opportunities = plan.opportunities
+                batch = list(enumerate(opportunities))
+                if not batch:
+                    if _gateway._risk_owner is not None:
+                        yield _ClockEnd(batch_stamp)
+                    continue
             if _on_opportunity is not None:
                 holdings = {p.symbol: p for p in owner.snapshot().positions}
                 adjusted = []
@@ -1310,6 +1229,9 @@ def replay_day(
                     *,
                     marks: Mapping[str, float] = marks,
                     at: datetime = batch_stamp,
+                    opportunities: Sequence[
+                        tuple[str, float, set[str], Mapping[str, Bar]]
+                    ] = opportunities,
                 ) -> list[tuple[int, str, float, set[str], Mapping[str, Bar]]]:
                     results = owner.admit_weight_targets(tuple(batch), marks=marks, at=at)
                     if not isinstance(results, tuple) or len(results) != len(batch):
@@ -1939,24 +1861,15 @@ def replay_day(
                     positions.get_all_positions(), margin_basis=basis
                 ):
                     raise ValueError("settlement would create an account deficit")
-                if _admission_day is not None and _decision_times:
-                    context.admission_day = _admission_day
-                if _post_settlement_rates is not None:
-                    fill_rates.update(_post_settlement_rates)
-                if _remaining_margin_rate is not None:
-                    remaining = {p.symbol for p in positions.get_all_positions()}
-                    open_symbols = getattr(owner, "open_symbols", None)
-                    if not callable(open_symbols):
-                        raise ValueError("opening admission requires outstanding order symbols")
-                    remaining.update(open_symbols())
-                    context.admission_symbols = frozenset(remaining).union(
-                        _post_settlement_rates or {}
+                if not isinstance(_on_settled, _SettledDecision):
+                    _opening_terms(
+                        context,
+                        owner,
+                        fill_rates,
+                        _admission_day if _decision_times else None,
+                        _post_settlement_rates,
+                        _remaining_margin_rate,
                     )
-                    for symbol in sorted(remaining.difference(_post_settlement_rates or {})):
-                        rate = _remaining_margin_rate(symbol)
-                        if any(not isfinite(v) or not 0 < v <= 1 for v in margin_rate_values(rate)):
-                            raise ValueError(f"invalid remaining margin rate for {symbol}")
-                        fill_rates[symbol] = rate
                 continue
             if isinstance(event, _Wake):
                 # Children placed at the wake-up reach the gateway with the first bar that
@@ -2532,6 +2445,21 @@ class TradingDayEngine:
             not next_open or post_settlement_decision_times is None or admission_day <= trading_date
         ):
             raise ValueError("opening admission requires a later trading day")
+        dynamic = isinstance(on_settled, _SettledDecision)
+        if dynamic and (
+            opportunities
+            or post_settlement_decision_times is None
+            or len(post_settlement_decision_times) != 1
+            or finalize
+            or admission_day is None
+            or remaining_margin_rate is None
+            or not self._integer_lots
+            or resize_target is not None
+            or post_settlement_resize_target is not None
+            or sizer is not None
+            or submissions is not None
+        ):
+            raise ValueError("invalid deferred settled decision")
         if on_settled is not None and (
             not next_open
             or post_settlement_decision_times is None
@@ -2544,7 +2472,7 @@ class TradingDayEngine:
             or funded
             or decision_bars_to_feed
             or on_opportunity is not None
-            or len(post_settlement_decision_times) != len(opportunities)
+            or (len(post_settlement_decision_times) != len(opportunities) and not dynamic)
             or any(
                 stamp.date() != trading_date or stamp < settlement_timestamp
                 for stamp in post_settlement_decision_times
@@ -2841,7 +2769,11 @@ class TradingDayEngine:
                 or (bool(held_before) and self._feed.pushed > pushed_before)
                 or (self._external_owner and owner_touched[0])
             )
-            self._failed = self._failed or reached_gateway
+            self._failed = (
+                self._failed
+                or reached_gateway
+                or (isinstance(on_settled, _SettledDecision) and on_settled.started)
+            )
             try:
                 self._owner.restore(owner_before)
             except BaseException as restore_error:
@@ -2864,6 +2796,20 @@ class TradingDayEngine:
         self._funded = funded
         if funded and sizer is not None:
             self._funded_snapshot = snapshot[0]
+        if isinstance(on_settled, _SettledDecision):
+            assert on_settled.plan is not None
+            dynamic_plan = on_settled.plan
+            day_symbols.update(
+                key
+                for _, _, managed, bars in dynamic_plan.opportunities
+                for key in managed | set(bars)
+            )
+            if isinstance(self._multiplier, dict):
+                self._multiplier.update(dynamic_plan.multiplier)
+            if isinstance(self._margin_rate, dict):
+                self._margin_rate.update(
+                    dynamic_plan.fill_margin_rates or dynamic_plan.margin_rates
+                )
         self._symbols.update(day_symbols)
         self._ledger, self._positions = ledger, positions
         self._fill_history = fill_history

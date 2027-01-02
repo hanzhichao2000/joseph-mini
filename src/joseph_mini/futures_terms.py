@@ -63,6 +63,33 @@ def _known_at(rows: tuple[Row, Row], fields: dict[str, Any]) -> datetime:
     return max(clocks)
 
 
+def _assumed_terms(row: Row, cutoff: datetime) -> Row:
+    """Validate recorded clocks before projecting only the effective schedule for pricing."""
+
+    def clock(value: Any) -> datetime:
+        stamp = datetime.fromisoformat(value) if isinstance(value, str) else value
+        if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+            raise ValueError("invalid execution terms clock")
+        return stamp
+
+    available = row.get("availability", {})
+    recorded = row.get("field_known_at", {})
+    if not isinstance(available, Mapping) or not isinstance(recorded, Mapping):
+        raise TypeError("invalid execution terms field clocks")
+    for key in available.keys() & recorded.keys():
+        if clock(available[key]) != clock(recorded[key]):
+            raise ValueError(f"contradictory execution terms clocks for {key}")
+    projected = dict(row)
+    if row.get("known_at") is not None and clock(row["known_at"]) > cutoff:
+        projected["known_at"] = cutoff
+    for label, mapping in (("availability", available), ("field_known_at", recorded)):
+        if mapping:
+            projected[label] = {
+                key: cutoff if clock(value) > cutoff else value for key, value in mapping.items()
+            }
+    return projected
+
+
 class FuturesTerms:
     """Resolve each held or selected contract against its own session's admitted rows."""
 
@@ -90,6 +117,12 @@ class FuturesTerms:
         self._catalog = _index(catalog_rows)
         self._terms = _index(terms_rows)
         self._member_proofs: dict[tuple[date, str], Any] = {}
+        self._research_terms_clock = False
+        self._research_warnings: list[dict[str, Any]] = []
+
+    def _bind_research_terms(self, warnings: list[dict[str, Any]]) -> None:
+        self._research_terms_clock = True
+        self._research_warnings = warnings
 
     def bind_opening_cutoffs(self, openings: Mapping[tuple[date, str], datetime]) -> None:
         for key, stamp in openings.items():
@@ -104,7 +137,10 @@ class FuturesTerms:
         if opening is not None:
             cutoff = min(cutoff, opening)
         catalogs = self._catalog.get((day, symbol), [])
-        terms = self._terms.get((day, symbol), [])
+        original_terms = self._terms.get((day, symbol), [])
+        terms = original_terms
+        if self._research_terms_clock:
+            terms = [_assumed_terms(row, cutoff) for row in original_terms]
         kwargs = {"symbol": symbol, "day": day, "cutoff": cutoff, "account": self._account}
         proof = self._member_proofs.get((day, symbol))
         if proof is not None:
@@ -116,7 +152,7 @@ class FuturesTerms:
         # DAL returns the values only. Identify the same unique pair for its original
         # availability clocks when later revisions are present.
         for catalog in catalogs:
-            for term in terms:
+            for index, term in enumerate(terms):
                 if len(catalogs) > 1 or len(terms) > 1:
                     try:
                         if proof is not None:
@@ -125,7 +161,35 @@ class FuturesTerms:
                             self._lookup([catalog], [term], **kwargs)
                     except ValueError:
                         continue
-                return fields, _known_at((catalog, term), fields)
+                original = original_terms[index]
+                adjusted = original != term
+                known_at = _known_at((catalog, original), fields)
+                if adjusted:
+                    original_clock = original.get("known_at")
+                    warning = {
+                        "code": "research_execution_terms_clock_assumed",
+                        "symbol": symbol,
+                        "day": day.isoformat(),
+                        "assumed_cutoff": cutoff.isoformat(),
+                        "original_known_at": known_at.isoformat(),
+                        "original_terms_known_at": (
+                            original_clock.isoformat()
+                            if isinstance(original_clock, datetime)
+                            else original_clock
+                        ),
+                        "original_field_clocks": {
+                            name: value.isoformat() if isinstance(value, datetime) else value
+                            for name, value in (original.get("field_known_at") or {}).items()
+                        },
+                        "original_availability": {
+                            name: value.isoformat() if isinstance(value, datetime) else value
+                            for name, value in (original.get("availability") or {}).items()
+                        },
+                        "assumption": "historical execution terms available at decision or opening",
+                    }
+                    if warning not in self._research_warnings:
+                        self._research_warnings.append(warning)
+                return fields, min(known_at, cutoff) if adjusted else known_at
         raise ValueError(f"no eligible trading inputs for {symbol} on {day}")
 
     def validate(self, day: date, symbol: str, cutoff: datetime) -> dict[str, Any]:
