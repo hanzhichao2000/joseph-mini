@@ -30,7 +30,7 @@ from joseph_dal import (
     is_selector,
 )
 from joseph_dal.exceptions import DalHostError
-from joseph_dal.manifest_replay import load_bundle_plan
+from joseph_dal.manifest_replay import BundleManifestPlan, load_bundle_plan
 from joseph_dal.preflight import GapError, PreflightResult
 from joseph_dal.streaming import ScopedRevision
 
@@ -616,8 +616,7 @@ class AdmissionState:
             **member_options,
         )
 
-    def bundle_start(self, capability: str, work_dir: Path) -> date | None:
-        """Read the authenticated lower bound without assuming contiguous coverage."""
+    def _bundle_plan(self, work_dir: Path, label: str) -> BundleManifestPlan:
         request = self._request(
             {},
             work_dir,
@@ -631,10 +630,27 @@ class AdmissionState:
         sources = {cap: tuple(ids) for cap, ids in self.config.dal.sources.items()}
         try:
             registry = joseph_dal.default_capability_registry(declared=self.declared)
-            plan = load_bundle_plan(request, registry, sources)
+            return load_bundle_plan(request, registry, sources)
         except Exception as exc:
-            raise BatchError(f"data access failed for {capability}: {_safe_message(exc)}") from exc
-        role = plan.roles.get(capability)
+            raise BatchError(f"data access failed for {label}: {_safe_message(exc)}") from exc
+
+    def bundle_disallows_cache(self) -> bool:
+        """Check the archive policy only against roles in a verified fixed bundle."""
+        if self.config.dal.manifest is None:
+            return False
+        archive_sources = {
+            cap
+            for cap in self.config.dal.sources
+            if getattr(self._descriptor(cap).policy, "exact_archive_replay", False)
+        }
+        if not archive_sources:
+            return False
+        plan = self._bundle_plan(self.base_dir, "manifest bundle")
+        return not archive_sources.isdisjoint(plan.roles)
+
+    def bundle_start(self, capability: str, work_dir: Path) -> date | None:
+        """Read the authenticated lower bound without assuming contiguous coverage."""
+        role = self._bundle_plan(work_dir, capability).roles.get(capability)
         if role is None:
             return None
         return min((cell.day for cell in role.covered if cell.day is not None), default=None)

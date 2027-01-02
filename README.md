@@ -260,6 +260,8 @@ field gap, triggers a re-query or rewrites row markers.
 
 The command exits 0 when every applicable stage completed or
 only deferred stages remain, and non-zero when a stage failed or is unresolved.
+A fixed archive bundle that fails verification during cache selection produces
+the same JSON failure report and exits 1.
 Uncached-provider refusal and usage errors exit non-zero with a diagnostic on
 standard error instead.
 
@@ -499,6 +501,27 @@ and all fills observed so far that trading day across symbols. Simultaneous
 opportunities share the same account snapshot before new orders. A day without
 opportunities has no callback. The plugin still receives the full input window
 in `prepare(events)` and must keep its plan and retained data causal.
+
+For pinned BTCUSDT and ETHUSDT spot-minute research, a compatible API and DAL
+installation can deliver `crypto-spot-bar-minute` rows through the same direct
+strategy `demands` and `prepare` interface. Use one-minute, product-qualified
+coverage cells with `dal.revisions` and independent `dal.expected_records`.
+Decode the admitted row with DAL, apply the strategy's availability checks and
+pass the resulting archived `SpotClosedMinute` to `Bar.from_spot_minute(record)`.
+The bar carries the qualified instrument, UTC open, exclusive minute end and
+the open's UTC date. A minute ending at midnight belongs to the preceding day.
+Keep the original record and its provenance for research evidence. The bar's
+timestamp measures completion, and the source's first-known clocks stay on the
+record.
+
+Use these bars as decision observations in `ReplayDay.opportunities`, in timestamp
+order. Each observation must complete after the previous replay day's settlement
+and at or before its own day's settlement. A flat target produces an allocation
+trace with reason `spot observation only`. A nonzero target fails the batch with
+an explicit spot execution error. Spot
+observations cannot be used as gateway execution bars. Traceable flat decisions
+cover strategy consumption only, with no spot order, fill or cash-account
+execution semantics.
 
 On callback failure Mini preserves the prior settled account state and publishes
 no partial batch. Restart with a fresh engine and strategy. Mini cannot undo
@@ -1663,7 +1686,9 @@ activated Universe filter is also supported.
 
 `dal.manifest` references one local JSON bundle of fixed roles keyed by
 canonical capability ID, authenticated by the independently configured
-`sha256` of its file bytes. Each role holds either snapshot `root`/`pin`/`scope`
+`sha256` of its file bytes. When Batch loads a YAML or JSON configuration file,
+it resolves a relative `dal.manifest.path` from that file's directory and uses
+the resolved path for validation and admission. Each role holds either snapshot `root`/`pin`/`scope`
 or receipt `revisions` references (`root`, `revision_id`, `content_digest` and
 `scope`), never both. Build and write bundles with DAL's manifest helpers; Batch
 never rewrites or trusts a bundle's own digest claims.
@@ -1696,6 +1721,11 @@ request demands one capability. DAL independently verifies file digests, role
 pins and role scope, and refuses demands outside role scope. Mini never narrows
 requests by provider name or storage type. The removed `lake_snapshots` key is
 not accepted and fails extra-field configuration validation.
+
+Leave `dal.cache_dir` unset for a bundle containing a fixed archive role.
+Batch verifies the bundle with DAL before omitting the default cache for
+that bundle. DAL rejects an explicitly configured cache for it.
+Other bundles use Batch's normal cache settings.
 
 For catalog and terms, Batch submits catalog product cells and day-only terms
 cells in one group with `catalog_products` and no explicit contract binding, so

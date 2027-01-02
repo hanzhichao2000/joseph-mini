@@ -71,7 +71,14 @@ from joseph_mini.trading.position import (
 from joseph_mini.trading.session_clock import PhysicalSession, blocks_target
 from joseph_mini.trading.settlement import settle_day
 from joseph_mini.trading.sizing import PositionSizer
-from joseph_mini.trading.target_execution import plan_target_execution, plan_target_legs
+from joseph_mini.trading.target_execution import (
+    UnsupportedSpotExecutionError,
+    execution_bars,
+    is_spot_observation,
+    plan_target_execution,
+    plan_target_legs,
+    validate_spot_opportunity,
+)
 
 __all__ = [
     "AllocationRequest",
@@ -446,7 +453,9 @@ def replay_day(
     symbols = {order.symbol for order, _ in events}
     symbols.update(_intraday_symbols)
     if _target is not None:
-        symbols.update(symbol for _, _, _, bars in _target[0] for symbol in bars)
+        symbols.update(
+            bar.symbol for _, _, _, bars in _target[0] for bar in execution_bars(bars.values())
+        )
     if _positions is not None:
         symbols.update(position.symbol for position in _positions.get_all_positions())
     if _owner is not None:
@@ -517,6 +526,8 @@ def replay_day(
             raise ValueError("invalid settlement margin rate")
     for mapping in _bars or ():
         for bar in mapping.values():
+            if is_spot_observation(bar):
+                raise UnsupportedSpotExecutionError("spot minutes cannot be execution bars")
             if bar.trading_date != trading_date or bar.timestamp > settlement_timestamp:
                 raise ValueError(
                     "contract bars must belong to the trading day and precede settlement"
@@ -1022,7 +1033,7 @@ def replay_day(
             multipliers.update(updates.get(batch_stamp, {}))
             moment = arriving.get(batch_stamp, {})
             for _, (_, _, _, opportunity) in decisions.get(batch_stamp, ()):
-                for bar in opportunity.values():
+                for bar in execution_bars(opportunity.values()):
                     if _arrivals is None and (
                         bar.timestamp == batch_stamp
                         or (_decision_times is not None and bar.timestamp <= batch_stamp)
@@ -1197,6 +1208,18 @@ def replay_day(
                         raise ValueError("intraday target quantity must be finite")
                     adjusted.append((index, (symbol, float(target), managed, opportunity)))
                 batch = adjusted
+            executable = []
+            for index, (symbol, quantity, managed, opportunity) in batch:
+                if is_spot_observation(opportunity.get(symbol)):
+                    if quantity != 0:
+                        raise UnsupportedSpotExecutionError.for_target(symbol, quantity)
+                    allocations.append(
+                        AllocationRequest(index, symbol, quantity, None, "spot observation only")
+                    )
+                else:
+                    executable.append((index, (symbol, quantity, managed, opportunity)))
+            if not (batch := executable):
+                continue
             admitted: list[tuple[int, str, float, set[str], Mapping[str, Bar]]] = []
             increases: list[WeightTarget] = []
             if _session_admission and blocks_target(batch_stamp, _session_windows):
@@ -2566,6 +2589,8 @@ class TradingDayEngine:
         ):
             raise ValueError("invalid post-settlement margin rates")
         events: list[tuple[Order, Bar]] = []
+        opportunity_times: list[datetime] = []
+        has_spot_observations = False
         for target_symbol, quantity, managed, opportunity in opportunities:
             plan_target_execution(
                 symbol=target_symbol,
@@ -2578,6 +2603,17 @@ class TradingDayEngine:
             timestamps = {bar.timestamp for bar in opportunity.values()}
             if len(timestamps) != 1:
                 raise ValueError("opportunity bars must have the same timestamp")
+            opportunity_times.append(next(iter(timestamps)))
+            if validate_spot_opportunity(opportunity, managed, trading_date, settlement_timestamp):
+                has_spot_observations = True
+                if on_opportunity is None and quantity != 0:
+                    raise UnsupportedSpotExecutionError.for_target(target_symbol, quantity)
+                if funded or any(
+                    hook is not None
+                    for hook in (sizer, resize_target, post_settlement_resize_target)
+                ):
+                    raise UnsupportedSpotExecutionError("unsupported spot sizing or funding")
+                continue
             for key, bar in opportunity.items():
                 if key != bar.symbol:
                     raise ValueError("bar symbol mismatch")
@@ -2599,9 +2635,13 @@ class TradingDayEngine:
             events.sort(key=lambda event: event[1].timestamp)
         if self._date is not None and trading_date <= self._date:
             raise ValueError("trading dates must increase")
+        day_start = min(opportunity_times, default=settlement_timestamp)
         if self._settlement_timestamp is not None:
             try:
-                starts = [events[0][1].timestamp] if events else []
+                # Spot observations skip event-order validation, so check the earliest clock.
+                starts = [day_start]
+                if not has_spot_observations and submissions is None:
+                    starts = opportunity_times[:1]
                 if self._strict_session_order:
                     starts.extend(
                         bar.timestamp for group in contract_bars or () for bar in group.values()
@@ -2611,9 +2651,14 @@ class TradingDayEngine:
                     raise ValueError("day must follow previous settlement")
             except TypeError as exc:
                 raise ValueError("incompatible timestamps") from exc
+        if (
+            has_spot_observations
+            and submissions is None
+            and opportunity_times != sorted(opportunity_times)
+        ):
+            raise ValueError("events must be ordered before settlement")
         if not isfinite(portfolio_transfer):
             raise ValueError("invalid portfolio transfer")
-        day_start = min((bar.timestamp for _, bar in events), default=settlement_timestamp)
         funding_at = funding_timestamp if funding_timestamp is not None else day_start
         if self._ledger is None or portfolio_transfer:
             pending = self.unfinished_contracts

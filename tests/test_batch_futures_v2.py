@@ -2,6 +2,7 @@
 
 import json
 from datetime import date, datetime
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -826,34 +827,206 @@ def test_manifest_request_keeps_all_role_sources_and_strict_local(tmp_path):
 
 
 @pytest.mark.parametrize("encode", [yaml.safe_dump, json.dumps])
-def test_manifest_reference(tmp_path, monkeypatch, encode):
-    path = env_builder(tmp_path, monkeypatch)(rows())
-    doc = yaml.safe_load(path.read_text())
-    doc["dal"]["sources"] = {BAR: doc["dal"]["sources"][BAR]}
-    ref = {"path": "bundle.json", "sha256": "aB" * 32}
+@pytest.mark.parametrize("cache", [False, True], ids=["no-cache", "cache"])
+def test_manifest_reference(tmp_path, monkeypatch, capsys, encode, cache):
+    import joseph_dal
+
+    from joseph_mini.batch_cli import main
+    from joseph_mini.batch_config import validate_batch_config
+    from joseph_mini.batch_results import read_results
+
+    monkeypatch.setattr(weight_stub.WeightStub, "decision_timing", "next_open")
+    seed, bundle, _ = configure_bundle(tmp_path, monkeypatch)
+    doc = yaml.safe_load(seed.read_text())
+    doc.update(start="2025-01-02", end="2025-01-03")
+    path = tmp_path / ("relative.json" if encode is json.dumps else "relative.yaml")
+    ref = {"path": bundle.path.name, "sha256": bundle.sha256.upper()}
     doc["dal"]["manifest"] = ref
+    if cache:
+        expected_cache = tmp_path / "cache"
+        doc["dal"]["cache_dir"] = str(expected_cache)
+    else:
+        cache_home = tmp_path / "default-cache-home"
+        monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+        expected_cache = cache_home / "joseph-dal"
+        assert validate_batch_config(doc).dal.manifest.path == Path(ref["path"])
     path.write_text(encode(doc))
-    config = load_config(path, start="2025-01-02", end="2025-01-03")
-    assert config.dal.manifest.path == Path(ref["path"])
+    elsewhere = tmp_path / "other-cwd"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    config = load_config(Path("..") / path.name, start="2025-01-02", end="2025-01-03")
+    assert config.dal.manifest.path.resolve() == bundle.path
+    assert config.dal.manifest.path.is_absolute()
     assert config.dal.manifest.sha256 == ref["sha256"]
+
+    requests = []
+    admit = joseph_dal.admit_capabilities
+
+    def record_bundle_request(request):
+        if request.manifest is not None:
+            requests.append(request)
+        return admit(request)
+
+    monkeypatch.setattr(joseph_dal, "admit_capabilities", record_bundle_request)
+    cli = ["batch", "--no-progress", "--path-config", f"../{path.name}"]
+    output = tmp_path / "relative-replay"
+    capsys.readouterr()
+    assert main([*cli, "--prepare-only"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "prepared"
+    prepare_requests = tuple(requests)
+    requests.clear()
+    assert main([*cli, "--dir-output", str(output)]) == 0
+    for stage_requests in (prepare_requests, requests):
+        assert stage_requests
+        for req in stage_requests:
+            assert req.manifest.path == config.dal.manifest.path
+            assert req.manifest.sha256 == ref["sha256"]
+            assert req.read_policy == "strict_local"
+            assert req.cache_dir == expected_cache
+    replayed = ledger(read_results(output))
+    assert replayed["fills"] and replayed["positions"]
+
+    for invalid, error in (
+        ({**ref, "path": "missing-bundle.json"}, "manifest file unreadable"),
+        ({**ref, "sha256": "0" * 64}, "manifest file sha256 mismatch"),
+    ):
+        doc["dal"]["manifest"] = invalid
+        path.write_text(encode(doc))
+        failed_output = tmp_path / "invalid-replay"
+        for command in (["--prepare-only"], ["--dir-output", str(failed_output)]):
+            capsys.readouterr()
+            assert main([*cli, *command]) == 1
+            assert error in capsys.readouterr().err
+            assert not failed_output.exists()
+
+
+def test_archive_bundle_cache_decision_requires_authentication(tmp_path, monkeypatch):
+    pytest.importorskip("joseph_dal.crypto_history", reason="requires DAL archive roles")
+    from joseph_dal import CRYPTO_SPOT_MINUTE
+
     from joseph_mini.batch_admission import AdmissionState
 
-    state = AdmissionState(
-        config=config, providers={}, base_dir=tmp_path, cache_dir=None, manifests={}
+    path = env_builder(tmp_path, monkeypatch)(rows())
+    doc = yaml.safe_load(path.read_text())
+    bundle = tmp_path / "bundle.json"
+    bundle.write_text('{"version": 1, "roles": {}}')
+    doc["dal"] = {
+        "sources": {CRYPTO_SPOT_MINUTE: ["archive"]},
+        "manifest": {"path": bundle.name, "sha256": "0" * 64},
+    }
+    path.write_text(yaml.safe_dump(doc))
+    config = load_config(path, start="2025-01-02", end="2025-01-03")
+    state = AdmissionState(config, providers={}, base_dir=tmp_path, cache_dir=None, manifests={})
+    with pytest.raises(BatchError, match="manifest file sha256 mismatch"):
+        state.bundle_disallows_cache()
+
+
+@pytest.mark.parametrize(
+    ("failure", "error"),
+    [
+        ("digest", "manifest file sha256 mismatch"),
+        ("missing-manifest", "manifest file unreadable"),
+        ("missing-archive", "cannot open revision receipt"),
+    ],
+)
+def test_prepare_archive_bundle_failure_preserves_report(
+    tmp_path, monkeypatch, capsys, failure, error
+):
+    crypto = pytest.importorskip("joseph_dal.crypto_history", reason="requires DAL archive roles")
+    from joseph_api.revisions import RevisionRecord
+    from joseph_dal import CRYPTO_SPOT_MINUTE
+    from joseph_dal.manifest_replay import write_bundle_manifest
+    from joseph_dal.row_provider import CryptoArchiveBinding
+
+    from joseph_mini.batch_cli import main
+
+    cap = CRYPTO_SPOT_MINUTE
+    provider = RowProviderSpec(
+        "archive",
+        cap,
+        ("record",),
+        (),
+        partial(crypto.crypto_row_cell_key, cap),
+        pytest.fail,
+        supported_intervals=(1,),
+        archive_binding=CryptoArchiveBinding("archive", cap, lambda _: "fixture.zip"),
     )
-    req = state._request(
-        {BAR: (CoverageCell(BAR, date(2025, 1, 2), "CFFEX.IF2502"),)},
-        tmp_path,
-        allow_partial=False,
-        required_demands=None,
-        context=None,
-        capability_contexts=None,
-        cache_dir=None,
-        expected_records={},
+    monkeypatch.setattr(
+        weight_stub, "DAL_PROVIDERS", {provider.provider_id: provider}, raising=False
     )
-    assert req.manifest.path == Path(ref["path"])
-    assert req.manifest.sha256 == ref["sha256"]
-    assert req.read_policy == "strict_local"
+    path = env_builder(tmp_path, monkeypatch)(rows())
+    doc = yaml.safe_load(path.read_text())
+    day = "2025-01-02"
+    record = RevisionRecord(
+        capability_id=cap,
+        schema_version="1",
+        source=provider.provider_id,
+        revision_id="fixture",
+        content_digest=RevisionRecord.compute_content_digest(cap, "1", provider.provider_id, ()),
+        files=(),
+    )
+    bundle = write_bundle_manifest(
+        tmp_path / "bundle.json",
+        {
+            cap: {
+                "revisions": [
+                    {
+                        "root": "missing-archive",
+                        "revision_id": record.revision_id,
+                        "content_digest": record.content_digest,
+                        "record": json.loads(record.to_json()),
+                        "scope": [
+                            {
+                                "capability_id": cap,
+                                "day": day,
+                                "symbol": "BINANCE.SPOT:BTCUSDT",
+                                "interval": 1,
+                            }
+                        ],
+                    }
+                ]
+            }
+        },
+    )
+    doc.update(start=day, end=day)
+    doc["dal"] = {
+        "sources": {cap: [provider.provider_id]},
+        "manifest": {
+            "path": bundle.path.name,
+            "sha256": "0" * 64 if failure == "digest" else bundle.sha256,
+        },
+    }
+    if failure == "missing-manifest":
+        bundle.path.unlink()
+    path.write_text(yaml.safe_dump(doc))
+    cache_home = tmp_path / "unused-cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+    cli = ["batch", "--no-progress", "--path-config", str(path)]
+    assert main([*cli, "--prepare-only"]) == 1
+    captured = capsys.readouterr()
+    assert error in captured.err
+    report = json.loads(captured.out)
+    assert report == {
+        "status": "failed",
+        "window": {"start": day, "end": day},
+        "stages": [
+            {"name": "calendar-planning", "status": "failed"},
+            {"name": "decision-clock", "status": "unresolved"},
+            {"name": "demand-admission", "status": "unresolved"},
+            {"name": "execution-cost-admission", "status": "unresolved"},
+        ],
+        "capabilities": {},
+        "deferred": [],
+        "read_policy": None,
+        "error": report["error"],
+    }
+    assert error in report["error"]
+
+    output = tmp_path / "invalid-replay"
+    assert main([*cli, "--dir-output", str(output)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and error in captured.err
+    assert not output.exists() and not cache_home.exists()
 
 
 @pytest.mark.parametrize(

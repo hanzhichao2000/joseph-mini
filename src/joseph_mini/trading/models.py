@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from math import isfinite
 from typing import Any, Literal
 
+import joseph_api
 from joseph_api.enums import Exchange
-from joseph_api.symbol_utils import InternalSymbolMixin, format_internal_symbol
+from joseph_api.symbol_utils import (
+    InternalSymbolMixin,
+    format_internal_symbol,
+    validate_symbol_contract,
+)
 from pydantic import (
     BaseModel,
     Field,
@@ -224,6 +229,32 @@ class Bar(MarketDataEvent):
     execution_point: Literal["open", "valuation"] | None = None
     opening_capacity: float | None = None
 
+    @staticmethod
+    def from_spot_minute(record: object) -> Bar:
+        """Project a typed, completed spot minute for observation in direct replay."""
+        record_type = getattr(joseph_api, "SpotClosedMinute", None)
+        if record_type is None or not isinstance(record, record_type):
+            raise ValueError("expected a joseph_api.SpotClosedMinute record")
+        minute = record_type.model_validate_json(record.model_dump_json())
+        if minute.closed is not True:
+            raise ValueError("spot minute must be confirmed closed")
+        if minute.source.locator.kind != "archive":
+            raise ValueError("expected an archived spot minute")
+        opened = minute.window.start.to_datetime()
+        return _SpotMinuteBar(
+            instrument=minute.instrument,
+            symbol=minute.instrument.symbol,
+            open_time=opened,
+            timestamp=opened + timedelta(minutes=1),
+            trading_date=opened.date(),
+            source_sequence_id=str(minute.source.locator.row),
+            open=minute.open,
+            high=minute.high,
+            low=minute.low,
+            close=minute.close,
+            volume=minute.base_volume,
+        )
+
     @field_validator("opening_capacity", mode="before")
     @classmethod
     def validate_opening_capacity_type(cls, value: Any) -> Any:
@@ -340,6 +371,34 @@ class Bar(MarketDataEvent):
             execution_point=self.execution_point,
             opening_capacity=self.opening_capacity,
         )
+
+
+class _SpotMinuteBar(Bar):
+    """A qualified completed spot observation, carried only on the decision path."""
+
+    model_config = {"allow_inf_nan": False}
+    instrument: Any
+
+    @field_validator("symbol")
+    @classmethod
+    def _validate_symbol_format(cls, value: str) -> str:
+        validate_symbol_contract(value)
+        return value
+
+    @model_validator(mode="after")
+    def _validate_spot_identity(self) -> _SpotMinuteBar:
+        instrument_type = getattr(joseph_api, "CryptoInstrument", None)
+        if instrument_type is None or not isinstance(self.instrument, instrument_type):
+            raise ValueError("expected a qualified CryptoInstrument")
+        instrument = instrument_type.model_validate(self.instrument)
+        if instrument.product != "SPOT" or self.symbol != instrument.symbol:
+            raise ValueError("spot minute instrument and bar symbol must agree")
+        return self
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def exchange_symbol(self) -> str:
+        return str(self.instrument.exchange_symbol)
 
 
 class Order(ExecutionEvent):

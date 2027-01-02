@@ -1696,15 +1696,6 @@ def _run_batch(
             (config.dal.revisions.keys() - {FUTURE_CONTRACT_AUTHORITY})
             or config.dal.replay_manifests
         )
-        override = base_dir / config.dal.cache_dir if config.dal.cache_dir is not None else None
-        cache = None if pinned or memory else resolve_cache_root(override)
-        if (
-            output is not None
-            and cache is not None
-            and (cache.is_relative_to(output.resolve()) or output.resolve().is_relative_to(cache))
-        ):
-            raise BatchError("cache and output directories must be disjoint")
-
         manifests: dict[str, Mapping[str, Any]] = {}
         for capability, path in config.dal.replay_manifests.items():
             try:
@@ -1722,9 +1713,30 @@ def _run_batch(
             config=decision_config,
             providers=providers,
             base_dir=base_dir,
-            cache_dir=cache,
+            cache_dir=None,
             manifests=manifests,
         )
+        override = base_dir / config.dal.cache_dir if config.dal.cache_dir is not None else None
+        try:
+            no_cache = (
+                pinned or memory or (override is None and admission_cache.bundle_disallows_cache())
+            )
+        except BatchError:
+            # Bundle authentication now runs before the calendar admission block.
+            if _tracker is not None:
+                _tracker.update(admission=admission_cache, in_admission=True)
+            raise
+        if no_cache:
+            cache = None
+        else:
+            cache = resolve_cache_root(override)
+        if (
+            output is not None
+            and cache is not None
+            and (cache.is_relative_to(output.resolve()) or output.resolve().is_relative_to(cache))
+        ):
+            raise BatchError("cache and output directories must be disjoint")
+        admission_cache.cache_dir = cache
         security_work = TemporaryDirectory(prefix="joseph-batch-security-")
         security_work_dir = Path(security_work.name)
         security_admissions: dict[int, SecurityMarket] = {}
